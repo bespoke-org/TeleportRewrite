@@ -57,6 +57,7 @@ const LOG_CHANNEL_CAPACITY: usize = 512;
 /// Inputs needed to launch a datapath instance.
 #[derive(Debug, Clone)]
 pub struct DatapathSpec {
+    /// Absolute path to the Xray executable.
     pub xray_bin: PathBuf,
     pub config_path: PathBuf,
     /// Required SOCKS listener for proxy-mode readiness.
@@ -104,12 +105,6 @@ pub struct RunningDatapath {
 
 /// Return immediately after spawn. Call [`RunningDatapath::wait_ready`] to confirm readiness.
 pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
-    if !spec.xray_bin.is_file() {
-        return Err(ErrorBody::new(
-            ErrorCode::DatapathUnavailable,
-            format!("Xray executable is missing or not a regular file: {}", spec.xray_bin.display()),
-        ));
-    }
     if !spec.config_path.is_file() {
         return Err(ErrorBody::new(
             ErrorCode::DatapathUnavailable,
@@ -117,7 +112,6 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
         ));
     }
 
-    // Ask the executable for its actual version.
     let version = read_version(&spec.xray_bin).await?;
 
     // Check SOCKS first, then the remaining distinct listener addresses.
@@ -211,12 +205,6 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
 /// Preflight before launching the regular process so an invalid configuration can be reported as
 /// [`ErrorCode::ConfigInvalid`] with the core's explanation.
 pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), ErrorBody> {
-    if !xray_bin.is_file() {
-        return Err(ErrorBody::new(
-            ErrorCode::DatapathUnavailable,
-            format!("Xray executable is missing or not a regular file: {}", xray_bin.display()),
-        ));
-    }
     let output = tokio::time::timeout(CONFIG_TEST_DEADLINE, Command::new(xray_bin)
         .arg("run")
         .arg("-test")

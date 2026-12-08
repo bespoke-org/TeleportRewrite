@@ -27,6 +27,7 @@ mod helper;
 mod subs;
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -63,6 +64,7 @@ pub(crate) const PROBE_BASE_PORT: u16 = 21000;
 pub struct DaemonConfig {
     pub socket_path: PathBuf,
     pub state_dir: PathBuf,
+    /// Xray executable name or path, resolved when a probe or connection needs it.
     pub xray_bin: PathBuf,
     /// Initial value only when settings.json does not exist. Existing settings take precedence.
     pub log_level: LogLevel,
@@ -73,14 +75,16 @@ pub struct DaemonConfig {
 }
 
 impl DaemonConfig {
+    /// Resolve Xray in the daemon's environment before a child switches to its asset directory.
+    fn resolve_xray_bin(&self) -> Result<PathBuf, ErrorBody> {
+        resolve_xray_in(&self.xray_bin, Path::new("."), std::env::var_os("PATH").as_deref())
+    }
+
     pub fn settings_path(&self) -> PathBuf {
         self.state_dir.join("settings.json")
     }
     pub fn active_config_path(&self) -> PathBuf {
         self.state_dir.join("xray.json")
-    }
-    pub fn probe_config_path(&self) -> PathBuf {
-        self.state_dir.join("probe.json")
     }
     /// File for manually imported nodes from Request::ImportNodes.
     /// Keep manual imports separate from subscription records so a bad source does not affect the
@@ -92,6 +96,21 @@ impl DaemonConfig {
     pub fn subscriptions_path(&self) -> PathBuf {
         self.state_dir.join("subscriptions.json")
     }
+}
+
+fn resolve_xray_in(binary: &Path, cwd: &Path, search_path: Option<&OsStr>) -> Result<PathBuf, ErrorBody> {
+    // macOS searches these system directories when PATH is unset. An empty PATH searches cwd.
+    let directories = search_path.unwrap_or_else(|| OsStr::new("/usr/bin:/bin"));
+    let executable = which::which_in(binary, Some(directories), cwd).map_err(|e| {
+        ErrorBody::new(ErrorCode::DatapathUnavailable, format!("Cannot locate executable {}: {e}", binary.display()))
+    })?;
+    if executable.is_absolute() {
+        return Ok(executable);
+    }
+    let daemon_dir = std::env::current_dir().map_err(|e| {
+        ErrorBody::new(ErrorCode::Io, format!("Cannot read daemon working directory: {e}"))
+    })?;
+    Ok(daemon_dir.join(executable))
 }
 
 /// Daemon handle.
@@ -1088,6 +1107,30 @@ pub(crate) fn api_addr_for(socks: SocketAddr) -> Result<SocketAddr, ErrorBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Xray changes directory to load its assets. Resolve executable names and relative paths
+    /// in the daemon's directory before launching it.
+    #[test]
+    fn resolves_xray_from_the_daemons_directory_and_path() {
+        let cwd = std::env::temp_dir().join(format!("xt-xray-path-{}", std::process::id()));
+        let bin = cwd.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let xray = bin.join("xray");
+        let search_path = Some(OsStr::new("bin"));
+        let missing = resolve_xray_in(Path::new("xray"), &cwd, search_path).unwrap_err();
+        assert_eq!(missing.code, ErrorCode::DatapathUnavailable);
+
+        std::os::unix::fs::symlink("/bin/sh", &xray).unwrap();
+        assert_eq!(resolve_xray_in(Path::new("xray"), &cwd, search_path).unwrap(), xray);
+        assert_eq!(resolve_xray_in(Path::new("bin/xray"), &cwd, None).unwrap(), xray);
+
+        // An unset PATH uses system directories. An empty PATH searches only the current directory.
+        let empty_path = Some(OsStr::new(""));
+        assert!(resolve_xray_in(Path::new("sh"), &bin, None).unwrap().is_absolute());
+        assert!(resolve_xray_in(Path::new("sh"), &bin, empty_path).is_err());
+        assert_eq!(resolve_xray_in(Path::new("xray"), &bin, empty_path).unwrap(), xray);
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
 
     fn stored(id: &str) -> StoredNode {
         StoredNode {

@@ -29,7 +29,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.5"
+version = "1.2.6"
 edition = "2021"
 rust-version = "1.77"
 license = "MIT"
@@ -49,6 +49,7 @@ h2 = "0.4"
 http = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+which = "8.0.7"
 # Send SIGTERM to the Xray child. Tokio's Child only offers SIGKILL.
 # libc is already a transitive dependency of Tokio.
 libc = "0.2"

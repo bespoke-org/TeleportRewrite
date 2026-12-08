@@ -20,6 +20,7 @@ use xt_probe::{ProbePlan, ProbeTarget, Prober};
 use xt_state::{apply, begin_connect, begin_switch, Signal};
 use xt_stats::StatsClient;
 use xt_helperproto::{SessionRef, TunUpArgs};
+use xt_xrayconf::OutboundSpec;
 
 use crate::helper::HelperClient;
 
@@ -74,6 +75,7 @@ struct PreparedConfig {
     socks_addr: SocketAddr,
     api_addr: SocketAddr,
     config_path: PathBuf,
+    xray_bin: PathBuf,
 }
 
 /// Determine whether a node switch must use the TUN flow.
@@ -160,8 +162,8 @@ impl Shared {
 
         // StartingCore: launch the process.
         let spec = DatapathSpec {
-            xray_bin: self.config.xray_bin.clone(),
-            config_path: prepared.config_path.clone(),
+            xray_bin: prepared.xray_bin,
+            config_path: prepared.config_path,
             socks_addr: prepared.socks_addr,
             // Require both API and SOCKS listeners to accept connections before connecting the
             // stats client.
@@ -299,6 +301,7 @@ impl Shared {
         let socks_addr = parse_loopback_addr(&settings.socks_listen, "SOCKS listen address")?;
         let api_addr = api_addr_for(socks_addr)?;
         let selected = self.outbound_spec(node_id).await?;
+        let xray_bin = self.config.resolve_xray_bin()?;
 
         let inputs = xt_xrayconf::ConfigInputs {
             listen_socks: socks_addr,
@@ -322,8 +325,8 @@ impl Shared {
         })?;
 
         // Validate before spawning to report config_invalid instead of an unexpected process exit.
-        xt_datapath::validate_config(&self.config.xray_bin, &config_path).await?;
-        Ok(PreparedConfig { socks_addr, api_addr, config_path })
+        xt_datapath::validate_config(&xray_bin, &config_path).await?;
+        Ok(PreparedConfig { socks_addr, api_addr, config_path, xray_bin })
     }
 
     /// TUN connect: discover the uplink, prepare the configuration, acquire the descriptor from the
@@ -359,6 +362,10 @@ impl Shared {
         let selected = match self.outbound_spec(&node_id).await {
             Ok(s) => s,
             Err(e) => return self.fail_connect(e).await,
+        };
+        let xray_bin = match self.config.resolve_xray_bin() {
+            Ok(path) => path,
+            Err(error) => return self.fail_connect(error).await,
         };
         // Connect to the helper and discover the physical uplink before generating the
         // configuration.
@@ -441,7 +448,7 @@ impl Shared {
 
         // StartingCore: launch Xray with XRAY_TUN_FD.
         let spec = DatapathSpec {
-            xray_bin: self.config.xray_bin.clone(),
+            xray_bin,
             config_path: config_path.clone(),
             // TUN has no SOCKS listener. Check only the API listener.
             socks_addr: api_addr,
@@ -641,40 +648,7 @@ impl Shared {
             return;
         }
 
-        let (config_json, ports) = match xt_xrayconf::generate_probe(&specs, PROBE_BASE_PORT) {
-            Ok(built) => built,
-            Err(error) => {
-                for spec in &specs {
-                    self.publish_probe_failure(spec.node_id.clone(), error.clone()).await;
-                }
-                return;
-            }
-        };
-        let prober = match Prober::new(&self.config.probe_url) {
-            Ok(prober) => prober,
-            Err(error) => {
-                for spec in &specs {
-                    self.publish_probe_failure(spec.node_id.clone(), error.clone()).await;
-                }
-                return;
-            }
-        };
-        let targets = specs
-            .iter()
-            .zip(ports.iter())
-            .map(|(spec, port)| ProbeTarget {
-                node_id: spec.node_id.clone(),
-                socks_addr: SocketAddr::from(([127, 0, 0, 1], *port)),
-            })
-            .collect();
-        let plan = ProbePlan {
-            xray_bin: self.config.xray_bin.clone(),
-            config_json,
-            config_path: self.config.probe_config_path(),
-            targets,
-        };
-
-        match prober.run(&plan).await {
+        match self.probe_batch(&specs).await {
             Ok(results) => {
                 for result in results {
                     self.publish_event(Event::Probe { result });
@@ -682,11 +656,32 @@ impl Shared {
             }
             Err(error) => {
                 // Report an auxiliary core startup or configuration failure for each node.
-                for spec in &specs {
-                    self.publish_probe_failure(spec.node_id.clone(), error.clone()).await;
+                for spec in specs {
+                    self.publish_probe_failure(spec.node_id, error.clone()).await;
                 }
             }
         }
+    }
+
+    /// Run one temporary Xray for all nodes. A setup error applies to the whole batch.
+    async fn probe_batch(&self, specs: &[OutboundSpec]) -> Result<Vec<ProbeResult>, ErrorBody> {
+        let (config_json, ports) = xt_xrayconf::generate_probe(specs, PROBE_BASE_PORT)?;
+        let prober = Prober::new(&self.config.probe_url)?;
+        let targets = specs
+            .iter()
+            .zip(ports)
+            .map(|(spec, port)| ProbeTarget {
+                node_id: spec.node_id.clone(),
+                socks_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            })
+            .collect();
+        let plan = ProbePlan {
+            xray_bin: self.config.resolve_xray_bin()?,
+            config_json,
+            working_dir: self.config.state_dir.clone(),
+            targets,
+        };
+        prober.run(&plan).await
     }
 
     async fn publish_probe_failure(&self, node_id: NodeId, error: ErrorBody) {

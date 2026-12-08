@@ -19,6 +19,7 @@ xt-stats.workspace = true
 xt-probe.workspace = true
 xt-datapath.workspace = true
 xt-helperproto.workspace = true
+which.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

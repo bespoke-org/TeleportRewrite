@@ -20,7 +20,7 @@ struct Cli {
     #[arg(long, default_value_os_t = default_state_dir())]
     state_dir: PathBuf,
 
-    /// Xray executable (also configurable via XT_XRAY_BIN)
+    /// Xray executable (default: XT_XRAY_BIN, then xray on PATH)
     #[arg(long)]
     xray: Option<PathBuf>,
 
@@ -75,8 +75,6 @@ async fn main() -> ExitCode {
 
     let subscription_file =
         cli.subscription_file.unwrap_or_else(|| cli.state_dir.join("subscription.txt"));
-    // Find Xray through --xray, then XT_XRAY_BIN, then PATH. Avoid paths specific to a development
-    // checkout in packaged builds.
     let xray_bin = cli
         .xray
         .or_else(|| std::env::var_os("XT_XRAY_BIN").map(PathBuf::from))

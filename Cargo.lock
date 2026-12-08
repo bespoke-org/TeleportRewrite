@@ -817,6 +817,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
+name = "which"
+version = "8.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02dcfab1bfc27ac683a5d3575510a6790986484b7ff56ccfc0aece0ec490f7db"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -839,7 +848,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xt-bus"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "tokio",
  "tracing",
@@ -848,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "xt-cli"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "clap",
  "serde",
@@ -860,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "xt-contract"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -869,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "xt-daemon"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "clap",
  "libc",
@@ -878,6 +887,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "which",
  "xt-bus",
  "xt-contract",
  "xt-datapath",
@@ -894,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "xt-datapath"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "libc",
  "serde_json",
@@ -906,7 +916,7 @@ dependencies = [
 
 [[package]]
 name = "xt-helperd"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "clap",
  "libc",
@@ -922,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "xt-helperproto"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -934,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "xt-ipc"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "serde_json",
  "thiserror",
@@ -945,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "xt-macosnet"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "libc",
  "serde",
@@ -956,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "xt-nodes"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "serde_json",
  "thiserror",
@@ -968,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "xt-probe"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "serde_json",
  "tokio",
@@ -978,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "xt-settings"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -988,7 +998,7 @@ dependencies = [
 
 [[package]]
 name = "xt-state"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "thiserror",
  "xt-contract",
@@ -996,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "xt-stats"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "bytes",
  "h2",
@@ -1008,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "xt-subs"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "base64",
  "percent-encoding",
@@ -1022,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "xt-xrayconf"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "serde",
  "serde_json",

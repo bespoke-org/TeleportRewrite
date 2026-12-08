@@ -35,28 +35,13 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(30);
 const UUID_1: &str = "11111111-1111-1111-1111-111111111111";
 const UUID_2: &str = "22222222-2222-2222-2222-222222222222";
 
-/// Find Xray via XT_XRAY_BIN, legacy XRAY_BIN, then PATH.
-/// Avoid machine-specific default paths. Fail if the binary is missing so a skipped test cannot
-/// count as end-to-end evidence.
+/// Honor explicit test binaries. With no override, pass the same bare name as the daemon CLI so
+/// the connection and probe exercise PATH lookup with a real Xray process.
 fn xray_bin() -> PathBuf {
-    for key in ["XT_XRAY_BIN", "XRAY_BIN"] {
-        if let Ok(path) = std::env::var(key) {
-            let path = PathBuf::from(path);
-            assert!(path.is_file(), "{key} points to a missing file: {}", path.display());
-            return path;
-        }
-    }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join("xray");
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    panic!(
-        "The end-to-end test requires Xray. Set XT_XRAY_BIN=/path/to/xray or add xray to PATH."
-    );
+    std::env::var_os("XT_XRAY_BIN")
+        .or_else(|| std::env::var_os("XRAY_BIN"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("xray"))
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -391,6 +376,33 @@ async fn list_subscriptions(client: &xt_ipc::Client) -> Vec<SubscriptionView> {
     }
 }
 
+/// Send more than a pipe buffer and put the invalid outbound at the end. Xray can report that
+/// protocol only after it has received the whole config and EOF.
+#[tokio::test]
+async fn probe_reports_xray_diagnostic_for_config_on_stdin() {
+    let dir = temp_dir("probe-stdin");
+    // The state directory can disappear after daemon startup. The probe must recreate it.
+    std::fs::remove_dir(&dir).unwrap();
+    let mut config_json = " ".repeat(1024 * 1024);
+    config_json.push_str(r#"{"outbounds":[{"protocol":"unknown-probe-protocol"}]}"#);
+    let plan = xt_probe::ProbePlan {
+        xray_bin: which::which(xray_bin()).expect("locate the test Xray executable"),
+        working_dir: dir.clone(),
+        config_json,
+        targets: vec![xt_probe::ProbeTarget {
+            node_id: xt_contract::model::NodeId::new("local"),
+            socks_addr: "127.0.0.1:0".parse().unwrap(),
+        }],
+    };
+    let results = xt_probe::Prober::new("http://127.0.0.1/").unwrap().run(&plan).await.unwrap();
+    let error = results[0].error.as_ref().expect("Xray must reject the unknown protocol");
+    assert_eq!(error.code, ErrorCode::CoreExitedEarly);
+    let detail = error.detail.as_ref().expect("Xray exit details");
+    let lines = detail["recent_output"].as_array().expect("Xray output");
+    assert!(lines.iter().any(|line| line.as_str().unwrap_or("").contains("unknown-probe-protocol")), "{detail}");
+    std::fs::remove_dir(dir).expect("a failed probe must leave the working directory empty");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_xray_end_to_end() {
     let xray = xray_bin();
@@ -423,7 +435,7 @@ async fn real_xray_end_to_end() {
         .expect("write server configuration");
     // Use xt-datapath's event-driven readiness check for the VLESS listener.
     let mut server = xt_datapath::start(&DatapathSpec {
-        xray_bin: xray.clone(),
+        xray_bin: which::which(&xray).expect("locate the test Xray server executable"),
         config_path: server_config_path,
         socks_addr: server_addr,
         // This test server has no additional required ports.
@@ -432,7 +444,7 @@ async fn real_xray_end_to_end() {
         tun_fd: None,
     })
     .await
-    .expect("start Xray server");
+    .expect("start Xray server (set XT_XRAY_BIN or install xray on PATH)");
     server.wait_ready().await.expect("wait for Xray server");
     eprintln!("[e2e] VLESS server ready at {server_addr}");
 
@@ -617,6 +629,8 @@ async fn real_xray_end_to_end() {
     eprintln!("[e2e] Disconnected. PID {pid2} has exited.");
 
     // 11. Probe actual TTFB through an auxiliary core with one SOCKS port per node.
+    // Reserve the old config path so writing probe.json would fail even if the probe later deleted it.
+    std::fs::create_dir(dir.join("probe.json")).expect("reserve the old probe config path");
     let response = client
         .request(Request::ProbeNodes { node_ids: vec![node1.clone(), node2.clone()] })
         .await
