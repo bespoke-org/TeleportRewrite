@@ -1,0 +1,17 @@
+[package]
+name = "tp-xrayconf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure Xray configuration generation from nodes and settings"
+
+[dependencies]
+tp-contract.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# Integration tests only: pass real parser output to Xray. Dev dependencies are outside the production
+# layering table.
+[dev-dependencies]
+tp-subs.workspace = true

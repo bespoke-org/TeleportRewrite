@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xraytun-next invariant checks
+# Teleport invariant checks
 #
 # Run these checks locally before committing and in CI. They catch sleeps used for synchronization,
 # fallback paths, and fabricated data that could otherwise slip past a written policy.
@@ -65,7 +65,7 @@ scan_code() {
   fi
 }
 
-say "== xraytun-next guard =="
+say "== Teleport guard =="
 
 # I1: No timed waits
 #
@@ -128,8 +128,8 @@ check_deps() {
   [ -f "$manifest" ] || return 0
   # Check [dependencies] only. Tests can use arbitrary dev-dependencies.
   local deps
-  # For xt-contract.workspace = true, read the crate name before the first dot.
-  deps="$(awk '/^\[dependencies\]/{f=1;next} /^\[/{f=0} f && /^xt-[a-z-]+/{n=split($1,p,"."); if (n>0) print p[1]}' "$manifest")"
+  # For tp-contract.workspace = true, read the crate name before the first dot.
+  deps="$(awk '/^\[dependencies\]/{f=1;next} /^\[/{f=0} f && /^tp-[a-z-]+/{n=split($1,p,"."); if (n>0) print p[1]}' "$manifest")"
   local d
   for d in $deps; do
     case "$allowed" in
@@ -138,24 +138,24 @@ check_deps() {
     esac
   done
 }
-ALL="xt-contract xt-bus xt-state xt-settings xt-subs xt-xrayconf xt-ipc xt-nodes xt-stats xt-probe xt-datapath xt-helperproto"
-check_deps xt-contract
-check_deps xt-bus xt-contract
-check_deps xt-state xt-contract
-check_deps xt-settings xt-contract
-check_deps xt-subs xt-contract
-check_deps xt-xrayconf xt-contract
-check_deps xt-ipc xt-contract
-check_deps xt-nodes xt-contract xt-settings xt-subs xt-xrayconf
-check_deps xt-stats xt-contract
-check_deps xt-probe xt-contract xt-subs
-check_deps xt-datapath xt-contract xt-bus xt-xrayconf
-check_deps xt-daemon $ALL
-check_deps xt-cli xt-contract xt-ipc
+ALL="tp-contract tp-bus tp-state tp-settings tp-subs tp-xrayconf tp-ipc tp-nodes tp-stats tp-probe tp-datapath tp-helperproto"
+check_deps tp-contract
+check_deps tp-bus tp-contract
+check_deps tp-state tp-contract
+check_deps tp-settings tp-contract
+check_deps tp-subs tp-contract
+check_deps tp-xrayconf tp-contract
+check_deps tp-ipc tp-contract
+check_deps tp-nodes tp-contract tp-settings tp-subs tp-xrayconf
+check_deps tp-stats tp-contract
+check_deps tp-probe tp-contract tp-subs
+check_deps tp-datapath tp-contract tp-bus tp-xrayconf
+check_deps tp-daemon $ALL
+check_deps tp-cli tp-contract tp-ipc
 # macOS (S1/S2): helperd -> helperproto/macosnet -> contract. macosnet handles system calls only.
-check_deps xt-helperproto xt-contract xt-ipc
-check_deps xt-macosnet xt-contract
-check_deps xt-helperd xt-contract xt-ipc xt-helperproto xt-macosnet
+check_deps tp-helperproto tp-contract tp-ipc
+check_deps tp-macosnet tp-contract
+check_deps tp-helperd tp-contract tp-ipc tp-helperproto tp-macosnet
 [ "$violations" -eq 0 ] && ok "I4: dependencies follow the layer table"
 
 # Summary

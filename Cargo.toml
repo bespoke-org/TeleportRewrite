@@ -1,35 +1,35 @@
-# xraytun-next workspace
+# Teleport workspace
 #
 # Cargo manifests enforce the direction of dependencies:
-#   L0 xt-contract has no internal dependencies and can be used by every layer.
-#   L1 domain crates depend only on xt-contract.
+#   L0 tp-contract has no internal dependencies and can be used by every layer.
+#   L1 domain crates depend only on tp-contract.
 #   L2 I/O crates depend on L1.
-#   L3 xt-daemon/xt-cli assemble the other layers.
+#   L3 tp-daemon/tp-cli assemble the other layers.
 # A reverse dependency shows up in `cargo tree`.
 [workspace]
 resolver = "2"
 members = [
-    "crates/xt-contract",
-    "crates/xt-bus",
-    "crates/xt-state",
-    "crates/xt-settings",
-    "crates/xt-subs",
-    "crates/xt-xrayconf",
-    "crates/xt-ipc",
-    "crates/xt-nodes",
-    "crates/xt-stats",
-    "crates/xt-probe",
-    "crates/xt-datapath",
-    "crates/xt-daemon",
-    "crates/xt-cli",
-    # macOS layer (S1/S2): only the privileged helper calls xt-macosnet. Other platforms build a stub.
-    "crates/xt-helperproto",
-    "crates/xt-macosnet",
-    "crates/xt-helperd",
+    "crates/tp-contract",
+    "crates/tp-bus",
+    "crates/tp-state",
+    "crates/tp-settings",
+    "crates/tp-subs",
+    "crates/tp-xrayconf",
+    "crates/tp-ipc",
+    "crates/tp-nodes",
+    "crates/tp-stats",
+    "crates/tp-probe",
+    "crates/tp-datapath",
+    "crates/tp-daemon",
+    "crates/tp-cli",
+    # macOS layer (S1/S2): only the privileged helper calls tp-macosnet. Other platforms build a stub.
+    "crates/tp-helperproto",
+    "crates/tp-macosnet",
+    "crates/tp-helperd",
 ]
 
 [workspace.package]
-version = "1.2.6"
+version = "1.2.7"
 edition = "2021"
 rust-version = "1.77"
 license = "MIT"
@@ -54,21 +54,21 @@ which = "8.0.7"
 # libc is already a transitive dependency of Tokio.
 libc = "0.2"
 
-xt-contract = { path = "crates/xt-contract" }
-xt-bus = { path = "crates/xt-bus" }
-xt-state = { path = "crates/xt-state" }
-xt-settings = { path = "crates/xt-settings" }
-xt-subs = { path = "crates/xt-subs" }
-xt-xrayconf = { path = "crates/xt-xrayconf" }
-xt-ipc = { path = "crates/xt-ipc" }
-xt-nodes = { path = "crates/xt-nodes" }
-xt-stats = { path = "crates/xt-stats" }
-xt-probe = { path = "crates/xt-probe" }
-xt-datapath = { path = "crates/xt-datapath" }
+tp-contract = { path = "crates/tp-contract" }
+tp-bus = { path = "crates/tp-bus" }
+tp-state = { path = "crates/tp-state" }
+tp-settings = { path = "crates/tp-settings" }
+tp-subs = { path = "crates/tp-subs" }
+tp-xrayconf = { path = "crates/tp-xrayconf" }
+tp-ipc = { path = "crates/tp-ipc" }
+tp-nodes = { path = "crates/tp-nodes" }
+tp-stats = { path = "crates/tp-stats" }
+tp-probe = { path = "crates/tp-probe" }
+tp-datapath = { path = "crates/tp-datapath" }
 # macOS helper dependencies (S1/S2): helperd -> helperproto/macosnet -> contract.
-xt-helperproto = { path = "crates/xt-helperproto" }
-xt-macosnet = { path = "crates/xt-macosnet" }
-xt-helperd = { path = "crates/xt-helperd" }
+tp-helperproto = { path = "crates/tp-helperproto" }
+tp-macosnet = { path = "crates/tp-macosnet" }
+tp-helperd = { path = "crates/tp-helperd" }
 
 [profile.release]
 lto = "thin"

@@ -1,0 +1,30 @@
+[package]
+name = "tp-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Control daemon that assembles services and exposes local IPC"
+
+[dependencies]
+tp-contract.workspace = true
+tp-bus.workspace = true
+tp-state.workspace = true
+tp-settings.workspace = true
+tp-subs.workspace = true
+tp-xrayconf.workspace = true
+tp-ipc.workspace = true
+tp-nodes.workspace = true
+tp-stats.workspace = true
+tp-probe.workspace = true
+tp-datapath.workspace = true
+tp-helperproto.workspace = true
+which.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Receive the utun descriptor via libc recvmsg and SCM_RIGHTS ancillary data.
+libc.workspace = true

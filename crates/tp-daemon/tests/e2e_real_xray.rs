@@ -1,0 +1,904 @@
+//! End-to-end test with an HTTP origin, Xray server, daemon and SOCKS5 request.
+//! The origin uses a real socket, VLESS runs over loopback, the daemon speaks AF_UNIX IPC, and
+//! StatsService provides the byte counts. All waits use events and deadlines without polling or
+//! sleeps.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast::error::RecvError;
+use tp_contract::error::{ErrorBody, ErrorCode};
+use tp_contract::model::{
+    Capability, ConnectionView, LogLevel, NodeSource, ProbeResult, RunMode, Stage, SubscriptionId,
+    SubscriptionView,
+};
+use tp_contract::protocol::{Event, Request, Response};
+use tp_daemon::{Daemon, DaemonConfig};
+use tp_datapath::DatapathSpec;
+
+/// Return 64 KiB to span multiple Xray copies and verify the full count.
+const PAYLOAD_LEN: usize = 64 * 1024;
+
+/// Timeout for connecting or switching nodes.
+const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
+/// Disconnect timeout.
+const STOP_DEADLINE: Duration = Duration::from_secs(10);
+/// Probe timeout.
+const PROBE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Synthetic node credentials for disposable loopback instances.
+const UUID_1: &str = "11111111-1111-1111-1111-111111111111";
+const UUID_2: &str = "22222222-2222-2222-2222-222222222222";
+
+/// Honor explicit test binaries. With no override, pass the same bare name as the daemon CLI so
+/// the connection and probe exercise PATH lookup with a real Xray process.
+fn xray_bin() -> PathBuf {
+    std::env::var_os("TP_XRAY_BIN")
+        .or_else(|| std::env::var_os("XRAY_BIN"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("xray"))
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("tp-daemon-e2e-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temporary directory");
+    dir
+}
+
+fn expected_payload() -> Vec<u8> {
+    (0..PAYLOAD_LEN).map(|i| (i % 251) as u8).collect()
+}
+
+/// Find consecutive free ports for SOCKS and API (SOCKS port + 1).
+/// Bind and release the ports to confirm availability. Try another pair on conflict.
+fn free_port_pair() -> u16 {
+    for _ in 0..200 {
+        let Ok(first) = std::net::TcpListener::bind("127.0.0.1:0") else {
+            continue;
+        };
+        let port = first.local_addr().expect("local address").port();
+        if port >= u16::MAX - 1 {
+            continue;
+        }
+        let Ok(second) = std::net::TcpListener::bind(("127.0.0.1", port + 1)) else {
+            continue;
+        };
+        drop(second);
+        drop(first);
+        return port;
+    }
+    panic!("Could not find a pair of free ports");
+}
+
+/// Local HTTP origin with a deterministic payload and Connection: close.
+async fn start_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = listener.local_addr().expect("origin address");
+    let body = Arc::new(expected_payload());
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let body = Arc::clone(&body);
+            tokio::spawn(async move {
+                // Read through the GET request headers.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+/// Small subscription HTTP server using std::net::TcpListener and a thread.
+/// The daemon fetches through /usr/bin/curl. A separate OS thread lets the test count requests
+/// independently from Tokio: a count of two proves refresh fetched the body again. The test assumes
+/// curl has no http_proxy configured, as in upstream CI, and exercises the production request
+/// without adding --noproxy.
+fn start_subscription_server(body: String) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind subscription origin");
+    let addr = listener.local_addr().expect("subscription origin address");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+
+        for stream in listener.incoming() {
+            let Ok(mut socket) = stream else { break };
+            // Read the request headers to confirm arrival.
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                match socket.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        head.extend_from_slice(&chunk[..n]);
+                        if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            // Content-Length is measured in bytes. Connection: close tells curl when the response
+            // ends.
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes());
+            let _ = socket.flush();
+        }
+    });
+    (addr, hits)
+}
+
+/// Perform a SOCKS5 handshake and CONNECT, then return the HTTP response body.
+async fn socks5_get(socks: SocketAddr, host: &str, port: u16, path: &str) -> Vec<u8> {
+    let mut stream = TcpStream::connect(socks).await.expect("connect to daemon SOCKS listener");
+    stream.set_nodelay(true).expect("nodelay");
+
+    // 1. Negotiate unauthenticated SOCKS.
+    stream.write_all(&[0x05, 0x01, 0x00]).await.expect("write greeting");
+    let mut greeting = [0u8; 2];
+    stream.read_exact(&mut greeting).await.expect("read greeting reply");
+    assert_eq!(greeting, [0x05, 0x00], "daemon SOCKS listener must accept unauthenticated connections");
+
+    // 2. CONNECT to the origin on 127.0.0.1.
+    let ip: std::net::Ipv4Addr = host.parse().expect("test uses IPv4 only");
+    let mut request = vec![0x05, 0x01, 0x00, 0x01];
+    request.extend_from_slice(&ip.octets());
+    request.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&request).await.expect("write CONNECT");
+    let mut head = [0u8; 4];
+    stream.read_exact(&mut head).await.expect("read CONNECT reply");
+    assert_eq!(head[1], 0x00, "CONNECT must succeed (reply={})", head[1]);
+    match head[3] {
+        0x01 => {
+            let mut skip = [0u8; 6];
+            stream.read_exact(&mut skip).await.expect("BND.ADDR");
+        }
+        0x04 => {
+            let mut skip = [0u8; 18];
+            stream.read_exact(&mut skip).await.expect("BND.ADDR");
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).await.expect("BND.ADDR length");
+            let mut skip = vec![0u8; len[0] as usize + 2];
+            stream.read_exact(&mut skip).await.expect("BND.ADDR");
+        }
+        other => panic!("unknown address type {other}"),
+    }
+
+    // 3. Send an HTTP GET and read until the peer closes.
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.expect("write request");
+    let mut all = Vec::new();
+    stream.read_to_end(&mut all).await.expect("read response body");
+    let split = all
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("response must contain an HTTP header terminator");
+    all[split + 4..].to_vec()
+}
+
+/// Return on the first event matching the stage, bounded by the deadline.
+async fn wait_for_stage(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    want: Stage,
+    deadline: Duration,
+) -> ConnectionView {
+    wait_for_state(events, &format!("{want:?}"), move |view| view.stage == want, deadline).await
+}
+
+/// Wait for a state event matching a predicate.
+/// Status can enqueue a State event with current statistics. After a node switch, matching
+/// Connected alone could accept the previous session's queued event.
+async fn wait_for_state<F>(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    what: &str,
+    predicate: F,
+    deadline: Duration,
+) -> ConnectionView
+where
+    F: Fn(&ConnectionView) -> bool,
+{
+    let wait = async {
+        loop {
+            match events.recv().await {
+                Ok(Event::State { view }) => {
+                    eprintln!(
+                        "[e2e] State stage={:?} phase={:?} pid={:?} stats={:?} last_error={:?}",
+                        view.stage, view.phase, view.datapath.pid, view.stats, view.last_error
+                    );
+                    if predicate(&view) {
+                        return view;
+                    }
+                }
+                Ok(Event::Log { line }) => eprintln!("[e2e][{}] {}", line.target, line.message),
+                Ok(Event::Probe { result }) => eprintln!("[e2e] Probe {result:?}"),
+                Ok(Event::Notice { notice }) => {
+                    eprintln!("[e2e] Notice {} {}", notice.code, notice.message)
+                }
+                Err(RecvError::Lagged(skipped)) => eprintln!("[e2e] Missed {skipped} events"),
+                Err(RecvError::Closed) => panic!("Event channel closed"),
+            }
+        }
+    };
+    match tokio::time::timeout(deadline, wait).await {
+        Ok(view) => view,
+        Err(_) => panic!("Timed out waiting for {what} after {deadline:?} (see daemon events above)"),
+    }
+}
+
+/// Wait for count probe results.
+async fn wait_for_probes(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    count: usize,
+    deadline: Duration,
+) -> Vec<ProbeResult> {
+    let wait = async {
+        let mut results = Vec::new();
+        while results.len() < count {
+            match events.recv().await {
+                Ok(Event::Probe { result }) => {
+                    eprintln!("[e2e] Probe {result:?}");
+                    results.push(result);
+                }
+                Ok(Event::State { view }) => {
+                    eprintln!("[e2e] State during probe: stage={:?}", view.stage)
+                }
+                Ok(Event::Log { line }) => eprintln!("[e2e][{}] {}", line.target, line.message),
+                Ok(Event::Notice { notice }) => {
+                    eprintln!("[e2e] Notice {} {}", notice.code, notice.message)
+                }
+                Err(RecvError::Lagged(skipped)) => eprintln!("[e2e] Missed {skipped} events"),
+                Err(RecvError::Closed) => panic!("Event channel closed"),
+            }
+        }
+        results
+    };
+    match tokio::time::timeout(deadline, wait).await {
+        Ok(results) => results,
+        Err(_) => panic!("Timed out waiting for {count} probe results"),
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Control-plane daemon fixture. It never connects, so no Xray binary is required.
+/// Keep curl subscription tests independent of the real-Xray datapath test so a missing engine
+/// cannot mask a subscription regression.
+struct ControlHarness {
+    dir: PathBuf,
+    client: tp_ipc::Client,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    serve: tokio::task::JoinHandle<Result<(), ErrorBody>>,
+}
+
+impl ControlHarness {
+    /// Write a supplied local_subscription as --subscription-file so the startup catalog contains
+    /// "local". Refresh must reject an existing local record.
+    async fn start(tag: &str, local_subscription: Option<&str>) -> ControlHarness {
+        ControlHarness::start_with_saved_subscriptions(tag, local_subscription, None).await
+    }
+
+    /// Seed subscriptions.json to simulate a previous run. When --subscription-file is missing,
+    /// startup must remove the local record and its nodes from the catalog.
+    async fn start_with_saved_subscriptions(
+        tag: &str,
+        local_subscription: Option<&str>,
+        saved_subscriptions: Option<&str>,
+    ) -> ControlHarness {
+        let dir = temp_dir(tag);
+        let subscription_file = dir.join("subscription.txt");
+        if let Some(body) = local_subscription {
+            std::fs::write(&subscription_file, body).expect("write local subscription file");
+        }
+        if let Some(state) = saved_subscriptions {
+            std::fs::write(dir.join("subscriptions.json"), state).expect("write subscription state file");
+        }
+        let socket_path = dir.join("daemon.sock");
+        let daemon = Daemon::bootstrap(DaemonConfig {
+            socket_path: socket_path.clone(),
+            state_dir: dir.clone(),
+            // This fixture never starts the core, so the binary path is unused.
+            xray_bin: dir.join("xray-not-installed"),
+            log_level: LogLevel::Info,
+            subscription_file,
+            // This fixture never probes nodes. Supply an unused loopback address.
+            probe_url: "http://127.0.0.1:1/generate_204".to_string(),
+        })
+        .await
+        .expect("bootstrap daemon");
+        // bind() completes once the listener is ready.
+        let bound = daemon.bind().await.expect("bind AF_UNIX socket");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let serve = tokio::spawn(async move { bound.serve(shutdown_rx).await });
+        let client = tp_ipc::Client::connect(&socket_path, "subs-e2e")
+            .await
+            .expect("connect IPC client to daemon");
+        ControlHarness { dir, client, shutdown_tx: Some(shutdown_tx), serve }
+    }
+
+    /// Signal shutdown, await serve within its deadline, and remove the temporary directory. Failed
+    /// assertions leave artifacts for diagnosis.
+    async fn shutdown(self) {
+        // Destructure once to avoid holding a partially moved self across await.
+        let ControlHarness { dir, client, shutdown_tx, serve } = self;
+        // Release the IPC client so the daemon can finish the connection.
+        drop(client);
+        if let Some(tx) = shutdown_tx {
+            let _ = tx.send(());
+        }
+        let _ = tokio::time::timeout(STOP_DEADLINE, serve).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Check the response variant here so the tests can focus on the list contents.
+async fn list_subscriptions(client: &tp_ipc::Client) -> Vec<SubscriptionView> {
+    match client.request(Request::ListSubscriptions).await.expect("ListSubscriptions response") {
+        Response::Subscriptions { subscriptions } => subscriptions,
+        other => panic!("ListSubscriptions expected Subscriptions, got {other:?}"),
+    }
+}
+
+/// Send more than a pipe buffer and put the invalid outbound at the end. Xray can report that
+/// protocol only after it has received the whole config and EOF.
+#[tokio::test]
+async fn probe_reports_xray_diagnostic_for_config_on_stdin() {
+    let dir = temp_dir("probe-stdin");
+    // The state directory can disappear after daemon startup. The probe must recreate it.
+    std::fs::remove_dir(&dir).unwrap();
+    let mut config_json = " ".repeat(1024 * 1024);
+    config_json.push_str(r#"{"outbounds":[{"protocol":"unknown-probe-protocol"}]}"#);
+    let plan = tp_probe::ProbePlan {
+        xray_bin: which::which(xray_bin()).expect("locate the test Xray executable"),
+        working_dir: dir.clone(),
+        config_json,
+        targets: vec![tp_probe::ProbeTarget {
+            node_id: tp_contract::model::NodeId::new("local"),
+            socks_addr: "127.0.0.1:0".parse().unwrap(),
+        }],
+    };
+    let results = tp_probe::Prober::new("http://127.0.0.1/").unwrap().run(&plan).await.unwrap();
+    let error = results[0].error.as_ref().expect("Xray must reject the unknown protocol");
+    assert_eq!(error.code, ErrorCode::CoreExitedEarly);
+    let detail = error.detail.as_ref().expect("Xray exit details");
+    let lines = detail["recent_output"].as_array().expect("Xray output");
+    assert!(lines.iter().any(|line| line.as_str().unwrap_or("").contains("unknown-probe-protocol")), "{detail}");
+    std::fs::remove_dir(dir).expect("a failed probe must leave the working directory empty");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_xray_end_to_end() {
+    let xray = xray_bin();
+    let dir = temp_dir("run");
+
+    // 1. Start the HTTP origin.
+    let (origin_addr, origin_handle) = start_origin().await;
+    eprintln!("[e2e] Origin http://{origin_addr} ({PAYLOAD_LEN} deterministic bytes)");
+
+    // 2. Start the loopback Xray server with a VLESS inbound and freedom outbound.
+    let server_port = free_port_pair();
+    let server_addr = SocketAddr::from(([127, 0, 0, 1], server_port));
+    let server_config = serde_json::json!({
+        "log": { "loglevel": "warning" },
+        "inbounds": [{
+            "tag": "vless-in",
+            "listen": "127.0.0.1",
+            "port": server_port,
+            "protocol": "vless",
+            "settings": {
+                "clients": [{ "id": UUID_1 }, { "id": UUID_2 }],
+                "decryption": "none"
+            },
+            "streamSettings": { "network": "tcp" }
+        }],
+        "outbounds": [{ "tag": "freedom-out", "protocol": "freedom" }]
+    });
+    let server_config_path = dir.join("server.json");
+    std::fs::write(&server_config_path, serde_json::to_vec_pretty(&server_config).unwrap())
+        .expect("write server configuration");
+    // Use tp-datapath's event-driven readiness check for the VLESS listener.
+    let mut server = tp_datapath::start(&DatapathSpec {
+        xray_bin: which::which(&xray).expect("locate the test Xray server executable"),
+        config_path: server_config_path,
+        socks_addr: server_addr,
+        // This test server has no additional required ports.
+        required_addrs: Vec::new(),
+        log_level: LogLevel::Info,
+        tun_fd: None,
+    })
+    .await
+    .expect("start Xray server (set TP_XRAY_BIN or install xray on PATH)");
+    server.wait_ready().await.expect("wait for Xray server");
+    eprintln!("[e2e] VLESS server ready at {server_addr}");
+
+    // 3. Start the daemon with two nodes from the local subscription file.
+    let socks_port = free_port_pair();
+    let socks_addr = SocketAddr::from(([127, 0, 0, 1], socks_port));
+    std::fs::write(
+        dir.join("settings.json"),
+        format!(r#"{{"socks_listen":"127.0.0.1:{socks_port}","log_level":"info"}}"#),
+    )
+    .expect("write settings.json");
+    let subscription = format!(
+        "vless://{UUID_1}@127.0.0.1:{server_port}?encryption=none&type=tcp&security=none#n1\n\
+         vless://{UUID_2}@127.0.0.1:{server_port}?encryption=none&type=tcp&security=none#n2\n"
+    );
+    let subscription_path = dir.join("subscription.txt");
+    std::fs::write(&subscription_path, subscription).expect("write subscription body");
+
+    let socket_path = dir.join("daemon.sock");
+    let daemon = Daemon::bootstrap(DaemonConfig {
+        socket_path: socket_path.clone(),
+        state_dir: dir.clone(),
+        xray_bin: xray.clone(),
+        log_level: LogLevel::Info,
+        subscription_file: subscription_path,
+        // Probe the local origin through the real nodes without depending on the Internet.
+        probe_url: format!("http://{origin_addr}/generate_204"),
+    })
+    .await
+    .expect("bootstrap daemon");
+
+    // The socket is listening once bind() returns.
+    let bound = daemon.bind().await.expect("bind AF_UNIX socket");
+    assert_eq!(bound.socket_path(), socket_path.as_path());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let serve = tokio::spawn(async move { bound.serve(shutdown_rx).await });
+
+    // 4. Connect the IPC client.
+    let client = tp_ipc::Client::connect(&socket_path, "backend-3-e2e")
+        .await
+        .expect("connect IPC client to daemon");
+    let hello = client.hello();
+    eprintln!(
+        "[e2e] daemon {} pid={} capabilities={:?}",
+        hello.daemon_version, hello.pid, hello.capabilities
+    );
+    // The UI uses capabilities to expose remote subscription downloads and manual import. T2
+    // enabled the TUN entry point on 2026-10-01. Its presence does not verify real-Mac
+    // authorization, utun, routes or DNS. The remote_subscription_* tests below exercise
+    // subscription fetches against a local HTTP server.
+    for expected in [
+        Capability::ProxyMode,
+        Capability::TunMode,
+        Capability::Stats,
+        Capability::Probe,
+        Capability::Subscriptions,
+        Capability::NodeImport,
+        Capability::SubscriptionFetch,
+    ] {
+        assert!(hello.capabilities.contains(&expected), "missing capability {expected:?}");
+    }
+
+    let mut events = client.events();
+    let nodes = match client.request(Request::ListNodes).await.expect("ListNodes") {
+        Response::Nodes { nodes } => nodes,
+        other => panic!("ListNodes expected Nodes, got {other:?}"),
+    };
+    assert_eq!(nodes.len(), 2, "local subscription must contain two nodes: {nodes:?}");
+    let node1 = nodes.iter().find(|n| n.name == "n1").expect("n1").id.clone();
+    let node2 = nodes.iter().find(|n| n.name == "n2").expect("n2").id.clone();
+    eprintln!("[e2e] Nodes {node1} / {node2}");
+
+    // 4.5. Import a node manually via ImportNodes.
+    // Manual import is the offline alternative to SubscriptionFetch. Verify that a pasted link
+    // appears in the catalog under Manual.
+    let payload = "vless://11111111-2222-3333-4444-555555555555@imported.example.com:443?encryption=none&security=tls#ImportedNode";
+    let response = client
+        .request(Request::ImportNodes { payload: payload.to_string() })
+        .await
+        .expect("ImportNodes response");
+    assert!(matches!(response, Response::Ok), "import must succeed, got {response:?}");
+    let imported = match client.request(Request::ListNodes).await.expect("ListNodes") {
+        Response::Nodes { nodes } => nodes,
+        other => panic!("ListNodes expected Nodes, got {other:?}"),
+    };
+    assert!(
+        imported
+            .iter()
+            .any(|node| node.name == "ImportedNode" && node.source == NodeSource::Manual),
+        "imported node must appear in the catalog under Manual: {imported:?}"
+    );
+    assert_eq!(imported.len(), 3, "expected two local subscription nodes and one manual node: {imported:?}");
+    eprintln!("[e2e] Node count after manual import: {}", imported.len());
+
+    // 5. Request a connection and wait for the Connected event.
+    let response = client
+        .request(Request::Connect { node_id: node1.clone(), mode: RunMode::Proxy })
+        .await
+        .expect("Connect response");
+    assert!(matches!(response, Response::Accepted), "Connect must return Accepted first: {response:?}");
+    let connected = wait_for_stage(&mut events, Stage::Connected, CONNECT_DEADLINE).await;
+    let pid1 = connected.datapath.pid.expect("Connected must include a real PID");
+    assert!(connected.datapath.ready_at_ms.is_some(), "Connected must include the readiness timestamp");
+    let version = connected.datapath.version.clone().unwrap_or_default();
+    assert!(version.contains("Xray"), "version must come from actual Xray output: {version:?}");
+    eprintln!("[e2e] Connected pid={pid1} version={version}");
+
+    // 6. Send a SOCKS5 request through the daemon's listener.
+    let body = socks5_get(socks_addr, "127.0.0.1", origin_addr.port(), "/generate_204").await;
+    assert_eq!(body.len(), PAYLOAD_LEN, "must receive every byte from the origin");
+    assert_eq!(body, expected_payload(), "body must match the origin");
+    eprintln!("[e2e] SOCKS5 request received {} bytes", body.len());
+
+    // 7. Request a Status sample through StatsService.
+    let status = match client.request(Request::Status).await.expect("Status") {
+        Response::Status(view) => view,
+        other => panic!("Status expected Status, got {other:?}"),
+    };
+    let stats = status.stats.expect("Status must include a measured sample");
+    assert!(
+        stats.downlink_bytes >= PAYLOAD_LEN as u64,
+        "downlink must cover the {PAYLOAD_LEN} bytes transferred: {stats:?}"
+    );
+    assert!(stats.uplink_bytes > 0, "uplink must include the request bytes: {stats:?}");
+    assert!(stats.sampled_at_ms > 1_700_000_000_000, "sample timestamp must come from the clock");
+    eprintln!(
+        "[e2e] stats uplink={} downlink={} sampled_at_ms={}",
+        stats.uplink_bytes, stats.downlink_bytes, stats.sampled_at_ms
+    );
+
+    // 8. Switch nodes, check for a new process, and repeat the request.
+    let response = client
+        .request(Request::SwitchNode { node_id: node2.clone() })
+        .await
+        .expect("SwitchNode response");
+    assert!(matches!(response, Response::Accepted), "SwitchNode must return Accepted first: {response:?}");
+    let switched = wait_for_state(
+        &mut events,
+        "Connected on the new PID after switch",
+        move |view| view.stage == Stage::Connected && view.datapath.pid != Some(pid1),
+        CONNECT_DEADLINE,
+    )
+    .await;
+    let pid2 = switched.datapath.pid.expect("switched session must have a new PID");
+    assert_ne!(pid1, pid2, "switching nodes must replace the core process");
+    assert!(!process_alive(pid1), "old core must exit after switching nodes");
+    let body2 = socks5_get(socks_addr, "127.0.0.1", origin_addr.port(), "/generate_204").await;
+    assert_eq!(body2, expected_payload(), "new node must return the entire payload");
+    eprintln!("[e2e] After switch pid={pid2}, received {} bytes again", body2.len());
+
+    // Sample the second node's real counters. They must be positive.
+    let status = match client.request(Request::Status).await.expect("Status(2)") {
+        Response::Status(view) => view,
+        other => panic!("Status expected Status, got {other:?}"),
+    };
+    let stats2 = status.stats.expect("statistics must be available after switching");
+    assert!(stats2.downlink_bytes >= PAYLOAD_LEN as u64, "{stats2:?}");
+    eprintln!("[e2e] Post-switch stats downlink={}", stats2.downlink_bytes);
+
+    // 9. TailLogs must include the core's own output.
+    let logs = match client.request(Request::TailLogs { lines: 200 }).await.expect("TailLogs") {
+        Response::Logs { logs } => logs,
+        other => panic!("TailLogs expected Logs, got {other:?}"),
+    };
+    assert!(
+        logs.iter().any(|line| line.target.starts_with("xray.")),
+        "TailLogs must contain actual core output ({} lines returned)",
+        logs.len()
+    );
+    eprintln!("[e2e] TailLogs returned {} lines including core output", logs.len());
+
+    // 10. Disconnect, wait for Disconnected and confirm the process exited.
+    let response = client.request(Request::Disconnect).await.expect("Disconnect response");
+    assert!(matches!(response, Response::Accepted));
+    let disconnected = wait_for_stage(&mut events, Stage::Disconnected, STOP_DEADLINE).await;
+    assert!(
+        disconnected.last_error.is_none(),
+        "normal disconnect must clear last_error: {:?}",
+        disconnected.last_error
+    );
+    assert!(!process_alive(pid2), "core process must exit on disconnect (pid={pid2})");
+    eprintln!("[e2e] Disconnected. PID {pid2} has exited.");
+
+    // 11. Probe actual TTFB through an auxiliary core with one SOCKS port per node.
+    // Reserve the old config path so writing probe.json would fail even if the probe later deleted it.
+    std::fs::create_dir(dir.join("probe.json")).expect("reserve the old probe config path");
+    let response = client
+        .request(Request::ProbeNodes { node_ids: vec![node1.clone(), node2.clone()] })
+        .await
+        .expect("ProbeNodes response");
+    assert!(matches!(response, Response::Accepted));
+    let results = wait_for_probes(&mut events, 2, PROBE_DEADLINE).await;
+    for result in &results {
+        assert!(result.is_consistent(), "expected exactly one measured value or failure: {result:?}");
+        assert!(result.ttfb_ms.is_some(), "expected a measured TTFB through the node: {result:?}");
+    }
+    for result in &results {
+        eprintln!("[e2e] TTFB {} = {}ms", result.node_id, result.ttfb_ms.unwrap_or(0));
+    }
+
+    // 12. Run three connect/disconnect cycles with a measured sample in each.
+    // Regression test for independent API and SOCKS listener readiness. Waiting only for SOCKS
+    // allowed a refused stats connection to leave an entire session without measurements.
+    let mut previous_pid = pid2;
+    for round in 1..=3u32 {
+        let node = if round % 2 == 1 { node1.clone() } else { node2.clone() };
+        let response = client
+            .request(Request::Connect { node_id: node, mode: RunMode::Proxy })
+            .await
+            .expect("Connect response for this cycle");
+        assert!(matches!(response, Response::Accepted));
+        let prev = previous_pid;
+        let connected = wait_for_state(
+            &mut events,
+            "Connected on a new PID for this cycle",
+            move |view| view.stage == Stage::Connected && view.datapath.pid != Some(prev),
+            CONNECT_DEADLINE,
+        )
+        .await;
+        let pid = connected.datapath.pid.expect("Connected must include the PID");
+
+        let body = socks5_get(socks_addr, "127.0.0.1", origin_addr.port(), "/generate_204").await;
+        assert_eq!(body.len(), PAYLOAD_LEN, "cycle {round} must return the entire payload");
+
+        let status = match client.request(Request::Status).await.expect("Status for this cycle") {
+            Response::Status(view) => view,
+            other => panic!("Status expected Status, got {other:?}"),
+        };
+        let stats = match status.stats {
+            Some(stats) => stats,
+            None => panic!("cycle {round} must return measured stats (API listener readiness regression)"),
+        };
+        assert!(
+            stats.downlink_bytes >= PAYLOAD_LEN as u64,
+            "cycle {round} downlink must be at least {PAYLOAD_LEN}: {stats:?}"
+        );
+        assert!(stats.sampled_at_ms > 1_700_000_000_000);
+        eprintln!(
+            "[e2e] Cycle {round} pid={pid} uplink={} downlink={}",
+            stats.uplink_bytes, stats.downlink_bytes
+        );
+
+        let response = client.request(Request::Disconnect).await.expect("Disconnect response for this cycle");
+        assert!(matches!(response, Response::Accepted));
+        wait_for_stage(&mut events, Stage::Disconnected, STOP_DEADLINE).await;
+        assert!(!process_alive(pid), "cycle {round} must release pid={pid} on disconnect");
+        previous_pid = pid;
+    }
+
+    // 12.5. T2: the daemon must accept a TUN intent.
+    // As of 2026-10-01, the daemon advertises TunMode and accepts TUN requests. Check Accepted
+    // only: a host without the privileged helper will then report a connection error. Attempt
+    // cleanup in case the session is still active.
+    let response = client
+        .request(Request::Connect { node_id: node1.clone(), mode: RunMode::Tun })
+        .await
+        .expect("Connect(tun) response");
+    assert!(
+        matches!(response, Response::Accepted),
+        "TUN intent must be accepted (T2), got {response:?}"
+    );
+    eprintln!("[e2e] Connect(tun) accepted. Final state depends on helper availability.");
+    let _ = client.request(Request::Disconnect).await;
+
+    // 13. Shut down.
+    shutdown_tx.send(()).expect("send shutdown signal");
+    tokio::time::timeout(STOP_DEADLINE, serve)
+        .await
+        .expect("daemon must return after shutdown")
+        .expect("join serve task")
+        .expect("serve must exit normally");
+    server.stop().await.expect("stop Xray server");
+    origin_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Exercise AddSubscription, ListSubscriptions and RefreshSubscription.
+/// Adding must record the node count and fetch time. Refreshing must issue a second HTTP request.
+/// The "local" subscription is reloaded from a file on startup and cannot be refreshed over HTTP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_subscription_add_list_and_refresh() {
+    // Seed a real local subscription with one node. Refusing its refresh must not depend on a
+    // missing record.
+    let local = format!(
+        "vless://{UUID_1}@127.0.0.1:443?encryption=none&security=none#local-node\n"
+    );
+    let harness = ControlHarness::start("subs", Some(&local)).await;
+
+    // Initially, only the "local" file subscription exists.
+    let before = list_subscriptions(&harness.client).await;
+    assert_eq!(before.len(), 1, "expected only the local file subscription on startup: {before:?}");
+    assert_eq!(before[0].id.as_str(), "local", "{before:?}");
+
+    // Serve a subscription body with two VLESS nodes over local HTTP.
+    let body = format!(
+        "vless://{UUID_1}@127.0.0.1:443?encryption=none&security=none#remote-1\n\
+         vless://{UUID_2}@127.0.0.1:8443?encryption=none&security=none#remote-2\n"
+    );
+    let (origin, hits) = start_subscription_server(body);
+    let url = format!("http://{origin}/sub");
+
+    // ---- 1. AddSubscription -------------------------------------------------
+    let response = harness
+        .client
+        .request(Request::AddSubscription { url: url.clone() })
+        .await
+        .expect("AddSubscription response");
+    assert!(matches!(response, Response::Ok), "adding subscription must succeed, got {response:?}");
+    // A cache hit or old file would not increment the origin's counter.
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "adding the subscription must send one HTTP request");
+
+    let views = list_subscriptions(&harness.client).await;
+    assert_eq!(views.len(), 2, "expected local and remote subscriptions: {views:?}");
+    let remote = views
+        .iter()
+        .find(|view| view.id.as_str() == "sub-1")
+        .unwrap_or_else(|| panic!("new subscription must be sub-1 (local is not numbered): {views:?}"));
+    assert_eq!(remote.url, url, "list must return the URL supplied by the user");
+    assert_eq!(remote.node_count, 2, "expected two VLESS links in the response: {remote:?}");
+    let fetched_at_ms = remote.fetched_at_ms.expect("successful fetch must include a timestamp");
+    assert!(
+        fetched_at_ms > 1_700_000_000_000,
+        "fetched_at_ms must be a real timestamp: {fetched_at_ms}"
+    );
+    assert!(remote.last_error.is_none(), "successful fetch must clear errors: {remote:?}");
+
+    // Fetched nodes must enter the catalog under their subscription for grouping in the UI.
+    let nodes = match harness.client.request(Request::ListNodes).await.expect("ListNodes") {
+        Response::Nodes { nodes } => nodes,
+        other => panic!("ListNodes expected Nodes, got {other:?}"),
+    };
+    let source = NodeSource::Subscription { id: SubscriptionId::new("sub-1") };
+    for name in ["remote-1", "remote-2"] {
+        assert!(
+            nodes.iter().any(|node| node.name == name && node.source == source),
+            "remote node {name} must appear under sub-1: {nodes:?}"
+        );
+    }
+    assert!(
+        nodes.iter().any(|node| node.name == "local-node"),
+        "remote download must preserve local subscription nodes: {nodes:?}"
+    );
+    assert_eq!(nodes.len(), 3, "expected one local and two remote nodes: {nodes:?}");
+
+    // 2. Refresh and check for a second HTTP request.
+    let response = harness
+        .client
+        .request(Request::RefreshSubscription { id: SubscriptionId::new("sub-1") })
+        .await
+        .expect("RefreshSubscription response");
+    assert!(matches!(response, Response::Ok), "refresh must succeed, got {response:?}");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "refresh must make another HTTP request"
+    );
+    let views = list_subscriptions(&harness.client).await;
+    let remote = views
+        .iter()
+        .find(|view| view.id.as_str() == "sub-1")
+        .expect("sub-1 must remain listed after refresh");
+    assert_eq!(remote.node_count, 2, "refresh should still return two nodes: {remote:?}");
+    assert!(remote.fetched_at_ms.is_some(), "successful refresh must update fetched_at_ms: {remote:?}");
+    assert!(remote.last_error.is_none(), "successful refresh must clear the last error: {remote:?}");
+
+    // 3. File-backed subscriptions cannot be refreshed remotely.
+    let error = harness
+        .client
+        .request(Request::RefreshSubscription { id: SubscriptionId::new("local") })
+        .await
+        .expect_err("refreshing a local file subscription must fail");
+    assert_eq!(error.code, ErrorCode::InvalidRequest, "{error:?}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "rejected refresh must not issue an HTTP request");
+
+    harness.shutdown().await;
+}
+
+/// On download failure, report the error without the path or query from the subscription URL. They
+/// often contain account tokens. subs::redact_url permits only scheme://host/...
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_subscription_failure_never_leaks_the_url() {
+    let harness = ControlHarness::start("subs-fail", None).await;
+    assert!(
+        list_subscriptions(&harness.client).await.is_empty(),
+        "expected an empty list without a local file or added subscriptions"
+    );
+
+    // Use an unused loopback port to produce a connection failure. Include a token in the path and
+    // query to verify redaction.
+    let url = "http://127.0.0.1:1/sub?token=SECRET-TOKEN-1234";
+    let error = harness
+        .client
+        .request(Request::AddSubscription { url: url.to_string() })
+        .await
+        .expect_err("unreachable subscription URL must fail");
+    assert_eq!(error.code, ErrorCode::Io, "fetch failure must be reported as Io: {error:?}");
+
+    // curl currently reports only the host and port for connection failures. Keep the assertions so
+    // future fetch implementations or error formats cannot expose the full URL.
+    assert!(!error.message.contains(url), "error message must omit the full URL: {error:?}");
+    assert!(
+        !error.message.contains("SECRET-TOKEN-1234"),
+        "error message must omit the query token: {error:?}"
+    );
+    assert!(!error.message.contains("/sub"), "error message must omit the path: {error:?}");
+
+    // A failed subscription must not leave a record that can never be fetched.
+    assert!(
+        list_subscriptions(&harness.client).await.is_empty(),
+        "failed fetch must not persist a subscription record"
+    );
+
+    harness.shutdown().await;
+}
+
+/// If a saved local record exists but its --subscription-file no longer does, remove both the
+/// record and its nodes.
+/// Regression: loading a saved catalog before reading a missing or invalid file could leave its
+/// nodes in the catalog after removing the subscription on every restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saved_local_subscription_is_pruned_when_the_file_is_gone() {
+    // Write the daemon's on-disk representation (subs::SubscriptionRecord and StoredNode).
+    let saved = r#"[
+      {
+        "id": "local",
+        "url": "/tmp/removed-subscription-directory/subscription.txt",
+        "fetched_at_ms": 1700000000000,
+        "nodes": [
+          {
+            "id": "stale-node",
+            "name": "stale-node",
+            "protocol": "vless",
+            "endpoint": "127.0.0.1:443",
+            "outbound": { "protocol": "vless" }
+          }
+        ],
+        "last_error": null
+      }
+    ]"#;
+    let harness =
+        ControlHarness::start_with_saved_subscriptions("subs-stale", None, Some(saved)).await;
+
+    assert!(
+        list_subscriptions(&harness.client).await.is_empty(),
+        "remove the local record when the subscription file no longer exists"
+    );
+    let nodes = match harness.client.request(Request::ListNodes).await.expect("ListNodes") {
+        Response::Nodes { nodes } => nodes,
+        other => panic!("ListNodes expected Nodes, got {other:?}"),
+    };
+    assert!(
+        nodes.is_empty(),
+        "nodes must not outlive their subscription record: {nodes:?}"
+    );
+
+    harness.shutdown().await;
+}

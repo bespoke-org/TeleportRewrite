@@ -1,0 +1,341 @@
+//! Domain model and wire representations.
+//!
+//! Represent missing data as `None`. Using zero, an empty string, or the last frame's value hides whether a
+//! value is known. A missing sample does not imply zero traffic.
+
+use serde::{Deserialize, Serialize};
+
+/// Stable node ID. A subscription refresh can reorder nodes, so an index would no longer identify the same
+/// server.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct NodeId(String);
+
+impl NodeId {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for NodeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SubscriptionId(String);
+
+impl SubscriptionId {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for SubscriptionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Two inbound modes share one control plane. TUN requires the privileged helper; proxy mode runs
+/// unprivileged.
+///
+/// As decided on 2026-10-16, the app and CLI expose only TUN. Retain Proxy for headless debugging and the
+/// real SOCKS data path used by CI, which cannot install the privileged helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    /// Unprivileged local SOCKS inbound for end-to-end tests.
+    Proxy,
+    /// macOS utun inbound using the privileged helper. The user-facing mode.
+    Tun,
+}
+
+/// User-visible connection stage. Each stage maps to a state in the tp-state transition table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Disconnected,
+    Connecting,
+    Connected,
+    Disconnecting,
+}
+
+/// A substage of Connecting identifies which step is taking time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectPhase {
+    /// Generate and save the configuration.
+    PreparingConfig,
+    /// Launch the core process.
+    StartingCore,
+    /// Await actual readiness (SOCKS accepts connections in proxy mode; routes committed in TUN mode).
+    AwaitingReady,
+    /// Final TUN step: take over the default routes.
+    CommittingRoutes,
+}
+
+impl ConnectPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ConnectPhase::PreparingConfig => "preparing_config",
+            ConnectPhase::StartingCore => "starting_core",
+            ConnectPhase::AwaitingReady => "awaiting_ready",
+            ConnectPhase::CommittingRoutes => "committing_routes",
+        }
+    }
+}
+
+/// Observed data-path process information. Optional fields distinguish a missing process from PID zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatapathView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Actual output of `xray version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Time when the core confirmed readiness (epoch milliseconds). Use this to calculate startup duration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_at_ms: Option<u64>,
+}
+
+/// Traffic in bytes from Xray StatsService. If `RuntimeSnapshot.stats` is None, display the value as
+/// unsampled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsView {
+    pub uplink_bytes: u64,
+    pub downlink_bytes: u64,
+    /// Sample timestamp. Construction requires a positive value.
+    pub sampled_at_ms: u64,
+}
+
+/// Connection snapshot carried by `Event::State`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionView {
+    pub stage: Stage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<ConnectPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RunMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_since_ms: Option<u64>,
+    #[serde(default)]
+    pub datapath: DatapathView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<StatsView>,
+    /// Last observed failure. Do not replace it with a success message on a later start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<crate::error::ErrorBody>,
+}
+
+impl Default for ConnectionView {
+    fn default() -> Self {
+        Self {
+            stage: Stage::Disconnected,
+            phase: None,
+            mode: None,
+            node_id: None,
+            connected_since_ms: None,
+            datapath: DatapathView::default(),
+            stats: None,
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+impl LogLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LogLevel::Error => "error",
+            LogLevel::Warn => "warn",
+            LogLevel::Info => "info",
+            LogLevel::Debug => "debug",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogLine {
+    pub ts_ms: u64,
+    pub level: LogLevel,
+    /// Crate or module that produced the log entry.
+    pub target: String,
+    pub message: String,
+}
+
+/// Node origin, for distinguishing subscriptions from manual entries in the UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NodeSource {
+    Subscription { id: SubscriptionId },
+    Manual,
+}
+
+/// Node view with a parsed host:port endpoint. Nodes without a valid endpoint are omitted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeView {
+    pub id: NodeId,
+    pub name: String,
+    /// Upstream protocol name (vless, vmess, trojan, ss, freedom, etc.).
+    pub protocol: String,
+    pub endpoint: String,
+    pub source: NodeSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ProbeResult>,
+}
+
+/// Exactly one result field is present: measured time to first byte or a specific failure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeResult {
+    pub node_id: NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttfb_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<crate::error::ErrorBody>,
+    pub at_ms: u64,
+}
+
+impl ProbeResult {
+    pub fn measured(node_id: NodeId, ttfb_ms: u32, at_ms: u64) -> Self {
+        Self { node_id, ttfb_ms: Some(ttfb_ms), error: None, at_ms }
+    }
+
+    pub fn failed(node_id: NodeId, error: crate::error::ErrorBody, at_ms: u64) -> Self {
+        Self { node_id, ttfb_ms: None, error: Some(error), at_ms }
+    }
+
+    /// Check consistency in tests. Production paths should use the constructors.
+    pub fn is_consistent(&self) -> bool {
+        self.ttfb_ms.is_some() != self.error.is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    pub severity: NoticeSeverity,
+    pub code: crate::error::ErrorCode,
+    pub message: String,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionView {
+    pub id: SubscriptionId,
+    /// Keep the supplied URL, including its token, in the local file. Do not log it.
+    pub url: String,
+    pub node_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<crate::error::ErrorBody>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsView {
+    /// Loopback listen address. The historical field name originally described the SOCKS inbound. Since the
+    /// 2026-10-16 TUN-only decision it supplies the base address for Xray's local stats and control API.
+    /// Label it “Local API” in the UI (see the upstream Settings.tsx).
+    pub socks_listen: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_node: Option<NodeId>,
+    pub log_level: LogLevel,
+}
+
+impl Default for SettingsView {
+    fn default() -> Self {
+        Self {
+            socks_listen: "127.0.0.1:1080".to_string(),
+            selected_node: None,
+            log_level: LogLevel::Info,
+        }
+    }
+}
+
+/// Patch only fields that are Some, so older clients do not overwrite newer settings they have never read.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks_listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_node: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<LogLevel>,
+}
+
+/// Daemon identity reported in the UI, including its actual PID and version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonHello {
+    pub daemon_version: String,
+    pub protocol_version: u32,
+    pub capabilities: Vec<Capability>,
+    pub pid: u32,
+    pub started_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    /// The daemon retains the SOCKS data path (`RunMode::Proxy`) for end-to-end verification and headless
+    /// debugging.
+    ///
+    /// The contract requires Unsupported for unadvertised capabilities. CI uses proxy mode to verify actual
+    /// traffic, so the daemon must advertise it. Both product clients request TUN; see the CLI's
+    /// CONNECT_MODE.
+    ProxyMode,
+    TunMode,
+    Stats,
+    Probe,
+    /// Parse subscription text from a local file and list its nodes.
+    Subscriptions,
+    /// Fetch and refresh HTTP(S) subscriptions using tp-daemon's add_subscription and refresh_subscription
+    /// with /usr/bin/curl.
+    ///
+    /// Local parsing and remote refresh are separate user actions. Independent flags let the UI expose each
+    /// one accurately.
+    SubscriptionFetch,
+    /// Parse pasted subscription text or share links and save them to the local catalog via
+    /// `Request::ImportNodes`.
+    ///
+    /// Listing existing subscriptions, fetching remote sources and importing pasted nodes correspond to
+    /// three separate UI actions. Importing pasted nodes runs locally.
+    NodeImport,
+}
+
+/// Subscription topics. Sending only requested event types reduces unnecessary work and power consumption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Topic {
+    State,
+    Log,
+    Probe,
+    Notice,
+}
+
+pub const ALL_TOPICS: [Topic; 4] = [Topic::State, Topic::Log, Topic::Probe, Topic::Notice];

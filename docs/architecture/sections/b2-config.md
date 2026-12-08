@@ -1,4 +1,4 @@
-# B2 · Configuration and catalog (xt-settings / xt-subs / xt-xrayconf / xt-nodes / xt-cli)
+# B2 · Configuration and catalog (tp-settings / tp-subs / tp-xrayconf / tp-nodes / tp-cli)
 
 ## Why store settings in one JSON file?
 
@@ -21,7 +21,7 @@ The tag `node-<id>` lets stats, routing and saved selection refer to the same no
 
 ## Why generate configuration with a pure function?
 
-`xt_xrayconf::generate(&ConfigInputs) -> Result<String, ErrorBody>` uses no files, processes or clock. Identical inputs give identical output.
+`tp_xrayconf::generate(&ConfigInputs) -> Result<String, ErrorBody>` uses no files, processes or clock. Identical inputs give identical output.
 
 1. The mapping from SOCKS to `node-<id>` and the one-to-one relationship between outbound tags and NodeIds can be tested without a running core.
 2. Run the generated config through the real `xray run -test -c` to verify the format is accepted.

@@ -1,8 +1,8 @@
-# xraytun v1 architecture and design rationale
+# Teleport v1 architecture and design rationale
 
 > Why is the system organized this way?
 >
-> The code and `docs/verification/` document what was built. `00-CONTRACT-FREEZE.md` and `crates/xt-contract/` define the fields. This document starts from the constraints, derives the boundaries and records the alternatives and costs.
+> The code and `docs/verification/` document what was built. `00-CONTRACT-FREEZE.md` and `crates/tp-contract/` define the fields. This document starts from the constraints, derives the boundaries and records the alternatives and costs.
 >
 > Each section covers observations, alternatives, decisions, costs and acceptance criteria. Read the tables for decisions and the rejected alternatives to challenge them.
 >
@@ -103,7 +103,7 @@ A silent core may never exit. Allow one deadline as an upper bound. Expiration m
 
 #### Readiness must cover every required capability
 
-The first implementation declared readiness once the SOCKS port accepted a connection. The `xt-stats` client then tried to connect to the StatsService API exactly once. Xray's SOCKS listener sometimes accepted connections before its API listener.
+The first implementation declared readiness once the SOCKS port accepted a connection. The `tp-stats` client then tried to connect to the StatsService API exactly once. Xray's SOCKS listener sometimes accepted connections before its API listener.
 
 I3 already prevented missing data from appearing as zero. This race caused the opposite problem: available data appeared as “Not sampled” for an entire session.
 
@@ -161,7 +161,7 @@ The guard scans runtime UI code for `preview*/mock/fake/dummy`. UX tests in `tru
 
 If a UI depends on Rust internals or a low-level crate imports a higher layer, field changes require manual searches for every caller. Even determining who may change system networking then requires reading implementation details.
 
-`Cargo.toml` enforces the layers in §3. `xt-contract` owns the shared process vocabulary. The guard checks every crate against its dependency allowlist; `cargo tree` must be acyclic.
+`Cargo.toml` enforces the layers in §3. `tp-contract` owns the shared process vocabulary. The guard checks every crate against its dependency allowlist; `cargo tree` must be acyclic.
 
 ### I5 · Least privilege
 
@@ -182,16 +182,16 @@ Every boundary adds serialization, asynchronous handling, error conversion or ve
 │ UI (React, apps/ui)                                               │
 │ Render events and send user intents.                              │
 └───────────────────────┬───────────────────────────────────────────┘
-                        │ AF_UNIX · length-prefixed JSON (xt-contract vocabulary)
+                        │ AF_UNIX · length-prefixed JSON (tp-contract vocabulary)
 ┌───────────────────────▼───────────────────────────────────────────┐
-│ xraytund · control plane (unprivileged user)                      │
+│ tp-daemon · control plane (unprivileged user)                     │
 │ settings · subs · nodes · state · datapath                        │
 │ stats · probe · bus · ipc-server                                  │
 └─────────┬─────────────────────────────────────┬───────────────────┘
           │ spawn/monitor child                 │ Closed commands
           │                                     │ (deferred at this stage)
 ┌─────────▼─────────────────────┐     ┌─────────▼───────────────────────┐
-│ Xray (upstream datapath)      │     │ xraytun-helperd (root)          │
+│ Xray (upstream datapath)      │     │ tp-helperd (root)               │
 │ Real process and byte counts  │     │ utun, routes, DNS and snapshots │
 └───────────────────────────────┘     └─────────────────────────────────┘
 ```
@@ -202,7 +202,7 @@ Every boundary adds serialization, asynchronous handling, error conversion or ve
 | --- | --- |
 | What does it isolate? | UI crashes and reloads leave the tunnel running. Business logic can be tested without a WebView. The source of a crash is clear. |
 | Who owns the state? | The daemon has sole ownership. The UI subscribes and does not maintain independent authoritative state. |
-| Can it be verified independently? | ✅ `xt-cli` uses the same contract to drive the real daemon without a GUI in end-to-end tests. |
+| Can it be verified independently? | ✅ `tp-cli` uses the same contract to drive the real daemon without a GUI in end-to-end tests. |
 
 **Rejected alternatives**
 
@@ -215,29 +215,29 @@ Every boundary adds serialization, asynchronous handling, error conversion or ve
 ### 3.2 Crate layers and compile-time dependency direction
 
 ```
-L0  xt-contract ─────── Types, errors, events and frames (no I/O, tokio or unsafe)
+L0  tp-contract ─────── Types, errors, events and frames (no I/O, tokio or unsafe)
       ▲
-L1    ├── xt-state      Pure connection state machine
-      ├── xt-bus        In-process watch/broadcast bus
-      ├── xt-settings   Settings file and atomic replacement
-      ├── xt-subs       Pure subscription parser
-      └── xt-xrayconf   Pure config generator
+L1    ├── tp-state      Pure connection state machine
+      ├── tp-bus        In-process watch/broadcast bus
+      ├── tp-settings   Settings file and atomic replacement
+      ├── tp-subs       Pure subscription parser
+      └── tp-xrayconf   Pure config generator
       ▲
-L2    ├── xt-ipc        AF_UNIX frames (client/server)
-      ├── xt-nodes      Node catalog and selection
-      ├── xt-stats      StatsService byte counts
-      ├── xt-probe      Measured TTFB
-      └── xt-datapath   Xray process lifecycle
+L2    ├── tp-ipc        AF_UNIX frames (client/server)
+      ├── tp-nodes      Node catalog and selection
+      ├── tp-stats      StatsService byte counts
+      ├── tp-probe      Measured TTFB
+      └── tp-datapath   Xray process lifecycle
       ▲
-L3    ├── xt-daemon     Service assembly and external IPC
-      └── xt-cli        Headless client sharing the UI contract
+L3    ├── tp-daemon     Service assembly and external IPC
+      └── tp-cli        Headless client sharing the UI contract
 ```
 
 Three decisions shape the layers:
 
 1. **No traits in the contract.** The process boundary is already expressed by `Frame`, `Request` and `Event`. Add a trait when two actual implementations need it and their differences can be tested.
-2. **Put pure functions in the lower layers.** `xt-state`, `xt-subs` and `xt-xrayconf` perform no I/O, so their cases can be tested in milliseconds.
-3. **Two composition roots.** Only `xt-daemon` and `xt-cli` at L3 assemble the other layers. Other crates may use only the dependencies in the table.
+2. **Put pure functions in the lower layers.** `tp-state`, `tp-subs` and `tp-xrayconf` perform no I/O, so their cases can be tested in milliseconds.
+3. **Two composition roots.** Only `tp-daemon` and `tp-cli` at L3 assemble the other layers. Other crates may use only the dependencies in the table.
 
 ---
 
@@ -251,7 +251,7 @@ User clicks Connect
   │  ◄── Response::Accepted (acknowledgement; outcome follows)    │
   │                                                          │
   │   Event::State{stage=connecting, phase=preparing_config} ◄┘
-  │        │ Generate the config using pure xt-xrayconf functions and write it to disk
+  │        │ Generate the config using pure tp-xrayconf functions and write it to disk
   │        │ xray run -test preflight ── failure → ConfigInvalid (do not start the datapath)
   │   Event::State{phase=starting_core}      ← Spawn the process and get its PID
   │   Event::State{phase=awaiting_ready}     ← Try connecting on each core output line
@@ -327,9 +327,9 @@ An “other” category would present unclassified bugs as intermittent network 
 | I2: no fallback | Closed `ErrorCode` enum and guard scan. |
 | I3: accurate displays | Guard scans runtime UI; negative checks in `truthfulness.test.tsx` must fail on incorrect input. |
 | I4: one-way dependencies | Guard checks every crate's dependencies; `cargo tree` has no cycles. |
-| Real processes and bytes | `xt-daemon` E2E runs real Xray, an HTTP origin and AF_UNIX. It asserts byte counts. |
+| Real processes and bytes | `tp-daemon` E2E runs real Xray, an HTTP origin and AF_UNIX. It asserts byte counts. |
 | UI uses real data | UX live tests render data from real daemon events. |
-| Wire format | `crates/xt-contract/tests/wire.rs` round-trips every JSON variant to catch runtime serialization errors. |
+| Wire format | `crates/tp-contract/tests/wire.rs` round-trips every JSON variant to catch runtime serialization errors. |
 | Guards can fail | Deliberately introduce a violation or change an injected value; the corresponding check must go red. |
 
 **Observed results** (commands and output in `docs/verification/FINAL-VERIFY.md`):
@@ -348,7 +348,7 @@ PASS UI tsc · PASS UI vitest(29) · PASS UI build
 | `docs/verification/B3-E2E-EVIDENCE.md` | Real Xray E2E output, PIDs, bytes, TTFB and process-exit evidence |
 | [Live verification report](../verification/LIVE-EVIDENCE.md) | Independent live acceptance, race investigation and negative checks for five UI assertions |
 
-The Linux x86_64 development machine could verify proxy mode end to end but had no macOS TUN hardware. The original plan excluded implementing, testing or claiming TUN/helper support. **2026-10-16 update:** the daemon now advertises `Capability::TunMode` and helper installation is implemented. S6 hardware acceptance remains pending. TUN is the only public mode, while proxy mode provides the CI datapath (`crates/xt-daemon/tests/e2e_real_xray.rs`) because CI lacks a root helper. A local TUN takeover still cannot be claimed as verified. `rustup target add aarch64-apple-darwin` permits a cross-platform `cargo check`. Reports must distinguish compiling from running.
+The Linux x86_64 development machine could verify proxy mode end to end but had no macOS TUN hardware. The original plan excluded implementing, testing or claiming TUN/helper support. **2026-10-16 update:** the daemon now advertises `Capability::TunMode` and helper installation is implemented. S6 hardware acceptance remains pending. TUN is the only public mode, while proxy mode provides the CI datapath (`crates/tp-daemon/tests/e2e_real_xray.rs`) because CI lacks a root helper. A local TUN takeover still cannot be claimed as verified. `rustup target add aarch64-apple-darwin` permits a cross-platform `cargo check`. Reports must distinguish compiling from running.
 
 ---
 
@@ -367,7 +367,7 @@ This duplicates code temporarily. During migration, describe precisely which v1 
 
 | Exclusion | Reason | User impact |
 | --- | --- | --- |
-| macOS TUN and privileged helper | The original development machine had no macOS hardware to verify them. | The first iteration offered SOCKS only and could not route all system traffic. **2026-10-16 update:** the product now exposes only TUN. The daemon advertises `Capability::TunMode` (`crates/xt-daemon/src/lib.rs:348`); CLI `connect` uses `CONNECT_MODE = RunMode::Tun` (`crates/xt-cli/src/lib.rs:35`). `Capability::ProxyMode` and `RunMode::Proxy` remain for CI and headless debugging (`crates/xt-contract/src/model.rs:311`, `crates/xt-daemon/tests/e2e_real_xray.rs`). Real TUN operation remains unverified. |
+| macOS TUN and privileged helper | The original development machine had no macOS hardware to verify them. | The first iteration offered SOCKS only and could not route all system traffic. **2026-10-16 update:** the product now exposes only TUN. The daemon advertises `Capability::TunMode` (`crates/tp-daemon/src/lib.rs:348`); CLI `connect` uses `CONNECT_MODE = RunMode::Tun` (`crates/tp-cli/src/lib.rs:35`). `Capability::ProxyMode` and `RunMode::Proxy` remain for CI and headless debugging (`crates/tp-contract/src/model.rs:311`, `crates/tp-daemon/tests/e2e_real_xray.rs`). Real TUN operation remains unverified. |
 | Automatic reconnection, fallback and watchdog | Users explicitly rejected them (📄 `0ef7ac3`, `fd4e83f`). | A user must act after failure. |
 | Audit uploads, maps and topology diagrams | Outside minimum scope. The prior repository documented the cost of these features. | Those panels are absent. |
 | v0.9.2 settings and protocol compatibility | I2 rules out compatibility fallback. Reject version mismatches. | Existing users must configure v1 again. |

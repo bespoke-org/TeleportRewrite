@@ -1,0 +1,15 @@
+[package]
+name = "tp-stats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Read traffic counters from Xray StatsService over h2c"
+
+[dependencies]
+tp-contract.workspace = true
+h2.workspace = true
+http.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+thiserror.workspace = true

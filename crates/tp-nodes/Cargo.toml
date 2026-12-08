@@ -1,0 +1,15 @@
+[package]
+name = "tp-nodes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Node catalog with subscription views and explicit selection"
+
+[dependencies]
+tp-contract.workspace = true
+tp-settings.workspace = true
+tp-subs.workspace = true
+tp-xrayconf.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

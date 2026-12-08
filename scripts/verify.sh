@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xraytun-next acceptance checks
+# Teleport acceptance checks
 #
 # Keep the commands, exit codes and final results together so missing or failed steps are visible.
 #
@@ -20,11 +20,11 @@ export PATH="$CARGO_HOME/bin:$PATH"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
 resolve_xray() {
-  if [ -n "${XT_XRAY_BIN:-}" ]; then printf '%s' "$XT_XRAY_BIN"; return; fi
+  if [ -n "${TP_XRAY_BIN:-}" ]; then printf '%s' "$TP_XRAY_BIN"; return; fi
   if [ -x "$ROOT/../.scratch/bin/xray" ]; then printf '%s' "$ROOT/../.scratch/bin/xray"; return; fi
   command -v xray 2>/dev/null || printf ''
 }
-export XT_XRAY_BIN="$(resolve_xray)"
+export TP_XRAY_BIN="$(resolve_xray)"
 
 declare -a NAMES=()
 declare -a RESULTS=()
@@ -50,11 +50,11 @@ run_stage "clippy (--workspace --all-targets -D warnings)" \
 run_stage "cargo test (workspace)" cargo test --workspace
 
 if [ "$FAST" -eq 0 ]; then
-  if [ -x "$XT_XRAY_BIN" ]; then
+  if [ -x "$TP_XRAY_BIN" ]; then
     run_stage "E2E: real Xray process and data transfer (e2e_real_xray)" \
-      cargo test -p xt-daemon --test e2e_real_xray -- --nocapture
+      cargo test -p tp-daemon --test e2e_real_xray -- --nocapture
   else
-    NAMES+=("E2E: real Xray process and data transfer"); RESULTS+=("SKIP(missing $XT_XRAY_BIN)")
+    NAMES+=("E2E: real Xray process and data transfer"); RESULTS+=("SKIP(missing $TP_XRAY_BIN)")
   fi
 
 fi

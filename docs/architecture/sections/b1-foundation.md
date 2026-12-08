@@ -1,4 +1,4 @@
-# B1 · Transport and state (xt-ipc / xt-bus / xt-state)
+# B1 · Transport and state (tp-ipc / tp-bus / tp-state)
 
 ## Why length-prefixed JSON for IPC?
 
@@ -18,4 +18,4 @@ Callbacks bind publishers to consumers and make publication wait for each callba
 
 ## `Connection::next_frame` must be cancellation-safe
 
-The daemon uses one task with `select!` to receive requests and send events. If an event wins, the `next_frame` future is dropped. Read with cancellation-safe `read`, immediately buffering bytes on the connection itself. A partial frame can never be mistaken for the next length prefix. The regression test sends part of a frame, cancels one read, sends the remaining bytes and verifies that the next read decodes the whole frame. See [`next_frame_is_cancel_safe_across_select_branches`](../../../crates/xt-ipc/tests/e2e.rs).
+The daemon uses one task with `select!` to receive requests and send events. If an event wins, the `next_frame` future is dropped. Read with cancellation-safe `read`, immediately buffering bytes on the connection itself. A partial frame can never be mistaken for the next length prefix. The regression test sends part of a frame, cancels one read, sends the remaining bytes and verifies that the next read decodes the whole frame. See [`next_frame_is_cancel_safe_across_select_branches`](../../../crates/tp-ipc/tests/e2e.rs).

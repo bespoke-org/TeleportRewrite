@@ -1,0 +1,669 @@
+//! Route table operations: discover the default uplink, look up exact prefixes, and add or delete routes.
+//!
+//! The implementation follows these rules:
+//!
+//! 1. Cover the default IPv4 route with 0.0.0.0/1 and 128.0.0.0/1.
+//!    Both are more specific than /0 and leave the original default intact. Rollback removes only
+//!    those two routes. The kernel can also remove interface routes when utun disappears after a
+//!    helper crash. The orchestration layer chooses the prefixes; this module translates them into
+//!    route(8) arguments.
+//!
+//! 2. Use netstat -rn -f inet or inet6 to find the previous route for an exact network and prefix
+//!    length. route -n get -net uses rtalloc1() longest-prefix matching: it can return 128.0.0.0/1
+//!    for 192.0.0.0/1 or a covering route for a /32.
+//!    The old lookup could save the /0 gateway as the previous /1 route, causing rollback to
+//!    install 0.0.0.0/1 through the physical gateway and send half of IPv4 outside the tunnel. See
+//!    [`existing_route`].
+//!
+//! 3. Deleting an absent route succeeds. Otherwise partial cleanup could interrupt rollback and
+//!    leave unrelated changes behind.
+//!
+//! 4. Normalize destinations with [`Cidr::network`]. Interface CIDRs preserve host bits, while
+//!    routes need a network address. Use -host with a bare IP for /32 and /128 to avoid route(8)
+//!    rejecting the suffix.
+//!
+//! Run absolute executable paths with argument arrays (see [`tools`]). Validate the interface name with
+//! [`validate_interface_name`] before using it.
+//!
+//! The imp module compiles only on macOS.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use tp_contract::error::{bad_request, not_found, ErrorBody};
+
+use crate::imp::{args, run, run_ok, tools};
+use crate::model::{Cidr, PhysicalUplink, RouteVia};
+use crate::validate::validate_interface_name;
+
+// ---------------------------------------------------------------------------
+// Default uplink discovery
+// ---------------------------------------------------------------------------
+
+/// Find the interface and gateway of the current default route.
+///
+/// route -n get default produces labeled fields independent of table size. -n suppresses reverse DNS
+/// lookups while DNS is changing.
+///
+/// An interface route may have no gateway line, such as a default on a point-to-point interface. Return
+/// None; imp::tun_up handles that case when it needs a gateway.
+pub(crate) fn discover_physical() -> Result<crate::model::PhysicalUplink, ErrorBody> {
+    let out = run(tools::ROUTE, &args(&["-n", "get", "default"]))?;
+    parse_physical_uplink(&out)
+        .ok_or_else(|| not_found("No default route: route -n get default returned no interface"))
+}
+
+/// Parse route -n get default. Pure function, testable with captured output.
+///
+/// Read the gateway and interface fields. No interface means no default route. An interface route can
+/// legitimately have no gateway.
+fn parse_physical_uplink(output: &str) -> Option<PhysicalUplink> {
+    let (interface, gateway) = route_get_fields(output);
+    interface.map(|interface| PhysicalUplink { interface, gateway })
+}
+
+/// Extract (interface, gateway) from route -n get output.
+fn route_get_fields(output: &str) -> (Option<String>, Option<IpAddr>) {
+    let mut interface = None;
+    let mut gateway = None;
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("gateway:") {
+            // An unparseable value such as link#14 yields None.
+            gateway = rest.trim().parse::<IpAddr>().ok();
+        } else if let Some(rest) = line.strip_prefix("interface:") {
+            interface = Some(rest.trim().to_string());
+        }
+    }
+    (interface, gateway)
+}
+
+// ---------------------------------------------------------------------------
+// Adding and deleting routes
+// ---------------------------------------------------------------------------
+
+/// Install a route to the given [`Cidr`]. [`build_args`] constructs argv.
+pub(crate) fn add(
+    destination: &crate::model::Cidr,
+    via: &crate::model::RouteVia,
+) -> Result<(), ErrorBody> {
+    run_ok(tools::ROUTE, &build_args("add", destination, via)?)
+}
+
+/// Delete a route.
+///
+/// Treat an absent route as successful cleanup, otherwise rollback could stop midway. Match route(8) stderr
+/// with [`is_missing_route`] and return all other errors.
+pub(crate) fn delete(
+    destination: &crate::model::Cidr,
+    via: &crate::model::RouteVia,
+) -> Result<(), ErrorBody> {
+    let argv = build_args("delete", destination, via)?;
+    match run_ok(tools::ROUTE, &argv) {
+        Ok(()) => Ok(()),
+        Err(e) if stderr_of(&e).is_some_and(is_missing_route) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Extract stderr from the error detail set by imp::run.
+fn stderr_of(error: &ErrorBody) -> Option<&str> {
+    error.detail.as_ref()?.get("stderr")?.as_str()
+}
+
+/// Three case-insensitive route(8) messages indicate that a route is already absent.
+///
+/// "not in table" denotes a missing route; "no such process" is an equivalent kernel error on some paths;
+/// "bad address" indicates an unaccepted target, for example during repeated cleanup.
+fn is_missing_route(stderr: &str) -> bool {
+    let s = stderr.to_ascii_lowercase();
+    s.contains("not in table") || s.contains("no such process") || s.contains("bad address")
+}
+
+/// Build route(8) arguments without running the command.
+///
+/// ```text
+/// -n <add|delete> [-inet6] -host <address> -interface <name>
+/// -n <add|delete> [-inet6] -net <network/prefix> <gateway>
+/// ```
+///
+/// Use -host with a bare address for /32 or /128. route -n add -host 255.255.255.255/32 returned bad
+/// address (68); other /32 spellings accepted by getaddr() are not guaranteed. Use -net network/prefix
+/// otherwise. Reject mismatched address families before invoking route(8).
+fn build_args(action: &str, destination: &Cidr, via: &RouteVia) -> Result<Vec<String>, ErrorBody> {
+    // Normalize the destination here because interface addresses require Cidr to retain host bits.
+    let dest = destination.network();
+    let mut v: Vec<String> = vec!["-n".into(), action.into()];
+
+    if dest.is_ipv6() {
+        v.push("-inet6".into());
+    }
+
+    let is_host = destination.prefix == if dest.is_ipv4() { 32 } else { 128 };
+    if is_host {
+        // -host accepts bare addresses only, without /32 or /128.
+        v.push("-host".into());
+        v.push(dest.to_string());
+    } else {
+        v.push("-net".into());
+        v.push(format!("{dest}/{}", destination.prefix));
+    }
+
+    match via {
+        RouteVia::Interface { name } => {
+            // Validate externally supplied interface names before passing values such as "-rf" to argv.
+            validate_interface_name(name)?;
+            v.push("-interface".into());
+            v.push(name.clone());
+        }
+        RouteVia::Gateway { addr } => {
+            if addr.is_ipv4() != dest.is_ipv4() {
+                return Err(bad_request(format!(
+                    "Destination {destination} and gateway {addr} have different address families"
+                )));
+            }
+            v.push(addr.to_string());
+        }
+    }
+    Ok(v)
+}
+
+// ---------------------------------------------------------------------------
+// Exact prefix lookup
+// ---------------------------------------------------------------------------
+
+/// Find any previous route for this exact network address and prefix length.
+///
+/// # Why route -n get -net <cidr> is unsuitable
+///
+/// route(8)'s rtmsg() sends DST and mask, but RTM_GET uses rtalloc1() for longest-prefix matching. On a
+/// running tunnel with both /1 routes through utun6:
+///
+/// ```text
+/// $ route -n get -net 0.0.0.0/1      → destination: default / mask: 128.0.0.0 / utun6
+/// $ route -n get -net 192.0.0.0/1       # Returned the covering 128.0.0.0/1
+/// $ route -n get -net 34.135.247.136/32 # Returned 0/1 even with a UGHS host entry
+/// $ route -n get -net 0.0.0.0/2      → route: writing to routing socket: not in table
+/// ```
+///
+/// Results for the same /32 varied between samples. Using them as replaced routes can restore the wrong
+/// prefix, as seen when 0/1 remained bound to en0.
+///
+/// # Exact matching
+///
+/// Parse netstat -rn -f inet or inet6. Match both the normalized destination network and prefix length,
+/// using [`parse_netstat_destination`]. Neither IPv4 /1 can match the /0 default or the other /1.
+///
+/// # fail-open
+///
+/// Skip unparseable rows. If netstat fails or nothing matches, return None. Rollback then deletes only our
+/// route instead of inventing a replacement. This may leave a previously replaced route unrestored, but
+/// avoids creating a persistent route that diverts half the address space. This fail-open lookup does not
+/// log or propagate errors.
+pub(crate) fn existing_route(destination: &crate::model::Cidr) -> Option<crate::model::RouteVia> {
+    let family = if destination.addr.is_ipv6() { "inet6" } else { "inet" };
+    let table = run(tools::NETSTAT, &args(&["-rn", "-f", family])).ok()?;
+    existing_route_in_netstat(&table, destination)
+}
+
+/// Find an exact network and prefix in netstat -rn -f <family> output.
+///
+/// Pure function accepting captured netstat output. When multiple rows have the same prefix, use the first
+/// because the text does not identify which one route add replaced.
+fn existing_route_in_netstat(table: &str, destination: &Cidr) -> Option<RouteVia> {
+    let want_addr = destination.network();
+    let want_prefix = destination.prefix;
+
+    for line in table.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 4 {
+            continue; // Headers, blank lines, "Internet:" and statistics
+        }
+        let (dest, gateway, flags, netif) = (f[0], f[1], f[2], f[3]);
+
+        // L (RTF_LLINFO) entries are ARP or neighbor cache records with MAC gateways. They cannot be
+        // reinstalled as routes.
+        if flags.contains('L') {
+            continue;
+        }
+
+        // In an inet6 table, default means ::/0. The parser otherwise interprets it as 0.0.0.0/0, so use
+        // the query family to disambiguate.
+        let parsed = if dest == "default" && destination.addr.is_ipv6() {
+            Some((IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
+        } else {
+            parse_netstat_destination(dest)
+        };
+        let Some((net, prefix)) = parsed else {
+            continue; // Skip unparseable rows (fail open).
+        };
+        if net == want_addr && prefix == want_prefix {
+            // An IP in the Gateway column indicates a gateway route. For link#14, MACs or scoped link-local
+            // values that do not parse, use the Netif column as an interface route.
+            return Some(match gateway.parse::<IpAddr>() {
+                Ok(addr) => RouteVia::Gateway { addr },
+                Err(_) => RouteVia::Interface { name: netif.to_string() },
+            });
+        }
+    }
+    None
+}
+
+/// Convert a netstat -rn destination into a network address and prefix length.
+///
+/// Formats follow macOS netstat's netname(), netname6() and domask() in network_cmds/netstat.tproj/route.c:
+///
+/// default maps to 0.0.0.0/0 unless the caller selects ::/0 for IPv6. IPv4 network routes omit trailing
+/// zero octets: 10 = 10.0.0.0/8, 169.254 = 169.254.0.0/16,
+///   `192.168.0` = 192.168.0.0/24;
+/// Append /P when the mask differs from the natural class mask (/8 for A, /16 for B, /24 otherwise, as in
+/// forgemask()): 0/1, 128.0/1, 100.64/10, 172.16/12,
+///   `192.168.0/16`, `192.168.0.1/32`;
+/// Host routes (RTF_HOST) use routename() and a bare four-octet IP such as 34.135.247.136. A /32 suffix
+/// denotes a network route with that mask. IPv6 networks always include /P (fe80::/10, fe80::%en0/64);
+/// hosts use bare addresses with optional scope.
+///
+/// Return None for nonnumeric values, more than four octets, or out-of-range prefixes. The caller skips the
+/// row.
+fn parse_netstat_destination(key: &str) -> Option<(IpAddr, u8)> {
+    if key == "default" {
+        return Some((IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+    }
+    // Split off /P first, then remove the optional scope from addresses such as fe80::%en0/64. Cidr
+    // comparisons do not include a scope.
+    let (addr_raw, prefix_text) = match key.rsplit_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (key, None),
+    };
+    let addr_text = addr_raw.split('%').next().unwrap_or(addr_raw);
+    match prefix_text {
+        Some(p) => {
+            let prefix: u8 = p.parse().ok()?;
+            if let Ok(a) = addr_text.parse::<Ipv4Addr>() {
+                return Some((IpAddr::V4(mask_v4(a, prefix)?), prefix));
+            }
+            if let Ok(a) = addr_text.parse::<Ipv6Addr>() {
+                return Some((IpAddr::V6(mask_v6(a, prefix)?), prefix));
+            }
+            // netstat shortens IPv4 networks such as 0/1 and 128.0/1 by dropping trailing octets.
+            let a = parse_v4_shorthand(addr_text)?;
+            Some((IpAddr::V4(mask_v4(a, prefix)?), prefix))
+        }
+        None => {
+            if let Ok(a) = addr_text.parse::<Ipv4Addr>() {
+                // A bare four-octet IP denotes a host route with implicit /32.
+                return Some((IpAddr::V4(a), 32));
+            }
+            if let Ok(a) = addr_text.parse::<Ipv6Addr>() {
+                return Some((IpAddr::V6(a), 128));
+            }
+            let a = parse_v4_shorthand(addr_text)?;
+            let prefix = natural_v4_prefix(a);
+            Some((IpAddr::V4(mask_v4(a, prefix)?), prefix))
+        }
+    }
+}
+
+/// IPv4 destinations may omit trailing zero octets: 10, 169.254 or 192.168.0.
+fn parse_v4_shorthand(text: &str) -> Option<Ipv4Addr> {
+    let mut octets = [0u8; 4];
+    let mut n = 0usize;
+    for part in text.split('.') {
+        if n == 4 {
+            return None; // More than four octets
+        }
+        octets[n] = part.parse().ok()?;
+        n += 1;
+    }
+    (n > 0).then_some(Ipv4Addr::from(octets))
+}
+
+/// Without /P, use netstat forgemask()'s classful prefix: /8 for A, /16 for B, /24 for C/D/E.
+fn natural_v4_prefix(a: Ipv4Addr) -> u8 {
+    match a.octets()[0] {
+        0..=127 => 8,
+        128..=191 => 16,
+        _ => 24,
+    }
+}
+
+/// Mask the address to obtain its network. Invalid prefixes return None (fail open).
+fn mask_v4(a: Ipv4Addr, prefix: u8) -> Option<Ipv4Addr> {
+    if prefix > 32 {
+        return None;
+    }
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    Some(Ipv4Addr::from(u32::from(a) & mask))
+}
+
+/// IPv6 equivalent of [`mask_v4`].
+fn mask_v6(a: Ipv6Addr, prefix: u8) -> Option<Ipv6Addr> {
+    if prefix > 128 {
+        return None;
+    }
+    let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+    Some(Ipv6Addr::from(u128::from(a) & mask))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cidr(text: &str) -> Cidr {
+        Cidr::parse(text).expect("valid CIDR fixture")
+    }
+
+    // -----------------------------------------------------------------------
+    // Default uplink discovery
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn parses_default_route_with_gateway() {
+        let sample = "\
+   route to: default
+destination: default
+       mask: default
+    gateway: 192.168.1.1
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING>
+";
+        let up = parse_physical_uplink(sample).expect("expected physical uplink");
+        assert_eq!(up.interface, "en0");
+        assert_eq!(up.gateway, Some("192.168.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn parses_default_route_without_gateway() {
+        // An interface route may omit gateway; do not guess an address.
+        let sample = "   route to: default\n  interface: utun4\n";
+        let up = parse_physical_uplink(sample).expect("expected physical uplink");
+        assert_eq!(up.interface, "utun4");
+        assert_eq!(up.gateway, None);
+    }
+
+    #[test]
+    fn default_route_without_interface_is_not_a_uplink() {
+        assert!(parse_physical_uplink("   route to: default\n    gateway: 192.168.1.1\n").is_none());
+    }
+
+    #[test]
+    fn unparsable_gateway_line_is_none() {
+        let sample = "  gateway: link#14\n  interface: en0\n";
+        let up = parse_physical_uplink(sample).unwrap();
+        assert_eq!(up.gateway, None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Argument construction
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn split_default_uses_net_flag_with_cidr() {
+        let argv = build_args("add", &cidr("0.0.0.0/1"), &RouteVia::Interface { name: "utun4".into() })
+            .unwrap();
+        assert_eq!(argv, vec!["-n", "add", "-net", "0.0.0.0/1", "-interface", "utun4"]);
+    }
+
+    #[test]
+    fn other_half_of_default_keeps_its_network_number() {
+        let argv = build_args("add", &cidr("128.0.0.0/1"), &RouteVia::Interface { name: "utun4".into() })
+            .unwrap();
+        assert_eq!(argv, vec!["-n", "add", "-net", "128.0.0.0/1", "-interface", "utun4"]);
+    }
+
+    /// -host requires a bare IP. A /32 suffix can produce "bad address".
+    #[test]
+    fn host_route_uses_bare_address_not_cidr() {
+        let argv = build_args(
+            "add",
+            &cidr("203.0.113.7/32"),
+            &RouteVia::Gateway { addr: "192.168.1.1".parse().unwrap() },
+        )
+        .unwrap();
+        assert_eq!(argv, vec!["-n", "add", "-host", "203.0.113.7", "192.168.1.1"]);
+        assert!(
+            !argv.iter().any(|a| a.contains('/')),
+            "-host argument contains a slash: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn ipv6_host_route_is_inet6_and_bare() {
+        let argv =
+            build_args("add", &cidr("2001:db8::1/128"), &RouteVia::Interface { name: "utun4".into() })
+                .unwrap();
+        assert_eq!(argv, vec!["-n", "add", "-inet6", "-host", "2001:db8::1", "-interface", "utun4"]);
+    }
+
+    #[test]
+    fn ipv6_network_route_carries_inet6_flag() {
+        let argv = build_args("add", &cidr("fe80::/10"), &RouteVia::Interface { name: "utun4".into() })
+            .unwrap();
+        assert_eq!(argv, vec!["-n", "add", "-inet6", "-net", "fe80::/10", "-interface", "utun4"]);
+    }
+
+    /// Normalize destinations containing host bits: 10.1.2.3/8 becomes 10.0.0.0/8.
+    #[test]
+    fn destination_is_normalized_to_the_network_address() {
+        let argv =
+            build_args("delete", &cidr("10.1.2.3/8"), &RouteVia::Interface { name: "utun4".into() })
+                .unwrap();
+        assert_eq!(argv, vec!["-n", "delete", "-net", "10.0.0.0/8", "-interface", "utun4"]);
+    }
+
+    #[test]
+    fn gateway_route_appends_the_bare_gateway() {
+        let argv = build_args(
+            "add",
+            &cidr("192.168.0.0/16"),
+            &RouteVia::Gateway { addr: "192.168.0.1".parse().unwrap() },
+        )
+        .unwrap();
+        assert_eq!(argv, vec!["-n", "add", "-net", "192.168.0.0/16", "192.168.0.1"]);
+    }
+
+    #[test]
+    fn rejects_cross_family_gateway() {
+        assert!(build_args(
+            "add",
+            &cidr("0.0.0.0/1"),
+            &RouteVia::Gateway { addr: "fe80::1".parse().unwrap() }
+        )
+        .is_err());
+        assert!(build_args(
+            "add",
+            &cidr("::/1"),
+            &RouteVia::Gateway { addr: "192.168.0.1".parse().unwrap() }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_interface_name_injection() {
+        for bad in ["-rf", "utun0; rm", "utun0/../../x", ""] {
+            assert!(
+                build_args("add", &cidr("0.0.0.0/1"), &RouteVia::Interface { name: bad.into() })
+                    .is_err(),
+                "invalid interface name {bad:?} must be rejected before constructing argv"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_route_messages_are_recognized() {
+        assert!(is_missing_route("route: writing to routing socket: not in table"));
+        assert!(is_missing_route("delete net 0.0.0.0: not in table"));
+        assert!(is_missing_route("route: bad address: 255.255.255.255/32"));
+        assert!(is_missing_route("route: No Such Process"));
+        assert!(is_missing_route("NOT IN TABLE"));
+        assert!(!is_missing_route("route: permission denied"));
+        assert!(!is_missing_route(""));
+    }
+
+    #[test]
+    fn stderr_is_read_from_the_error_detail() {
+        let e = ErrorBody::new(tp_contract::error::ErrorCode::Io, "route command failed").with_detail(
+            serde_json::json!({ "program": tools::ROUTE, "stderr": "not in table" }),
+        );
+        assert_eq!(stderr_of(&e), Some("not in table"));
+        let e = ErrorBody::new(tp_contract::error::ErrorCode::Io, "no detail");
+        assert_eq!(stderr_of(&e), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Destination parsing from real netstat output and its netname()/domask() implementation
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn netstat_destination_keys_parse_to_their_real_prefixes() {
+        let v4 = |ip: &str, p: u8| (IpAddr::V4(ip.parse().unwrap()), p);
+        let v6 = |ip: &str, p: u8| (IpAddr::V6(ip.parse().unwrap()), p);
+        for (key, want) in [
+            ("default", v4("0.0.0.0", 0)),
+            ("0/1", v4("0.0.0.0", 1)),
+            ("128.0/1", v4("128.0.0.0", 1)),
+            ("128/1", v4("128.0.0.0", 1)),
+            ("128.0.0.0/1", v4("128.0.0.0", 1)),
+            ("10", v4("10.0.0.0", 8)),
+            ("169.254", v4("169.254.0.0", 16)),
+            ("192.168.0", v4("192.168.0.0", 24)),
+            ("100.64/10", v4("100.64.0.0", 10)),
+            ("172.16/12", v4("172.16.0.0", 12)),
+            ("192.168.0/16", v4("192.168.0.0", 16)),
+            ("224.0.0/4", v4("224.0.0.0", 4)),
+            ("192.168.0.1/32", v4("192.168.0.1", 32)),
+            // Four bare octets denote an RTF_HOST entry with implicit /32.
+            ("34.135.247.136", v4("34.135.247.136", 32)),
+            ("fe80::/10", v6("fe80::", 10)),
+            ("fe80::%en0/64", v6("fe80::", 64)),
+            ("::1", v6("::1", 128)),
+        ] {
+            assert_eq!(parse_netstat_destination(key), Some(want), "key {key}");
+        }
+        // Unparseable keys return None (assume no previous route).
+        assert_eq!(parse_netstat_destination("0.0.0.0/33"), None);
+        assert_eq!(parse_netstat_destination("fe80::/129"), None);
+        assert_eq!(parse_netstat_destination("1.2.3.4.5"), None);
+        assert_eq!(parse_netstat_destination("not-a-key"), None);
+        assert_eq!(parse_netstat_destination(""), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Exact prefix matching (task-85 regression)
+    // -----------------------------------------------------------------------
+
+    /// Restore the identical prefix: 0.0.0.0/1 matches 0/1; 0.0.0.0/0 matches default.
+    #[test]
+    fn existing_route_matches_only_the_exact_prefix() {
+        let table = "\
+Routing tables
+
+Internet:
+Destination        Gateway            Flags        Netif Expire
+0/1                utun6              UScg                utun6
+default            192.168.0.1        UGScg                 en0
+128.0/1            utun6              USc                 utun6
+192.168.0/16       192.168.0.1        UGSc                  en0
+";
+        assert_eq!(
+            existing_route_in_netstat(table, &cidr("0.0.0.0/1")),
+            Some(RouteVia::Interface { name: "utun6".into() }),
+            "0.0.0.0/1 must match 0/1 as an interface route",
+        );
+        assert_eq!(
+            existing_route_in_netstat(table, &cidr("128.0.0.0/1")),
+            Some(RouteVia::Interface { name: "utun6".into() }),
+            "128.0.0.0/1 must match netstat's 128.0/1 spelling",
+        );
+        assert_eq!(
+            existing_route_in_netstat(table, &cidr("0.0.0.0/0")),
+            Some(RouteVia::Gateway { addr: "192.168.0.1".parse().unwrap() }),
+            "only 0.0.0.0/0 matches default, which cannot be the previous route for 0.0.0.0/1",
+        );
+        // A different network must not match just because its prefix length is also /1.
+        assert_eq!(existing_route_in_netstat(table, &cidr("64.0.0.0/2")), None);
+    }
+
+    /// For host routes, an IP gateway yields Gateway, and link#/MAC entries yield Interface.
+    #[test]
+    fn existing_route_finds_host_routes_and_ignores_arp_gateways() {
+        let table = "\
+Destination        Gateway            Flags        Netif Expire
+default            192.168.0.1        UGScg                 en0
+192.168.0.1/32     link#14            UCS                   en0
+34.135.247.136     192.168.0.1        UGHS                  en0
+192.168.0.1        f8:ce:21:e5:36:2a  UHLWI                 en0   1194
+";
+        assert_eq!(
+            existing_route_in_netstat(table, &cidr("192.168.0.1/32")),
+            Some(RouteVia::Interface { name: "en0".into() }),
+            "link# denotes an interface route",
+        );
+        assert_eq!(
+            existing_route_in_netstat(table, &cidr("34.135.247.136/32")),
+            Some(RouteVia::Gateway { addr: "192.168.0.1".parse().unwrap() }),
+            "host routes with an IP gateway must parse as Gateway",
+        );
+    }
+
+    /// Neighbor and ARP records (L flag) cannot count as existing routes.
+    #[test]
+    fn arp_neighbour_entries_are_not_existing_routes() {
+        let table = "\
+Destination        Gateway            Flags        Netif Expire
+192.168.0.77       f8:ce:21:e5:36:2a  UHLWI                 en0   1194
+";
+        assert_eq!(existing_route_in_netstat(table, &cidr("192.168.0.77/32")), None);
+    }
+
+    /// No matching prefix returns None so rollback deletes without creating a route.
+    #[test]
+    fn a_prefix_without_a_route_is_none() {
+        let table = "\
+Destination        Gateway            Flags        Netif Expire
+10                 192.168.0.1        UGSc                  en0
+127                127.0.0.1          UCS                   lo0
+";
+        assert_eq!(existing_route_in_netstat(table, &cidr("192.168.0.0/16")), None);
+        assert_eq!(existing_route_in_netstat("", &cidr("0.0.0.0/1")), None);
+        assert_eq!(existing_route_in_netstat("Routing tables\n\nInternet:\n", &cidr("0.0.0.0/1")), None);
+    }
+
+    /// IPv6 default must match ::/0.
+    ///
+    /// The word default contains no address-family information. The caller passes the table for the query
+    /// family (existing_route selects -f inet or -f inet6), so the tests use matching families.
+    #[test]
+    fn ipv6_default_row_matches_the_v6_zero_prefix() {
+        let table = "\
+Routing tables
+
+Internet6:
+Destination                             Gateway                         Flags         Netif Expire
+default                                 fe80::1                         UGc               en0
+fe80::%en0/64                           link#4                          UCS               en0
+";
+        assert_eq!(
+            existing_route_in_netstat(table, &cidr("::/0")),
+            Some(RouteVia::Gateway { addr: "fe80::1".parse().unwrap() }),
+        );
+        // The fe80::%en0/64 interface route must not be replaced by ::/0.
+        assert_eq!(
+            existing_route_in_netstat(table, &cidr("fe80::/10")),
+            None,
+            "a /10 query must miss when only /64 exists",
+        );
+    }
+
+    /// A utun interface name in the Gateway column denotes an Interface route.
+    #[test]
+    fn interface_name_in_gateway_column_becomes_interface_via() {
+        let table = "\
+Destination        Gateway            Flags        Netif Expire
+198.18.0.0/15      utun6              USc                 utun6
+";
+        assert_eq!(
+            existing_route_in_netstat(table, &cidr("198.18.0.0/15")),
+            Some(RouteVia::Interface { name: "utun6".into() }),
+        );
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "tp-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Headless client for the daemon's UI protocol and end-to-end tests"
+
+[dependencies]
+tp-contract.workspace = true
+tp-ipc.workspace = true
+tokio.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

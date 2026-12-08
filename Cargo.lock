@@ -708,6 +708,200 @@ dependencies = [
 ]
 
 [[package]]
+name = "tp-bus"
+version = "1.2.7"
+dependencies = [
+ "tokio",
+ "tp-contract",
+ "tracing",
+]
+
+[[package]]
+name = "tp-cli"
+version = "1.2.7"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tp-contract",
+ "tp-ipc",
+]
+
+[[package]]
+name = "tp-contract"
+version = "1.2.7"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "tp-daemon"
+version = "1.2.7"
+dependencies = [
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tp-bus",
+ "tp-contract",
+ "tp-datapath",
+ "tp-helperproto",
+ "tp-ipc",
+ "tp-nodes",
+ "tp-probe",
+ "tp-settings",
+ "tp-state",
+ "tp-stats",
+ "tp-subs",
+ "tp-xrayconf",
+ "tracing",
+ "tracing-subscriber",
+ "which",
+]
+
+[[package]]
+name = "tp-datapath"
+version = "1.2.7"
+dependencies = [
+ "libc",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tp-contract",
+ "tracing",
+]
+
+[[package]]
+name = "tp-helperd"
+version = "1.2.7"
+dependencies = [
+ "clap",
+ "libc",
+ "thiserror",
+ "tokio",
+ "tp-contract",
+ "tp-helperproto",
+ "tp-ipc",
+ "tp-macosnet",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "tp-helperproto"
+version = "1.2.7"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tp-contract",
+ "tp-ipc",
+]
+
+[[package]]
+name = "tp-ipc"
+version = "1.2.7"
+dependencies = [
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tp-contract",
+ "tracing",
+]
+
+[[package]]
+name = "tp-macosnet"
+version = "1.2.7"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tp-contract",
+]
+
+[[package]]
+name = "tp-nodes"
+version = "1.2.7"
+dependencies = [
+ "serde_json",
+ "thiserror",
+ "tp-contract",
+ "tp-settings",
+ "tp-subs",
+ "tp-xrayconf",
+]
+
+[[package]]
+name = "tp-probe"
+version = "1.2.7"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "tp-contract",
+ "tp-subs",
+]
+
+[[package]]
+name = "tp-settings"
+version = "1.2.7"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tp-contract",
+]
+
+[[package]]
+name = "tp-state"
+version = "1.2.7"
+dependencies = [
+ "thiserror",
+ "tp-contract",
+]
+
+[[package]]
+name = "tp-stats"
+version = "1.2.7"
+dependencies = [
+ "bytes",
+ "h2",
+ "http",
+ "thiserror",
+ "tokio",
+ "tp-contract",
+]
+
+[[package]]
+name = "tp-subs"
+version = "1.2.7"
+dependencies = [
+ "base64",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror",
+ "tp-contract",
+ "url",
+]
+
+[[package]]
+name = "tp-xrayconf"
+version = "1.2.7"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tp-contract",
+ "tp-subs",
+]
+
+[[package]]
 name = "tracing"
 version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -845,200 +1039,6 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
-name = "xt-bus"
-version = "1.2.6"
-dependencies = [
- "tokio",
- "tracing",
- "xt-contract",
-]
-
-[[package]]
-name = "xt-cli"
-version = "1.2.6"
-dependencies = [
- "clap",
- "serde",
- "serde_json",
- "tokio",
- "xt-contract",
- "xt-ipc",
-]
-
-[[package]]
-name = "xt-contract"
-version = "1.2.6"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "xt-daemon"
-version = "1.2.6"
-dependencies = [
- "clap",
- "libc",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "which",
- "xt-bus",
- "xt-contract",
- "xt-datapath",
- "xt-helperproto",
- "xt-ipc",
- "xt-nodes",
- "xt-probe",
- "xt-settings",
- "xt-state",
- "xt-stats",
- "xt-subs",
- "xt-xrayconf",
-]
-
-[[package]]
-name = "xt-datapath"
-version = "1.2.6"
-dependencies = [
- "libc",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "xt-contract",
-]
-
-[[package]]
-name = "xt-helperd"
-version = "1.2.6"
-dependencies = [
- "clap",
- "libc",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "xt-contract",
- "xt-helperproto",
- "xt-ipc",
- "xt-macosnet",
-]
-
-[[package]]
-name = "xt-helperproto"
-version = "1.2.6"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "xt-contract",
- "xt-ipc",
-]
-
-[[package]]
-name = "xt-ipc"
-version = "1.2.6"
-dependencies = [
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "xt-contract",
-]
-
-[[package]]
-name = "xt-macosnet"
-version = "1.2.6"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "thiserror",
- "xt-contract",
-]
-
-[[package]]
-name = "xt-nodes"
-version = "1.2.6"
-dependencies = [
- "serde_json",
- "thiserror",
- "xt-contract",
- "xt-settings",
- "xt-subs",
- "xt-xrayconf",
-]
-
-[[package]]
-name = "xt-probe"
-version = "1.2.6"
-dependencies = [
- "serde_json",
- "tokio",
- "xt-contract",
- "xt-subs",
-]
-
-[[package]]
-name = "xt-settings"
-version = "1.2.6"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
- "xt-contract",
-]
-
-[[package]]
-name = "xt-state"
-version = "1.2.6"
-dependencies = [
- "thiserror",
- "xt-contract",
-]
-
-[[package]]
-name = "xt-stats"
-version = "1.2.6"
-dependencies = [
- "bytes",
- "h2",
- "http",
- "thiserror",
- "tokio",
- "xt-contract",
-]
-
-[[package]]
-name = "xt-subs"
-version = "1.2.6"
-dependencies = [
- "base64",
- "percent-encoding",
- "serde",
- "serde_json",
- "serde_yaml",
- "thiserror",
- "url",
- "xt-contract",
-]
-
-[[package]]
-name = "xt-xrayconf"
-version = "1.2.6"
-dependencies = [
- "serde",
- "serde_json",
- "xt-contract",
- "xt-subs",
-]
 
 [[package]]
 name = "yoke"

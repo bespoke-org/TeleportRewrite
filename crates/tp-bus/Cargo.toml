@@ -1,0 +1,12 @@
+[package]
+name = "tp-bus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "In-process event bus using watch and broadcast channels without polling"
+
+[dependencies]
+tokio.workspace = true
+tp-contract.workspace = true
+tracing.workspace = true
