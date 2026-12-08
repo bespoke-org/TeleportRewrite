@@ -113,7 +113,7 @@ I3 already prevented missing data from appearing as zero. This race caused the o
 | Skip the first sample and deal with it later | ✗ Leaves `stats: None` throughout the session. |
 | Require every mandatory port (SOCKS and API) to accept | ✅ After each core log line, try each address still pending. Declare readiness only once all accept. |
 
-Independent UX acceptance testing found the race by running the real daemon and Xray repeatedly: it occurred in two out of five runs (📄 `docs/ux/LIVE-EVIDENCE.md` §4). This motivates independent testing with real processes and repeatable criteria.
+Independent UX acceptance testing found the race by running the real daemon and Xray repeatedly: it occurred in two out of five runs (see §4 of the [live verification report](../verification/LIVE-EVIDENCE.md)). This motivates independent testing with real processes and repeatable criteria.
 
 Requiring TCP accept on the API port still failed twice in eight runs. Further investigation found two problems with the timing of state publication:
 
@@ -346,8 +346,7 @@ PASS UI tsc · PASS UI vitest(29) · PASS UI build
 | --- | --- |
 | `docs/verification/FINAL-VERIFY.md` | Lead's verification of the frozen tree, commands, exit codes, unverified items and integration fixes |
 | `docs/verification/B3-E2E-EVIDENCE.md` | Real Xray E2E output, PIDs, bytes, TTFB and process-exit evidence |
-| `docs/ux/LIVE-EVIDENCE.md` | Independent live acceptance, race investigation and negative checks for five UI assertions |
-| `docs/product/ACCEPTANCE.md` | Per-criterion status: verified, pending, conditional or outside this iteration |
+| [Live verification report](../verification/LIVE-EVIDENCE.md) | Independent live acceptance, race investigation and negative checks for five UI assertions |
 
 The Linux x86_64 development machine could verify proxy mode end to end but had no macOS TUN hardware. The original plan excluded implementing, testing or claiming TUN/helper support. **2026-10-16 update:** the daemon now advertises `Capability::TunMode` and helper installation is implemented. S6 hardware acceptance remains pending. TUN is the only public mode, while proxy mode provides the CI datapath (`crates/xt-daemon/tests/e2e_real_xray.rs`) because CI lacks a root helper. A local TUN takeover still cannot be claimed as verified. `rustup target add aarch64-apple-darwin` permits a cross-platform `cargo check`. Reports must distinguish compiling from running.
 
@@ -373,7 +372,7 @@ This duplicates code temporarily. During migration, describe precisely which v1 
 | Audit uploads, maps and topology diagrams | Outside minimum scope. The prior repository documented the cost of these features. | Those panels are absent. |
 | v0.9.2 settings and protocol compatibility | I2 rules out compatibility fallback. Reject version mismatches. | Existing users must configure v1 again. |
 
-See `docs/product/SCOPE.md` for the full exclusions and tradeoffs.
+The original scope and tradeoffs are archived in `93917b7:docs/product/SCOPE.md`.
 
 ---
 
@@ -410,4 +409,4 @@ These documents explain how each area implements the decisions in §3 and §4:
 | [`sections/b2-config.md`](sections/b2-config.md) | JSON settings file versus database, readable stable NodeIds and pure config generation |
 | [`sections/b3-runtime.md`](sections/b3-runtime.md) | Independent daemon, event-driven readiness, consumer-driven sampling and restart on node switch |
 
-Related references: [Frozen contract](00-CONTRACT-FREEZE.md), product scope in `docs/product/SCOPE.md`, interactions and copy in `docs/ux/`, design system in `docs/design/`, and verification in `docs/verification/`.
+See the [frozen contract](00-CONTRACT-FREEZE.md), [macOS helper notes](../design/MACOS-APP-PLAN.md), and [verification records](../verification/).

@@ -90,7 +90,7 @@ pub struct DatapathSpec {
     pub socks_addr: SocketAddr,
     /// All these ports must accept connections along with SOCKS (currently the StatsService API inbound).
     /// SOCKS and API readiness occur separately. Connecting once after SOCKS became ready previously
-    /// got connection refused and left the entire session without samples (see UX LIVE-EVIDENCE §4).
+    /// got connection refused and left the entire session without samples (see docs/verification/LIVE-EVIDENCE.md §4).
     pub required_addrs: Vec<SocketAddr>,
     pub log_level: LogLevel,
 }
@@ -190,7 +190,7 @@ cargo run -p xt-cli -- --socket <sock> connect <node>     # Event-driven, withou
 
 Use a real local HTTP origin, real sockets, real bytes, the Xray executable and AF_UNIX transport. Running the server on loopback removes the external network dependency. Keep mocks off the path under test.
 
-## 9. File ownership (check before editing)
+## 9. File ownership in the upstream project
 
 | Owner | Exclusive write access |
 | --- | --- |

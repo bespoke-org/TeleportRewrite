@@ -1,7 +1,7 @@
 # Final verification record (lead)
 
 > This record gives the commands the lead ran on the frozen tree after integration, their exit codes and key output. Historical console messages are translated into English.
-> The individual teams recorded their runs in `docs/verification/B3-E2E-EVIDENCE.md`, `docs/ux/LIVE-EVIDENCE.md` and `docs/product/ACCEPTANCE.md`.
+> The [backend verification report](B3-E2E-EVIDENCE.md) and [live verification report](LIVE-EVIDENCE.md) record the individual runs. The original acceptance checklist is archived in `93917b7:docs/product/ACCEPTANCE.md`.
 
 ## 0. Tree at the time of verification
 
