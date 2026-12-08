@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "macOS 系统网络原语：utun / 地址 / 路由 / DNS / 快照回滚（非 macOS 平台编译成显式 Unsupported 桩）"
+description = "macOS network primitives for utun, addresses, routes, DNS and snapshot rollback. Other platforms return Unsupported."
 
 [dependencies]
 serde.workspace = true

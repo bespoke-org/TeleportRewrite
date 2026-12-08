@@ -1,33 +1,30 @@
-//! xt-subs —— 订阅解析（4 种格式）→ 节点列表，纯函数
+//! xt-subs: pure parser for four subscription formats, returning a node list.
 //!
-//! 所有者：backend-2。职责边界见 docs/architecture/00-CONTRACT-FREEZE.md。
+//! Owner: backend-2. See docs/architecture/00-CONTRACT-FREEZE.md for the division of responsibilities.
 //!
-//! **纯函数**：输入是订阅正文（`&str`），输出是节点列表。这里**不抓 URL** ——
-//! 抓取是 IO，属于 daemon；把 IO 混进来就没法在单元测试里脱离网络验证解析。
+//! Parse a subscription body (&str) into nodes without I/O. The daemon fetches URLs so the parser can be
+//! tested independently of the network.
 //!
-//! 四种格式：
+//! Accepted formats:
 //!
-//! | 格式 | 特征 |
+//! | Format | Contents |
 //! |---|---|
-//! | [`SubscriptionFormat::UriList`] | 每行一个 `vmess/ss/trojan/vless://` 链接 |
-//! | [`SubscriptionFormat::Base64UriList`] | 整体 base64，解码后是上面的链接列表 |
-//! | [`SubscriptionFormat::ClashYaml`] | `proxies:` 列表（Clash / Mihomo） |
-//! | [`SubscriptionFormat::XrayJson`] | 顶层 JSON 且含 `outbounds` |
+//! | [`SubscriptionFormat::UriList`] | One VMess/SS/Trojan/VLESS share link per line |
+//! | [`SubscriptionFormat::Base64UriList`] | Base64-encoded share link list |
+//! | [`SubscriptionFormat::ClashYaml`] | Clash/Mihomo proxies list |
+//! | [`SubscriptionFormat::XrayJson`] | Top-level JSON with outbounds |
 //!
-//! ## 为什么坏条目会让整个解析失败（I2 无回落）
+//! ## Rejecting malformed entries (I2)
 //!
-//! 旧实现是「尽力而为」：坏行记 warning 后跳过。那等于替用户决定了「这条不重要」，
-//! 而用户看到的节点数变少时**无从知道少了什么、少了几个**。这里的规则是：任何一条
-//! 解析不出来的条目都返回 `InvalidRequest`，错误里带**行号/索引 + 原始片段**，
-//! 由调用方决定是整份拒绝还是让用户改订阅。宁缺毋假。
+//! The old parser warned and skipped invalid lines, making missing nodes hard to identify. Return
+//! InvalidRequest with a line number or entry index and the original fragment. The caller can reject the
+//! import or ask the user to fix the subscription.
 //!
-//! ## NodeId 的稳定派生
+//! ## Stable NodeId derivation
 //!
-//! `base64url(protocol|host|port|name)`（无填充）。刻意**不用哈希**：
-//! 哈希不可逆、不可读，排查时只能对着数据库找到底是哪个节点；base64 解码后
-//! 就是 `vless|a.example.com|443|东京 01`，人一眼能认。它也不含凭据 ——
-//! 参与派生的只有协议名、主机、端口、显示名，UUID/密码**不进去**。
-//! 因此它同时满足：跨订阅刷新稳定（同一台服务器 → 同一个 id）、可读、无泄漏。
+//! Use unpadded base64url(protocol|host|port|name). A reversible ID such as vless|a.example.com|443|Tokyo
+//! 01 lets users identify a node without a lookup. The tuple excludes credentials such as UUIDs and
+//! passwords, and remains stable across refreshes when its fields are unchanged.
 
 mod clash;
 mod stream;
@@ -40,7 +37,7 @@ use serde::Serialize;
 use xt_contract::error::{bad_request, ErrorBody};
 use xt_contract::model::NodeId;
 
-/// 订阅正文的格式。嗅探只用于**选择解析器**，不改变解析结果。
+/// Detected source format. Detection selects a parser without changing its output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubscriptionFormat {
@@ -50,14 +47,12 @@ pub enum SubscriptionFormat {
     XrayJson,
 }
 
-/// 解析出来的节点。
+/// Parsed subscription node.
 ///
-/// * `id`：见模块文档的稳定派生规则；
-/// * `protocol`：上游协议名（`vmess`/`vless`/`trojan`/`shadowsocks`/`socks`/`http`）；
-/// * `endpoint`：真实 `host:port`（IPv6 带方括号），给界面显示用；
-/// * `outbound`：Xray outbound 的**内容**（`protocol` + `settings` + `streamSettings`），
-///   **不含 `tag`** —— tag 由 xt-xrayconf 按 `node-<id>` 规则生成，
-///   这样「一个节点一个 tag」这件事只有一个地方说了算。
+/// id uses the stable derivation above; protocol names the upstream
+/// VMess/VLESS/Trojan/Shadowsocks/SOCKS/HTTP protocol. endpoint is a host:port pair with brackets around
+/// IPv6. outbound contains Xray protocol, settings and streamSettings; xt-xrayconf alone assigns its
+/// `node-<id>` tag.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ParsedNode {
     pub id: NodeId,
@@ -67,18 +62,18 @@ pub struct ParsedNode {
     pub outbound: serde_json::Value,
 }
 
-/// 一次解析的结果。`format` 是**实际**用到的解析器，不是猜的意图。
+/// Parse result with the format actually used.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Subscription {
     pub format: SubscriptionFormat,
     pub nodes: Vec<ParsedNode>,
 }
 
-/// 解析订阅正文，自动嗅探格式。
+/// Detect the format and parse the subscription body.
 pub fn parse(body: &str) -> Result<Subscription, ErrorBody> {
     let trimmed = body.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
-        return Err(bad_request("订阅正文为空，没有可解析的节点"));
+        return Err(bad_request("Subscription body is empty; there are no nodes to parse"));
     }
 
     match detect(trimmed)? {
@@ -88,11 +83,11 @@ pub fn parse(body: &str) -> Result<Subscription, ErrorBody> {
         }),
         SubscriptionFormat::Base64UriList => {
             let decoded = uri::decode_base64(trimmed).map_err(|reason| {
-                bad_request("订阅不是合法的 base64")
+                bad_request("Subscription is not valid base64")
                     .with_detail(serde_json::json!({ "reason": reason }))
             })?;
             let text = String::from_utf8(decoded).map_err(|err| {
-                bad_request("base64 订阅解码后不是 UTF-8 文本")
+                bad_request("Decoded base64 subscription is not UTF-8")
                     .with_detail(serde_json::json!({ "reason": err.to_string() }))
             })?;
             Ok(Subscription {
@@ -111,30 +106,30 @@ pub fn parse(body: &str) -> Result<Subscription, ErrorBody> {
     }
 }
 
-/// 只解析分享链接列表（`vmess://` / `ss://` / `trojan://` / `vless://`）。
+/// Parse a list containing VMess, SS, Trojan or VLESS share links.
 ///
-/// 独立暴露的理由：daemon 手工导入、E2E 里构造单条节点、以及 base64 解码后的
-/// 二次解析都要用它，而它们都不需要重新做格式嗅探。
+/// Manual imports, single test nodes and decoded base64 subscriptions can call this directly without format
+/// detection.
 pub fn parse_links(text: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
     let mut nodes = Vec::new();
     for (idx, raw) in text.lines().enumerate() {
         let line = raw.trim();
-        // 空行不是「坏条目」：它不承载节点，跳过不会隐瞒任何东西。
+        // Blank lines contain no node entries and can be skipped safely.
         if line.is_empty() {
             continue;
         }
         nodes.push(uri::parse_share_link(line, idx + 1)?);
     }
     if nodes.is_empty() {
-        return Err(bad_request("订阅里没有任何节点（没有 vmess/ss/trojan/vless 链接）"));
+        return Err(bad_request("Subscription contains no nodes (no vmess/ss/trojan/vless links)"));
     }
     Ok(nodes)
 }
 
-/// 嗅探格式。失败返回可读错误，不猜、不试第二种解析器。
+/// Detect a format or return a readable error. Do not try another parser after a failure.
 fn detect(body: &str) -> Result<SubscriptionFormat, ErrorBody> {
     if body.starts_with('{') {
-        // 是 JSON 就按 JSON 处理：形状不对就是错误，不再拿它去试 base64。
+        // Input identified as JSON must parse as JSON. A shape error does not turn it into base64.
         return Ok(SubscriptionFormat::XrayJson);
     }
     if body.contains("proxies:") || body.contains("proxy-groups:") {
@@ -152,20 +147,19 @@ fn detect(body: &str) -> Result<SubscriptionFormat, ErrorBody> {
         }
     }
     Err(bad_request(
-        "无法识别订阅格式（既不是链接列表 / base64 订阅，也不是 Clash YAML 或 Xray JSON）",
+        "Unrecognized subscription format: expected share links, base64 subscription, Clash YAML or Xray JSON",
     )
     .with_detail(serde_json::json!({ "head": snippet(body, 120) })))
 }
 
-/// NodeId 的唯一生成入口。任何解析路径都必须走这里，
-/// 否则「同一个节点在不同格式下得到不同 id」会让选择记忆失效。
+/// All parsers derive NodeId here so importing the same server in a different format preserves selection.
 pub(crate) fn node_id(protocol: &str, host: &str, port: u16, name: &str) -> NodeId {
-    // host 统一小写：DNS 名大小写不敏感，同一台服务器不该因大小写产生两个 id。
+    // Lowercase DNS names so case alone cannot produce a second ID for one server.
     let canonical = format!("{protocol}|{}|{port}|{name}", host.to_ascii_lowercase());
     NodeId::new(URL_SAFE_NO_PAD.encode(canonical))
 }
 
-/// 组出一个节点。所有解析器共用，保证 id / endpoint / outbound 三者的口径一致。
+/// Assemble id, endpoint and outbound consistently across parsers.
 pub(crate) fn assemble(
     protocol: &str,
     host: &str,
@@ -188,7 +182,7 @@ pub(crate) fn assemble(
     }
 }
 
-/// `host:port`，IPv6 加方括号（`[::1]:443`），与 `SocketAddr` 的写法一致。
+/// Format host:port, enclosing IPv6 in brackets as in [::1]:443 and SocketAddr.
 pub(crate) fn endpoint_of(host: &str, port: u16) -> String {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     if host.contains(':') {
@@ -198,28 +192,28 @@ pub(crate) fn endpoint_of(host: &str, port: u16) -> String {
     }
 }
 
-/// 一条条目解析失败的统一形状：**必须**带行号/索引与原始片段。
+/// Standard entry error with the original line number or index and raw text.
 pub(crate) fn entry_error(where_: Where, reason: impl Into<String>) -> ErrorBody {
     let reason = reason.into();
     match where_ {
-        Where::LineRaw(line, raw) => bad_request(format!("第 {line} 行解析失败: {reason}")).with_detail(
+        Where::LineRaw(line, raw) => bad_request(format!("Failed to parse line {line}: {reason}")).with_detail(
             serde_json::json!({ "line": line, "raw": raw, "reason": reason }),
         ),
-        Where::Index(index, raw) => bad_request(format!("第 {index} 条解析失败: {reason}")).with_detail(
+        Where::Index(index, raw) => bad_request(format!("Failed to parse entry {index}: {reason}")).with_detail(
             serde_json::json!({ "index": index, "raw": raw, "reason": reason }),
         ),
     }
 }
 
-/// 解析失败发生在哪一条上。行号与索引都带上原始片段，用户才能自己定位。
+/// Locate the invalid entry by line or index and retain its original text.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Where<'a> {
     LineRaw(usize, &'a str),
     Index(usize, &'a str),
 }
 
-/// 截断到 `max` 个**字符**（不是字节）并加省略号。
-/// 用字符边界而不是字节切片：订阅里出现中文名时按字节切会 panic。
+/// Truncate to max characters and append an ellipsis. Slicing UTF-8 at an arbitrary byte would panic for
+/// multibyte node names.
 pub(crate) fn snippet(text: &str, max: usize) -> String {
     let mut out = String::new();
     for (i, ch) in text.chars().enumerate() {
@@ -238,18 +232,18 @@ mod tests {
 
     #[test]
     fn node_id_is_stable_readable_and_credential_free() {
-        let a = node_id("vless", "A.Example.com", 443, "东京 01");
-        let b = node_id("vless", "a.example.com", 443, "东京 01");
-        assert_eq!(a, b, "主机大小写不应产生两个 id");
+        let a = node_id("vless", "A.Example.com", 443, "Tokyo – 01");
+        let b = node_id("vless", "a.example.com", 443, "Tokyo – 01");
+        assert_eq!(a, b, "host case must not change the ID");
 
-        let decoded = URL_SAFE_NO_PAD.decode(a.as_str()).expect("id 必须可解码");
-        assert_eq!(String::from_utf8(decoded).expect("utf8"), "vless|a.example.com|443|东京 01");
+        let decoded = URL_SAFE_NO_PAD.decode(a.as_str()).expect("ID must decode");
+        assert_eq!(String::from_utf8(decoded).expect("utf8"), "vless|a.example.com|443|Tokyo – 01");
 
-        let other = node_id("vless", "a.example.com", 8443, "东京 01");
-        assert_ne!(a, other, "端口不同必须换 id");
+        let other = node_id("vless", "a.example.com", 8443, "Tokyo – 01");
+        assert_ne!(a, other, "a different port must produce a different ID");
 
-        // 凭据不参与派生：同一 tuple 无论凭据如何都是同一个 id。
-        let with_secret = node_id("vless", "a.example.com", 443, "东京 01");
+        // Credentials are excluded: the same tuple always yields the same ID.
+        let with_secret = node_id("vless", "a.example.com", 443, "Tokyo – 01");
         assert_eq!(a, with_secret);
     }
 
@@ -258,7 +252,7 @@ mod tests {
         let links = "vless://11111111-1111-1111-1111-111111111111@a.example.com:443?encryption=none&security=tls&sni=a.example.com#A\n\
                      vless://22222222-2222-2222-2222-222222222222@b.example.com:8443?encryption=none&security=reality&pbk=PUB&sid=ab&sni=www.apple.com#B";
         let packed = base64::engine::general_purpose::STANDARD.encode(links);
-        let sub = parse(&packed).expect("base64 订阅应能解析");
+        let sub = parse(&packed).expect("base64 subscription should parse");
         assert_eq!(sub.format, SubscriptionFormat::Base64UriList);
         assert_eq!(sub.nodes.len(), 2);
         assert_eq!(sub.nodes[0].name, "A");
@@ -268,14 +262,14 @@ mod tests {
 
     #[test]
     fn empty_subscription_is_an_error_not_an_empty_list() {
-        let err = parse("   \n").expect_err("空订阅必须报错");
-        assert!(err.message.contains("为空"), "{err:?}");
+        let err = parse("   \n").expect_err("empty subscription must fail");
+        assert!(err.message.contains("empty"), "{err:?}");
     }
 
     #[test]
     fn unrecognizable_body_is_an_error_with_head() {
-        let err = parse("hello, this is not a subscription").expect_err("必须报错");
-        let detail = err.detail.expect("带原始片段");
+        let err = parse("hello, this is not a subscription").expect_err("expected an error");
+        let detail = err.detail.expect("includes original fragment");
         assert!(detail["head"].as_str().is_some_and(|h| h.contains("hello")));
     }
 }

@@ -1,11 +1,11 @@
-# xraytun-next · 工作空间
+# xraytun-next workspace
 #
-# 依赖方向是单向的、并且由 Cargo.toml 强制（不是靠约定）：
-#   L0 xt-contract  ← 谁都可以依赖，它不依赖任何人
-#   L1 纯域 crate   ← 只依赖 xt-contract
-#   L2 有 IO 的 crate ← 依赖 L1
-#   L3 xt-daemon/xt-cli ← 组合根，依赖全部
-# 反向依赖一旦写出来，`cargo tree` 立刻能看见。
+# Cargo manifests enforce the direction of dependencies:
+#   L0 xt-contract has no internal dependencies and can be used by every layer.
+#   L1 domain crates depend only on xt-contract.
+#   L2 I/O crates depend on L1.
+#   L3 xt-daemon/xt-cli assemble the other layers.
+# A reverse dependency shows up in `cargo tree`.
 [workspace]
 resolver = "2"
 members = [
@@ -22,7 +22,7 @@ members = [
     "crates/xt-datapath",
     "crates/xt-daemon",
     "crates/xt-cli",
-    # macOS 层（S1/S2）：xt-macosnet 只被特权 helper 调用；非 macOS 编译成显式桩。
+    # macOS layer (S1/S2): only the privileged helper calls xt-macosnet. Other platforms build a stub.
     "crates/xt-helperproto",
     "crates/xt-macosnet",
     "crates/xt-helperd",
@@ -49,8 +49,8 @@ h2 = "0.4"
 http = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
-# 只为一件事：给 xray 子进程发 SIGTERM（tokio 的 Child 只提供 SIGKILL）。
-# libc 本来就是 tokio 的传递依赖，不引入新的下载版本。
+# Send SIGTERM to the Xray child. Tokio's Child only offers SIGKILL.
+# libc is already a transitive dependency of Tokio.
 libc = "0.2"
 
 xt-contract = { path = "crates/xt-contract" }
@@ -64,7 +64,7 @@ xt-nodes = { path = "crates/xt-nodes" }
 xt-stats = { path = "crates/xt-stats" }
 xt-probe = { path = "crates/xt-probe" }
 xt-datapath = { path = "crates/xt-datapath" }
-# macOS 层（S1/S2）：helper 专用。依赖方向：helperd → helperproto/macosnet → contract。
+# macOS helper dependencies (S1/S2): helperd -> helperproto/macosnet -> contract.
 xt-helperproto = { path = "crates/xt-helperproto" }
 xt-macosnet = { path = "crates/xt-macosnet" }
 xt-helperd = { path = "crates/xt-helperd" }

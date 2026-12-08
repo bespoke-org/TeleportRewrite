@@ -1,482 +1,413 @@
-# xraytun v1 架构原理 —— 从零推导的记录
+# xraytun v1 architecture and design rationale
 
-> 这份文档回答一个问题：**为什么长这样**。
+> Why is the system organized this way?
 >
-> 它不描述"我们写了什么"（那是代码和 `docs/verification/` 的事），也不重复契约字段表
-> （那是 `00-CONTRACT-FREEZE.md` 与 `crates/xt-contract/`）。它记录的是**推导过程**：
-> 从物理约束出发，一步步推出必须存在的边界、必须放弃的方案、以及每一步的代价。
+> The code and `docs/verification/` document what was built. `00-CONTRACT-FREEZE.md` and `crates/xt-contract/` define the fields. This document starts from the constraints, derives the boundaries and records the alternatives and costs.
 >
-> 阅读方式：每一节都写成「现象 → 可选方案 → 选择 → 代价 → 判据」。
-> 如果你只关心结论，读每节的表格；如果你要挑战设计，读"被否决的方案"那一栏。
+> Each section covers observations, alternatives, decisions, costs and acceptance criteria. Read the tables for decisions and the rejected alternatives to challenge them.
 >
-> 证据分级（沿用旧仓库的规矩，违反即返工）：
-> **✅ = 本机跑过并留下命令与输出**；**📄 = 有文档/提交为据**；
-> **🧠 = 推理，尚未验证**。没有 ✅ 的结论不许写成"已验证"。
+> Evidence follows the previous repository's conventions: ✅ means a local run with recorded command and output; 📄 means a document or commit supports the claim; 🧠 means unverified reasoning. Reserve “verified” for ✅.
 
 ---
 
-## 0. 一句话结论
+## 0. Summary
 
-> 这是一个**跑在用户机器上、必须动系统网络、且要在用户面前说真话**的程序。
-> 这三个限定词决定了它的全部形状：动系统网络 ⟹ 必须有特权边界；
-> 跑在用户机器上 ⟹ 不能引入网络微服务；要在用户面前说真话 ⟹ 不能有回落、
-> 不能有假控件、不能让"未知"看起来像"0"。
+> This desktop application changes system networking and must show users what the network is actually doing. System configuration requires a privilege boundary. A single-machine installation has no need for network microservices. Accurate status rules out silent fallback, dummy controls and presenting an unknown count as zero.
 
 ---
 
-## 1. 从物理约束推导，而不是从"最佳实践"推导
+## 1. Design constraints
 
-任何架构都有前提。先把前提写清楚，后面的选择就不再是口味问题。
+Make the assumptions explicit so the choices can be evaluated against them.
 
-### 1.1 约束清单
+### 1.1 Constraints
 
-| # | 约束 | 来源 | 推论 |
+| # | Constraint | Source | Consequence |
 | --- | --- | --- | --- |
-| C1 | 创建 `utun` 必须 root（内核 `com.apple.net.utun_control` 带 `CTL_FLAG_PRIVILEGED`） | 📄 旧仓库 `docs/01-architecture.md` §1 | 必须存在一个特权进程；且它越小越好 |
-| C2 | 数据面要解析来自互联网的**不可信字节**（TLS 记录、代理协议握手） | 📄 同上 §2.2 | 解析器不许以 root 运行 ⟹ 数据面与特权面必须分离 |
-| C3 | 用户装的是**桌面应用**，不是集群 | 产品事实 | 服务之间的"独立伸缩/独立部署"不需要；跨 TCP 只增加端口、延迟、打包负担 |
-| C4 | 用户会盯着界面问"现在到底通不通" | 📄 旧仓库 `docs/09-network-drop/UX-AND-HISTORY.md`、`docs/incidents/` | 状态必须可解释：卡在哪一步、失败的真实原因是什么，都要能显示 |
-| C5 | 用户已经明确否决过"替我兜底"的行为 | 📄 旧仓库提交 `0ef7ac3`、`928b76d`、HANDOFF §1.2 | 回落/自动重连不是"贴心"，是被用户判定为不可接受 |
-| C6 | 只有一台开发机，没有本地 Rust/真机 macOS | 本机环境 ✅（`uname` = Linux x86_64，无 cargo → 已装 rustup 1.98.1） | 平台无关的部分必须能在 Linux 上端到端验证；macOS 专属部分不许写"已工作" |
+| C1 | Creating a `utun` requires root (`com.apple.net.utun_control` uses `CTL_FLAG_PRIVILEGED`). | 📄 Previous repository, `docs/01-architecture.md` §1 | A small privileged process is required. |
+| C2 | The datapath parses untrusted internet traffic, including TLS records and proxy handshakes. | 📄 Ibid. §2.2 | Run the parser unprivileged, outside the helper. |
+| C3 | Users install a desktop app on one machine. | Product requirement | Services need neither independent scaling nor deployment. TCP adds ports, latency and packaging work. |
+| C4 | Users need to know whether their connection works now. | 📄 Previous `docs/09-network-drop/UX-AND-HISTORY.md` and `docs/incidents/` | Show the current step and the actual failure. |
+| C5 | Users explicitly rejected automatic fallback. | 📄 Previous commits `0ef7ac3`, `928b76d`, HANDOFF §1.2 | Automatic reconnection and node substitution violate the requirement. |
+| C6 | The single development machine initially lacked Rust and had no macOS hardware. | ✅ Linux x86_64 according to `uname`; installed Rust via rustup (1.98.1) after finding no cargo. | Verify portable paths end to end on Linux. Do not claim macOS-specific paths work without testing them. |
 
-### 1.2 由 C1+C2 推出的第一条边界
-
-```
-疑问：既然 helper 已经是 root，顺手把 xray 也拉起来岂不是更简单？
-答案：不行。那意味着整个代理内核以 root 解析互联网来的不可信数据。
-```
-
-这一条推导得出本项目的第一个结构性事实：**特权面与数据面是两个进程，且特权面不认识"代理"这个概念。**
-它只接受一组封闭指令（建卡、配地址、装路由、改 DNS、交 fd、按快照回滚），
-不接受任意命令、任意路径。
-
-> **代价（必须写出来）**：多一次 IPC、多一个需要安装的守护进程、以及
-> "helper 崩了而网络配置留在半残状态"这类问题必须自己处理（这就是快照机制存在的原因）。
-> **判据**：特权侧代码里不出现任何协议解析；所有外部命令用绝对路径 + argv，永不过 shell。
-
-### 1.3 由 C3 推出的"不要网络微服务"
-
-用户要的是"尽可能微服务"。这条要求在本项目里**不能字面执行**，理由是 C3：
+### 1.2 Separate privileges from packet processing (C1 and C2)
 
 ```
-网络微服务的收益 = 独立伸缩 + 独立部署 + 故障隔离（跨机器）
-桌面端的现实   = 只有一个用户、一台机器、一次安装
-跨 TCP 的代价  = 端口冲突、防火墙弹窗、延迟、打包体积、更多崩溃面
+Starting Xray inside the root helper would be simpler, but the entire proxy engine would then parse untrusted internet traffic as root.
 ```
 
-于是把"微服务"翻译成**在收益真正存在的地方保持离散**：
+Keep privileged operations and the datapath in separate processes. The helper knows interface creation, addressing, route installation, DNS, descriptor transfer and snapshot rollback. It accepts neither arbitrary commands nor arbitrary paths.
 
-| 需求 | 桌面端正解 | 不是 |
+> **Cost:** an extra IPC call, an installed service and recovery from helper crashes halfway through network configuration. Snapshots support that recovery.
+> **Check:** the privileged component has no proxy protocol parser. External commands use absolute paths and argument vectors without a shell.
+
+### 1.3 Local components instead of network microservices (C3)
+
+The request was to use microservices where possible. For a desktop installation, consider what independent services would actually provide:
+
+```
+Network microservices: independent scaling and deployment, fault isolation across machines
+Desktop installation: one user, one machine, one installation
+TCP costs: port conflicts, firewall prompts, latency, packaging size and additional failure points
+```
+
+Use separate components where the boundary has a benefit:
+
+| Requirement | Desktop implementation | Rejected alternative |
 | --- | --- | --- |
-| 故障隔离 | **进程边界**（UI ↔ daemon ↔ helper ↔ xray） | 一台机器上开 6 个 daemon |
-| 单一职责 | **crate 边界 + 单向依赖**（编译期强制） | 用 HTTP 把函数调用变成网络调用 |
-| 可独立验证 | **纯函数 + 可无头运行**（`xt-cli` 与 UI 同一契约） | 每个服务一套部署配置 |
+| Fault isolation | Processes for UI, daemon, helper and Xray | Six local daemons |
+| Single responsibility | Crates with compile-time one-way dependencies | HTTP calls between local functions |
+| Independent verification | Pure functions and a headless CLI sharing the UI contract | A deployment configuration for each service |
 
-**判据**：`cargo tree` 无环；新增进程边界时必须回答"它隔离了什么故障/权限"；
-回答不出来就不加（这条写进了 `00-CONTRACT-FREEZE.md` §1）。
+**Check:** `cargo tree` must be acyclic. Each new process must isolate a specific failure or privilege. See `00-CONTRACT-FREEZE.md` §1.
 
-### 1.4 由 C4+C5 推出"界面只说真话"
+### 1.4 Accurate UI state (C4 and C5)
 
-旧仓库用一整轮事故史换来三条界面规则（📄 `docs/incidents/`、HANDOFF §3）：
+Incidents in the previous repository yielded three UI rules (📄 `docs/incidents/`, HANDOFF §3):
 
-1. **删了功能就必须删掉控件** —— 界面上留着按不动的按钮，就是在暗示能力还在。
-2. **没有成功证据不许写"正常/成功"** —— "没有证据 ≠ 干净"。
-3. **失败要原样显示**，不要翻译成"请稍后重试"——我们并不打算重试。
+1. Remove the control when removing a capability. A dead button implies the feature exists.
+2. Show success only with evidence. A missing observation cannot prove a healthy connection.
+3. Show the original failure. Do not advise an unspecified retry that the program will never attempt.
 
-这三条在 v1 里被提升为**类型层面的约束**，而不是评审时的纪律：
+v1 enforces these rules through its types:
 
 ```rust
 ConnectionView {
-    stage: Stage,                 // 只有 Connected 才允许界面写"已连接"
-    phase: Option<ConnectPhase>,  // 卡在哪一步，可显示
-    stats: Option<StatsView>,     // None = 从未采样成功 → 界面必须写"未采样"
-    last_error: Option<ErrorBody>,// 真实失败，不被后来的成功擦掉
+    stage: Stage,                 // Show Connected only at the Connected stage.
+    phase: Option<ConnectPhase>,  // Show the step currently in progress.
+    stats: Option<StatsView>,     // None = no successful sample. Display “Not sampled.”
+    last_error: Option<ErrorBody>,// Preserve the actual failure rather than hiding it with a later success.
 }
 ```
 
-未知与 0 在类型上就是两件事（`None` vs `Some(0)`）。这是 I3 的实现方式：
-**不让"撒谎"成为一个容易写出来的代码**。
+`None` and `Some(0)` distinguish an unknown value from a measured zero. That distinction implements I3.
 
 ---
 
-## 2. 五条不变量：每一条都有一个真实的伤疤
+## 2. The incidents behind the five invariants
 
-不变量不是口号，是"踩过的坑"的压缩。每条都给出反例、代价与机器判据。
+Each invariant records a failure, the alternatives considered, the cost of the decision and a repeatable check.
 
-### I1 · 没有等待
+### I1 · No timed waits
 
-**现象**：旧版本的启动路径里有一条 50ms 轮询（等 SOCKS 端口可连），重试里还有 700ms/500ms 的固定停顿。
-**伤疤**：轮询让"启动慢"和"核心其实已经崩了"看起来一样；固定停顿在快机器上纯浪费，在慢机器上仍可能不够。📄 提交 `d6c492e`。
+Startup previously polled the SOCKS port every 50 ms. Retries paused for fixed intervals of 700 ms or 500 ms. A slow start looked like a crashed core. Fast machines waited unnecessarily and slow machines could still exceed the delay. 📄 Commit `d6c492e`.
 
-| 方案 | 结论 |
+| Approach | Decision |
 | --- | --- |
-| 固定 sleep 后检查 | ✗ 慢且不可复现，掩盖真实失败 |
-| 固定间隔轮询 | ✗ 同上，且引入"多久算超时"的玄学参数 |
-| **事件驱动就绪** | ✅ 核心每输出一行就试一次非阻塞连接；进程提前退出 → `CoreExitedEarly`（带真实退出码与最后几行输出） |
+| Sleep, then check | ✗ Slow, hard to reproduce, hides the true failure. |
+| Poll at a fixed interval | ✗ Same problems, plus an arbitrary timeout. |
+| Event-driven readiness | ✅ On each core output line, try a nonblocking connection. On early exit report `CoreExitedEarly` with the actual exit code and recent output. |
 
-**代价**：核心"沉默但不退出"时不会自己变好 —— 所以允许**一个 deadline**，
-但它只作为**失败上限**，超时必须产出一个具体的 `ErrorBody`，不许用来循环重试。
-**判据**：`bash scripts/guard.sh` 扫 `sleep|interval|setInterval|setTimeout|poll_interval`。
+A silent core may never exit. Allow one deadline as an upper bound. Expiration must produce a specific `ErrorBody` and cannot drive a retry loop. Check: `bash scripts/guard.sh` scans for `sleep|interval|setInterval|setTimeout|poll_interval`.
 
-#### I1 的一课：**"就绪"必须覆盖所有必需能力**（真实事故）
+#### Readiness must cover every required capability
 
-第一版实现把"SOCKS 端口可连"当成了唯一的就绪信号，然后**一次性**去连 StatsService
-的 api 入站。这在多数时候能跑通，但 `xt-stats` 与 api 入站之间是竞态：
-xray 的 socks 入站先 accept、api 入站后 accept。
+The first implementation declared readiness once the SOCKS port accepted a connection. The `xt-stats` client then tried to connect to the StatsService API exactly once. Xray's SOCKS listener sometimes accepted connections before its API listener.
 
-后果很微妙，也很值得记下来：**它不是"把未知显示成 0"（I3 的正面守卫拦住了），
-而是反向的——明明能知道，却整段会话一直显示「未采样」。** 两种都是让界面说假话。
+I3 already prevented missing data from appearing as zero. This race caused the opposite problem: available data appeared as “Not sampled” for an entire session.
 
-| 方案 | 结论 |
+| Approach | Decision |
 | --- | --- |
-| 连不上 stats 就重试几次 | ✗ I2；而且掩盖了"我们的就绪定义不完整"这个真问题 |
-| 放弃第一次采样，后面再说 | ✗ 会话内一直 `stats: None`，"未采样"变成噪音 |
-| **就绪 = 所有必需端口都接受**（socks + api） | ✅ 每读到核心一行输出，对**尚未就绪**的地址各试一次连接；全部就绪才算 Ready |
+| Retry the stats connection a few times | ✗ Violates I2 and hides the incomplete readiness definition. |
+| Skip the first sample and deal with it later | ✗ Leaves `stats: None` throughout the session. |
+| Require every mandatory port (SOCKS and API) to accept | ✅ After each core log line, try each address still pending. Declare readiness only once all accept. |
 
-发现方式值得单独说：这条缺陷**不是**写代码的人自查出来的，是 ux 在真机活体验收里
-用真 daemon + 真 xray 反复跑、统计命中率（5 次中 2 次）钉出来的
-（📄 `docs/ux/LIVE-EVIDENCE.md` §4）。**"我实现了" 与 "它在真实时序下成立" 是两件事**，
-这就是为什么本项目的验收要求"独立的人 + 真进程 + 可复跑的判据"。
+Independent UX acceptance testing found the race by running the real daemon and Xray repeatedly: it occurred in two out of five runs (📄 `docs/ux/LIVE-EVIDENCE.md` §4). This motivates independent testing with real processes and repeatable criteria.
 
-**而且第一版修法不够**：只把 api 端口的 **TCP accept** 纳入就绪，仍然复现（一批 8 次里 2 次）。
-继续追下去，根因其实是两条**"发布状态的时机"**问题，都不是靠重试能解决的：
+Requiring TCP accept on the API port still failed twice in eight runs. Further investigation found two problems with the timing of state publication:
 
-1. daemon 先提交并发布 `Connected`，**之后**才建立 stats 客户端 ——
-   于是存在一个"状态说已连接、统计链路还没装好"的窗口。而 UI 的采样是消费者驱动的，
-   它一看到 `Connected` 就会问 `Status`，正好落在这个窗口里。
-2. h2 握手成功 ≠ gRPC 服务已能应答。TCP 层可连只是必要条件。
+1. The daemon committed and published `Connected` before installing its stats client. The UI requests `Status` as soon as it sees `Connected`, so its first request could land in the gap.
+2. An h2 handshake does not guarantee that the gRPC service can answer a query. A reachable TCP port is only a prerequisite.
 
-**最终修法（两条，都仍然没有 sleep / 重试 / 回落）**：
+**Final fixes, without sleeps, timer-driven retries or fallback:**
 
-* **顺序即语义**：先在内部把统计链路装好，再发布 `Connected`。
-  状态一旦说出口，它隐含的东西就必须已经成立。
-* **就绪判据升级成"能力可用"**：把「能真的查到一次计数」并入就绪判定；
-  没成功就等核心的**下一条日志**再试（事件驱动，核心每次被查询都会打日志），
-  用 `timeout_at` 兜住"核心一声不吭"的情况（失败上限，不是等待手段）。
-  窗口内始终不通 → 如实发 Notice + 保持「未采样」，绝不用 0 顶替。
+* Install the stats client before publishing `Connected`. The guarantees implied by a state must hold when it becomes observable.
+* Include a successful counter query in readiness. If it fails, use the next core log event to trigger another attempt. The core logs each query. `timeout_at` bounds silence. If sampling stays unavailable, emit a Notice and show “Not sampled.”
 
-**回归证据**：修后 `e2e_real_xray` **连续 20 次全绿**（此前一批 8 次里失败 2 次）。
-📄 `docs/verification/FINAL-VERIFY.md` §4 记录了完整的时间线（含"第一版没修好"这一段）。
+After the change, `e2e_real_xray` passed 20 consecutive runs. The previous batch failed twice in eight runs. 📄 `docs/verification/FINAL-VERIFY.md` §4 records the timeline, including the incomplete first fix.
 
-### I2 · 没有回落
+### I2 · No fallback
 
-**现象**：旧版本切节点时会"失败就自动换下一个"，启动时会自动重连，还有看门狗在监视网络。
-**伤疤**：① 用户看到的最终节点和点的不一样，却不知道发生过什么；
-② 错误归属消失（失败被自动路径吃掉了），界面上一切正常；
-③ 测试从"验证行为"变成"验证兜底"，删机制时要删掉 30+ 条断言已删机制的测试。📄 提交 `0ef7ac3`、`fd4e83f`、`550eaf8`、`928b76d`。
+The old version switched to another node after failure, automatically reconnected at startup and ran a network watchdog. Users could end up on a different node without knowing why. The fallback hid the original error. When the mechanism was removed, more than 30 tests that asserted fallback behavior also had to go. 📄 Commits `0ef7ac3`, `fd4e83f`, `550eaf8`, `928b76d`.
 
-| 方案 | 结论 |
+| Approach | Decision |
 | --- | --- |
-| 失败自动换下一个节点 | ✗ 用户裁决否决：这是"我替你决定" |
-| 失败自动重连 / 看门狗 | ✗ 同上，且把真实故障掩盖成"偶发" |
-| 降级到直连保命 | ✗ 用户以为在受保护，其实没有 —— 最危险的一种谎 |
-| **选择就用，失败就停并如实报错** | ✅ |
+| Automatically try the next node | ✗ Users rejected software choosing a node on their behalf. |
+| Reconnect automatically or use a watchdog | ✗ Hides persistent failures as intermittent problems. |
+| Fall back to a direct connection | ✗ Users may think their traffic is still protected. |
+| Use the selected node and report the actual failure | ✅ |
 
-**代价**：一次失败=一次用户可见的中断，用户必须自己再点一次。
-我们认为**可解释的中断**优于**不可解释的"正常"**。
+A failure interrupts service until the user clicks again. That interruption can be explained, unlike a silent change of route.
 
-**保留的例外（唯一一个）**：崩溃/退出时把已改的本机状态**还原**（helper 快照、遗留清理）。
-那是清理，不是"换一条路成功"——它不改变"意图只有一个结果"这个语义。
+The sole exception is cleanup on crash or exit. Restore the local configuration from the helper snapshot and remove stale state. This preserves the original intent and its outcome.
 
-**判据**：`ErrorCode` 是封闭枚举，里面没有 `Retry`/`Fallback`/`Degraded`（类型层面不可能）；
-guard 扫源码里的 `fallback|retry|backoff|回落|兜底|降级`。
+Check: the closed `ErrorCode` enum has no `Retry`, `Fallback` or `Degraded` variants. The guard scans for fallback, retry and backoff identifiers and the corresponding original-language terms.
 
-### I3 · 没有假话
+### I3 · Display observed facts
 
-**现象**：展示型软件习惯把未知渲染成 0、把连接中渲染成已连接、把没有的能力留一个灰按钮。
-**伤疤**：旧仓库把它总结成一句"界面不许有假控件；没有成功证据不许写正常"（HANDOFF §3）。
+A UI can misrepresent unknown as zero, connecting as connected, or missing features as disabled buttons. The earlier project's rule was to omit nonfunctional controls and show success only when there is evidence (HANDOFF §3).
 
-| 场景 | 错误做法 | v1 的做法 |
+| Situation | Misleading display | v1 behavior |
 | --- | --- | --- |
-| 流量还没采样到 | 显示 `0 B` | `stats: None` → 界面写「未采样」 |
-| 核心版本未知 | 显示写死的版本号 | `datapath.version: None` → 不显示这一行 |
-| 延迟没测过 | 显示 `--` 或 0ms | `ProbeResult` 恰好是 `ttfb_ms` 或 `error` 二选一，没有"含糊态" |
-| 能力未实现 | 渲染禁用按钮 | 能力不在 `Capabilities` 里 → 界面不渲染入口 |
+| Traffic unsampled | `0 B` | `stats: None` displays “Not sampled.” |
+| Unknown core version | Hard-coded version | `datapath.version: None` hides the row. |
+| Unmeasured latency | `--` or 0 ms | A `ProbeResult` contains either `ttfb_ms` or `error`. |
+| Unimplemented capability | Disabled button | Omit the control when the capability is absent from `Capabilities`. |
 
-**判据**：guard 扫运行时 UI 代码里的 `preview*/mock/fake/dummy`；ux 的
-`truthfulness.test.tsx` 逐条断言"改注入值 → 界面跟着变"（防写死）与"未采样 ≠ 0"。
+The guard scans runtime UI code for `preview*/mock/fake/dummy`. UX tests in `truthfulness.test.tsx` change input values to detect hard-coded displays and check that missing samples differ from zero.
 
-### I4 · 单向依赖
+### I4 · One-way dependencies
 
-**现象**：UI 直接对齐 Rust 内部类型、底层 crate 反向依赖上层。
-**伤疤**：改一个字段要人肉找所有调用方；"谁有权改系统网络"变成需要读代码才能回答的问题。
+If a UI depends on Rust internals or a low-level crate imports a higher layer, field changes require manual searches for every caller. Even determining who may change system networking then requires reading implementation details.
 
-**做法**：分层 + `Cargo.toml` 强制（见 §3），跨进程的词汇只有一份（`xt-contract`）。
-**判据**：guard 检查每个 crate 的依赖是否落在分层表允许的集合里；`cargo tree` 无环。
+`Cargo.toml` enforces the layers in §3. `xt-contract` owns the shared process vocabulary. The guard checks every crate against its dependency allowlist; `cargo tree` must be acyclic.
 
-### I5 · 权限最小面
+### I5 · Least privilege
 
-**做法**：只有 helper 改系统网络，且它只认识封闭指令集；数据面以普通用户运行。
-**本轮状态**：helper 未实现（§8 明说），因此**任何"TUN 已工作"的说法都是假话**。
-这条不变量提醒的是：**没做的事，要写成没做**。
+Only the helper changes system networking through a closed command set. The datapath runs as the ordinary user. At the time of the initial plan, the helper was unimplemented (§8), so TUN operation could not be claimed. Report that status explicitly.
 
 ---
 
-## 3. 服务分解：每个切分点都要回答三个问题
+## 3. Three questions for each component boundary
 
-切分不是越多越好。每加一条边界，我们就多付一次"跨边界成本"（序列化、异步、错误转换、
-版本漂移）。所以 v1 的规则是：
+Every boundary adds serialization, asynchronous handling, error conversion or version drift. v1 uses this rule:
 
-> **只有当"这个组件能被单独验证"或者"它必须被隔离权限/故障"时，才切开。**
+> Separate a component when it can be verified independently or requires privilege or fault isolation.
 
-### 3.1 进程图（谁跟谁说话）
+### 3.1 Process communication
 
 ```
-        ┌───────────────────────────────────────────────┐
-        │ UI（React，apps/ui）                            │
-        │  只做两件事：把事件画出来、把意图发出去            │
-        └───────────────────┬───────────────────────────┘
-                            │ AF_UNIX · 长度前缀 JSON 帧
-                            │ （xt-contract 定义的唯一词汇）
-        ┌───────────────────▼───────────────────────────┐
-        │ xraytund —— 控制面（普通用户）                   │
-        │  settings · subs · nodes · state · datapath     │
-        │  stats · probe · bus · ipc-server               │
-        └───────┬───────────────────────────┬───────────┘
-                │ spawn/monitor（父子进程）    │ 封闭指令（本轮未实现）
-        ┌───────▼──────────┐        ┌───────▼──────────────┐
-        │ xray（数据面）     │        │ xraytun-helperd(root) │
-        │  真实字节从这里来   │        │  utun/route/DNS/快照   │
-        └──────────────────┘        └──────────────────────┘
+┌───────────────────────────────────────────────────────────────────┐
+│ UI (React, apps/ui)                                               │
+│ Render events and send user intents.                              │
+└───────────────────────┬───────────────────────────────────────────┘
+                        │ AF_UNIX · length-prefixed JSON (xt-contract vocabulary)
+┌───────────────────────▼───────────────────────────────────────────┐
+│ xraytund · control plane (unprivileged user)                      │
+│ settings · subs · nodes · state · datapath                        │
+│ stats · probe · bus · ipc-server                                  │
+└─────────┬─────────────────────────────────────┬───────────────────┘
+          │ spawn/monitor child                 │ Closed commands
+          │                                     │ (deferred at this stage)
+┌─────────▼─────────────────────┐     ┌─────────▼───────────────────────┐
+│ Xray (upstream datapath)      │     │ xraytun-helperd (root)          │
+│ Real process and byte counts  │     │ utun, routes, DNS and snapshots │
+└───────────────────────────────┘     └─────────────────────────────────┘
 ```
 
-**为什么 daemon 是独立进程**（切分前三问）：
+**Why a separate daemon?**
 
-| 问题 | 回答 |
+| Question | Answer |
 | --- | --- |
-| 它隔离了什么？ | UI 崩溃/重载不牵连隧道；业务逻辑脱离 WebView 就能验证；崩溃归属清楚 |
-| 谁拥有它的状态？ | 唯一所有者是 daemon；UI 只是订阅者（订阅者不许做第二份真相） |
-| 它能被单独验证吗？ | ✅ 能：`xt-cli` 用**同一份契约**驱动真 daemon，E2E 不需要 GUI |
+| What does it isolate? | UI crashes and reloads leave the tunnel running. Business logic can be tested without a WebView. The source of a crash is clear. |
+| Who owns the state? | The daemon has sole ownership. The UI subscribes and does not maintain independent authoritative state. |
+| Can it be verified independently? | ✅ `xt-cli` uses the same contract to drive the real daemon without a GUI in end-to-end tests. |
 
-**被否决的方案**：
+**Rejected alternatives**
 
-| 方案 | 否决理由 |
+| Alternative | Reason |
 | --- | --- |
-| 逻辑放在 Tauri 进程里（v0.9.2 的做法） | WebView 与核心生命周期绑死；业务逻辑只能靠 UI 测试覆盖；无法无头验证 |
-| 每个能力一个本地 daemon（真·本地微服务） | 收益（隔离）与"多进程"不成比例；打包、启动、日志聚合成本陡增；C3 |
-| 用 gRPC 替代 AF_UNIX+JSON | 唯一消费者是本机 UI/CLI；JSON 能被 `nc` 与用户直接看懂（可排查性 > 编解码性能）；引 protoc 会污染构建链 |
+| Put the logic in Tauri as in v0.9.2 | The core would share the WebView lifecycle and business logic could only be tested through the UI. |
+| A local daemon for each capability | The isolation benefit does not justify packaging, startup and log aggregation costs (C3). |
+| gRPC instead of AF_UNIX + JSON | Only the local UI and CLI consume it. Users can inspect a JSON frame with `nc`. Ease of diagnosis matters more than encoding speed here, and protoc would add a build dependency. |
 
-### 3.2 crate 分层（编译期强制的单向依赖）
+### 3.2 Crate layers and compile-time dependency direction
 
 ```
-L0  xt-contract ─────── 类型 / 错误 / 事件 / 帧（无 IO、无 tokio、无 unsafe）
+L0  xt-contract ─────── Types, errors, events and frames (no I/O, tokio or unsafe)
       ▲
-L1    ├── xt-state      连接状态机（纯函数，可穷举）
-      ├── xt-bus        进程内事件总线（watch/broadcast）
-      ├── xt-settings   设置（单文件 + 原子替换）
-      ├── xt-subs       订阅解析（纯函数）
-      └── xt-xrayconf   配置生成（纯函数）
+L1    ├── xt-state      Pure connection state machine
+      ├── xt-bus        In-process watch/broadcast bus
+      ├── xt-settings   Settings file and atomic replacement
+      ├── xt-subs       Pure subscription parser
+      └── xt-xrayconf   Pure config generator
       ▲
-L2    ├── xt-ipc        AF_UNIX 帧传输（client/server）
-      ├── xt-nodes      节点目录 + 选择
-      ├── xt-stats      真实字节数（StatsService）
-      ├── xt-probe      真实 TTFB
-      └── xt-datapath   xray 进程生命周期
+L2    ├── xt-ipc        AF_UNIX frames (client/server)
+      ├── xt-nodes      Node catalog and selection
+      ├── xt-stats      StatsService byte counts
+      ├── xt-probe      Measured TTFB
+      └── xt-datapath   Xray process lifecycle
       ▲
-L3    ├── xt-daemon     组合根：装配 + 对外 IPC
-      └── xt-cli        无头客户端（与 UI 同契约）
+L3    ├── xt-daemon     Service assembly and external IPC
+      └── xt-cli        Headless client sharing the UI contract
 ```
 
-三个设计决定值得单独说明：
+Three decisions shape the layers:
 
-1. **契约里不放 trait**。只有一个实现者的抽象接口是仪式，不是边界。
-   本项目真正的边界是进程边界，它已经被 `Frame`/`Request`/`Event` 类型表达了。
-   （什么时候才该加 trait：当同一抽象真的有两个实现，且它们的差异会被测试覆盖。）
-2. **纯函数尽量下沉**。`xt-state` / `xt-subs` / `xt-xrayconf` 都不做 IO，
-   所以它们可以在毫秒级被穷举测试。**能纯的地方纯掉，是"可验证"最便宜的来源。**
-3. **组合根只有两个**（`xt-daemon`、`xt-cli`）。L3 是唯一允许"知道一切"的地方；
-   它把依赖装配起来，别的 crate 之间不允许横向乱连。
+1. **No traits in the contract.** The process boundary is already expressed by `Frame`, `Request` and `Event`. Add a trait when two actual implementations need it and their differences can be tested.
+2. **Put pure functions in the lower layers.** `xt-state`, `xt-subs` and `xt-xrayconf` perform no I/O, so their cases can be tested in milliseconds.
+3. **Two composition roots.** Only `xt-daemon` and `xt-cli` at L3 assemble the other layers. Other crates may use only the dependencies in the table.
 
 ---
 
-## 4. 数据流：事件驱动的一天
+## 4. Event-driven data flow
 
-### 4.1 连接（proxy 模式，本轮唯一完整实现的路径）
+### 4.1 Connect (proxy mode, the only complete path in the original iteration)
 
 ```
-UI 点「连接」
+User clicks Connect
   │  Request::Connect{node_id, mode=proxy}   ──────────────► daemon
-  │  ◄── Response::Accepted（受理，不含结论）                  │
+  │  ◄── Response::Accepted (acknowledgement; outcome follows)    │
   │                                                          │
   │   Event::State{stage=connecting, phase=preparing_config} ◄┘
-  │        │ 生成配置落盘（xt-xrayconf，纯函数）
-  │        │ xray run -test 预检 ── 失败 → ConfigInvalid（不进子进程）
-  │   Event::State{phase=starting_core}      ← spawn 真进程，拿到真实 pid
-  │   Event::State{phase=awaiting_ready}     ← 每读到核心一行输出就试一次连接
-  │   Event::State{stage=connected, connected_since_ms=<真实时钟>,
+  │        │ Generate the config using pure xt-xrayconf functions and write it to disk
+  │        │ xray run -test preflight ── failure → ConfigInvalid (do not start the datapath)
+  │   Event::State{phase=starting_core}      ← Spawn the process and get its PID
+  │   Event::State{phase=awaiting_ready}     ← Try connecting on each core output line
+  │   Event::State{stage=connected, connected_since_ms=<actual clock>,
   │                datapath={pid, version, ready_at_ms}}
   ▼
-界面写「已连接」——因为只有这一刻才有证据
+The UI shows Connected only when it has this evidence.
 ```
 
-**为什么"受理"和"结论"要分开**：如果 `connect` 同步返回结论，那么调用方只有
-两个选择——阻塞（UI 卡住）或轮询（I1 违例）。分开之后，**结论自己会到**，
-客户端不需要"等一会儿再看看"，这类代码就没有存在的理由。
+Acknowledging the request separately lets the UI receive the outcome as an event. A synchronous connect would make the client block or poll, violating I1.
 
-### 4.2 断开
+### 4.2 Disconnect
 
 ```
 Request::Disconnect → Accepted
-  → SIGTERM 核心 → （deadline 仅作失败上限）→ SIGKILL → reap 真进程
-  → helper.TunDown（本轮未实现，proxy 模式无此步）
+  → SIGTERM core → deadline as failure bound → SIGKILL → reap child
+  → helper.TunDown (deferred in this stage; absent in proxy mode)
   → Event::State{stage=disconnected}
 ```
 
-**顺序理由（继承旧架构）**：必须先停数据面再撤网络配置，因为核心还持有隧道 fd。
+Stop the datapath before removing network configuration. The core holds the tunnel descriptor.
 
-### 4.3 切节点（"选择就用"）
+### 4.3 Switch to the selected node
 
 ```
 Request::SwitchNode{node_id} → Accepted
-  → 生成新配置（outbound tag = node-<新 id>）→ 预检 → 重启核心 → 等就绪事件
-  → 成功：Event::State{connected, node_id=新}
-  → 失败：Event::State{disconnected, last_error=真实原因}   ← 到此为止，不换下一个
+  → Generate config (outbound tag = node-<new id>) → preflight → restart core → wait for ready event
+  → Success: Event::State{connected, node_id=new}
+  → Failure: Event::State{disconnected, last_error=actual cause}; stop here
 ```
 
-**为什么重启而不是热更新**：Xray 的 API 支持动态增删 outbound，但热更新会引入
-"旧连接还在旧出口上"的中间态，而中间态正是最难解释、最难测试的东西。
-切换是分钟级操作，重启的 ~300ms 代价可接受。
-（**被否决的方案记在这里**：未来若要消除重启停顿，正确路径是 API 热更新 + 明确
-定义"旧连接如何处理"的语义，而不是加一条回落。）
+Xray's API can add or remove outbounds live, but existing connections can remain on the old outbound. This intermediate state is hard to explain and test. Switching is typically minutes apart; a roughly 300 ms restart is acceptable. If live reconfiguration becomes necessary, first define how old connections are handled. Adding fallback would not solve that problem.
 
-### 4.4 流量统计：**消费者驱动采样**（本版新增的设计）
+### 4.4 Consumer-driven traffic sampling (new in v1)
 
-问题：Xray 的 `StatsService` 是**拉**模型，没有推送。于是"界面上的实时速度"天然需要节拍。
-传统做法是 daemon 里放一个定时器（`interval`）——那就违反了 I1 的字面要求。
+Xray's `StatsService` is pull-only. A speed display needs a sampling cadence, but a daemon `interval` timer would violate I1.
 
 ```
-消费者（UI）渲染完上一帧 → 立刻请求 Status → daemon：
-   ├─ 缓存样本年龄 < 100ms → 直接返回缓存（不打扰核心）
-   └─ 否则 → 向 StatsService 采一次真实字节 → 返回并更新缓存
+Consumer (UI) finishes a frame → requests Status → daemon:
+   ├─ Cached sample < 100 ms old → return it without querying the core
+   └─ Otherwise → query StatsService for measured bytes, update cache and return
 ```
 
-于是**节拍来自消费者**：界面在渲染，采样就在跑；界面隐藏/停住，采样自动停止。
-daemon 里没有任何定时器，也就没有"后台空转"和"采样周期该设多少"的玄学参数。
+Rendering drives sampling. Hiding or stopping the UI stops queries. There is no background timer or arbitrary daemon sampling period.
 
-**代价**：如果没有任何消费者，daemon 不会自动刷新缓存 —— 这正是我们想要的
-（没有观察者就没有观测）。**判据**：daemon 源码里不出现 interval/定时器；guard 扫。
+Without a consumer the cached sample does not refresh; that is intentional. The guard checks daemon code for interval timers.
 
 ---
 
-## 5. 错误模型：用错误码反推界面文案
+## 5. Mapping error codes to UI messages
 
-错误是一个**封闭枚举**（`ErrorCode`），每个成员都对应"我们知道自己该做什么"：
+Each member of the closed `ErrorCode` enum describes a failure the application can present specifically:
 
-| 错误码 | 谁产生 | 界面应该说什么 | 不该说什么 |
+| Code | Source | Display | Avoid |
 | --- | --- | --- | --- |
-| `config_invalid` | 配置预检 | 配置非法 + 核心原话 | "请重试" |
-| `core_exited_early` | 数据面 | 核心在就绪前退出 + 退出码 + 最后输出 | "连接不稳定" |
-| `datapath_unavailable` | 数据面 | 找不到/无法执行 xray + 路径 | "网络异常" |
-| `helper_unavailable` | 特权面 | helper 未安装/版本不符 | "权限问题（请重试）" |
-| `conflict` | 状态机 | 当前状态不允许这个操作 | 静默忽略 |
-| `permission_denied` | 特权面 | 被拒绝的真实原因 | "设置失败" |
-| `not_found`、`invalid_request`、`io`、`internal` | 各处 | 原样 + 上下文 | 任何"已经帮你处理好了" |
+| `config_invalid` | Config preflight | Invalid configuration and the core's original explanation | “Try again” |
+| `core_exited_early` | Datapath | Core exited before readiness, with exit code and recent output | “Unstable connection” |
+| `datapath_unavailable` | Datapath | Missing or unexecutable Xray and its path | “Network error” |
+| `helper_unavailable` | Privileged component | Helper missing or version mismatch | “Permission issue, try again” |
+| `conflict` | State machine | Current state does not permit the operation | Silently ignoring it |
+| `permission_denied` | Privileged component | Actual reason for denial | “Setup failed” |
+| `not_found`, `invalid_request`, `io`, `internal` | Various | Original error with context | Any claim that the issue was handled |
 
-**为什么不用"其他/未知错误"兜底**：那会让所有未分类的 bug 看起来像"偶发网络问题"，
-正是旧仓库事故报告里反复出现的失败模式。**没有兜底类，才会有人去分类。**
+An “other” category would present unclassified bugs as intermittent network trouble, a recurring problem in earlier incidents. Removing that category forces classification.
 
 ---
 
-## 6. 验证策略：怎么证明上面这些不是 PPT
+## 6. Verification strategy
 
-| 主张 | 机械判据（可复跑） |
+| Claim | Repeatable check |
 | --- | --- |
-| I1 无等待 | `scripts/guard.sh` 扫描；就绪路径的测试断言"没有 sleep 也能就绪" |
-| I2 无回落 | `ErrorCode` 封闭枚举（类型层面）+ guard 扫描 |
-| I3 无假话 | guard 扫描运行时 UI；ux 的 `truthfulness.test.tsx` 反向验证（改错输入必须变红） |
-| I4 单向依赖 | guard 检查每个 crate 的依赖集合；`cargo tree` 无环 |
-| 真进程、真字节 | `xt-daemon` 的 E2E：真 xray 二进制 + 真 HTTP 源站 + 真 AF_UNIX，断言真实字节数 |
-| 界面真的在用真数据 | ux 的 live 测试：真 daemon + 真 UI 渲染，断言事件流驱动界面 |
-| 契约形状正确 | `crates/xt-contract/tests/wire.rs`：每个变体 JSON round-trip（抓的是"能编译、运行时报错"那类 bug） |
-| 守卫本身能失败 | 反向验证：注入真违规 → guard 必须红；故意改错注入值 → 断言必须红 |
+| I1: no timed waits | `scripts/guard.sh`; readiness tests establish that startup succeeds without sleep. |
+| I2: no fallback | Closed `ErrorCode` enum and guard scan. |
+| I3: accurate displays | Guard scans runtime UI; negative checks in `truthfulness.test.tsx` must fail on incorrect input. |
+| I4: one-way dependencies | Guard checks every crate's dependencies; `cargo tree` has no cycles. |
+| Real processes and bytes | `xt-daemon` E2E runs real Xray, an HTTP origin and AF_UNIX. It asserts byte counts. |
+| UI uses real data | UX live tests render data from real daemon events. |
+| Wire format | `crates/xt-contract/tests/wire.rs` round-trips every JSON variant to catch runtime serialization errors. |
+| Guards can fail | Deliberately introduce a violation or change an injected value; the corresponding check must go red. |
 
-**这一轮的实测结果**（命令与完整输出见 `docs/verification/FINAL-VERIFY.md`）：
+**Observed results** (commands and output in `docs/verification/FINAL-VERIFY.md`):
 
 ```
 bash scripts/verify.sh
-PASS guard · PASS clippy · PASS cargo test(128) · PASS E2E(真 xray)
+PASS guard · PASS clippy · PASS cargo test(128) · PASS E2E(real Xray)
 PASS UI tsc · PASS UI vitest(29) · PASS UI build
 ```
 
-**证据索引**（谁验证了什么）：
+**Evidence index**
 
-| 文件 | 内容 |
+| File | Contents |
 | --- | --- |
-| `docs/verification/FINAL-VERIFY.md` | lead 在冻结树上的终检：全部命令、退出码、未验证清单、集成期修复记录 |
-| `docs/verification/B3-E2E-EVIDENCE.md` | 真 xray 端到端原始输出（pid / 字节数 / TTFB / 进程消失证据） |
-| `docs/ux/LIVE-EVIDENCE.md` | 独立活体验收 + 竞态发现史 + 5 条诚实性断言的反向验证 |
-| `docs/product/ACCEPTANCE.md` | 逐条判据与状态（已验证 / 待验证 / 条件交付 / 本轮不验证） |
+| `docs/verification/FINAL-VERIFY.md` | Lead's verification of the frozen tree, commands, exit codes, unverified items and integration fixes |
+| `docs/verification/B3-E2E-EVIDENCE.md` | Real Xray E2E output, PIDs, bytes, TTFB and process-exit evidence |
+| `docs/ux/LIVE-EVIDENCE.md` | Independent live acceptance, race investigation and negative checks for five UI assertions |
+| `docs/product/ACCEPTANCE.md` | Per-criterion status: verified, pending, conditional or outside this iteration |
 
-**本机环境事实**（决定了验证边界）：开发机是 Linux x86_64，无 macOS、无真机 TUN。
-因此：proxy 模式可以端到端验证；**TUN/helper 路径本轮不写、不测、不声明**。
-（**2026-10-16 更新**：这后半句已过期 —— daemon 宣告了 `Capability::TunMode`、helper 安装链路已实现
-（真机仍未经 S6 验收）；产品面裁决**只做 TUN**，而 proxy 模式保留下来专作 **CI 的端到端验证通路**
-（`crates/xt-daemon/tests/e2e_real_xray.rs`，TUN 要 root/助手，CI 跑不了）。"不写、不测、不声明"
-现在只对**真机接管那一段**仍然成立：不据此声称真机可用。）
-`rustup target add aarch64-apple-darwin` 可做 macOS 侧 `cargo check`，
-但那只是"能编译"，不等于"能工作"——这条区分必须写进每一份报告。
+The Linux x86_64 development machine could verify proxy mode end to end but had no macOS TUN hardware. The original plan excluded implementing, testing or claiming TUN/helper support. **2026-10-16 update:** the daemon now advertises `Capability::TunMode` and helper installation is implemented. S6 hardware acceptance remains pending. TUN is the only public mode, while proxy mode provides the CI datapath (`crates/xt-daemon/tests/e2e_real_xray.rs`) because CI lacks a root helper. A local TUN takeover still cannot be claimed as verified. `rustup target add aarch64-apple-darwin` permits a cross-platform `cargo check`. Reports must distinguish compiling from running.
 
 ---
 
-## 7. 迁移与不做什么
+## 7. Migration and exclusions
 
-### 7.1 为什么是平行重写而不是原地重构
+### 7.1 Why rewrite in parallel?
 
-| 方案 | 结论 |
+| Approach | Decision |
 | --- | --- |
-| 原地重构 v0.9.2（已发布、有 CI、有用户） | ✗ 每次提交都要同时满足"新架构"与"旧行为不回归"，两套约束互相拖拽 |
-| **平行重写 `xraytun-next/`** | ✅ 旧版冻结可发布；新架构可以按"先契约后实现"重排；两者用同一套验证口径比较 |
+| Refactor released v0.9.2 in place | ✗ Each commit would have to preserve existing behavior and satisfy the new architecture simultaneously. |
+| Parallel rewrite in `xraytun-next/` | ✅ Keep the earlier version frozen and releasable. Design the new contract first and compare both implementations against the same criteria. |
 
-**代价**：一段时间的重复代码；迁移期要明确"哪些能力已经在 v1 里可用"（见 product 的范围表）。
+This duplicates code temporarily. During migration, describe precisely which v1 capabilities work (see the product scope table).
 
-### 7.2 本轮**不做**（每一项都写清楚为什么）
+### 7.2 Exclusions and their consequences
 
-| 不做的事 | 为什么 | 用户会失去什么（诚实说法） |
+| Exclusion | Reason | User impact |
 | --- | --- | --- |
-| macOS TUN + 特权 helper | 开发机不是 macOS；没有真机就没有证据，而"没有证据"不等于"能用" | v1 本阶段只有 SOCKS 代理模式，不能接管全系统流量（**2026-10-16 更新**：产品面已裁决**只做 TUN、放弃 SOCKS 代理**——daemon 宣告 `Capability::TunMode`（`crates/xt-daemon/src/lib.rs:348`），CLI 的 `connect` 固定发 tun（`crates/xt-cli/src/lib.rs:35` 的 `CONNECT_MODE = RunMode::Tun`）；`Capability::ProxyMode`／`RunMode::Proxy` 保留但**不是产品入口**，只服务 CI 端到端验证与无头调试（`crates/xt-contract/src/model.rs:311`、`crates/xt-daemon/tests/e2e_real_xray.rs`）。「无真机 TUN 证据」的验证边界不变：不据此声称真机已可用） |
-| 自动重连 / 回落 / 看门狗 | 用户已明确否决（📄 `0ef7ac3`、`fd4e83f`） | 失败后需要用户手动再点一次 |
-| 审计上传 / 地理可视化 / 拓扑图 | 与"最小可用"无关；旧仓库的过度建设清单已证明其复杂度收益比 | 没有这些面板 |
-| 兼容 v0.9.2 的旧设置/旧协议 | 兼容分支正是 I2 要消灭的东西；版本不符直接拒绝 | 旧用户需要重新配置 |
+| macOS TUN and privileged helper | The original development machine had no macOS hardware to verify them. | The first iteration offered SOCKS only and could not route all system traffic. **2026-10-16 update:** the product now exposes only TUN. The daemon advertises `Capability::TunMode` (`crates/xt-daemon/src/lib.rs:348`); CLI `connect` uses `CONNECT_MODE = RunMode::Tun` (`crates/xt-cli/src/lib.rs:35`). `Capability::ProxyMode` and `RunMode::Proxy` remain for CI and headless debugging (`crates/xt-contract/src/model.rs:311`, `crates/xt-daemon/tests/e2e_real_xray.rs`). Real TUN operation remains unverified. |
+| Automatic reconnection, fallback and watchdog | Users explicitly rejected them (📄 `0ef7ac3`, `fd4e83f`). | A user must act after failure. |
+| Audit uploads, maps and topology diagrams | Outside minimum scope. The prior repository documented the cost of these features. | Those panels are absent. |
+| v0.9.2 settings and protocol compatibility | I2 rules out compatibility fallback. Reject version mismatches. | Existing users must configure v1 again. |
 
-（产品侧的完整"不做清单 + 收益放弃"见 `docs/product/SCOPE.md`。）
+See `docs/product/SCOPE.md` for the full exclusions and tradeoffs.
 
 ---
 
-## 8. 决策索引（ADR）
+## 8. Architecture decision records (ADRs)
 
-| # | 决策 | 一句话理由 | 被否决的替代 |
+| # | Decision | Rationale | Rejected alternative |
 | --- | --- | --- | --- |
-| D1 | 特权面与数据面分进程 | 不让 root 解析不可信字节（C1+C2） | helper 里直接跑 xray |
-| D2 | 控制面独立 daemon | 隔离 UI 崩溃 + 无头可验证 | 逻辑放 Tauri 进程 |
-| D3 | AF_UNIX + 长度前缀 JSON | 可排查性 > 编解码性能；无 protoc | gRPC / 网络微服务 |
-| D4 | 契约层只放数据不放 trait | 只有一个实现者的抽象是仪式 | 全套 service trait |
-| D5 | 事件驱动就绪 | sleep/轮询掩盖真实失败（I1） | 50ms 轮询（旧版） |
-| D6 | 选择就用，失败即停 | 用户裁决；可解释的中断 > 不可解释的正常（I2） | 自动换下一个节点 |
-| D7 | 统计由消费者驱动采样 | 去掉定时器与玄学周期参数 | daemon 内 interval 轮询 |
-| D8 | 未知用 `None` 而非 0 | 界面说谎的最主要来源是"把未知画成 0"（I3） | 默认值/占位值 |
-| D9 | 平行重写 | 两套约束互相拖拽 | 原地重构已发布版本 |
-| D10 | 切节点走重启 | 避免"旧连接在旧出口"的中间态 | API 热更新（留待后续，且必须先定义旧连接语义） |
+| D1 | Separate privileged helper from datapath | Avoid parsing untrusted packets as root (C1+C2). | Run Xray inside the helper. |
+| D2 | Separate control daemon | Isolate UI crashes and permit headless verification. | Logic in the Tauri process. |
+| D3 | AF_UNIX + length-prefixed JSON | Easy inspection; no protoc dependency. | gRPC or network microservices. |
+| D4 | Data types only in contract | No need for traits with a single implementation. | A full set of service traits. |
+| D5 | Event-driven readiness | Sleeps and polling hide actual failures (I1). | Earlier 50 ms polling. |
+| D6 | Use selected node and stop on failure | Users want an explainable interruption (I2). | Switch to next node automatically. |
+| D7 | Consumer-driven stats | No timer or arbitrary sampling period. | Daemon interval polling. |
+| D8 | Represent unknown with `None` | Displaying unknown as zero misleads users (I3). | Default or placeholder values. |
+| D9 | Parallel rewrite | Avoid competing constraints of old and new architectures. | Refactor the released version in place. |
+| D10 | Restart on node switch | Avoid retaining connections on the old exit. | Live API update, deferred until existing-connection semantics are defined. |
 
 ---
 
-## 9. 这份文档怎么继续用
+## 9. Maintaining this document
 
-* 改架构前先改这里：**新增一条边界必须写出"它隔离了什么"**，写不出来就不加。
-* 新踩的坑请按 §2 的格式补进来（现象 → 伤疤 → 方案对比 → 代价 → 判据）。
-  坑不写下来，下一个会话会用同样的理由再踩一次。
-* 本文中标注 🧠 的推理项，一旦有 ✅ 证据就升级标注，反之如果被证伪就改结论
-  （不能只删证据保留结论）。
+* Update the architecture here first. State precisely which fault or privilege a new boundary isolates.
+* Record newly discovered problems using §2: symptom, observed consequence, alternatives, cost and test. Keeping the rationale prevents the next contributor from repeating a failed approach.
+* Replace 🧠 with ✅ once a claim has test evidence. If the evidence contradicts the reasoning, update the conclusion as well.
 
-### 9.1 配套阅读（各域自己写的"为什么"）
+### 9.1 Further reading by component
 
-本文件是总纲；下面三份是各域把 §3/§4 的决定落到具体代码时的推理，写得更细：
+These documents explain how each area implements the decisions in §3 and §4:
 
-| 文件 | 回答的问题 |
+| File | Questions answered |
 | --- | --- |
-| [`sections/b1-foundation.md`](sections/b1-foundation.md) | 为什么 IPC 用长度前缀 JSON 而不是 gRPC；为什么状态机是纯函数；为什么意图要显式进入状态机；为什么事件走总线而不是回调；为什么 `next_frame` 必须取消安全 |
-| [`sections/b2-config.md`](sections/b2-config.md) | 为什么设置用单文件 JSON 而不是数据库；为什么 NodeId 要稳定可读而不是哈希；为什么配置生成是纯函数 |
-| [`sections/b3-runtime.md`](sections/b3-runtime.md) | 为什么 daemon 是独立进程；为什么就绪判定不用 sleep；为什么采样由消费者驱动；为什么切节点走重启而不是热更新 |
+| [`sections/b1-foundation.md`](sections/b1-foundation.md) | Length-prefixed JSON versus gRPC, pure state machine, explicit intents, event bus versus callbacks, and cancellation-safe `next_frame` |
+| [`sections/b2-config.md`](sections/b2-config.md) | JSON settings file versus database, readable stable NodeIds and pure config generation |
+| [`sections/b3-runtime.md`](sections/b3-runtime.md) | Independent daemon, event-driven readiness, consumer-driven sampling and restart on node switch |
 
-其它配套：契约与不变量冻结在 [`00-CONTRACT-FREEZE.md`](00-CONTRACT-FREEZE.md)；
-产品范围 `docs/product/SCOPE.md`；交互与文案 `docs/ux/`；设计系统 `docs/design/`；
-验证证据 `docs/verification/`。
+Related references: [Frozen contract](00-CONTRACT-FREEZE.md), product scope in `docs/product/SCOPE.md`, interactions and copy in `docs/ux/`, design system in `docs/design/`, and verification in `docs/verification/`.

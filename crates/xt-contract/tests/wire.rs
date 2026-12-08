@@ -1,26 +1,25 @@
-//! 线上形状的回归守卫。
+//! Regression checks for wire representations.
 //!
-//! 这个文件存在的唯一原因是一个**真实事故**：`Response::Nodes(Vec<NodeView>)` 这种
-//! 「内部 tag + 单字段包序列」的写法能编译通过，但序列化时会在**运行时**炸
-//! （`cannot serialize tagged newtype variant ... containing a sequence`）。
-//! 换句话说：类型系统不管这件事，只有"真的发一帧"才知道。
+//! A prior Nodes(Vec<NodeView>) response compiled successfully but its internally tagged sequence failed to
+//! serialize at runtime:
+//!  (`cannot serialize tagged newtype variant ... containing a sequence`).
+//! Only serializing an actual frame catches this failure.
 //!
-//! 所以这里对每个变体做一次 **JSON → Frame → JSON 的 round-trip**：
-//! 形状变了、或者某个变体根本发不出去，测试立刻红。
+//! Round-trip every variant through JSON, Frame and JSON again to catch changes or serialization failures.
 //!
-//! 顺带把 wire 形状钉成可读的样例 —— 以后谁改了字段名，diff 在这里最明显。
+//! These examples also make wire field renames visible in diffs.
 
 use xt_contract::protocol::Frame;
 use xt_contract::PROTOCOL_VERSION;
 
-/// JSON → Frame → JSON，断言形状完全一致，并且不发生到 `Frame` 之外的漂移。
+/// Round-trip JSON through Frame and back, preserving the precise shape.
 fn round_trip(wire: &str) {
     let frame: Frame = serde_json::from_str(wire)
-        .unwrap_or_else(|e| panic!("反序列化失败: {e}\n  wire: {wire}"));
+        .unwrap_or_else(|e| panic!("Failed to deserialize: {e}\n  wire: {wire}"));
     let back = serde_json::to_value(&frame)
-        .unwrap_or_else(|e| panic!("序列化失败（这类失败正是本文件要抓的）: {e}\n  wire: {wire}"));
-    let original: serde_json::Value = serde_json::from_str(wire).expect("wire 本身应当是合法 JSON");
-    assert_eq!(back, original, "round-trip 改变了形状\n  原: {wire}");
+        .unwrap_or_else(|e| panic!("Failed to serialize: {e}\n  wire: {wire}"));
+    let original: serde_json::Value = serde_json::from_str(wire).expect("wire fixture must be valid JSON");
+    assert_eq!(back, original, "round trip changed the shape\n  original: {wire}");
 }
 
 #[test]
@@ -45,8 +44,8 @@ fn request_shapes() {
     }
 }
 
-/// 携带集合的应答是本次事故的现场：单独钉一次，并断言键名是 `nodes`/`subscriptions`/`logs`
-/// （TS 侧按这个键名取值，改键名必须两边一起改）。
+/// Collection responses caused the original failure. Check the exact nodes/subscriptions/logs field names
+/// that TypeScript clients use.
 #[test]
 fn collection_responses_use_named_keys() {
     for (wire, key) in [
@@ -58,11 +57,11 @@ fn collection_responses_use_named_keys() {
         (r#"{"kind":"response","id":14,"outcome":{"status":"ok","response":{"result":"logs","logs":[]}}}"#, "logs"),
     ] {
         round_trip(wire);
-        let frame: Frame = serde_json::from_str(wire).expect("可反序列化");
-        let value = serde_json::to_value(&frame).expect("可序列化");
+        let frame: Frame = serde_json::from_str(wire).expect("deserializable");
+        let value = serde_json::to_value(&frame).expect("serializable");
         assert!(
             value["outcome"]["response"].get(key).is_some(),
-            "应答缺少具名键 `{key}`：{value}"
+            "response is missing named field `{key}`: {value}"
         );
     }
 }
@@ -70,7 +69,7 @@ fn collection_responses_use_named_keys() {
 #[test]
 fn response_shapes() {
     for wire in [
-        r#"{"kind":"response","id":1,"outcome":{"status":"error","error":{"code":"core_exited_early","message":"核心在就绪前退出"}}}"#,
+        r#"{"kind":"response","id":1,"outcome":{"status":"error","error":{"code":"core_exited_early","message":"core exited before readiness"}}}"#,
         r#"{"kind":"response","id":2,"outcome":{"status":"ok","response":{"result":"accepted"}}}"#,
         r#"{"kind":"response","id":3,"outcome":{"status":"ok","response":{"result":"ok"}}}"#,
         r#"{"kind":"response","id":4,"outcome":{"status":"ok","response":{"result":"status","stage":"connected","datapath":{}}}}"#,
@@ -83,21 +82,20 @@ fn response_shapes() {
     }
 }
 
-/// `stats: None` 与 `stats: Some(0)` 必须是两种不同的线上形状 ——
-/// 这是 I3（未知 ≠ 0）在协议层的落点。
+/// I3 requires distinct wire representations for a missing sample and a zero-byte sample.
 #[test]
 fn unknown_stats_is_not_zero() {
     let unsampled = r#"{"kind":"response","id":1,"outcome":{"status":"ok","response":{"result":"status","stage":"connected","datapath":{}}}}"#;
     let zero = r#"{"kind":"response","id":1,"outcome":{"status":"ok","response":{"result":"status","stage":"connected","datapath":{},"stats":{"uplink_bytes":0,"downlink_bytes":0,"sampled_at_ms":1}}}}"#;
     let a: serde_json::Value = serde_json::to_value(serde_json::from_str::<Frame>(unsampled).unwrap()).unwrap();
     let b: serde_json::Value = serde_json::to_value(serde_json::from_str::<Frame>(zero).unwrap()).unwrap();
-    assert_ne!(a, b, "未采样与 0 字节在线上必须是可区分的两种形状");
-    assert!(a["outcome"]["response"].get("stats").is_none(), "未采样的帧里不该出现 stats 键");
+    assert_ne!(a, b, "the wire format must distinguish unsampled from zero bytes");
+    assert!(a["outcome"]["response"].get("stats").is_none(), "unsampled frames must omit the stats field");
 }
 
 #[test]
 fn error_codes_are_closed_and_have_no_fallback() {
-    // I2 的类型级判据：失败分类里不许出现"再试一次/换条路"这一类成员。
+    // I2 rules out error variants that silently trigger another attempt or path.
     let forbidden = ["retry", "fallback", "degraded", "failover"];
     for code in [
         "invalid_request",
@@ -112,12 +110,12 @@ fn error_codes_are_closed_and_have_no_fallback() {
         "io",
         "internal",
     ] {
-        assert!(!forbidden.contains(&code), "错误码 `{code}` 属于被否决的回落类");
+        assert!(!forbidden.contains(&code), "error code `{code}` belongs to a disallowed recovery category");
         let body = xt_contract::error::ErrorBody::new(
-            serde_json::from_str(&format!("\"{code}\"")).expect("是合法 ErrorCode"),
+            serde_json::from_str(&format!("\"{code}\"")).expect("valid ErrorCode"),
             "x",
         );
-        assert_eq!(body.code.as_str(), code, "ErrorCode 的线上字符串必须稳定");
+        assert_eq!(body.code.as_str(), code, "ErrorCode wire names must be stable");
     }
 }
 
@@ -125,9 +123,9 @@ fn error_codes_are_closed_and_have_no_fallback() {
 fn event_shapes() {
     for wire in [
         r#"{"kind":"event","seq":1,"event":{"event":"state","view":{"stage":"disconnected","datapath":{}}}}"#,
-        r#"{"kind":"event","seq":2,"event":{"event":"log","line":{"ts_ms":1,"level":"info","target":"xt-datapath","message":"就绪"}}}"#,
+        r#"{"kind":"event","seq":2,"event":{"event":"log","line":{"ts_ms":1,"level":"info","target":"xt-datapath","message":"ready"}}}"#,
         r#"{"kind":"event","seq":3,"event":{"event":"probe","result":{"node_id":"n1","ttfb_ms":42,"at_ms":1}}}"#,
-        r#"{"kind":"event","seq":4,"event":{"event":"notice","notice":{"severity":"warning","code":"conflict","message":"当前状态不允许该操作","at_ms":1}}}"#,
+        r#"{"kind":"event","seq":4,"event":{"event":"notice","notice":{"severity":"warning","code":"conflict","message":"the operation is invalid in this state","at_ms":1}}}"#,
     ] {
         round_trip(wire);
     }
@@ -135,9 +133,8 @@ fn event_shapes() {
 
 #[test]
 fn serde_rejects_sequence_newtype_under_internal_tag() {
-    // 这是事故的最小复现，也是"为什么必须写成结构体变体"的活证据：
-    // 内部 tag + 单字段包序列 → 编译期没问题，序列化时运行时报错。
-    // 如果哪天 serde 改了行为，这条会红，提醒我们重新检查 Response 的形状约定。
+    // Minimal reproduction: the internally tagged newtype containing a sequence compiles but fails to
+    // serialize. If serde changes this behavior, reconsider the response shape.
     #[derive(serde::Serialize)]
     #[serde(tag = "result", rename_all = "snake_case")]
     enum BadShape {
@@ -145,15 +142,15 @@ fn serde_rejects_sequence_newtype_under_internal_tag() {
     }
 
     let err = serde_json::to_string(&BadShape::Nodes(vec![1, 2]))
-        .expect_err("serde 本应拒绝这种形状；若不再报错，说明约定需要重新评估");
+        .expect_err("expected serde to reject this shape; revisit the contract if it now succeeds");
     let message = err.to_string();
     assert!(
         message.contains("sequence"),
-        "serde 的报错文案变了（现在：{message}），请更新这条守卫的断言"
+        "serde error wording changed to {message}; update the assertion"
     );
 }
 
 #[test]
 fn protocol_version_is_declared() {
-    assert_eq!(PROTOCOL_VERSION, 1, "改协议版本必须同步改这里与文档");
+    assert_eq!(PROTOCOL_VERSION, 1, "update this test and the documentation when changing the protocol version");
 }

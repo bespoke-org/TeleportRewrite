@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "真实流量计数：Xray StatsService（h2c）读取，不估算"
+description = "Read traffic counters from Xray StatsService over h2c"
 
 [dependencies]
 xt-contract.workspace = true

@@ -1,163 +1,134 @@
-# 交付一个 Mac 上能装能用的 XrayTun.app —— 分阶段计划
+# Shipping an installable XrayTun.app for macOS
 
-> 用户目标（2026-09-30 裁决）：**直接做完整 XrayTun.app**。
-> 本文件是那份工作的路线图：每阶段的产出、判据、以及"这一步能在哪儿验证"。
->
-> 贯穿全篇的一条纪律（沿用本仓库规矩）：**没有证据 ≠ 干净**。
-> 本机是 Linux，macOS 的东西**编译不了也跑不了**，所以每个阶段都必须写清
-> "证据来自哪里"：Linux CI / macOS CI（GitHub `macos-14`）/ 用户真机。
+> On September 30, 2026, the user chose to build the complete XrayTun.app. This upstream plan records each phase's deliverables, acceptance criteria, and test environment. The Linux development host could not build and run the macOS app. The plan distinguishes evidence from Linux CI, GitHub's `macos-14` runners, and the user's Mac. An untested step remains unverified.
 
-## 0. 现状（起点，别美化）
+## 0. Starting point
 
-| 项 | 现状 |
+| Area | Status when this plan was written |
 | --- | --- |
-| `xraytun-next` 的能力 | **只有 proxy(SOCKS) 模式**：连接 / 断开 / 切节点 / 真实流量统计 + 无头 CLI |
-| macOS 相关代码 | **零**（无 utun、无 launchd、无 helper、无 SecCode、无 Tauri 壳） |
-| 已发布的 Mac 包 | 只有**老代码库**的 `XrayTun_0.9.2_x86_64_arm64.dmg/.zip`（真机行为仍未验证） |
-| 本机（Linux）能验证的 | 全部非 macOS 逻辑（已有 128 个测试 + 真 xray 端到端） |
-| macOS CI 能验证的 | 能否构建、单测/端到端能否过、universal 是否真的 universal、CLI 冒烟 |
-| **只有用户真机**能验证的 | TUN 是否真的接管流量、helper 安装与回滚、菜单栏交互、Gatekeeper/公证 |
+| XrayTun Next | Proxy (SOCKS) mode only: connect, disconnect, switch nodes, actual traffic counts, and a headless CLI. |
+| macOS-specific code | No utun, launchd integration, helper, SecCode verification, or Tauri host. |
+| Published Mac build | Only the original codebase's `XrayTun_0.9.2_x86_64_arm64.dmg/.zip`. Behavior on a physical Mac remained unverified. |
+| Local Linux checks | All platform-independent logic, including 128 existing tests and a real-Xray end-to-end test. |
+| macOS CI | Build, unit and end-to-end tests, universal binary checks, and CLI smoke tests. |
+| User's Mac | Actual TUN traffic takeover, helper installation and rollback, menu bar interaction, and Gatekeeper/notarization behavior. |
 
-## 1. 为什么不能"直接出 .app"
+## 1. Components required for the app
 
-一个能用的 XrayTun.app 需要四块，缺一不可，且它们**都不在**当前重写里：
+All four components were missing from the rewrite at the start of this plan:
 
-1. **TUN 数据面**：建 utun、配地址、装路由、改 DNS、快照回滚；
-2. **特权 helper**：只有它能改系统网络；launchd 安装、对端 SecCode 校验、封闭指令集；
-3. **控制面接入 TUN**：两阶段启动（`TunUp` → 等就绪 → `CommitRoutes`），状态机里
-   `ConnectPhase::CommittingRoutes` 已经预留；
-4. **壳与分发**：Tauri 2 壳 + 现有 React 界面 → `.app` → dmg → 签名 + 公证。
+1. A TUN data plane to create utun, assign addresses, install routes, change DNS, and roll changes back from a snapshot.
+2. A privileged helper with launchd installation, peer SecCode verification, and a closed command set. Only the helper may change system networking.
+3. TUN support in the control plane. Startup has two phases: `TunUp`, wait for readiness, then `CommitRoutes`. The state machine already reserves `ConnectPhase::CommittingRoutes`.
+4. A Tauri 2 host for the existing React UI, packaging as an `.app` and DMG, signing, and notarization.
 
-前两块是"把老实现按新架构重写"（老仓库自己写的 MIT 代码，可复用其设计而不是复制其结构），
-第三块是接线，第四块是打包。**没有捷径能跳过它们**；跳过的结果就是一个装得上、但连不上流量的壳。
+The first two components adapt the original author's MIT-licensed design to the new architecture. The third wires them together. The fourth produces a distributable app. Packaging alone would produce a shell that could launch without carrying traffic.
 
-## 2. 阶段与判据
+## 2. Phases and acceptance criteria
 
-### S0 · macOS 产线打通（现在这一阶段）
+### S0. macOS release pipeline (initial phase)
 
-* **产出**：`.github/workflows/xraytun-next-release.yml` 的 `macos-core` job；macOS universal
-  命令行包（`xt-daemon` + `xt-cli`）。
-* **判据**（全部在 `macos-14` 上真跑，命令与输出进 CI 日志）：
-  1. 真 mac 上 `cargo clippy --all-targets -D warnings` 干净；
-  2. 真 mac 上 `cargo test --workspace` 全绿（含真 xray 端到端：真字节、真 StatsService）；
-  3. 两个架构分别构建后 `lipo -archs` 显示 `x86_64 arm64`；
-  4. 起真 daemon 做 `hello` / `status` 冒烟；
-  5. 产出 `xraytun-next-<ver>-macos-universal.tar.gz` + sha256。
-* **不产出**：.app、TUN、helper。**不许**在这阶段对外说"Mac 版做好了"。
+The `macos-core` job in `.github/workflows/xraytun-next-release.yml` produces a universal command-line package with `xt-daemon` and `xt-cli`. Run the following on `macos-14` and record commands and output in CI:
 
-### S1 · macOS 平台层（`xt-macos-net`）
+1. Pass `cargo clippy --all-targets -D warnings`.
+2. Pass `cargo test --workspace`, including real bytes through xray and statistics from StatsService.
+3. Build each architecture and confirm that `lipo -archs` reports `x86_64 arm64`.
+4. Start an actual daemon and smoke-test `hello` and `status`.
+5. Produce `xraytun-next-<ver>-macos-universal.tar.gz` and its SHA-256 digest.
 
-* **产出**：新 crate，只做四件事——建/拆 utun、配地址、加/删路由、设置/还原 DNS；
-  以及"改动前落快照、崩溃后按快照还原"。
-* **设计约束**（沿用老仓库已验证的结论）：外部命令一律绝对路径 + argv，永不经过 shell；
-  权限边界封闭；所有对系统网络的改动都要能在快照里回放。
-* **判据**：macOS CI 上编译 + 单元测试；能在 CI runner 上做**受控真实验**：
-  建一个 utun、配一个**测试用前缀**的路由、然后拆掉（**绝不碰默认路由** ——
-  那会把 runner 自己的网络打断）；DNS 只读不改。
-* **风险**：CI runner 上做真实网络改动有打断 job 的风险 → 所以只做"不碰默认路由"的受控实验。
+The .app, TUN path, and helper belong to later phases. S0 alone cannot establish that the Mac app is ready.
 
-### S2 · 特权 helper（`xt-helperd`）
+### S1. macOS networking layer (`xt-macos-net` in the initial plan)
 
-* **产出**：root 守护进程 + launchd plist + 安装/卸载（走一次用户授权）+ 对端校验 + 封闭指令集。
-* **判据**：macOS CI 上能编译、协议层单测（帧、指令集封闭性、拒绝未知指令）；
-  安装/回滚的**真实验必须由用户真机做**（CI runner 上装 launchd daemon 不可靠也不合适）。
-* **诚实标注**：这一阶段完成时，能力是"能在真机上装"，而不是"已验证能装"。
+The new crate creates and tears down utun, configures addresses, adds and removes routes, and sets and restores DNS. It records a snapshot before changing the network and uses it to recover after a crash. Follow the original project's constraints: invoke external commands by absolute path with an argument vector, keep the privilege boundary closed, and record every system network change needed for recovery.
 
-### S3 · 控制面接 TUN（proxy ↔ tun 两条路径）
+Compile and run unit tests in macOS CI. A controlled experiment on the runner creates utun, installs a route for a **test prefix**, and removes it. Read DNS without changing it. Leave the default route alone so the runner keeps its own network connection.
 
-* **产出**：daemon 的 TUN 流程：`Connect{ mode: tun }` → 生成配置 → helper.TunUp →
-  TakeTunFd → spawn xray（`XRAY_TUN_FD`）→ 等就绪 → helper.CommitRoutes → `Connected`；
-  断开按相反顺序。失败一律落到 `Disconnected + last_error`（无回落）。
-* **判据**：macOS CI 上跑**不依赖真实 TUN** 的状态机/协议测试；真 TUN 行为由用户真机验收。
-* **能力宣告**：只有 S3 完成且真机验收通过，才允许宣告 `Capability::TunMode`；在那之前界面不出现 TUN 入口。
+### S2. Privileged helper (`xt-helperd`)
 
-### S4 · 壳与界面（Tauri 2 + 现有 React）
+Deliver a root daemon, launchd plist, install/uninstall flow with user authorization, peer validation, and a closed command set. macOS CI checks compilation, framing, the permitted commands, and rejection of unknown requests. Installation and rollback need a physical Mac because installing a launchd daemon on a CI runner is unreliable. Providing an installer completes the implementation. A successful installation still requires a recorded test.
 
-* **产出**：Tauri 2 壳（菜单栏 + 主窗口）、把 `apps/ui` 的传输层换成 Tauri 通道、
-  TUN 开关（按 `capabilities` 门控）、打包 `.app`、CI 出 dmg/zip。
-* **判据**：macOS CI 上 `tauri build` 成功、产物是 universal（`lipo -archs`）、
-  `codesign --verify --strict`（自签）通过；界面行为仍由 ux 的诚实性测试守。
-* **参考**：老仓库 `release.yml` 已经跑通过 universal `.app` + dmg + 严格校验，步骤可复用
-  （rustup 两个 target → lipo 核心 → tauri build → 校验 universal → codesign --verify --strict）。
+### S3. Connect TUN to the control plane
 
-### S5 · 签名与公证（需要用户提供凭据）
+The daemon supports proxy and TUN paths. For `Connect{ mode: tun }`, generate the configuration, call `helper.TunUp`, take the descriptor with `TakeTunFd`, spawn xray with `XRAY_TUN_FD`, wait for readiness, call `helper.CommitRoutes`, and enter `Connected`. Disconnect in reverse order. A failure ends at `Disconnected + last_error` without fallback.
 
-* **产出**：Developer ID 签名 + `notarytool` 公证 + staple；Gatekeeper 双击不再拦。
-* **前置**：Apple Developer 账号（证书 + App-specific password 或 API Key）。
-  **本机没有这些凭据**，必须由用户提供（放 `.secrets/`，永不入库）。
-* **未提供时的降级**：发**未公证**的包，并在说明里给出 `xattr -dr com.apple.quarantine`
-  的解除方式 + 明确写"未经公证"。**不许**把未公证的包说成"可安装无提示"。
+Run state-machine and protocol tests that need no TUN device on macOS CI. Verify actual TUN behavior on the user's Mac. Under this plan, advertise `Capability::TunMode` only after S3 and physical-device acceptance. Until then the UI has no TUN entry.
 
-### S6 · 真机验收（只有用户能做）
+### S4. Desktop host and UI (Tauri 2 and existing React interface)
 
-* **判据**（逐条打勾才算完成）：
-  1. 换新 App → 连接/切节点/断开；
-  2. TUN 模式真的接管流量（换 IP 前后对比）；
-  3. 失败时如实报错、不自动重连；
-  4. 断开/退出后系统网络恢复（DNS、路由不留残余）；
-  5. helper 安装与卸载各一次，卸载后无残留。
+Deliver a Tauri 2 menu bar and main window, replace the `apps/ui` transport with Tauri channels, gate the TUN switch on `capabilities`, and produce an `.app` plus DMG/ZIP in CI. On macOS CI, require a successful `tauri build`, both architectures in `lipo -archs`, and a passing `codesign --verify --strict` for the self-signed build. The existing UX tests check that the UI accurately reflects daemon state.
 
-## 3. 每个阶段"谁能验证什么"（防止把没验证说成可用）
+The original repository's `release.yml` already built and verified a universal app and DMG. Its sequence was to install two Rust targets, combine the core binaries with lipo, build with Tauri, check both architectures, then verify the signature.
 
-| 阶段 | Linux CI | macOS CI | 用户真机 |
+### S5. Signing and notarization
+
+Sign with Developer ID, submit with `notarytool`, and staple the ticket so Gatekeeper permits the downloaded app to open normally. This needs an Apple Developer account, a certificate, and an app-specific password or API key. The development host has no such credentials. The user would provide them in `.secrets/`, outside version control.
+
+Without credentials, distribute the build as explicitly **unnotarized**. The instructions should describe removing the quarantine attribute with `xattr -dr com.apple.quarantine`. Do not claim that Gatekeeper will open it without prompting.
+
+### S6. Acceptance on the user's Mac
+
+1. Replace the app with the new build. Connect, switch nodes, and disconnect.
+2. Compare the IP address before and after connecting to confirm TUN actually takes over traffic.
+3. Trigger a failure and confirm that the app reports the cause and does not reconnect automatically.
+4. Disconnect or quit and confirm that DNS and routes return to their original state.
+5. Install and uninstall the helper once. Check for leftover installation artifacts.
+
+## 3. Where to verify each phase
+
+| Phase | Linux CI | macOS CI | User's Mac |
 | --- | --- | --- | --- |
-| S0 macOS 命令行核心 | — | ✅ 构建/测试/冒烟/universal | 可选（跑 CLI） |
-| S1 平台层 | ❌ 编译都不过 | ✅ 编译 + 受控路由实验 | ✅ 真 TUN 行为 |
-| S2 helper | ❌ | ✅ 编译 + 协议单测 | ✅ 安装/回滚/卸载 |
-| S3 TUN 接线 | ❌ | ✅ 状态机/协议测试 | ✅ 端到端接管 |
-| S4 壳与打包 | ❌ | ✅ tauri build + 产物校验 | ✅ 交互 |
-| S5 签名公证 | ❌ | ✅ 有凭据时 | ✅ 双击安装 |
-| S6 验收 | ❌ | ❌ | ✅（唯一） |
+| S0 CLI core | — | Build, tests, smoke test, universal binary | Optional CLI run |
+| S1 networking layer | Cannot build the macOS implementation | Compile and run the controlled route experiment | Real TUN behavior |
+| S2 helper | — | Compile and test the protocol | Install, roll back, uninstall |
+| S3 TUN integration | — | State-machine and protocol tests | End-to-end takeover |
+| S4 host and packaging | — | Tauri build and artifact checks | Interaction |
+| S5 signing and notarization | — | With credentials | Install and open by double-clicking |
+| S6 acceptance | — | — | All acceptance steps |
 
-## 4. 现在缺什么（要用户给的）
+## 4. Inputs from the user
 
-1. **Apple Developer 凭据**（S5 才需要；现在不阻塞）：Developer ID Application 证书 +
-   notarytool 凭据（App-specific password 或 API Key），放 `.secrets/`。
-2. **一台真 Mac 做验收**（S6；每阶段的"真机结论"都从那里来）。
-3. 一个决定：**要不要复用老仓库 macOS 层的设计**（不是照抄代码）。我的建议是要 ——
-   那部分踩过的坑（fd 交付、两阶段启动、快照回滚的边界条件）比重新推一遍便宜得多，
-   而且它是同一个作者、同一个许可证。
+1. **Apple Developer credentials**, needed only for S5: a Developer ID Application certificate and notarytool credentials (app-specific password or API key) in `.secrets/`.
+2. **A physical Mac** for S6 and any claim about actual device behavior.
+3. **A decision on reusing the original macOS design.** The author recommends reusing the design. It captures lessons about descriptor handoff, two-phase startup, and snapshot rollback. Both codebases have the same author and license.
 
-## 5. 冻结接口（S1/S2/S3 三条线的契约，先定后写）
+## 5. Frozen interfaces for S1, S2, and S3
 
-新增 crate **`xt-macosnet`**：只做四件事（建/拆 utun、配地址、加/删路由、设置/还原 DNS）
-与快照回滚。**非 macOS 平台上编译成"能编译但一律返回 `Unsupported`"的桩**，
-这样 Linux 的 `cargo test --workspace` 仍然全绿（Linux 仍是我们最快的门）。
+`xt-macosnet` handles utun, addresses, routes, DNS, and snapshot rollback. On other platforms it compiles a stub whose operations return `Unsupported`, keeping `cargo test --workspace` available on Linux for fast feedback.
 
 ```rust
-// xt-macosnet —— 只有 helper 进程会调用它（权限边界见 docs/architecture/ARCHITECTURE.md §1.2）
+// Only the helper calls xt-macosnet. See docs/architecture/ARCHITECTURE.md §1.2.
 pub struct TunRequest {
-    pub addresses: Vec<String>,   // "198.18.0.1/15" 形式
+    pub addresses: Vec<String>,      // For example, "198.18.0.1/15".
     pub mtu: u16,
-    pub bypass_routes: Vec<String>, // 内网直连 + 网关 host 路由（建卡阶段装）
-    pub default_routes: Vec<String>,// 0.0.0.0/1 + 128.0.0.0/1（提交阶段才装）
+    pub bypass_routes: Vec<String>,  // Direct LAN and gateway host routes, installed during setup.
+    pub default_routes: Vec<String>, // 0.0.0.0/1 and 128.0.0.0/1, installed at commit.
     pub dns_servers: Vec<String>,
 }
 pub struct TunSession { pub id: String, pub interface: String }
 
-/// 建卡 + 配地址 + 装 bypass 路由 + 落快照；此时**不碰默认路由、不改 DNS**。
+/// Create the interface, configure addresses and bypass routes, and save a snapshot.
+/// Leave default routes and DNS untouched during this phase.
 pub fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody>;
-/// 交出 utun 的 fd（helper 把它通过 SCM_RIGHTS 发给 daemon）。
+/// Return the utun descriptor for the helper to send to the daemon via SCM_RIGHTS.
 pub fn take_fd(session: &TunSession) -> Result<std::os::fd::RawFd, ErrorBody>;
-/// 接管：装默认路由 + 改 DNS。失败必须能全量回滚。
+/// Install default routes and change DNS. A failure must support full rollback.
 pub fn commit_routes(session: &TunSession) -> Result<(), ErrorBody>;
-/// 还原：按快照倒序撤销（DNS → 路由 → 接口）。
+/// Restore the snapshot in reverse order: DNS, routes, then interface.
 pub fn tun_down(session: &TunSession) -> Result<(), ErrorBody>;
-/// 启动时处理上一次崩溃留下的半残状态（`pending_routes` 非空也算未完成）。
+/// Recover incomplete state from a previous crash, including nonempty pending_routes.
 pub fn restore_stale(state_dir: &std::path::Path) -> Result<Option<String>, ErrorBody>;
 ```
 
-新增 **`xt-helperproto`**（helper 的封闭指令集，P2 冻结）：帧格式复用 `xt-ipc`；
-指令只有 `Status` / `TunUp` / `TakeTunFd` / `CommitRoutes` / `TunDown` / `RestoreStale` / `DiscoverPhysical`（2026-10-01 新增：只读地报告默认路由指向的物理网卡，daemon 要在生成 xray 配置前拿到它；`HELPER_PROTOCOL_VERSION` 随之 1→2）。
-**不接受**任意命令、任意路径、任意文件写入；数据面可执行文件路径必须落在白名单目录内。
+`xt-helperproto` reuses `xt-ipc` framing. Its frozen P2 command set is `Status`, `TunUp`, `TakeTunFd`, `CommitRoutes`, `TunDown`, `RestoreStale`, and `DiscoverPhysical`. Added on October 1, 2026, `DiscoverPhysical` reads the default route's physical interface before the daemon generates its xray configuration. This raised `HELPER_PROTOCOL_VERSION` from 1 to 2. The protocol accepts no arbitrary commands, paths, or file writes. A data-plane executable must reside in an allowlisted directory.
 
-daemon 侧（S3）只认一个能力开关：`Capability::TunMode` —— **只有 S3 完成且真机验收通过才宣告**。
+The daemon exposes one switch, `Capability::TunMode`. This plan requires completed S3 implementation and hardware acceptance before advertising it.
 
-## 6. 验证阶梯（这条决定了迭代速度）
+## 6. Verification times and coverage
 
-| 手段 | 能发现什么 | 代价 |
+| Method | What it checks | Cost |
 | --- | --- | --- |
-| `cargo check --target aarch64-apple-darwin`（本机） | 类型/借用/API 误用（macOS-only 代码也能查） | 冷 1m44s，之后增量数秒 |
-| `cargo check --target x86_64-apple-darwin`（本机） | 同上（另一个架构） | 同上 |
-| macOS CI（`macos-14`） | 真编译、真单测、真 xray 端到端、universal、CLI 冒烟 | 每次约 8–12 分钟 |
-| 用户真机 | TUN 是否真的接管流量、helper 安装/卸载/回滚、Gatekeeper | 只有用户能做 |
+| Local `cargo check --target aarch64-apple-darwin` | Type, borrow, and API errors, including macOS-only code | 1m44s cold, seconds incrementally |
+| Local `cargo check --target x86_64-apple-darwin` | Same checks for the other architecture | Same |
+| macOS CI (`macos-14`) | Native compilation, unit tests, end-to-end with real xray, universal binary, CLI smoke | About 8–12 minutes per run |
+| User's Mac | Actual TUN takeover, helper installation/uninstallation and rollback, Gatekeeper | Requires the user’s Mac |

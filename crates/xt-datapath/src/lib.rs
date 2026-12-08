@@ -1,26 +1,24 @@
-//! xt-datapath —— 真 xray 子进程的生命周期：拉起 / 事件驱动就绪 / 停止。
+//! Xray subprocess startup, event-driven readiness detection and shutdown.
 //!
-//! # 就绪为什么必须是事件驱动（而不是「等 N 毫秒再探」）
+//! # Readiness
 //!
-//! 「端口可连」是唯一与版本无关的就绪信号（日志格式会随版本变），但**何时去试**
-//! 决定了两个性质：最坏等待时间与失败原因的准确性。
+//! A successful connection to the required port is the only signal independent of Xray's log
+//! format. When we attempt that connection affects both startup latency and error reporting.
 //!
-//! * 定时轮询（每 50ms 一次）有两个坏处：平均多等半个周期；进程已经死了却要
-//!   等到下一个周期甚至 deadline 才发现，而且报出来的是「未就绪」而不是
-//!   「它自己退出了」—— 用户会去查错方向。
-//! * 事件驱动：核心每输出一行就试一次连接。它一开口（尤其是那句
-//!   「started」）我们立刻就可能就绪；stdout/stderr 双双 EOF 就是**它再也不会
-//!   说话**的确定性事件，此刻立刻报 [`ErrorCode::CoreExitedEarly`] 并带上真实
-//!   退出码与最后几行输出。
+//! * Polling every 50 ms adds an average of half an interval. A process exit may go undetected
+//!   until the next attempt or deadline, leaving the user to investigate a misleading readiness
+//!   timeout.
+//! * Try a connection each time Xray emits an output line, including its startup message. EOF on
+//!   both stdout and stderr signals that there can be no further output. If Xray exits before it
+//!   becomes ready, report [`ErrorCode::CoreExitedEarly`] with the exit code and last output lines.
 //!
-//! 这里的 `select!` 只有一个 `deadline`（失败上限），没有轮询周期。
+//! The `select!` deadline bounds failure time. Readiness checks have no polling interval.
 //!
-//! # 停止为什么是 SIGTERM → deadline → SIGKILL
+//! # Shutdown
 //!
-//! xray 收到 SIGTERM 会关监听、断开连接，比 SIGKILL 干净；但内核偶尔会卡在
-//! 关闭长连接上，所以必须有一个明确的强杀上限。`deadline` 在这里的语义只是
-//! **失败上限**：到点没退就升级成 SIGKILL 并等 reap —— 它永远不是「先等 X 毫秒
-//! 再检查」。
+//! Send SIGTERM first so Xray can close its listeners and connections. The kernel can stall when
+//! closing a long-lived connection. If Xray is still running at the deadline, escalate to SIGKILL
+//! and reap the child. A process that exits earlier needs no additional wait.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -35,52 +33,47 @@ use tokio::sync::{broadcast, mpsc};
 use xt_contract::error::{ErrorBody, ErrorCode};
 use xt_contract::model::{LogLevel, LogLine};
 
-/// 就绪等待的默认失败上限。超时 = [`ErrorCode::DatapathUnavailable`]，
-/// 与「进程提前退出」是两件不同的事，错误码也不同。
+/// Default deadline for readiness. A live listener timeout is DatapathUnavailable, distinct from
+/// CoreExitedEarly.
 pub const READY_DEADLINE: Duration = Duration::from_secs(15);
 
-/// SIGTERM 之后等待 reap 的上限；超时即升级为 SIGKILL。
+/// Maximum wait after SIGTERM before escalating to SIGKILL.
 pub const STOP_DEADLINE: Duration = Duration::from_secs(5);
 
-/// `xray version` 的失败上限。真 xray 立刻返回；但如果二进制把 `version` 当成
-/// 长驻模式（或被换成了一个不认参数的脚本），没有这个上限就会让 `start()` 永久挂住。
+/// Bound xray version in case the binary ignores the subcommand and stays running.
 const VERSION_DEADLINE: Duration = Duration::from_secs(10);
 
-/// `xray run -test` 预检的失败上限。同上：它必须是一个会结束的进程。
+/// Bound the xray run -test preflight, which must also terminate.
 const CONFIG_TEST_DEADLINE: Duration = Duration::from_secs(20);
 
-/// 保存在内存里的最近输出行数（`CoreExitedEarly` 的 detail 用它）。
+/// Number of recent lines retained for CoreExitedEarly diagnostics.
 const RECENT_LINES: usize = 20;
 
-/// 单次「试连」的上限。连本地端口拒绝/成功都在微秒级，这只是防御性上界。
+/// Defensive timeout for a single local connection attempt.
 const CONNECT_ATTEMPT_DEADLINE: Duration = Duration::from_millis(250);
 
 const LOG_CHANNEL_CAPACITY: usize = 512;
 
-/// 拉起一个数据面实例所需的全部真实输入。
+/// Inputs needed to launch a datapath instance.
 #[derive(Debug, Clone)]
 pub struct DatapathSpec {
     pub xray_bin: PathBuf,
     pub config_path: PathBuf,
-    /// proxy 模式的就绪判据：这个 SOCKS 端口可连。
+    /// Required SOCKS listener for proxy-mode readiness.
     pub socks_addr: SocketAddr,
-    /// 除 SOCKS 之外**还必须接受连接**的地址（proxy 模式就是 StatsService 的 api 入站）。
-    ///
-    /// 为什么它们必须一起进就绪判定：xray 的各个入站不是同一个就绪事件，
-    /// api 可能比 socks 晚几十毫秒才 accept。只等 socks 就宣布「已连接」，会让
-    /// 随后一次性建立的统计连接撞上 `Connection refused`，整段会话显示「未采样」——
-    /// 那是「明明能知道却一直说不知道」，同样违反 I3。
+    /// Additional listeners required for readiness, including the proxy-mode StatsService API.
+    /// Xray listeners can become ready at different times. Waiting only for SOCKS can allow an
+    /// initial stats connection to fail, leaving the entire session without measurements.
     pub required_addrs: Vec<SocketAddr>,
-    /// 用户选择的日志档位。它不传给 xray（xray 的 loglevel 在配置文件里，
-    /// 由 xt-xrayconf 写入），而是决定我们把核心输出转发到 tracing 的粒度。
+    /// The chosen verbosity controls forwarding core output to tracing. xt-xrayconf writes Xray's
+    /// own loglevel to its configuration.
     pub log_level: LogLevel,
-    /// TUN 模式的 utun fd：`Some` 时经 `XRAY_TUN_FD` 传给 xray（xray 据此跳过
-    /// 自己的地址/路由配置，配置责任在 helper）。proxy 模式为 `None`。
+    /// Optional utun descriptor passed to Xray via XRAY_TUN_FD. In TUN mode the helper owns network
+    /// configuration. Proxy mode uses None.
     pub tun_fd: Option<std::os::fd::RawFd>,
 }
 
-/// 核心已被证明可连的事实。三个字段都来自真实观测：
-/// pid 来自 spawn、version 来自 `xray version`、ready_at_ms 来自真实时钟。
+/// Readiness observations: PID from spawn, version from xray version, timestamp from the clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadyInfo {
     pub pid: u32,
@@ -88,45 +81,46 @@ pub struct ReadyInfo {
     pub ready_at_ms: u64,
 }
 
-/// 一个活着的（或刚死掉的）数据面进程。
+/// A running or recently exited datapath process.
 pub struct RunningDatapath {
     child: Child,
     pid: u32,
     version: String,
     ready_at_ms: Option<u64>,
-    /// 已观测到的退出码；`Some` 表示进程已经退出并被 wait 收尸。
+    /// Observed exit status. Some means the child has exited and was reaped.
     exited: Option<Option<i32>>,
     socks_addr: SocketAddr,
-    /// 就绪判定的全部地址（socks 在前，去重后）。ReadyInfo 返回前它们都已被证明可连。
+    /// Required listener addresses with SOCKS first and duplicates removed. All have accepted a
+    /// connection when ReadyInfo is returned.
     ready_addrs: Vec<SocketAddr>,
     log_tx: broadcast::Sender<LogLine>,
     recent: Arc<Mutex<VecDeque<String>>>,
-    /// 每读到一行输出就有一个 tick；两个读取任务都结束后 recv() 返回 None。
+    /// Each output line sends one tick. recv() returns None once both reader tasks have finished.
     ticks: mpsc::UnboundedReceiver<()>,
-    /// 是否已经把输出读干过。避免错误路径重复等。
+    /// Whether all output has already been drained, to avoid waiting twice on error paths.
     drained: bool,
     readers: Vec<tokio::task::JoinHandle<()>>,
 }
 
-/// 拉起来并**立刻返回**（不等就绪）；就绪判定交给 [`RunningDatapath::wait_ready`]。
+/// Return immediately after spawn. Call [`RunningDatapath::wait_ready`] to confirm readiness.
 pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
     if !spec.xray_bin.is_file() {
         return Err(ErrorBody::new(
             ErrorCode::DatapathUnavailable,
-            format!("xray 二进制不存在或不是文件：{}", spec.xray_bin.display()),
+            format!("Xray executable is missing or not a regular file: {}", spec.xray_bin.display()),
         ));
     }
     if !spec.config_path.is_file() {
         return Err(ErrorBody::new(
             ErrorCode::DatapathUnavailable,
-            format!("配置文件不存在：{}", spec.config_path.display()),
+            format!("Configuration file does not exist: {}", spec.config_path.display()),
         ));
     }
 
-    // 版本是真实观测，不是常量：先问一次二进制自己。
+    // Ask the executable for its actual version.
     let version = read_version(&spec.xray_bin).await?;
 
-    // 就绪判定的地址集合：socks 优先，其余去重后并入。顺序只影响「先试哪个」。
+    // Check SOCKS first, then the remaining distinct listener addresses.
     let mut ready_addrs = vec![spec.socks_addr];
     for addr in &spec.required_addrs {
         if !ready_addrs.contains(addr) {
@@ -138,25 +132,23 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
     cmd.arg("run")
         .arg("-c")
         .arg(&spec.config_path);
-    // TUN 模式：把 helper 交来的 utun fd 经 XRAY_TUN_FD 传给 xray（xray 收到后
-    // 跳过自己的地址/路由配置，配置责任在 helper）。proxy 模式 tun_fd 为 None。
+    // Pass the helper's utun descriptor in XRAY_TUN_FD. The helper configures the interface and
+    // routes. Proxy mode has no descriptor.
     if let Some(fd) = spec.tun_fd {
-        // **必须先清掉 FD_CLOEXEC。** daemon 从 helper 收到 fd 时按安全习惯打了
-        // CLOEXEC（避免它泄漏给之后 exec 的进程），可核心**正是**那个「之后的进程」：
-        // 带 CLOEXEC 的 fd 不会随 exec 传下去，xray 只会拿到一个不存在的 fd 号，
-        // 然后报一句「没有 TUN 设备」——原因却在父进程这一行。
-        // （2026-10-16 老仓库为同一个坑留过记录：「supervisor 在 spawn xray 之前必须
-        //   显式清掉它」，见其 docs/02-tun-and-privileges.md。）
+        // Clear FD_CLOEXEC before spawn. The daemon sets it when receiving the descriptor to avoid
+        // accidental inheritance, but Xray must inherit this descriptor across exec. An invalid
+        // inherited number produces a misleading missing-device error. The original project
+        // documented this on 2026-10-16 in docs/02-tun-and-privileges.md.
         clear_cloexec(fd)?;
         cmd.env("XRAY_TUN_FD", fd.to_string());
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // 即便上层忘了 stop，daemon 崩溃时也不会留下孤儿进程。
+        // Kill the child when the owning handle is dropped, even if stop was omitted.
         .kill_on_drop(true);
-    // 让核心的工作目录落在配置文件旁边，这样它写出的相对路径资源
-    // （geoip.dat / geosite.dat）能被找到。
+    // Use the configuration directory as Xray's working directory so it can find relative assets
+    // such as geoip.dat and geosite.dat.
     if let Some(dir) = spec.config_path.parent() {
         if !dir.as_os_str().is_empty() {
             cmd.current_dir(dir);
@@ -166,13 +158,12 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
     let mut child = cmd.spawn().map_err(|e| {
         ErrorBody::new(
             ErrorCode::DatapathUnavailable,
-            format!("无法执行 {}: {e}", spec.xray_bin.display()),
+            format!("Could not execute {}: {e}", spec.xray_bin.display()),
         )
     })?;
     let pid = child.id().ok_or_else(|| {
-        // spawn 成功却拿不到 pid 说明我们对内核的假设坏了 —— 这是我们的 bug，
-        // 不能悄悄用一个假 pid 继续。
-        ErrorBody::new(ErrorCode::Internal, "spawn 成功但读不到 pid")
+        // Treat a successful spawn without a PID as an internal error. Never invent a PID.
+        ErrorBody::new(ErrorCode::Internal, "Process spawned but its PID is unavailable")
     })?;
 
     let (log_tx, _) = broadcast::channel(LOG_CHANNEL_CAPACITY);
@@ -216,16 +207,14 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
     })
 }
 
-/// 用 `xray run -test -c <config>` 让核心自己判配置是否合法。
-///
-/// 这必须在 spawn 之前做：把一份明显非法的配置送进一个正在运行的核心，
-/// 只会得到「启动后又退出」，而真实原因是配置 —— 提前判就能把它报成
-/// [`ErrorCode::ConfigInvalid`]，用户拿到的是可行动的信息。
+/// Run `xray run -test -c <config>` to have Xray validate its configuration.
+/// Preflight before launching the regular process so an invalid configuration can be reported as
+/// [`ErrorCode::ConfigInvalid`] with the core's explanation.
 pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), ErrorBody> {
     if !xray_bin.is_file() {
         return Err(ErrorBody::new(
             ErrorCode::DatapathUnavailable,
-            format!("xray 二进制不存在或不是文件：{}", xray_bin.display()),
+            format!("Xray executable is missing or not a regular file: {}", xray_bin.display()),
         ));
     }
     let output = tokio::time::timeout(CONFIG_TEST_DEADLINE, Command::new(xray_bin)
@@ -237,17 +226,17 @@ pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), 
         .output())
     .await
     .map_err(|_| {
-        // 预检本身挂住 = 我们无法判断配置合法性。这不是「配置非法」，
-        // 所以不能报 ConfigInvalid（那会把用户指向错误的排查方向）。
+        // A hung preflight cannot establish configuration validity. Report a process timeout rather
+        // than ConfigInvalid.
         ErrorBody::new(
             ErrorCode::DatapathUnavailable,
-            format!("{} run -test 在 {CONFIG_TEST_DEADLINE:?} 内没有返回", xray_bin.display()),
+            format!("{} run -test did not return within {CONFIG_TEST_DEADLINE:?}", xray_bin.display()),
         )
     })?
     .map_err(|e| {
         ErrorBody::new(
             ErrorCode::DatapathUnavailable,
-            format!("执行 {} 失败: {e}", xray_bin.display()),
+            format!("Could not execute {}: {e}", xray_bin.display()),
         )
     })?;
 
@@ -258,7 +247,7 @@ pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), 
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let reason = if !stderr.is_empty() { stderr } else { stdout };
-    Err(ErrorBody::new(ErrorCode::ConfigInvalid, format!("xray 判定配置非法：{reason}"))
+    Err(ErrorBody::new(ErrorCode::ConfigInvalid, format!("Xray rejected the configuration: {reason}"))
         .with_detail(serde_json::json!({
             "exit_code": output.status.code(),
             "stderr": String::from_utf8_lossy(&output.stderr).trim(),
@@ -271,31 +260,29 @@ impl RunningDatapath {
         Some(self.pid)
     }
 
-    /// 来自 `xray version` 的真实输出（第一行）。
+    /// First line from xray version.
     pub fn version(&self) -> Option<String> {
         Some(self.version.clone())
     }
 
-    /// 核心被证明可连的时刻（epoch ms）。未就绪时为 `None` —— 不是 0。
+    /// Listener readiness time in epoch milliseconds. None means readiness has not been observed.
     pub fn ready_at_ms(&self) -> Option<u64> {
         self.ready_at_ms
     }
 
-    /// 订阅核心日志。每个订阅者独立一份，慢订阅者不会拖慢就绪判定。
+    /// Subscribe to core logs. Slow consumers do not block readiness checks.
     pub fn logs(&self) -> broadcast::Receiver<LogLine> {
         self.log_tx.subscribe()
     }
 
-    /// 等到核心**开始监听全部必需端口**：事件驱动，不轮询、不 sleep。
-    ///
-    /// 「就绪」= socks 与 `required_addrs` 里的每一个都接受过连接。每读到核心一行
-    /// 输出就只对**尚未就绪**的地址再试一次（已就绪的不会重复试），所以等待时间
-    /// 由最慢的那个入站决定，而不是由某个固定周期决定。
+    /// Wait for all required listeners using output events.
+    /// All SOCKS and required_addrs listeners must accept a connection. Each core output line
+    /// triggers a check of only the remaining addresses, so the last listener determines readiness.
     pub async fn wait_ready(&mut self) -> Result<ReadyInfo, ErrorBody> {
         self.wait_ready_within(READY_DEADLINE).await
     }
 
-    /// 与 [`Self::wait_ready`] 相同，但由调用方给失败上限（例如 E2E 用更短的）。
+    /// Like [`Self::wait_ready`], with a caller-supplied deadline.
     pub async fn wait_ready_within(&mut self, deadline: Duration) -> Result<ReadyInfo, ErrorBody> {
         if let Some(at) = self.ready_at_ms {
             return Ok(self.ready_info(at));
@@ -303,9 +290,10 @@ impl RunningDatapath {
         if let Some(code) = self.exited {
             return Err(self.exited_early_error(code));
         }
-        // 尚未就绪的地址；试通一个就移出一个。
+        // Remove each address as soon as it accepts a connection.
         let mut pending = self.ready_addrs.clone();
-        // 先各试一次：核心可能在「spawn 返回」与「我们开始等」之间就开始监听了。
+        // Check every address once up front: a listener may have opened between spawn and this
+        // wait.
         if probe_all(&mut pending).await {
             return Ok(self.mark_ready(now_ms()));
         }
@@ -317,22 +305,23 @@ impl RunningDatapath {
             loop {
                 tokio::select! {
                     biased;
-                    // 进程退出是确定性事件：立刻报真实退出码，而不是干等到 deadline。
+                    // Return the actual exit status immediately when the child exits.
                     status = child.wait() => {
                         break WaitOutcome::Exited(status.ok().and_then(|s| s.code()));
                     }
-                    // 核心说了一句话 ⇒ 立刻把还没就绪的地址各试一次（不做任何定时）。
+                    // A new output line triggers one check of each pending address.
                     event = ticks.recv() => {
                         if probe_all(&mut pending).await {
                             break WaitOutcome::Ready(now_ms());
                         }
                         if event.is_none() {
-                            // 两个输出流都到 EOF ⇒ 它不会再监听了。再确认一次退出码。
+                            // Both output streams reached EOF. Check for the exit status once more.
                             let code = child.wait().await.ok().and_then(|s| s.code());
                             break WaitOutcome::Exited(code);
                         }
                     }
-                    // 失败上限：到点还没全就绪 = 它还活着但有入站没监听（与「提前退出」不同）。
+                    // At the deadline, distinguish an unready listener on a live process from an
+                    // early process exit.
                     _ = tokio::time::sleep_until(deadline_at) => break WaitOutcome::NotReady,
                 }
             }
@@ -341,9 +330,8 @@ impl RunningDatapath {
         match outcome {
             WaitOutcome::Ready(at) => Ok(self.mark_ready(at)),
             WaitOutcome::Exited(code) => {
-                // 进程退出与「读取任务把最后几行搬进 recent」是两件事：
-                // 进程可能先死，读取任务还排在调度队列上。错误信息要带上真实
-                // 输出，所以先等读取侧收完（上限 500ms，只为不让错误路径挂住）。
+                // A child can exit before its readers finish appending the final output. Wait up to
+                // 500 ms to include those diagnostics.
                 self.drain_output().await;
                 self.exited = Some(code);
                 Err(self.exited_early_error(code))
@@ -352,7 +340,7 @@ impl RunningDatapath {
         }
     }
 
-    /// 等输出读取任务把剩余字节读完。进程已退出 ⇒ 两条管道必然 EOF。
+    /// Wait for the readers to drain their pipes. Exit closes both pipes.
     async fn drain_output(&mut self) {
         if self.drained {
             return;
@@ -364,11 +352,9 @@ impl RunningDatapath {
         .await;
     }
 
-    /// 等到进程退出（自然退出或被信号杀掉），返回真实退出码。
-    ///
-    /// 与 `wait_ready` 同构：等的是「进程退出」或「两条输出流都结束」这两个事件，
-    /// 没有任何定时检查。监督任务用它把「核心自己死了」变成一条真实状态迁移，
-    /// 而不是等下一次用户操作才发现界面在说谎。
+    /// Wait for natural or signaled exit and return the observed status.
+    /// Observe process exit or EOF on both output streams without periodic checks. The supervisor
+    /// can then publish an unexpected exit immediately.
     pub async fn wait_exit(&mut self) -> Option<i32> {
         if let Some(code) = self.exited {
             return code;
@@ -383,7 +369,7 @@ impl RunningDatapath {
                 }
                 event = self.ticks.recv() => {
                     if event.is_none() {
-                        // 两个输出流都结束了，进程不会再说话；reap 拿真实退出码。
+                        // Both streams reached EOF. Reap the child and obtain its status.
                         let code = self.child.wait().await.ok().and_then(|s| s.code());
                         self.exited = Some(code);
                         return code;
@@ -393,7 +379,7 @@ impl RunningDatapath {
         }
     }
 
-    /// 停止并 reap。SIGTERM → deadline → SIGKILL，全程没有 sleep。
+    /// Stop and reap the process, from SIGTERM to SIGKILL at the deadline.
     pub async fn stop(mut self) -> Result<(), ErrorBody> {
         if self.exited.is_none() {
             send_sigterm(self.pid);
@@ -402,12 +388,11 @@ impl RunningDatapath {
                     self.exited = Some(status.ok().and_then(|s| s.code()));
                 }
                 Err(_) => {
-                    // deadline 只是失败上限：到点还没退说明核心卡住了。
-                    // 不升级成 SIGKILL 的话，「断开」在界面上成功、进程却还在跑。
+                    // A stalled core must still terminate before the UI can confirm disconnect.
                     tracing::warn!(
                         pid = self.pid,
                         deadline_ms = STOP_DEADLINE.as_millis() as u64,
-                        "核心未在期限内响应 SIGTERM，升级为强杀"
+                        "Core did not exit after SIGTERM. Sending SIGKILL."
                     );
                     let _ = self.child.start_kill();
                     let status = self.child.wait().await;
@@ -433,18 +418,18 @@ impl RunningDatapath {
     fn recent_tail(&self) -> Vec<String> {
         match self.recent.lock() {
             Ok(lines) => lines.iter().cloned().collect(),
-            // 锁中毒只可能是某个读取任务 panic；这不影响对外事实，取空即可，
-            // 但绝不 panic（release 下 panic = abort，等于整个 daemon 消失）。
+            // A poisoned reader lock indicates a reader panic. Return empty history instead of
+            // panicking the daemon.
             Err(_) => Vec::new(),
         }
     }
 
     fn exited_early_error(&self, code: Option<i32>) -> ErrorBody {
-        let code_text = code.map(|c| c.to_string()).unwrap_or_else(|| "未知".to_string());
+        let code_text = code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".to_string());
         ErrorBody::new(
             ErrorCode::CoreExitedEarly,
             format!(
-                "核心在监听 {} 之前退出（退出码 {code_text}）",
+                "Core exited before listening on {} (exit code {code_text})",
                 self.socks_addr
             ),
         )
@@ -462,7 +447,7 @@ impl RunningDatapath {
         ErrorBody::new(
             ErrorCode::DatapathUnavailable,
             format!(
-                "核心在 {deadline:?} 内没有就绪（仍不可连：{pending_text}；进程 pid {} 仍在运行）",
+                "Core did not become ready within {deadline:?} (unreachable: {pending_text}, PID {} still running)",
                 self.pid
             ),
         )
@@ -482,14 +467,13 @@ enum WaitOutcome {
     NotReady,
 }
 
-/// SIGTERM 一个子进程。
-///
-/// 为什么需要 unsafe + libc：tokio 只提供 `start_kill()`（= SIGKILL），std 根本没有
-/// 发信号的接口。`kill(2)` 只读一个 pid、不碰内存，是这里唯一安全的做法。
+/// Send SIGTERM to a child.
+/// Tokio's start_kill sends SIGKILL and std does not provide arbitrary signal delivery. Use kill(2)
+/// with the PID.
 fn send_sigterm(pid: u32) {
     #[cfg(unix)]
     {
-        // SAFETY: kill(2) 只使用传入的 pid，不读写任何内存。
+        // SAFETY: kill(2) operates on the supplied PID and signal without memory accesses.
         unsafe {
             libc::kill(pid as libc::pid_t, libc::SIGTERM);
         }
@@ -500,10 +484,9 @@ fn send_sigterm(pid: u32) {
     }
 }
 
-/// 对尚未就绪的地址各试一次；全部可连返回 `true`，不可连的留在 `pending`。
-///
-/// 已就绪的地址会被移出，所以同一个端口不会被反复试探 —— 每次尝试都由核心的
-/// 一行输出触发，这是「等事件」，不是「定期轮询」。
+/// Try each remaining listener once. Return true when no addresses remain pending.
+/// Remove successful addresses. Subsequent core output events trigger checks only of the remaining
+/// listeners.
 async fn probe_all(pending: &mut Vec<SocketAddr>) -> bool {
     let mut still = Vec::with_capacity(pending.len());
     for addr in pending.drain(..) {
@@ -515,7 +498,7 @@ async fn probe_all(pending: &mut Vec<SocketAddr>) -> bool {
     pending.is_empty()
 }
 
-/// 单发连一次本地端口。**这不是轮询**：它由输出行事件或进程退出事件触发。
+/// Attempt one local connection in response to core output or exit.
 async fn addr_is_connectable(addr: SocketAddr) -> bool {
     matches!(
         tokio::time::timeout(CONNECT_ATTEMPT_DEADLINE, tokio::net::TcpStream::connect(addr)).await,
@@ -544,22 +527,19 @@ where
                 recent.push_back(text.clone());
             }
             let line = parse_log_line(&text, stream);
-            // 先叫醒等着的人再转发：某个订阅者读得慢不该拖慢就绪判定。
+            // Wake readiness waiters before forwarding output to subscribers.
             let _ = ticks.send(());
             forward_to_tracing(&line, level);
             let _ = logs.send(line);
         }
-        // 这个流结束 ≠ 进程退出（另一个流可能还在说），所以这里不发 EOF 事件：
-        // ticks 的所有发送端都 drop 之后 recv() 才会返回 None，那才是
-        // 「它不会再说话了」。
+        // One stream's EOF does not imply process exit. recv() yields None only after both tick
+        // senders have been dropped.
     })
 }
 
-/// 把核心输出映射成契约里的 `LogLine`。
-///
-/// Xray 的行首是 `[Info]` / `[Warning]` / `[Error]` / `[Debug]`。解析不出来时
-/// 一律按 Info —— 这是**不假话**的方向：宁可低估严重性，也不把普通一行标成错误
-/// （后者会让界面满屏红字，用户很快就不再相信任何红色）。
+/// Map a core output line into a contract LogLine.
+/// Xray prefixes severity with [Info], [Warning], [Error] or [Debug]. Use Info for unrecognized
+/// lines so ordinary output does not appear as an error.
 fn parse_log_line(text: &str, stream: &str) -> LogLine {
     LogLine {
         ts_ms: now_ms(),
@@ -582,8 +562,8 @@ fn detect_level(text: &str) -> LogLevel {
     }
 }
 
-/// `log_level` 在这里的真实用途：用户选 debug 时每一行都进 tracing，
-/// 否则只把 warn/error 转出去 —— 否则一个 24 小时运行的核心会把日志刷爆。
+/// Forward every line to tracing at debug verbosity. Otherwise forward only warnings and errors to
+/// limit the log volume on long runs.
 fn forward_to_tracing(line: &LogLine, level: LogLevel) {
     match line.level {
         LogLevel::Error => tracing::error!(target = %line.target, "{}", line.message),
@@ -598,30 +578,30 @@ fn forward_to_tracing(line: &LogLine, level: LogLevel) {
     }
 }
 
-/// `xray version` 的第一行。拿不到就是真的拿不到 —— 如实报错，不编一个版本号。
+/// Read the first line of xray version or return an error if none was observed.
 async fn read_version(xray_bin: &Path) -> Result<String, ErrorBody> {
     let probe = Command::new(xray_bin)
         .arg("version")
         .stdin(Stdio::null())
         .output();
     let output = tokio::time::timeout(VERSION_DEADLINE, probe).await.map_err(|_| {
-        // `version` 是一个必须会退出的子进程。挂住说明这个二进制不认这个参数，
-        // 或者根本不是 xray —— 不能因此让 daemon 启动永久卡住。
+        // Bound the child lifetime in case the executable ignores the version subcommand or is not
+        // Xray.
         ErrorBody::new(
             ErrorCode::DatapathUnavailable,
-            format!("{} version 在 {VERSION_DEADLINE:?} 内没有返回", xray_bin.display()),
+            format!("{} version did not return within {VERSION_DEADLINE:?}", xray_bin.display()),
         )
     })?;
     let output = output.map_err(|e| {
         ErrorBody::new(
             ErrorCode::DatapathUnavailable,
-            format!("执行 {} version 失败: {e}", xray_bin.display()),
+            format!("Could not run {} version: {e}", xray_bin.display()),
         )
     })?;
     if !output.status.success() {
         return Err(ErrorBody::new(
             ErrorCode::DatapathUnavailable,
-            format!("{} version 退出码 {:?}", xray_bin.display(), output.status.code()),
+            format!("{} version returned exit code {:?}", xray_bin.display(), output.status.code()),
         ));
     }
     let text = String::from_utf8_lossy(&output.stdout);
@@ -629,7 +609,7 @@ async fn read_version(xray_bin: &Path) -> Result<String, ErrorBody> {
     if first.is_empty() {
         return Err(ErrorBody::new(
             ErrorCode::DatapathUnavailable,
-            format!("{} version 没有输出任何内容", xray_bin.display()),
+            format!("{} version produced no output", xray_bin.display()),
         ));
     }
     Ok(first.to_string())
@@ -643,34 +623,31 @@ fn now_ms() -> u64 {
         .max(1)
 }
 
-/// 清掉一个 fd 的 `FD_CLOEXEC`，让接下来的 `exec` 把**同一个 fd 号**继承给子进程。
-///
-/// 为什么失败要硬失败：带着 CLOEXEC 去 spawn，子进程只会在启动时报一句「拿不到
-/// TUN 设备」（或干脆自己去建卡），而真正的原因在父进程这一步 —— 那种错误现场
-/// 会把人引向完全错误的方向。
-///
-/// fd 的寿命由调用方负责：本函数只改标志位，不关闭、不接管所有权。
+/// Clear FD_CLOEXEC so exec preserves the descriptor number in the child.
+/// Fail before spawn if the flag cannot be cleared. A later TUN device error would obscure the
+/// actual cause. This function changes flags only; the caller retains ownership and controls the
+/// descriptor lifetime.
 fn clear_cloexec(fd: i32) -> Result<(), ErrorBody> {
     if fd < 0 {
         return Err(ErrorBody::new(
             ErrorCode::DatapathUnavailable,
-            format!("utun fd 非法：{fd}"),
+            format!("Invalid utun descriptor: {fd}"),
         ));
     }
-    // SAFETY: `fcntl(F_GETFD/F_SETFD)` 只读写这个 fd 的标志位，不涉及指针；
-    // fd 由调用方（daemon）持有，并在 spawn 期间保持有效。
+    // SAFETY: F_GETFD and F_SETFD operate on flags and use no pointers. The caller owns the
+    // descriptor and keeps it valid across spawn.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
         if flags < 0 {
             return Err(ErrorBody::new(
                 ErrorCode::DatapathUnavailable,
-                format!("读取 fd {fd} 的标志位失败：{}", std::io::Error::last_os_error()),
+                format!("Could not read flags for descriptor {fd}: {}", std::io::Error::last_os_error()),
             ));
         }
         if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
             return Err(ErrorBody::new(
                 ErrorCode::DatapathUnavailable,
-                format!("清除 fd {fd} 的 FD_CLOEXEC 失败：{}", std::io::Error::last_os_error()),
+                format!("Could not clear FD_CLOEXEC on descriptor {fd}: {}", std::io::Error::last_os_error()),
             ));
         }
     }
@@ -678,43 +655,33 @@ fn clear_cloexec(fd: i32) -> Result<(), ErrorBody> {
 }
 
 #[cfg(test)]
-// 这里**刻意**跨 await 持有 std 锁：要的是「同一时刻只有一个用例在写夹具/ fork」，
-// 也就是 OS 线程级串行。换成 tokio 的异步锁解决不了 —— 它只在异步任务间让路，
-// 而 ETXTBSY 是内核层的 fd 继承问题。理由与背景见 `FIXTURE_LOCK`。
+// Hold a std lock across await deliberately: writing an executable fixture and forking on another
+// test thread must not overlap. This is OS-level descriptor inheritance, not Tokio task ordering.
+// See FIXTURE_LOCK.
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
-    /// **会 spawn 进程的用例必须拿着这把锁跑完。**
-    ///
-    /// 真实原因（CI 上真红过两次，报 `Text file busy (os error 26)`）：
-    /// libtest 每个用例一个线程；线程 A 正在写夹具脚本（fd 处于可写）时，
-    /// 线程 B 调 `fork()`，子进程会**继承 A 那个可写的 fd**；
-    /// 之后 A 去 exec 这个文件，内核就回 `ETXTBSY`。
-    ///
-    /// 「写临时文件 → 改名」解决不了这个问题：改名换的是路径，inode 没变，
-    /// 那个可写 fd 仍然指向它。唯一稳的做法是让「写夹具」与「任何 fork」
-    /// 不重叠 —— 也就是让这些用例串行。夹具极小（毫秒级），串行的代价可以忽略。
-    ///
-    /// 更彻底的替代方案是给 crate 加一个真的假核心可执行文件（`[[bin]]`），
-    /// 运行时不再写任何可执行文件；那需要把用例挪到 `tests/`（`CARGO_BIN_EXE_*`
-    /// 只在集成测试里可用），本轮不做，记在这里免得下次重新踩。
+    /// Tests that spawn processes must hold this lock until completion.
+    /// libtest runs tests on separate threads. A concurrent fork can inherit another test's
+    /// writable script descriptor and cause exec to fail with ETXTBSY (seen twice in CI). Renaming
+    /// the file does not change its inode. Serialize fixture writes and forks. A prebuilt fixture
+    /// binary could avoid runtime writes, but CARGO_BIN_EXE_* would require moving these cases to
+    /// integration tests.
     static FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn serialize_process_spawning() -> std::sync::MutexGuard<'static, ()> {
-        // 中毒也继续：测的是进程行为，前一个用例 panic 不影响这把锁保护的资源。
+        // Recover from a poisoned lock. A prior failed test does not affect the resource being
+        // serialized.
         FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 写一个可执行的假核心脚本。
-    ///
-    /// 必须处理 `version` 子命令并**退出**：`start()` 会用 `xray version` 做一次
-    /// 真实版本探测，若假脚本对任何参数都长驻，那个探测就永远不返回。
-    ///
-    /// 返回的第二个值是串行锁：**必须绑到变量上**（`let (bin, _serial) = ...`），
-    /// 用 `_` 会立刻 drop，锁就白拿了。原因见 [`FIXTURE_LOCK`]。
+    /// Write an executable core fixture.
+    /// Handle version and exit because start() probes the executable. Bind the returned guard to a
+    /// variable such as _serial. Using a bare underscore immediately drops the guard. See
+    /// [`FIXTURE_LOCK`].
     fn fake_core(
         dir: &Path,
         name: &str,
@@ -759,15 +726,13 @@ mod tests {
         }
     }
 
-    /// **就绪 = 全部必需端口都接受连接**，不是「socks 通了就算」。
-    ///
-    /// 这条钉住的是 ux 独立发现的竞态：xray 的 api 入站与 socks 入站不是同一个
-    /// 就绪事件。若只等 socks 就宣布已连接，随后建立的统计连接会撞上 refused，
-    /// 整段会话显示「未采样」—— 把已知说成未知。
+    /// Readiness requires every mandatory listener to accept a connection.
+    /// Regression test: the API can open later than SOCKS. Announcing Connected too soon can cause
+    /// the stats connection to fail for the lifetime of a session.
     #[tokio::test]
     async fn ready_requires_every_required_addr_to_accept() {
         let dir = temp_dir("multi");
-        // 一个真实监听器扮演已就绪的 socks。
+        // Use a real listener for the ready SOCKS port.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socks = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -777,7 +742,7 @@ mod tests {
                 }
             }
         });
-        // 第二个必需地址：端口 1 上没有任何服务，因此**还没有**就绪。
+        // Port 1 has no listener, so the second address is still pending.
         let not_yet: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let (bin, _serial) = fake_core(&dir, "fake-xray-multi", "echo 'svc up'\nexec tail -f /dev/null");
         let cfg = dir.join("config.json");
@@ -796,16 +761,16 @@ mod tests {
 
         let err = dp.wait_ready_within(Duration::from_millis(300)).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::DatapathUnavailable, "{err:?}");
-        let detail = err.detail.expect("必须带 detail");
+        let detail = err.detail.expect("expected error detail");
         assert!(
             detail["pending_addrs"].as_str().unwrap_or("").contains("127.0.0.1:1"),
-            "未就绪的地址必须出现在 detail 里：{detail}"
+            "unready address must appear in detail: {detail}"
         );
         dp.stop().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 正对照：两个必需端口都可连 ⇒ 就绪。
+    /// Positive control: both required listeners accept connections.
     #[tokio::test]
     async fn ready_when_all_required_addrs_accept() {
         let dir = temp_dir("multi-ok");
@@ -842,12 +807,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 就绪路径：核心打印一行、端口已经可连 ⇒ 立刻 Ready。
-    /// 判据是「真连一次」，不是「日志里出现了某个词」。
+    /// One output line from the core triggers an actual TCP connection. Readiness does not depend
+    /// on matching log text.
     #[tokio::test]
     async fn ready_when_the_socks_port_accepts_a_connection() {
         let dir = temp_dir("ready");
-        // 用一个真实监听器扮演「已就绪的 SOCKS 端口」。
+        // Use a real listener to represent the ready SOCKS port.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -863,27 +828,28 @@ mod tests {
 
         let mut dp = start(&spec(bin, cfg, addr)).await.unwrap();
         assert!(dp.pid().is_some());
-        assert_eq!(dp.ready_at_ms(), None, "未就绪时必须是 None，不是 0");
+        assert_eq!(dp.ready_at_ms(), None, "readiness timestamp must be None before readiness");
 
         let info = dp.wait_ready_within(Duration::from_secs(5)).await.unwrap();
-        assert!(info.ready_at_ms > 1_700_000_000_000, "就绪时刻必须来自真实时钟");
+        assert!(info.ready_at_ms > 1_700_000_000_000, "readiness timestamp must come from the clock");
         assert_eq!(dp.ready_at_ms(), Some(info.ready_at_ms));
-        // 版本来自假脚本对 `version` 子命令的真实输出（真 xray 下就是 `Xray 26.3.27 ...`）
-        assert!(info.version.starts_with("fake-xray"), "实际：{}", info.version);
+        // The fixture returns a version string from its version subcommand just as a real Xray
+        // binary does.
+        assert!(info.version.starts_with("fake-xray"), "actual: {}", info.version);
 
         dp.stop().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 核心自己死掉 ⇒ 立刻报「它在监听前就退出」并带真实退出码，
-    /// **不是**干等到 deadline、也不是报成「未就绪」。
+    /// A child that dies before listening must report its status immediately, distinct from a
+    /// readiness timeout.
     #[tokio::test]
     async fn early_exit_is_reported_with_the_real_exit_code() {
         let dir = temp_dir("exit");
         let (bin, _serial) = fake_core(&dir, "fake-xray-dies", "echo 'boom: bad config'\nexit 3");
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
-        // 端口 1 上不会有服务。
+        // Use an unused listener port.
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
 
         let mut dp = start(&spec(bin, cfg, addr)).await.unwrap();
@@ -894,23 +860,23 @@ mod tests {
         assert_eq!(err.code, ErrorCode::CoreExitedEarly);
         assert!(
             spent < Duration::from_secs(3),
-            "必须在进程退出时立刻返回，而不是等到 deadline；实际 {spent:?}"
+            "must return on process exit before deadline, elapsed {spent:?}"
         );
-        let detail = err.detail.expect("必须带结构化 detail");
-        assert_eq!(detail["exit_code"], 3, "退出码必须是真的");
+        let detail = err.detail.expect("expected structured detail");
+        assert_eq!(detail["exit_code"], 3, "exit code must match the process");
         let recent = detail["recent_output"].as_array().unwrap();
         assert!(
             recent.iter().any(|l| l.as_str().unwrap_or("").contains("boom")),
-            "必须带上最后几行真实输出"
+            "must include the last lines of core output"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 假核心不存在 ⇒ `DatapathUnavailable`（一眼看出是本地问题）。
+    /// Missing executable reports DatapathUnavailable.
     #[tokio::test]
     async fn start_fails_for_a_missing_binary() {
-        // 这条用例自己不写夹具，但它会 fork 一次（exec 不存在的路径）——
-        // 只要 fork，就可能继承别的线程"正在写夹具"的 fd，所以同样要串行。
+        // Even an attempted fork for a nonexistent path can inherit other tests' fixture
+        // descriptors, so take the same lock.
         let _serial = serialize_process_spawning();
         let dir = temp_dir("missing");
         let cfg = dir.join("config.json");
@@ -922,13 +888,12 @@ mod tests {
         ))
         .await
         .err()
-        .expect("不存在的二进制必须启动失败");
+        .expect("missing executable must fail to start");
         assert_eq!(err.code, ErrorCode::DatapathUnavailable);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 核心活着但始终不监听 ⇒ 到 deadline 报 `DatapathUnavailable`：
-    /// 这是与「提前退出」**不同**的事实，错误码也不同。
+    /// A live core that never listens reports DatapathUnavailable at the deadline.
     #[tokio::test]
     async fn alive_but_not_listening_times_out_as_unavailable() {
         let dir = temp_dir("quiet");
@@ -939,13 +904,13 @@ mod tests {
 
         let mut dp = start(&spec(bin, cfg, addr)).await.unwrap();
         let err = dp.wait_ready_within(Duration::from_millis(300)).await.unwrap_err();
-        assert_eq!(err.code, ErrorCode::DatapathUnavailable, "实际：{err:?}");
-        assert!(err.message.contains("没有就绪"));
+        assert_eq!(err.code, ErrorCode::DatapathUnavailable, "actual: {err:?}");
+        assert!(err.message.contains("did not become ready"));
         dp.stop().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// stop() 真的让进程消失：用 `kill(pid, 0)` 验证（ESRCH = 不存在）。
+    /// Verify stop() removes the process using kill(pid, 0). ESRCH means no such process.
     #[tokio::test]
     async fn stop_leaves_no_process_behind() {
         let dir = temp_dir("stop");
@@ -956,20 +921,20 @@ mod tests {
 
         let dp = start(&spec(bin, cfg, addr)).await.unwrap();
         let pid = dp.pid().unwrap();
-        assert!(process_alive(pid), "刚拉起来时它必须活着");
+        assert!(process_alive(pid), "new child must be alive");
 
         dp.stop().await.unwrap();
-        assert!(!process_alive(pid), "stop() 之后进程必须真的不在了");
+        assert!(!process_alive(pid), "child must be gone after stop()");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 核心忽略 SIGTERM ⇒ stop() 在 deadline 之后升级为 SIGKILL 并 reap。
-    /// 这条钉住的是「断开在界面上成功、进程却还在跑」这个谎不被允许。
+    /// A child ignoring SIGTERM must be killed at the deadline and reaped before disconnect
+    /// completes.
     #[tokio::test]
     async fn stop_escalates_to_sigkill_when_sigterm_is_ignored() {
         let dir = temp_dir("kill");
-        // `signal.pause()` 不用 sleep；`print` 是**就绪事件**：它之后 SIGTERM 才真的被忽略。
-        // 没有这个事件，「stop 之前进程是否已经装好处理函数」就成了一场赌博。
+        // signal.pause waits without sleeps. Print a readiness event after installing the SIGTERM
+        // handler so the test cannot call stop too early.
         let (bin, _serial) = fake_core(
             &dir,
             "fake-xray-stubborn",
@@ -982,7 +947,7 @@ mod tests {
         let dp = start(&spec(bin, cfg, addr)).await.unwrap();
         let pid = dp.pid().unwrap();
 
-        // 等核心自己说「SIGTERM 已被忽略」——事件驱动，超时只作失败上限。
+        // Wait for the child's event confirming it is ignoring SIGTERM. Timeout bounds failure.
         let mut logs = dp.logs();
         let ignored = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -994,20 +959,20 @@ mod tests {
             }
         })
         .await;
-        assert!(matches!(ignored, Ok(true)), "假核心必须先进入忽略 SIGTERM 的状态：{ignored:?}");
+        assert!(matches!(ignored, Ok(true)), "fixture must install the handler that ignores SIGTERM: {ignored:?}");
 
         let started = std::time::Instant::now();
         dp.stop().await.unwrap();
         let spent = started.elapsed();
-        assert!(!process_alive(pid), "强杀之后进程必须真的不在了");
+        assert!(!process_alive(pid), "child must be gone after forced stop");
         assert!(
             spent >= STOP_DEADLINE,
-            "它忽略 SIGTERM，必须等到 deadline 才强杀；实际 {spent:?}"
+            "SIGTERM was ignored, so forced stop must wait for the deadline, elapsed {spent:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `xray run -test` 预检：非法配置必须报 ConfigInvalid 并带上核心自己的话。
+    /// Invalid configurations must yield ConfigInvalid and preserve Xray's own diagnostic.
     #[tokio::test]
     async fn validate_config_reports_config_invalid() {
         let dir = temp_dir("validate");
@@ -1016,7 +981,7 @@ mod tests {
         std::fs::write(&cfg, "{}").unwrap();
         let err = validate_config(&bin, &cfg).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::ConfigInvalid);
-        assert!(err.message.contains("missing inbounds"), "实际：{}", err.message);
+        assert!(err.message.contains("missing inbounds"), "actual: {}", err.message);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1030,7 +995,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `kill(pid, 0)` 探活：用于「进程真的不在了」这类断言。
+    /// Probe process existence with kill(pid, 0).
     fn process_alive(pid: u32) -> bool {
         #[cfg(unix)]
         unsafe {
@@ -1048,33 +1013,32 @@ mod tests {
         assert_eq!(detect_level("2025/01/01 [Error] boom"), LogLevel::Error);
         assert_eq!(detect_level("2025/01/01 [Warning] hmm"), LogLevel::Warn);
         assert_eq!(detect_level("2025/01/01 [Debug] detail"), LogLevel::Debug);
-        // 认不出来时按 Info：不能把普通一行标成错误。
+        // Use Info for an unrecognized line so ordinary output is not presented as an error.
         assert_eq!(detect_level("2025/01/01 started"), LogLevel::Info);
     }
 
-    /// 这个原语是「核心能不能拿到 TUN」的唯一开关，必须自己证明一次：
-    /// 真实 pipe fd + 真实 fcntl，清完之后 `FD_CLOEXEC` 位必须为 0。
+    /// Use a real pipe and fcntl to verify FD_CLOEXEC is cleared so the descriptor can reach the
+    /// core.
     #[test]
     fn clear_cloexec_makes_a_real_fd_inheritable() {
         let mut fds = [0i32; 2];
-        // SAFETY: `pipe(2)` 把两个新 fd 写进我们提供的数组。
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe 创建失败");
+        // SAFETY: pipe(2) writes two descriptors into the supplied array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "could not create pipe");
 
-        // 先按 daemon 收 fd 的做法打上 CLOEXEC。
-        // SAFETY: 只读写 fds[0] 的标志位。
+        // Set CLOEXEC as the daemon does on receipt. SAFETY: only read and write flags on fds[0].
         unsafe {
             let flags = libc::fcntl(fds[0], libc::F_GETFD);
             assert!(flags >= 0);
             assert_eq!(libc::fcntl(fds[0], libc::F_SETFD, flags | libc::FD_CLOEXEC), 0);
         }
 
-        clear_cloexec(fds[0]).expect("清 CLOEXEC 必须成功");
+        clear_cloexec(fds[0]).expect("clear CLOEXEC");
 
-        // SAFETY: 只读 fds[0] 的标志位，然后关掉两个 fd。
+        // SAFETY: read flags on fds[0], then close both owned descriptors.
         unsafe {
             let flags = libc::fcntl(fds[0], libc::F_GETFD);
             assert!(flags >= 0);
-            assert_eq!(flags & libc::FD_CLOEXEC, 0, "清完之后不该再有 CLOEXEC（否则核心继承不到）");
+            assert_eq!(flags & libc::FD_CLOEXEC, 0, "FD_CLOEXEC must be clear for inheritance");
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
@@ -1083,7 +1047,7 @@ mod tests {
     #[test]
     fn clear_cloexec_rejects_an_invalid_fd() {
         assert!(clear_cloexec(-1).is_err());
-        // 一个几乎不可能被打开过的 fd：报错，而不是静默成功。
+        // An unlikely-to-be-open descriptor must produce an error.
         assert!(clear_cloexec(1_000_000).is_err());
     }
 }

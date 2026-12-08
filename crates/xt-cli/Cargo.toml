@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "无头客户端：用与 UI 完全相同的契约驱动 daemon（端到端入口）"
+description = "Headless client for the daemon's UI protocol and end-to-end tests"
 
 [dependencies]
 xt-contract.workspace = true

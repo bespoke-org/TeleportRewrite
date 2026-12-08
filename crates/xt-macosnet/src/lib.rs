@@ -1,11 +1,10 @@
-//! xt-macosnet —— macOS 系统网络原语，只做四件事 + 快照回滚：
-//! 建/拆 utun、配地址、加/删路由、设置/还原 DNS。
+//! xt-macosnet provides macOS utun creation and teardown, address assignment, route and DNS changes, and
+//! snapshot rollback.
 //!
-//! 只有特权 helper 会调用它（权限边界见 `docs/architecture/ARCHITECTURE.md` §1.2）。
-//! **非 macOS 平台编译成"能编译但一律返回 `Unsupported`"的桩**，
-//! 这样 Linux 上的 `cargo test --workspace` 仍是全绿的快速门。
+//! Only the privileged helper calls this crate (docs/architecture/ARCHITECTURE.md §1.2). Other platforms
+//! build a stub returning Unsupported, allowing cargo test --workspace to run on Linux.
 //!
-//! 接口冻结在 `docs/design/MACOS-APP-PLAN.md` §5。所有者：macosnet（S1）。
+//! Interface specified in docs/design/MACOS-APP-PLAN.md §5. Owner: macosnet (S1).
 
 pub mod model;
 #[cfg(any(target_os = "macos", test))]
@@ -23,7 +22,8 @@ use std::path::Path;
 
 use xt_contract::error::ErrorBody;
 
-/// 建卡 + 配地址 + 装 bypass 路由 + 落快照；此时**不碰默认路由、不改 DNS**。
+/// Create an interface, configure addresses and bypass routes, and save a snapshot. Leave default routes
+/// and DNS for the commit phase.
 pub fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
     #[cfg(target_os = "macos")]
     {
@@ -35,7 +35,7 @@ pub fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
     }
 }
 
-/// 交出 utun 的 fd（helper 把它通过 SCM_RIGHTS 发给 daemon）。
+/// Transfer the utun fd to the caller for passing to the daemon using SCM_RIGHTS.
 pub fn take_fd(session: &TunSession) -> Result<RawFd, ErrorBody> {
     #[cfg(target_os = "macos")]
     {
@@ -47,7 +47,7 @@ pub fn take_fd(session: &TunSession) -> Result<RawFd, ErrorBody> {
     }
 }
 
-/// 接管：装默认路由 + 改 DNS。失败必须能全量回滚。
+/// Install default routes and DNS. All changes must be reversible after failure.
 pub fn commit_routes(session: &TunSession) -> Result<(), ErrorBody> {
     #[cfg(target_os = "macos")]
     {
@@ -59,7 +59,7 @@ pub fn commit_routes(session: &TunSession) -> Result<(), ErrorBody> {
     }
 }
 
-/// 还原：按快照倒序撤销（DNS → 路由 → 接口）。
+/// Undo snapshot operations in reverse order: DNS, routes, interface.
 pub fn tun_down(session: &TunSession) -> Result<(), ErrorBody> {
     #[cfg(target_os = "macos")]
     {
@@ -71,7 +71,7 @@ pub fn tun_down(session: &TunSession) -> Result<(), ErrorBody> {
     }
 }
 
-/// 启动时处理上一次崩溃留下的半残状态。
+/// Recover an incomplete session left by a crash at startup.
 pub fn restore_stale(state_dir: &Path) -> Result<Option<String>, ErrorBody> {
     #[cfg(target_os = "macos")]
     {
@@ -83,12 +83,11 @@ pub fn restore_stale(state_dir: &Path) -> Result<Option<String>, ErrorBody> {
     }
 }
 
-/// 发现当前物理上行（默认路由指向的网卡 [+ 网关]）。
+/// Find the interface and optional gateway of the physical default route.
 ///
-/// 为什么它属于公开 API：daemon 要把物理网卡名写进 xray 配置（direct 出站的
-/// `sockopt.interface` / `settings.autoOutboundsInterface`），而读真实路由表是特权面的事 ——
-/// helper 通过 `Request::DiscoverPhysical` 把结果回传。**没有 `en0` 这类占位默认值**：
-/// 查不到就是错误，宁可连不上，也不要让 direct 出站绑到一张不存在的网卡。
+/// The daemon needs the uplink interface name for the Xray direct outbound's sockopt.interface and
+/// settings.autoOutboundsInterface. The helper reads the route table and replies to DiscoverPhysical. If
+/// lookup fails, report the error instead of binding traffic to a guessed interface.
 pub fn discover_physical() -> Result<PhysicalUplink, ErrorBody> {
     #[cfg(target_os = "macos")]
     {

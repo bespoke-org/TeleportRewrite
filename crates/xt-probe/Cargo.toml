@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "延迟探测：真实 TTFB，事件驱动上报"
+description = "Latency probes with measured TTFB and event-driven results"
 
 [dependencies]
 xt-contract.workspace = true

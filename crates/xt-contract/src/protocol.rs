@@ -1,14 +1,11 @@
-//! 协议：请求 / 响应 / 事件 / 帧。
+//! Requests, responses, events and frames.
 //!
-//! 形状选择的理由（这些理由会原样出现在架构文档里）：
+//! Protocol design choices documented in the architecture:
 //!
-//! * **长度前缀 + JSON**，不用 gRPC/protobuf：唯一的对端是本机 UI 与本机 CLI，
-//!   没有跨语言 schema 演进需求；而 JSON 能被 `nc`、日志、用户直接看懂 ——
-//!   可排查性 > 编解码性能。代价是每帧多几百字节，量级无关紧要。
-//! * **命令受理与结果分离**：`connect` 只是「受理」（返回 [`Response::Accepted`]），
-//!   终态通过 [`Event::State`] 到达。这样客户端**不需要轮询**，
-//!   也就没有「等一会儿再看看」这类代码存在的理由。
-//! * **事件带自增 `seq`**：客户端能发现丢帧，而不是默默漂移。
+//! Local clients use length-prefixed JSON, which is readily inspectable in logs and with socket tools. At
+//! this scale the extra bytes cost little. A connect request returns [`Response::Accepted`]; the final
+//! state arrives as [`Event::State`], avoiding polling. Incrementing event sequence numbers let clients
+//! detect missing frames.
 
 use serde::{Deserialize, Serialize};
 
@@ -21,47 +18,45 @@ use crate::model::{
 pub type RequestId = u64;
 pub type EventSeq = u64;
 
-/// 客户端 → daemon。
+/// Client to daemon.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
-    /// 必须是一台连接上的第一个请求；版本不符即 [`crate::error::ErrorCode::InvalidRequest`]。
+    /// First request on a new connection. A version mismatch returns
+    /// [`crate::error::ErrorCode::InvalidRequest`].
     Hello { client_version: String, protocol_version: u32 },
-    /// 订阅事件。之后本连接只推送所列主题。
+    /// Subscribe this connection to the listed event topics.
     Subscribe { topics: Vec<Topic> },
     Status,
-    /// 受理连接意图；结果见 `Event::State`。
+    /// Accept a connection intent. The result arrives in `Event::State`.
     Connect { node_id: NodeId, mode: RunMode },
     Disconnect,
-    /// 切换节点 = 新意图；**不回落**：切过去失败就停在失败，并如实报错。
+    /// A switch is a new intent. Report a failed switch without silently choosing another node.
     SwitchNode { node_id: NodeId },
     ListNodes,
-    /// 发起探测；每条结果以 `Event::Probe` 回来。
+    /// Start probes and deliver each result as `Event::Probe`.
     ProbeNodes { node_ids: Vec<NodeId> },
     GetSettings,
     PatchSettings { patch: SettingsPatch },
     ListSubscriptions,
     AddSubscription { url: String },
     RefreshSubscription { id: SubscriptionId },
-    /// 导入节点：解析用户**粘贴**的订阅原文 / 分享链接，写进本地目录（`NodeSource::Manual`）。
+    /// Parse pasted subscriptions or share links and add the nodes to the local manual catalog.
     ///
-    /// 为什么要有它：产品界面里没有别的入口能让用户把节点弄进来（远端拉取是另一条能力
-    /// `SubscriptionFetch`），而用户手里最常见的就是机场给的订阅原文或一串分享链接。
-    /// 这条指令**只做本地解析**（`xt-subs` 的四种格式自动嗅探），不联网。
+    /// This local entry point lets users import provider text and share links using xt-subs' four-format
+    /// detection. Fetching remote data uses the separate SubscriptionFetch capability.
     ///
-    /// `payload` 为空、或解析不出任何节点 → `InvalidRequest`（不静默导入 0 个）。
+    /// Empty payloads or input with no parseable nodes return InvalidRequest.
     ImportNodes { payload: String },
     TailLogs { lines: u32 },
 }
 
-/// daemon → 客户端（对请求的应答）。
+/// Daemon reply to a client request.
 ///
-/// **形状约束（踩过的坑）**：这里用 `#[serde(tag = "result")]`（内部 tag）。
-/// serde 的内部 tag 只支持 *结构体变体* 与 *单字段 struct/map 变体*；
-/// 写成 `Nodes(Vec<NodeView>)` 这种「单字段包序列」时，序列化会**在运行时**报
-/// `cannot serialize tagged newtype variant ... containing a sequence` —— 编译期看不出来，
-/// 只有真的发一次 `list_nodes` 才会炸。
-/// 所以凡是携带集合的应答一律写成结构体变体。回归守卫：`tests/wire.rs` 对每个变体做 round-trip。
+/// Serde's internally tagged `result` supports struct variants and newtype variants containing structs or
+/// maps. A newtype containing a sequence, such as `Nodes(Vec<NodeView>)`, compiles but fails to serialize at
+/// runtime. Use struct variants for collections. tests/wire.rs round-trips all variants to catch
+/// regressions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
@@ -72,14 +67,13 @@ pub enum Response {
     Settings(SettingsView),
     Subscriptions { subscriptions: Vec<SubscriptionView> },
     Logs { logs: Vec<LogLine> },
-    /// 意图已受理：终态一定会在事件流里出现（成功或失败都出现，不会石沉大海）。
+    /// Intent accepted. A later event reports success or failure.
     Accepted,
-    /// 同步完成的成功（没有需要等待的结果）。
+    /// Synchronous success. No later completion event is required.
     Ok,
 }
 
-/// 应答的两种结局。用显式 tag 而不是 `Result` 的默认表示，
-/// 是为了让 TypeScript 侧的类型窄化不需要任何技巧。
+/// Tagged outcomes allow TypeScript clients to narrow the result type directly.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Outcome {
@@ -97,7 +91,7 @@ impl Outcome {
     }
 }
 
-/// daemon → 客户端（主动推送）。
+/// Unsolicited daemon-to-client events.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
@@ -118,7 +112,8 @@ impl Event {
     }
 }
 
-/// 一根连接上跑的三种帧。`kind` 是判别式，长度前缀由 xt-ipc 负责。
+/// Three kinds of frames share one connection. `kind` identifies the variant; xt-ipc adds the length
+/// prefix.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Frame {

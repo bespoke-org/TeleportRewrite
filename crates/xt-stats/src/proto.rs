@@ -1,8 +1,7 @@
-//! 手写 protobuf + gRPC 分帧：只实现 Xray `StatsService.QueryStats` 用到的那两条消息。
+//! Protobuf codec and gRPC framing for the two Xray StatsService.QueryStats messages.
 //!
-//! 为什么不引 tonic/prost：这里只需要一个一元 RPC，报文结构简单到可以直接数清字段；
-//! 引入整条代码生成链（build.rs + protoc + 版本耦合）换来的是「proto 一升级就编译不过」，
-//! 而收益为零。真正需要的是**能被单元测试钉住的字节级行为** —— 下面每个函数都有测试。
+//! This single unary RPC has few fields. A small codec with byte-level tests avoids tonic/prost's build.rs,
+//! protoc and version coupling.
 //!
 //! ```text
 //! QueryStatsRequest  { string pattern = 1; bool reset = 2; }
@@ -12,7 +11,7 @@
 
 use xt_contract::error::{ErrorBody, ErrorCode};
 
-/// 单个计数器的名字（`inbound>>>socks>>>traffic>>>downlink`）与原始值。
+/// One counter name (for example inbound>>>socks>>>traffic>>>downlink) and its raw value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatEntry {
     pub name: String,
@@ -20,9 +19,8 @@ pub struct StatEntry {
 }
 
 fn malformed(message: impl Into<String>) -> ErrorBody {
-    // 解析失败不是「系统 IO」，但它确实来自对端字节；用 Io 而不是 Internal：
-    // Internal 的含义是「我们自己的不变量坏了」，把对端发来的畸形字节说成我们的 bug
-    // 会让人查错方向。
+    // Classify malformed peer data as Io. Internal denotes a violated local invariant and would misidentify
+    // the source.
     ErrorBody::new(ErrorCode::Io, message)
 }
 
@@ -40,20 +38,20 @@ fn put_varint(mut v: u64, out: &mut Vec<u8>) {
     }
 }
 
-/// 写一个 length-delimited 字段（wire type 2）。
+/// Write a length-delimited field (wire type 2).
 fn put_bytes(field: u32, data: &[u8], out: &mut Vec<u8>) {
     put_varint(u64::from(field) << 3 | 2, out);
     put_varint(data.len() as u64, out);
     out.extend_from_slice(data);
 }
 
-/// 读 varint，返回 (值, 新下标)。
+/// Read a varint and return (value, next index).
 fn read_varint(buf: &[u8], mut i: usize) -> Result<(u64, usize), ErrorBody> {
     let mut value = 0u64;
     let mut shift = 0u32;
     loop {
         let Some(&byte) = buf.get(i) else {
-            return Err(malformed("protobuf 在 varint 中途截断"));
+            return Err(malformed("Truncated protobuf varint"));
         };
         i += 1;
         value |= u64::from(byte & 0x7f) << shift;
@@ -62,7 +60,7 @@ fn read_varint(buf: &[u8], mut i: usize) -> Result<(u64, usize), ErrorBody> {
         }
         shift += 7;
         if shift >= 64 {
-            return Err(malformed("protobuf varint 超过 64 位"));
+            return Err(malformed("Protobuf varint exceeds 64 bits"));
         }
     }
 }
@@ -72,7 +70,7 @@ enum FieldValue {
     Bytes(Vec<u8>),
 }
 
-/// 依次读出一个消息的所有字段。
+/// Read all message fields in order.
 fn read_fields(buf: &[u8]) -> Result<Vec<(u32, FieldValue)>, ErrorBody> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -94,22 +92,21 @@ fn read_fields(buf: &[u8]) -> Result<Vec<(u32, FieldValue)>, ErrorBody> {
                 let end = i
                     .checked_add(len)
                     .filter(|e| *e <= buf.len())
-                    .ok_or_else(|| malformed("protobuf 字段长度越界"))?;
+                    .ok_or_else(|| malformed("Protobuf field length out of bounds"))?;
                 out.push((field, FieldValue::Bytes(buf[i..end].to_vec())));
                 i = end;
             }
-            // 我们只发/收上面两种 wire type；别的类型说明字节流已经错位，
-            // 继续解析只会读出垃圾数字 —— 那比报错更糟。
-            other => return Err(malformed(format!("protobuf wire type {other} 不受支持"))),
+            // Only the two expected wire types are supported. Reject other types rather than reading
+            // misaligned counters.
+            other => return Err(malformed(format!("Unsupported protobuf wire type {other}"))),
         }
     }
     Ok(out)
 }
 
-/// 构造 `QueryStatsRequest`。`pattern` 为空表示「全部计数器」。
+/// Build QueryStatsRequest. An empty pattern selects all counters.
 ///
-/// `reset` 固定传 false：我们只读不重置。重置会让计数器归零，
-/// 而界面上「流量突然清零」正是用户最不能接受的假象。
+/// Always set reset to false. Reading statistics must not reset the user's traffic totals.
 pub fn encode_query_stats_request(pattern: &str) -> Vec<u8> {
     let mut out = Vec::new();
     if !pattern.is_empty() {
@@ -118,15 +115,15 @@ pub fn encode_query_stats_request(pattern: &str) -> Vec<u8> {
     out
 }
 
-/// 解析 `QueryStatsResponse`。
+/// Decode QueryStatsResponse.
 pub fn decode_query_stats_response(buf: &[u8]) -> Result<Vec<StatEntry>, ErrorBody> {
     let mut stats = Vec::new();
     for (field, value) in read_fields(buf)? {
         if field != 1 {
-            continue; // 未知字段按 protobuf 约定跳过
+            continue; // Skip unknown fields per the protobuf convention.
         }
         let FieldValue::Bytes(stat) = value else {
-            return Err(malformed("Stat 字段的 wire type 不是 length-delimited"));
+            return Err(malformed("Stat field must have length-delimited wire type"));
         };
         let mut name = String::new();
         let mut val = 0i64;
@@ -137,7 +134,7 @@ pub fn decode_query_stats_response(buf: &[u8]) -> Result<Vec<StatEntry>, ErrorBo
                 _ => {}
             }
         }
-        // 没有名字的条目无法溯源到任何真实计数器，直接丢弃而不是塞个空名。
+        // Discard unnamed entries because they cannot be traced to a counter.
         if !name.is_empty() {
             stats.push(StatEntry { name, value: val });
         }
@@ -145,28 +142,28 @@ pub fn decode_query_stats_response(buf: &[u8]) -> Result<Vec<StatEntry>, ErrorBo
     Ok(stats)
 }
 
-/// gRPC 消息帧：1 字节压缩标志 + 4 字节大端长度 + 消息体。
+/// gRPC framing: compression flag (1 byte), big-endian length (4 bytes), then payload.
 pub fn encode_grpc_frame(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 5);
-    out.push(0); // 不压缩
+    out.push(0); // Uncompressed
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     out.extend_from_slice(payload);
     out
 }
 
-/// 从响应体里取出第一条消息；多余数据（如果有）忽略。
+/// Decode the first message in the response body and ignore trailing bytes.
 pub fn decode_grpc_frame(buf: &[u8]) -> Result<&[u8], ErrorBody> {
     if buf.len() < 5 {
-        return Err(malformed(format!("gRPC 响应只有 {} 字节，读不出帧头", buf.len())));
+        return Err(malformed(format!("gRPC response is only {} bytes, too short for a frame header", buf.len())));
     }
     if buf[0] != 0 {
-        return Err(malformed("gRPC 响应使用了压缩，本实现不支持"));
+        return Err(malformed("Compressed gRPC responses are unsupported"));
     }
     let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
     let end = 5usize
         .checked_add(len)
         .filter(|e| *e <= buf.len())
-        .ok_or_else(|| malformed(format!("gRPC 帧声明 {len} 字节，实际只有 {}", buf.len() - 5)))?;
+        .ok_or_else(|| malformed(format!("gRPC frame declares {len} bytes but only {} are available", buf.len() - 5)))?;
     Ok(&buf[5..end])
 }
 
@@ -185,8 +182,8 @@ mod tests {
         assert_eq!(encode_query_stats_request("abc"), vec![0x0a, 0x03, b'a', b'b', b'c']);
     }
 
-    /// 用**真实核心抓下来的响应前缀**做夹具（旧仓库实测采样）：
-    /// `Stat{name:"outbound>>>api>>>traffic>>>uplink"}`（value=0 被省略）。
+    /// Captured response prefix from the original repository's real core sample:
+    /// Stat{name:"outbound>>>api>>>traffic>>>uplink"} omits its zero value.
     #[test]
     fn decodes_a_real_response_prefix() {
         let raw: Vec<u8> = vec![
@@ -218,7 +215,7 @@ mod tests {
         for v in [0u64, 1, 127, 128, 300, 16_383, 16_384, u32::MAX as u64, u64::MAX] {
             let mut buf = Vec::new();
             put_varint(v, &mut buf);
-            assert_eq!(read_varint(&buf, 0).unwrap(), (v, buf.len()), "值 {v}");
+            assert_eq!(read_varint(&buf, 0).unwrap(), (v, buf.len()), "value {v}");
         }
     }
 

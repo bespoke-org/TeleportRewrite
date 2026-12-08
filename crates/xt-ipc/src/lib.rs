@@ -1,14 +1,8 @@
-//! xt-ipc —— 本机 IPC：AF_UNIX + 4 字节大端长度前缀 JSON 帧，client/server
-//!
-//! 所有者：backend-1。职责边界见 docs/architecture/00-CONTRACT-FREEZE.md。
-//!
-//! 帧格式：`u32 大端长度 || JSON 帧体`，长度只算帧体，上限 [`MAX_FRAME_BYTES`]。
-//! 为什么不分片：超过上限几乎一定是 bug，而分片会把「一帧」变成需要状态机的
-//! 字节流 —— 出错时谁也说不清丢的是哪一半。宁可当场拒绝。
-//!
-//! 为什么没有等待：读侧永远由 `read_exact` 的完成事件唤醒，写侧直接写；
-//! 请求/响应用 oneshot 分发，事件用 broadcast 广播。整条链路里没有一个
-//! 「等一会儿再看看」的地方。
+//! Local AF_UNIX client and server using length-prefixed JSON frames.
+//! Owner: backend-1. See docs/architecture/00-CONTRACT-FREEZE.md. Frames start with a big-endian
+//! u32 payload length bounded by MAX_FRAME_BYTES. Reject oversized frames instead of fragmenting
+//! them. The transport waits for actual I/O, dispatches responses via oneshot channels and
+//! broadcasts events.
 
 use std::collections::HashMap;
 use std::os::unix::fs::FileTypeExt;
@@ -26,18 +20,18 @@ use xt_contract::model::{DaemonHello, Notice, NoticeSeverity, Topic, ALL_TOPICS}
 use xt_contract::protocol::{Event, EventSeq, Frame, Outcome, Request, RequestId, Response};
 use xt_contract::MAX_FRAME_BYTES;
 
-/// 每个 `Client` 的事件缓冲。慢消费者只会丢自己的事件（不阻塞 daemon），
-/// 丢帧会被 `Event.seq` 的连续性检查发现并如实报出来。
+/// Per-client event buffer. Slow consumers lose only their own events. Sequence checks report gaps
+/// without blocking the daemon.
 const CLIENT_EVENT_CAPACITY: usize = 256;
 
-/// 握手占用的两个 RequestId；业务请求从它们之后开始编号。
+/// Reserve the first two request IDs for the handshake.
 const HELLO_REQUEST_ID: RequestId = 1;
 const SUBSCRIBE_REQUEST_ID: RequestId = 2;
 const FIRST_REQUEST_ID: RequestId = 3;
 
-/// 把一帧编成 `长度前缀 || JSON`。超限**当场**返回 invalid_request。
+/// Encode length-prefixed JSON. Oversized payloads immediately produce invalid_request.
 pub fn encode(frame: &Frame) -> Result<Vec<u8>, ErrorBody> {
-    let body = serde_json::to_vec(frame).map_err(|e| bad_request(format!("帧序列化失败：{e}")))?;
+    let body = serde_json::to_vec(frame).map_err(|e| bad_request(format!("Frame serialization failed: {e}")))?;
     let len = u32::try_from(body.len()).map_err(|_| frame_too_big(body.len()))?;
     check_len(len)?;
     let mut bytes = Vec::with_capacity(4 + body.len());
@@ -46,12 +40,12 @@ pub fn encode(frame: &Frame) -> Result<Vec<u8>, ErrorBody> {
     Ok(bytes)
 }
 
-/// 从一帧完整字节（含 4 字节前缀）解出 [`Frame`]。
-/// 长度声明必须与实际帧体**完全相等**：多一个字节少一个字节都是 invalid_request。
+/// Decode a complete Frame including its four-byte prefix. Reject both truncated and trailing
+/// bytes.
 pub fn decode(bytes: &[u8]) -> Result<Frame, ErrorBody> {
     if bytes.len() < 4 {
         return Err(bad_request(format!(
-            "帧只有 {} 字节，不足 4 字节长度前缀",
+            "Frame has only {} bytes. A four-byte length prefix is required.",
             bytes.len()
         )));
     }
@@ -59,11 +53,11 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, ErrorBody> {
     let len = check_len(u32::from_be_bytes([header[0], header[1], header[2], header[3]]))? as usize;
     if body.len() != len {
         return Err(bad_request(format!(
-            "长度前缀声明 {len} 字节，实际帧体 {} 字节：不允许分片或多余字节",
+            "Length prefix declares {len} bytes, actual payload {} bytes. Fragmentation or trailing bytes are not allowed.",
             body.len()
         )));
     }
-    serde_json::from_slice(body).map_err(|e| bad_request(format!("帧体不是合法的 Frame JSON：{e}")))
+    serde_json::from_slice(body).map_err(|e| bad_request(format!("Invalid Frame JSON: {e}")))
 }
 
 fn check_len(len: u32) -> Result<u32, ErrorBody> {
@@ -76,44 +70,40 @@ fn check_len(len: u32) -> Result<u32, ErrorBody> {
 fn frame_too_big(len: usize) -> ErrorBody {
     ErrorBody::new(
         ErrorCode::InvalidRequest,
-        format!("帧体 {len} 字节超过上限 {MAX_FRAME_BYTES} 字节：不允许分片"),
+        format!("Frame size {len} exceeds the {MAX_FRAME_BYTES}-byte limit. Fragmentation is not allowed."),
     )
 }
 
-/// AF_UNIX 服务端。
+/// AF_UNIX server.
 pub struct Server {
     listener: UnixListener,
     path: PathBuf,
 }
 
 impl Server {
-    /// 绑定 AF_UNIX 监听。上次崩溃留下的 socket 文件会让 bind 直接失败，
-    /// 所以先清掉它 —— 但**只删确实是 socket 的那一个文件**：目录、普通文件
-    /// 一律拒绝，绝不覆盖。误删用户文件比启动失败严重得多。
+    /// Bind an AF_UNIX listener. Remove an existing socket left by a crash but never replace a file
+    /// or directory.
     pub async fn bind(path: &Path) -> Result<Server, ErrorBody> {
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_socket() => {
                 std::fs::remove_file(path)
-                    .map_err(|e| io_error(format!("删除残留 socket {} 失败", path.display()), e))?;
-                tracing::info!(path = %path.display(), "清掉上次残留的 socket 文件");
+                    .map_err(|e| io_error(format!("Could not remove stale socket {}", path.display()), e))?;
+                tracing::info!(path = %path.display(), "Removed stale socket file");
             }
             Ok(_) => {
                 return Err(ErrorBody::new(
                     ErrorCode::Io,
-                    format!("{} 已存在且不是 socket 文件，拒绝覆盖", path.display()),
+                    format!("{} already exists and is not a socket. Refusing to replace it.", path.display()),
                 ))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_error(format!("探测 {} 失败", path.display()), e)),
+            Err(e) => return Err(io_error(format!("Could not inspect {}", path.display()), e)),
         }
         let listener = UnixListener::bind(path)
-            .map_err(|e| io_error(format!("绑定 {} 失败", path.display()), e))?;
-        // 权限收紧到 0600。为什么：unix socket 的**文件权限**就是 connect() 的门禁，
-        // 而这条连接上会回传含订阅令牌的 URL（`ListSubscriptions`）。按 umask 默认
-        // 往往是 0755，同机其他用户就能连上来读。
-        //
-        // **best-effort 而不是硬失败**：拿不到权限时宁可照常启动（并如实告警），
-        // 也不要让「一个 chmod 失败」把 daemon 挡在启动之外 —— 那才是更大的故障。
+            .map_err(|e| io_error(format!("Could not bind {}", path.display()), e))?;
+        // Restrict the socket to mode 0600. ListSubscriptions may return URLs with access tokens,
+        // and ordinary umask defaults can leave the socket accessible to other users.
+        // If chmod fails, continue serving and warn about the permissions.
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::Permissions::from_mode(0o600);
@@ -121,20 +111,20 @@ impl Server {
                 tracing::warn!(
                     error = %error,
                     path = %path.display(),
-                    "socket 权限收紧到 0600 失败：同机其他用户可能连上它并读到订阅 URL"
+                    "Could not restrict socket permissions to 0600. Other local users may be able to read subscription URLs."
                 );
             }
         }
         Ok(Server { listener, path: path.to_path_buf() })
     }
 
-    /// 接受一条连接。每条连接是独立的帧流；daemon 为每条连接开一个任务。
+    /// Accept one independent frame stream. The daemon spawns a task for each connection.
     pub async fn accept(&self) -> Result<Connection, ErrorBody> {
         let (stream, _addr) = self
             .listener
             .accept()
             .await
-            .map_err(|e| io_error("accept 失败", e))?;
+            .map_err(|e| io_error("Accept failed", e))?;
         Ok(Connection::from_stream(stream))
     }
 
@@ -143,8 +133,8 @@ impl Server {
     }
 }
 
-/// 服务端的一条连接。读写各占一个半连接，所以 `next_frame` 与 `send`
-/// 都只需要 `&mut self`：单任务里用一个 `tokio::select!` 就能边收边推。
+/// One server-side connection. Separate read and write halves allow a single task to select between
+/// receiving requests and sending events.
 pub struct Connection {
     reader: FrameReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
@@ -156,9 +146,8 @@ impl Connection {
         Connection { reader: FrameReader::new(reader), writer }
     }
 
-    /// 下一帧（**取消安全**，见 [`FrameReader`]）。对端关闭（或帧读到一半就断）
-    /// → `Err`，`code = Io`，`detail.eof = true`。这里不返回 `Option`：调用方
-    /// 需要区分的是「正常帧」与「连接没了」，而后者在契约里就是一个具体错误。
+    /// Read the next frame, cancellation-safely, using FrameReader. EOF, including partial-frame
+    /// EOF, returns Io with detail.eof set to true.
     pub async fn next_frame(&mut self) -> Result<Frame, ErrorBody> {
         self.reader.next_frame().await
     }
@@ -168,13 +157,10 @@ impl Connection {
     }
 }
 
-/// 读侧缓冲。存在的唯一理由：**`read_exact` 不是取消安全的**。
-///
-/// daemon 会把 `Connection::next_frame()` 和事件推送放在同一个 `tokio::select!` 里；
-/// 事件分支先就绪时，next_frame 的 future 会被 drop。如果已读字节只存在 future 的
-/// 局部变量里，那一半帧就永久丢了，下一轮会把帧体当成长度头 —— 只在事件恰好打断时
-/// 复现的随机 JSON 解析失败。所以：await 点只用取消安全的 [`AsyncReadExt::read`]，
-/// 读到的字节立刻搬进 `self.buffer`（属于连接，不属于 future）。
+/// Connection-owned buffer to keep reads cancellation-safe.
+/// Connection::next_frame competes with outgoing events in tokio::select!. Using read_exact with
+/// future-local storage could lose a partial frame when that branch is cancelled. Use
+/// AsyncReadExt::read and move received bytes directly into self.buffer.
 struct FrameReader<R> {
     reader: R,
     buffer: Vec<u8>,
@@ -197,15 +183,15 @@ where
             let read = match self.reader.read(&mut chunk).await {
                 Ok(0) => return Err(peer_closed(self.buffer.is_empty())),
                 Ok(read) => read,
-                Err(error) => return Err(io_error("读 socket 失败", error)),
+                Err(error) => return Err(io_error("Socket read failed", error)),
             };
             self.buffer.extend_from_slice(&chunk[..read]);
         }
     }
 }
 
-/// 缓冲够一帧就取走；不够就 `Ok(None)` 继续读。长度超限**不必等帧体到齐**，
-/// 当场拒绝。
+/// Extract a complete frame or return Ok(None) for more data. Reject excessive declared lengths
+/// immediately.
 fn take_frame(buffer: &mut Vec<u8>) -> Result<Option<Frame>, ErrorBody> {
     if buffer.len() < 4 {
         return Ok(None);
@@ -220,8 +206,7 @@ fn take_frame(buffer: &mut Vec<u8>) -> Result<Option<Frame>, ErrorBody> {
     Ok(Some(frame))
 }
 
-/// 本机客户端。`connect` 内部完成 hello 握手与版本校验，所以构造成功即
-/// 意味着「协议一致」这件事已经被证明，而不是被假设。
+/// A local client. Construction performs hello and verifies the protocol version.
 pub struct Client {
     inner: Arc<ClientInner>,
     reader_task: tokio::task::JoinHandle<()>,
@@ -234,21 +219,22 @@ struct ClientInner {
     events: broadcast::Sender<Event>,
     topics: Vec<Topic>,
     last_seq: Mutex<Option<EventSeq>>,
-    /// `None` = 连接已关闭。之后任何 request 立刻得到 Io，而不是写进死 socket。
+    /// None means the connection closed. Further requests immediately return Io.
     writer: Mutex<Option<OwnedWriteHalf>>,
 }
 
 impl Client {
-    /// 连接 daemon 并完成握手。`client_version` 只用于上报真实版本（UI 顶栏显示），
-    /// 协议兼容性由 [`xt_contract::PROTOCOL_VERSION`] 严格判定：不符即拒绝，不做兼容分支。
+    /// Connect and complete the handshake. client_version identifies the client for display. Reject
+    /// versions that differ from xt_contract::PROTOCOL_VERSION.
     pub async fn connect(path: &Path, client_version: &str) -> Result<Client, ErrorBody> {
         let stream = UnixStream::connect(path)
             .await
-            .map_err(|e| io_error(format!("连接 {} 失败", path.display()), e))?;
+            .map_err(|e| io_error(format!("Could not connect to {}", path.display()), e))?;
         let (reader, mut writer) = stream.into_split();
         let mut reader = FrameReader::new(reader);
 
-        // 握手在读循环启动前同步完成：Client 一旦构造成功，hello 就是真实观测值。
+        // Complete the handshake before starting the read loop so Client always has the daemon's
+        // actual hello.
         write_frame(
             &mut writer,
             &Frame::request(
@@ -262,18 +248,18 @@ impl Client {
         .await?;
         let hello = match expect_response(&mut reader, HELLO_REQUEST_ID, "hello").await? {
             Response::Hello(hello) => hello,
-            other => return Err(internal(format!("hello 期望 Response::Hello，收到 {other:?}"))),
+            other => return Err(internal(format!("hello expected Response::Hello, got {other:?}"))),
         };
         if hello.protocol_version != xt_contract::PROTOCOL_VERSION {
             return Err(bad_request(format!(
-                "daemon 协议版本 {} 与本客户端 {} 不符，拒绝连接",
+                "Daemon protocol version {} does not match client protocol version {}. Refusing connection.",
                 hello.protocol_version,
                 xt_contract::PROTOCOL_VERSION
             )));
         }
 
-        // 公开形状只有 `events()`，没有 subscribe 入口，因此建立连接即订阅全部主题，
-        // 由消费方自己挑。服务端仍按 topic 过滤，读循环再校验一次。
+        // Subscribe to all topics on connect because events() has no topic argument. The server
+        // filters topics and the read loop checks them again.
         let topics = ALL_TOPICS.to_vec();
         write_frame(
             &mut writer,
@@ -283,7 +269,7 @@ impl Client {
         match expect_response(&mut reader, SUBSCRIBE_REQUEST_ID, "subscribe").await? {
             Response::Subscribed { .. } => {}
             other => {
-                return Err(internal(format!("subscribe 期望 Response::Subscribed，收到 {other:?}")))
+                return Err(internal(format!("subscribe expected Response::Subscribed, got {other:?}")))
             }
         }
 
@@ -301,8 +287,8 @@ impl Client {
         Ok(Client { inner, reader_task })
     }
 
-    /// 发一个请求并等它的响应。`&self`：连接内部自己做 id 分发，
-    /// 所以多条请求可以并发；Event 帧不会插队到返回值里，它们走 [`Client::events`]。
+    /// Send a request and wait for its response. Requests may run concurrently because the client
+    /// matches IDs. Events arrive independently via Client::events.
     pub async fn request(&self, request: Request) -> Result<Response, ErrorBody> {
         let id = self.inner.next_request_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
@@ -320,27 +306,27 @@ impl Client {
             return Err(error);
         }
 
-        // 读循环保证：连接一断就把所有在途请求唤醒成 Io。所以这里不会无限等。
+        // The reader resolves every outstanding request with Io when the connection closes.
         match receiver.await {
             Ok(result) => result,
             Err(_) => Err(closed_error()),
         }
     }
 
-    /// 事件流。读循环已按订阅主题过滤；广播语义下慢消费者丢自己的帧。
-    ///
-    /// 调用次序：**先 `events()`，再触发会产生事件的操作**。契约里没有事件重放，
-    /// 所以订阅之前已经广播出去的事件不会被补发（幸好丢帧会被 seq 检查发现）。
+    /// Stream subscribed events. Broadcast consumers can lag independently.
+    /// Call events() before triggering an operation whose events you need. The daemon does not
+    /// replay earlier events. Sequence checking detects gaps in delivery.
     pub fn events(&self) -> broadcast::Receiver<Event> {
         self.inner.events.subscribe()
     }
 
-    /// daemon 的真实身份（版本 / pid / 协议版本），来自握手响应而非本地常量。
+    /// Actual daemon version, PID and protocol version from the handshake.
     pub fn hello(&self) -> &DaemonHello {
         &self.inner.hello
     }
 
-    /// 主动关闭：先停读循环，再关写半（对端立刻看到 EOF），最后唤醒残余请求。
+    /// Close explicitly: stop the reader, close the writer so the peer sees EOF, then wake pending
+    /// requests.
     pub async fn close(self) {
         self.reader_task.abort();
         let half = self.inner.writer.lock().await.take();
@@ -353,14 +339,13 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        // 没有显式 close 时也要收掉读循环，否则任务会一直挂到进程结束。
+        // Stop the reader even when close was not called explicitly.
         self.reader_task.abort();
     }
 }
 
 impl ClientInner {
-    /// 把当前所有在途请求唤醒成同一个错误。连接断了就没有任何请求还能有结果，
-    /// 让它们永远挂着是最糟糕的选择。
+    /// Resolve all outstanding requests with the same error when their connection fails.
     async fn fail_pending(&self, error: ErrorBody) {
         let waiters: Vec<_> = {
             let mut guard = self.pending.lock().await;
@@ -382,10 +367,10 @@ impl ClientInner {
                 let _ = sender.send(result);
             }
             None => {
-                // 响应 id 对不上任何在途请求 = 对端的 id 分发坏了。此时整条连接的
-                // 结果都不可信，所以不是「忽略这一帧」，而是把所有在途请求判为 internal。
-                tracing::error!(id, "收到没有对应请求的响应，所有在途请求判定为 internal");
-                self.fail_pending(internal(format!("响应 id {id} 与任何在途请求都不匹配")))
+                // An unmatched response ID invalidates the connection's request mapping. Fail all
+                // in-flight requests with Internal.
+                tracing::error!(id, "Received a response with no matching request. Failing in-flight requests with Internal.");
+                self.fail_pending(internal(format!("Response ID {id} matches no pending request")))
                     .await;
             }
         }
@@ -402,13 +387,12 @@ impl ClientInner {
             gap
         };
         if let Some(expected) = gap {
-            // 契约要求：丢帧必须如实报出来，不能静默漂移。这里生成一条本地
-            // Notice（这是真实观测到的事实），而不是伪造缺失的那几帧。
-            tracing::error!(expected, seq, "事件序号不连续");
+            // Emit a local notice for observed gaps. Do not fabricate the missing events.
+            tracing::error!(expected, seq, "Event sequence gap");
             let notice = Notice {
                 severity: NoticeSeverity::Error,
                 code: ErrorCode::Internal,
-                message: format!("事件序号不连续：期望 {expected}，收到 {seq}"),
+                message: format!("Event sequence gap: expected {expected}, received {seq}"),
                 at_ms: now_ms(),
             };
             let _ = self.events.send(Event::Notice { notice });
@@ -417,16 +401,16 @@ impl ClientInner {
     }
 }
 
-/// 读循环：它是这条连接唯一的读侧所有者。Response 按 id 分发；Event 广播；
-/// 退出前把在途请求全部唤醒。
+/// Sole reader for this connection. Dispatch responses by ID, broadcast events and wake pending
+/// callers when the loop ends.
 async fn reader_loop(mut reader: FrameReader<OwnedReadHalf>, inner: Arc<ClientInner>) {
     loop {
         match reader.next_frame().await {
             Ok(Frame::Response { id, outcome }) => inner.settle(id, outcome).await,
             Ok(Frame::Event { seq, event }) => inner.deliver_event(seq, event).await,
             Ok(Frame::Request { id, .. }) => {
-                // 方向被搞反了：客户端连接上不该收到 Request。对端 bug，必须留日志。
-                tracing::error!(id, "客户端连接收到 Request 帧（方向错误），已忽略");
+                // A Request on the client side is a protocol error. Record it in the log.
+                tracing::error!(id, "Received unexpected Request frame on client connection. Ignoring frame.");
             }
             Err(error) => {
                 inner.fail_pending(error).await;
@@ -436,7 +420,7 @@ async fn reader_loop(mut reader: FrameReader<OwnedReadHalf>, inner: Arc<ClientIn
     }
 }
 
-/// 等一个指定 id 的响应（只用于握手阶段的同步往返）。
+/// Wait for the specified response ID during the synchronous handshake.
 async fn expect_response<R>(
     reader: &mut FrameReader<R>,
     expected_id: RequestId,
@@ -451,10 +435,10 @@ where
             Outcome::Error { error } => Err(error),
         },
         Frame::Response { id, .. } => Err(internal(format!(
-            "{what} 响应 id 不匹配：期望 {expected_id}，收到 {id}"
+            "{what} response ID mismatch: expected {expected_id}, received {id}"
         ))),
-        Frame::Event { .. } => Err(internal(format!("{what} 之前收到事件帧"))),
-        Frame::Request { .. } => Err(internal(format!("{what} 之前收到请求帧"))),
+        Frame::Event { .. } => Err(internal(format!("Received event before {what}"))),
+        Frame::Request { .. } => Err(internal(format!("Received request before {what}"))),
     }
 }
 
@@ -463,26 +447,26 @@ where
     W: AsyncWrite + Unpin,
 {
     let bytes = encode(frame)?;
-    writer.write_all(&bytes).await.map_err(|e| io_error("写帧失败", e))?;
-    writer.flush().await.map_err(|e| io_error("刷新帧失败", e))
+    writer.write_all(&bytes).await.map_err(|e| io_error("Frame write failed", e))?;
+    writer.flush().await.map_err(|e| io_error("Frame flush failed", e))
 }
 
 fn peer_closed(clean: bool) -> ErrorBody {
     let message = if clean {
-        "对端已关闭连接"
+        "Peer closed the connection"
     } else {
-        "对端在帧读完之前关闭了连接"
+        "Peer closed the connection before the frame was complete"
     };
     ErrorBody::new(ErrorCode::Io, message)
         .with_detail(serde_json::json!({ "eof": true, "partial_frame": !clean }))
 }
 
 fn closed_error() -> ErrorBody {
-    ErrorBody::new(ErrorCode::Io, "与 daemon 的连接已关闭")
+    ErrorBody::new(ErrorCode::Io, "Connection to daemon is closed")
 }
 
 fn io_error(what: impl std::fmt::Display, error: std::io::Error) -> ErrorBody {
-    ErrorBody::new(ErrorCode::Io, format!("{what}：{error}"))
+    ErrorBody::new(ErrorCode::Io, format!("{what}: {error}"))
         .with_detail(serde_json::json!({ "kind": format!("{:?}", error.kind()) }))
 }
 

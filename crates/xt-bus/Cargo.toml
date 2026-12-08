@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "进程内事件总线：watch/broadcast，无轮询"
+description = "In-process event bus using watch and broadcast channels without polling"
 
 [dependencies]
 tokio.workspace = true

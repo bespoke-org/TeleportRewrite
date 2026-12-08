@@ -1,10 +1,9 @@
-//! macOS 编排层：把 utun/地址/路由/DNS/快照 串成两阶段流程。
+//! macOS setup orchestrates utun, addressing, routes, DNS and snapshots in two phases.
 //!
-//! 两阶段（对应 §5 的 `tun_up` / `commit_routes`）：
-//! 1. `tun_up`：建卡 + 配地址 + 装 bypass 路由 + 落快照（**不碰默认路由/DNS**）；
-//! 2. `commit_routes`：装 default 路由 + 改 DNS，落成 `Up`。
+//! Section 5 specifies two phases: tun_up creates the interface, assigns addresses, installs bypass routes
+//! and saves a snapshot. commit_routes then installs default routes, changes DNS and marks the session Up.
 //!
-//! 断开走 `tun_down`，按快照倒序撤销；崩溃残留由 `restore_stale` 处理。
+//! tun_down reverses setup from the snapshot. restore_stale handles interrupted sessions.
 
 pub(crate) mod dns;
 pub(crate) mod netif;
@@ -21,11 +20,11 @@ use xt_contract::error::{bad_request, conflict, internal, not_found, ErrorBody, 
 use crate::model::{InstalledRoute, RouteVia, SessionState, Snapshot, TunRequest, TunSession};
 use crate::validate;
 
-/// 快照目录（helper 的 root 状态目录）。`restore_stale` 单独收一个 `state_dir`
-/// 以便 helper 按自己的配置传；会话函数用这个固定默认值。
+/// Root helper state directory for session snapshots. Session functions use this default; restore_stale
+/// accepts the helper's configured state_dir.
 pub(crate) const DEFAULT_STATE_DIR: &str = "/Library/Application Support/XrayTun";
 
-/// 外部命令绝对路径，永不依赖 `PATH`。
+/// Absolute paths for external commands; no PATH lookup.
 pub(crate) mod tools {
     pub const IFCONFIG: &str = "/sbin/ifconfig";
     pub const ROUTE: &str = "/sbin/route";
@@ -33,20 +32,20 @@ pub(crate) mod tools {
     pub const NETWORKSETUP: &str = "/usr/sbin/networksetup";
 }
 
-/// 真正执行外部命令。**只用绝对路径 + argv 数组，永不经过 shell**——
-/// 这是 helper 安全性的基石：任何来自 GUI 的字符串都不可能被解释成 shell 语法。
+/// Execute an absolute program path with separate arguments, so GUI-provided values cannot become shell
+/// syntax.
 ///
-/// 失败时把 `stderr` 塞进 `detail`，让 `route::delete` 能判断「路由本就不存在」。
+/// Include stderr in error detail so route::delete can recognize missing routes.
 pub(crate) fn run(program: &str, args: &[String]) -> Result<String, ErrorBody> {
     let output = std::process::Command::new(program)
         .args(args)
         .output()
-        .map_err(|e| ErrorBody::new(ErrorCode::Io, format!("执行 {program} 失败：{e}")))?;
+        .map_err(|e| ErrorBody::new(ErrorCode::Io, format!("Failed to execute {program}: {e}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(ErrorBody::new(
             ErrorCode::Io,
-            format!("{program} 执行失败（退出码 {:?}）", output.status.code()),
+            format!("{program} failed (exit code {:?})", output.status.code()),
         )
         .with_detail(serde_json::json!({
             "program": program,
@@ -65,8 +64,7 @@ pub(crate) fn args(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
-/// 当前活跃会话。helper 一次只服务一个 TUN 会话；fd 在 `tun_up` 与 `take_fd`
-/// 之间由本进程持有。
+/// The helper serves one active TUN session and owns the fd between tun_up and take_fd.
 struct ActiveSession {
     id: String,
     fd: Option<RawFd>,
@@ -74,20 +72,20 @@ struct ActiveSession {
 
 static ACTIVE: Mutex<Option<ActiveSession>> = Mutex::new(None);
 
-/// 发现物理上行（默认路由指向的网卡 [+ 网关]）。
+/// Find the physical uplink interface and optional gateway from the default route.
 ///
-/// 只读：跑一次 `route -n get default`，不改任何系统状态。失败（例如没有默认路由）
-/// 原样上报 —— 调用方**不许**退回到写死的网卡名（那会让 direct 出站绑错网卡）。
+/// Run a read-only route query and propagate failures, such as a missing default route. Guessing an
+/// interface name could bind direct traffic to the wrong interface.
 pub(crate) fn discover_physical() -> Result<crate::model::PhysicalUplink, ErrorBody> {
     route::discover_physical()
 }
 
 pub(crate) fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
-    // 会话级排他：同一时刻只能有一张 TUN。
+    // Only one TUN session may be active at a time.
     {
-        let guard = ACTIVE.lock().map_err(|_| internal("会话锁中毒"))?;
+        let guard = ACTIVE.lock().map_err(|_| internal("session lock poisoned"))?;
         if guard.is_some() {
-            return Err(conflict("已存在活跃 TUN 会话"));
+            return Err(conflict("a TUN session is already active"));
         }
     }
 
@@ -98,11 +96,11 @@ pub(crate) fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
     let physical = route::discover_physical()?;
     let gateway = physical
         .gateway
-        .ok_or_else(|| bad_request("物理上行没有默认网关，无法装旁路路由"))?;
+        .ok_or_else(|| bad_request("physical uplink has no default gateway for bypass routes"))?;
 
     let (fd, interface) = utun::create()?;
 
-    // 建卡之后的任何失败都要拆卡（关 fd 即销毁 utun）。
+    // Any failure after interface creation must close the fd to destroy the utun.
     let built = (|| -> Result<Snapshot, ErrorBody> {
         for addr in &addresses {
             netif::configure_address(&interface, addr, req.mtu)?;
@@ -144,14 +142,14 @@ pub(crate) fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
                 id: snap.session_id.clone(),
                 interface: snap.interface.clone(),
             };
-            *ACTIVE.lock().map_err(|_| internal("会话锁中毒"))? = Some(ActiveSession {
+            *ACTIVE.lock().map_err(|_| internal("session lock poisoned"))? = Some(ActiveSession {
                 id: snap.session_id,
                 fd: Some(fd),
             });
             Ok(session)
         }
         Err(e) => {
-            // SAFETY: fd 是本进程刚创建的 utun，尚未交出。
+            // SAFETY: this process just created the utun fd and still owns it.
             unsafe { libc::close(fd) };
             Err(e)
         }
@@ -159,34 +157,34 @@ pub(crate) fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
 }
 
 pub(crate) fn take_fd(session: &TunSession) -> Result<RawFd, ErrorBody> {
-    let mut guard = ACTIVE.lock().map_err(|_| internal("会话锁中毒"))?;
-    let active = guard.as_mut().ok_or_else(|| not_found("无活跃 TUN 会话"))?;
+    let mut guard = ACTIVE.lock().map_err(|_| internal("session lock poisoned"))?;
+    let active = guard.as_mut().ok_or_else(|| not_found("no active TUN session"))?;
     if active.id != session.id {
-        return Err(not_found("会话 id 不匹配"));
+        return Err(not_found("session ID mismatch"));
     }
-    active.fd.take().ok_or_else(|| conflict("fd 已经交出"))
+    active.fd.take().ok_or_else(|| conflict("fd was already handed off"))
 }
 
 pub(crate) fn commit_routes(session: &TunSession) -> Result<(), ErrorBody> {
     {
-        let guard = ACTIVE.lock().map_err(|_| internal("会话锁中毒"))?;
-        let active = guard.as_ref().ok_or_else(|| not_found("无活跃 TUN 会话"))?;
+        let guard = ACTIVE.lock().map_err(|_| internal("session lock poisoned"))?;
+        let active = guard.as_ref().ok_or_else(|| not_found("no active TUN session"))?;
         if active.id != session.id {
-            return Err(not_found("会话 id 不匹配"));
+            return Err(not_found("session ID mismatch"));
         }
     }
 
     let mut snap = snapshot::load(Path::new(DEFAULT_STATE_DIR))?
-        .ok_or_else(|| not_found("无会话快照"))?;
+        .ok_or_else(|| not_found("no session snapshot"))?;
 
-    // 装 pending 的 default 路由（走 utun 接口）。
+    // Install pending default routes through utun.
     let pending = std::mem::take(&mut snap.pending_routes);
     for r in &pending {
         route::add(&r.destination, &r.via)?;
     }
     snap.installed_routes.extend(pending);
 
-    // 改 DNS：先备份再改。
+    // Back up DNS before changing it.
     let backup = dns::backup()?;
     dns::set(&snap.dns_servers)?;
     snap.dns = Some(backup);
@@ -197,21 +195,21 @@ pub(crate) fn commit_routes(session: &TunSession) -> Result<(), ErrorBody> {
 }
 
 pub(crate) fn tun_down(session: &TunSession) -> Result<(), ErrorBody> {
-    let mut guard = ACTIVE.lock().map_err(|_| internal("会话锁中毒"))?;
-    let active = guard.as_mut().ok_or_else(|| not_found("无活跃 TUN 会话"))?;
+    let mut guard = ACTIVE.lock().map_err(|_| internal("session lock poisoned"))?;
+    let active = guard.as_mut().ok_or_else(|| not_found("no active TUN session"))?;
     if active.id != session.id {
-        return Err(not_found("会话 id 不匹配"));
+        return Err(not_found("session ID mismatch"));
     }
 
     let snap = snapshot::load(Path::new(DEFAULT_STATE_DIR))?
-        .ok_or_else(|| not_found("无会话快照"))?;
+        .ok_or_else(|| not_found("no session snapshot"))?;
 
     rollback(&snap)?;
     snapshot::clear(Path::new(DEFAULT_STATE_DIR))?;
 
-    // 若 fd 还在手里（还没 take_fd），关闭以销毁接口。
+    // Close the fd to destroy the interface if take_fd has not handed it off.
     if let Some(fd) = active.fd.take() {
-        // SAFETY: fd 由本进程持有。
+        // SAFETY: this process owns the fd.
         unsafe { libc::close(fd) };
     }
     *guard = None;
@@ -222,7 +220,7 @@ pub(crate) fn restore_stale(state_dir: &Path) -> Result<Option<String>, ErrorBod
     let Some(snap) = snapshot::load(state_dir)? else {
         return Ok(None);
     };
-    // 只回滚「崩在半路」的（BringingUp/TearingDown 或 pending 非空）。
+    // Roll back incomplete transitions only: BringingUp, TearingDown or outstanding pending changes.
     if !snap.is_stale() {
         return Ok(None);
     }
@@ -232,7 +230,7 @@ pub(crate) fn restore_stale(state_dir: &Path) -> Result<Option<String>, ErrorBod
     Ok(Some(interface))
 }
 
-/// 按快照倒序撤销：DNS → 路由 → 接口（接口由关 fd 销毁，见调用方）。
+/// Undo snapshot changes in reverse: DNS, routes, then interface (the caller closes its fd).
 fn rollback(snap: &Snapshot) -> Result<(), ErrorBody> {
     if let Some(backup) = &snap.dns {
         dns::restore(backup)?;

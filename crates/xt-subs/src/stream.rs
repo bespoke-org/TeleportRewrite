@@ -1,11 +1,10 @@
-//! 传输层 / TLS 的 JSON 渲染（`streamSettings`）。
+//! Render transport and TLS fields as Xray streamSettings JSON.
 //!
-//! 单独一个模块的理由：三种订阅格式（分享链接 / Clash YAML / Xray JSON）
-//! 解析出来的传输字段是同一组，渲染成 Xray JSON 的字段名必须**只有一个来源**
-//! —— 字段名写错不会报错，只会在连接时静默失败（或者被核心判为非法配置）。
+//! Share links, Clash YAML and Xray JSON describe the same transport fields. Keep the Xray field names in
+//! one renderer to prevent misspellings that only surface during configuration or connection.
 //!
-//! 支持范围就是这里列出的 8 种 network 与 3 种 security；遇到别的值**报错**，
-//! 不做「当作 tcp 处理」这种猜测。
+//! Accept the eight listed network types and three security modes. Reject unknown values instead of
+//! interpreting them as TCP.
 
 use serde_json::{json, Map, Value};
 use xt_contract::error::{bad_request, ErrorBody};
@@ -14,7 +13,7 @@ use crate::snippet;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Stream {
-    /// Xray 的 `streamSettings.network` 取值：tcp/ws/grpc/http/httpupgrade/xhttp/kcp/quic。
+    /// Xray streamSettings.network: tcp/ws/grpc/http/httpupgrade/xhttp/kcp/quic.
     pub network: String,
     pub host: String,
     pub path: String,
@@ -23,7 +22,7 @@ pub(crate) struct Stream {
     pub header_type: String,
     pub quic_key: String,
     pub quic_security: String,
-    /// `none` / `tls` / `reality`。
+    /// `none` / `tls` / `reality`.
     pub security: String,
     pub sni: String,
     pub alpn: Vec<String>,
@@ -46,8 +45,7 @@ impl Stream {
     }
 }
 
-/// 从解析器给出的 network 名字规范化成 Xray 认的取值。
-/// `h2` 是分享链接里的常见别名，Xray 只认 `http`。
+/// Normalize parser output to Xray network names. Share links commonly use h2 for http.
 fn normalize_network(network: &str) -> String {
     match network.to_ascii_lowercase().as_str() {
         "h2" => "http".into(),
@@ -55,7 +53,7 @@ fn normalize_network(network: &str) -> String {
     }
 }
 
-/// 构造一份 streamSettings。`raw` 用于错误里带原始片段（知道是哪一条坏了）。
+/// Build streamSettings. The raw fragment identifies the entry in error messages.
 pub(crate) fn render(stream: &Stream, raw: &str) -> Result<Value, ErrorBody> {
     let network = normalize_network(&stream.network);
     let security = match stream.security.to_ascii_lowercase().as_str() {
@@ -78,7 +76,7 @@ pub(crate) fn render(stream: &Stream, raw: &str) -> Result<Value, ErrorBody> {
                 tls.insert("alpn".into(), json!(stream.alpn));
             }
             if !stream.fingerprint.is_empty() {
-                // uTLS 指纹是抗主动探测的手段，字段可选 ≠ 可以丢。
+                // Preserve a supplied uTLS fingerprint because it affects active-probing resistance.
                 tls.insert("fingerprint".into(), Value::String(stream.fingerprint.clone()));
             }
             out.insert("tlsSettings".into(), Value::Object(tls));
@@ -86,7 +84,7 @@ pub(crate) fn render(stream: &Stream, raw: &str) -> Result<Value, ErrorBody> {
         "reality" => {
             if stream.public_key.is_empty() {
                 return Err(bad_request(format!(
-                    "REALITY 缺少公钥（pbk / public-key）：{}",
+                    "REALITY is missing its public key (pbk / public-key): {}",
                     snippet(raw, 120)
                 )));
             }
@@ -104,7 +102,7 @@ pub(crate) fn render(stream: &Stream, raw: &str) -> Result<Value, ErrorBody> {
         }
         other => {
             return Err(bad_request(format!(
-                "不支持的 security: {other}（支持 none/tls/reality）：{}",
+                "Unsupported security mode {other} (expected none/tls/reality): {}",
                 snippet(raw, 120)
             )))
         }
@@ -116,7 +114,7 @@ pub(crate) fn render(stream: &Stream, raw: &str) -> Result<Value, ErrorBody> {
             let mut ws = Map::new();
             ws.insert("path".into(), Value::String(if stream.path.is_empty() { "/".into() } else { stream.path.clone() }));
             if !stream.host.is_empty() {
-                // Host 头伪装：留空时让 Xray 用 SNI，不写空头。
+                // Omit an empty Host header so Xray can use SNI.
                 ws.insert("headers".into(), json!({ "Host": stream.host }));
             }
             out.insert("wsSettings".into(), Value::Object(ws));
@@ -148,7 +146,7 @@ pub(crate) fn render(stream: &Stream, raw: &str) -> Result<Value, ErrorBody> {
         }
         other => {
             return Err(bad_request(format!(
-                "不支持的传输 network: {other}（支持 tcp/ws/grpc/http/httpupgrade/xhttp/kcp/quic）：{}",
+                "Unsupported transport network {other} (expected tcp/ws/grpc/http/httpupgrade/xhttp/kcp/quic): {}",
                 snippet(raw, 120)
             )))
         }
@@ -157,7 +155,7 @@ pub(crate) fn render(stream: &Stream, raw: &str) -> Result<Value, ErrorBody> {
     Ok(Value::Object(out))
 }
 
-/// SNI 缺省时用主机名：绝大多数服务端就是这么配的；留空会让核心发一个空 SNI。
+/// Default SNI to the hostname used by most servers, otherwise the core would send an empty SNI.
 fn server_name(stream: &Stream) -> String {
     if stream.sni.is_empty() {
         stream.host.clone()

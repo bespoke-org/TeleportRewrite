@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "本机 IPC：AF_UNIX + 长度前缀 JSON 帧，client/server"
+description = "Local AF_UNIX client and server with length-prefixed JSON frames"
 
 [dependencies]
 xt-contract.workspace = true

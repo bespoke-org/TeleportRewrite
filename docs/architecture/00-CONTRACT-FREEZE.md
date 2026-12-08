@@ -1,89 +1,86 @@
-# 00 · 契约冻结（v1）—— xraytun-next 所有人先读这一页
+# 00 · Frozen v1 contract: required reading for xraytun-next contributors
 
-> 冻结的意思是：**接口先定，实现后写**。三个后端、一个前端并行开工的前提是
-> 他们不用互相等。这一页 + `crates/xt-contract/` 的代码就是那份「不用等」的东西。
+> Agree on interfaces before implementing them. Three backend developers and one frontend developer can work in parallel using this page and `crates/xt-contract/`.
 >
-> 唯一事实源是 **代码**：`crates/xt-contract/src/{error,model,protocol}.rs`。
-> 这一页解释**为什么**是那个形状；两者不一致时以代码为准，并立刻回来改这一页。
+> The authoritative definitions are in `crates/xt-contract/src/{error,model,protocol}.rs`. This page explains the design. If it disagrees with the code, update the page.
 >
-> 冻结范围：`xt-contract` 的公开类型、`xt-ipc` 的帧格式、crate 之间的依赖方向、
-> 文件所有权（§9）。**动冻结项前必须先发消息给 lead**，由 lead 改这里再改代码。
+> The freeze covers public `xt-contract` types, the `xt-ipc` frame format, crate dependency direction and file ownership (§9). Contact the lead before changing any of them. The lead updates this document first.
 
-## 0. 五条不可协商的不变量
+## 0. Five required invariants
 
-| # | 不变量 | 判据（可被机器检查） |
+| # | Invariant | Automated check |
 | --- | --- | --- |
-| I1 | **没有等待**：不许 `sleep`、不许轮询、不许固定延时用来同步 | `scripts/guard.sh` 全仓扫描；就绪只由「事件 + 一次非阻塞尝试」判定 |
-| I2 | **没有回落**：一条意图只有一条路径；失败就是如实上报的终态 | `ErrorCode` 是封闭枚举且无 `Retry/Fallback/Degraded`；guard 扫 `fallback`/`retry`/`backoff` 标识符 |
-| I3 | **没有假话**：显示项必须能追到真实字段；未知就是 `None`/「未采样」 | 契约里没有「默认 0 字节」「默认延迟」这类字段；UI 守卫测试逐条断言溯源 |
-| I4 | **单向依赖**：底层不知道上层；UI 不认识 Rust 内部类型 | `cargo tree` + crate 分层表（§2） |
-| I5 | **权限最小面**：只有 helper 改系统网络，且它只认识封闭指令集 | 判据仍成立。**2026-10-01 更新（T2）**：「helper 本轮**不实现**」已被用户裁决更新——helper 存在（发布包内 `xt-helperd`），本版 TUN 通路已打开（daemon 去掉早退并宣告 `Capability::TunMode`）。但真机接管（helper 安装/回滚、utun、路由/DNS）**仍未验收**，因此「TUN 已工作」的说法**依旧不许说** |
+| I1 | **No timed waits.** No `sleep`, polling or fixed synchronization delays. | `scripts/guard.sh` scans the tree. A readiness event triggers one nonblocking attempt. |
+| I2 | **No fallback.** Each intent follows one path. Failure is a reported terminal outcome. | The closed `ErrorCode` enum has no `Retry/Fallback/Degraded`. The guard scans identifiers for `fallback`, `retry` and `backoff`. |
+| I3 | **Observed data.** Every displayed value maps to a real field. Unknown means `None` or “Not sampled.” | The contract supplies neither default byte counts nor default latency. UI tests check the source of each value. |
+| I4 | **One-way dependencies.** Lower layers are independent of higher layers. The UI sees only public wire types. | `cargo tree` and the layer table (§2). |
+| I5 | **Least privilege.** Only the helper changes system networking. It accepts a closed command set. | Update, 2026-10-01 (T2): the original plan to defer the helper was superseded. Releases include `xt-helperd`; the daemon exposes `Capability::TunMode` and enters the TUN flow. Helper installation, rollback, utun, routes and DNS still await hardware acceptance. Do not claim working TUN. |
 
-## 1. 进程图
+## 1. Processes
 
 ```
-┌────────────────────────────┐
-│ UI（React + Vite）          │  只渲染 + 采集输入；不含业务规则
-│ apps/ui                     │
-└─────────────┬──────────────┘
-              │ AF_UNIX · 长度前缀 JSON 帧（xt-ipc）
-              │ /run/xraytun/daemon.sock
-┌─────────────▼──────────────────────────────────────────────┐
-│ xraytund（控制面 daemon，普通用户，无特权）                    │
-│  settings │ subs │ nodes │ lifecycle(xt-state) │ datapath    │
-│  stats    │ probe │ bus   │ ipc-server                       │
-└──────┬──────────────────────────────────────────┬───────────┘
-       │ spawn / stop / kill（父子进程）             │ 封闭指令集（本版已打开 TUN 通路；真机未验收）
-┌──────▼───────────────┐                  ┌───────▼──────────────────┐
-│ xray（数据面，上游）    │                  │ xraytun-helperd（root）    │
-│  真实进程、真实字节数    │                  │  utun/route/DNS/快照       │
-└──────────────────────┘                  └──────────────────────────┘
+┌───────────────────────────────────────────────────────────────────┐
+│ UI (React + Vite, apps/ui)                                        │
+│ Render state and collect input. No business rules.                │
+└───────────────────────┬───────────────────────────────────────────┘
+                        │ AF_UNIX · length-prefixed JSON (xt-ipc)
+                        │ /run/xraytun/daemon.sock
+┌───────────────────────▼───────────────────────────────────────────┐
+│ xraytund · control plane (unprivileged user)                      │
+│ settings · subs · nodes · lifecycle (xt-state) · datapath         │
+│ stats · probe · bus · ipc-server                                  │
+└─────────┬─────────────────────────────────────┬───────────────────┘
+          │ spawn/stop/kill child               │ Closed commands
+          │                                     │ (TUN enabled, hardware acceptance pending)
+┌─────────▼─────────────────────┐     ┌─────────▼───────────────────────┐
+│ Xray (upstream datapath)      │     │ xraytun-helperd (root)          │
+│ Real process and byte counts  │     │ utun, routes, DNS and snapshots │
+└───────────────────────────────┘     └─────────────────────────────────┘
 ```
 
-**为什么 daemon 是独立进程**（而不是像 v0.9.2 那样把逻辑放在 Tauri 进程里）：
+**Why move the daemon out of the Tauri process used in v0.9.2?**
 
-1. UI 崩溃/重载不牵连隧道；2. 业务逻辑可以**脱离 WebView**在 CI 里跑真实验证；
-3. CLI 与 UI 走**同一份契约**，所以「UI 能做的，无头也能做」，反之亦然；
-4. 崩溃被限制在一个进程里，错误归属清楚。
+1. Crashing or reloading the UI leaves the tunnel running.
+2. CI can exercise real business logic without a WebView.
+3. The CLI and UI share one contract, with the same operations available headlessly.
+4. Process isolation contains crashes and identifies the failing component.
 
-代价：多一次 IPC 往返、多一个进程要管。**只有当收益大于代价才引入进程边界** ——
-本轮只有这一处（UI ↔ daemon）。不引入网络微服务：这些「服务」之间没有独立伸缩与
-独立部署的需求，跨 TCP 只会带来端口冲突、延迟和打包复杂度。
+The boundary costs an IPC round trip and another process to manage. Only the UI/daemon boundary justifies that cost in this stage. Internal services need neither independent deployment nor scaling. TCP would add port conflicts, latency and packaging work.
 
-## 2. crate 分层与依赖方向
+## 2. Crate layers and dependency direction
 
-| 层 | crate | 职责 | 允许依赖 |
+| Layer | Crate | Responsibility | Allowed dependencies |
 | --- | --- | --- | --- |
-| L0 | `xt-contract` | 类型 / 错误 / 事件 / 帧 | serde、thiserror |
-| L1 | `xt-state` | 连接生命周期状态机（纯函数） | L0 |
-| L1 | `xt-bus` | 进程内事件总线（watch/broadcast） | L0、tokio(sync) |
-| L1 | `xt-settings` | 设置读写（单文件 + 原子替换） | L0 |
-| L1 | `xt-subs` | 订阅解析（4 种格式，纯函数） | L0、base64/url/yaml |
-| L1 | `xt-xrayconf` | Xray JSON 生成（纯函数） | L0、serde_json |
-| L2 | `xt-ipc` | AF_UNIX 帧传输，client/server | L0、tokio(net,io) |
-| L2 | `xt-nodes` | 节点目录 + 选择（无回落） | L0、L1 |
-| L2 | `xt-stats` | StatsService 真实字节计数（h2c） | L0、h2/http |
-| L2 | `xt-probe` | 真实 TTFB 探测 | L0、L1 |
-| L2 | `xt-datapath` | xray 进程生命周期 + 事件驱动就绪（socks + required_addrs 全部接受才算就绪） | L0 |
-| L3 | `xt-daemon` | 组合根：装配服务、对外提供 IPC | 全部 |
-| L3 | `xt-cli` | 无头客户端（端到端入口） | L0、xt-ipc |
+| L0 | `xt-contract` | Types, errors, events and frames | serde, thiserror |
+| L1 | `xt-state` | Connection state machine (pure functions) | L0 |
+| L1 | `xt-bus` | In-process event bus (watch/broadcast) | L0, tokio(sync) |
+| L1 | `xt-settings` | Single settings file with atomic replacement | L0 |
+| L1 | `xt-subs` | Parse four subscription formats (pure functions) | L0, base64/url/yaml |
+| L1 | `xt-xrayconf` | Generate Xray JSON (pure functions) | L0, serde_json |
+| L2 | `xt-ipc` | Client/server AF_UNIX frame transport | L0, tokio(net,io) |
+| L2 | `xt-nodes` | Node catalog and selection without fallback | L0, L1 |
+| L2 | `xt-stats` | Read StatsService byte counts over h2c | L0, h2/http |
+| L2 | `xt-probe` | Measure time to first byte | L0, L1 |
+| L2 | `xt-datapath` | Xray process lifecycle and event-driven readiness after SOCKS and all required_addrs accept connections | L0 |
+| L3 | `xt-daemon` | Assemble services and expose IPC | All |
+| L3 | `xt-cli` | Headless client and end-to-end entry point | L0, xt-ipc |
 
-`cargo tree --workspace` 必须**没有环**。新增 crate 前先改这张表。
+`cargo tree --workspace` must be acyclic. Update the table before adding a crate.
 
-### 2.1 跨 crate 调用面（冻结，避免三线各写一版）
+### 2.1 Frozen interfaces for the three backend developers
 
 ```rust
 // xt-subs
 pub struct ParsedNode { pub id: NodeId, pub name: String, pub protocol: String, pub endpoint: String, pub outbound: serde_json::Value }
 
-// xt-xrayconf（L1，只依赖 xt-contract —— 所以它不认识 ParsedNode）
+// xt-xrayconf (L1) depends only on xt-contract and has no knowledge of ParsedNode.
 pub struct OutboundSpec { pub node_id: NodeId, pub outbound: serde_json::Value }
 pub struct ConfigInputs { pub listen_socks: SocketAddr, pub api_listen: SocketAddr, pub selected: OutboundSpec, pub log_level: LogLevel }
 pub fn generate(input: &ConfigInputs) -> Result<String, ErrorBody>;
-/// 探测用：临时实例，每个节点一个独立 socks 入站端口；返回 (配置, 端口列表)
+/// Generate a temporary probe configuration with one SOCKS listener per node. Returns (configuration, ports).
 pub fn generate_probe(outbounds: &[OutboundSpec], base_port: u16) -> Result<(String, Vec<u16>), ErrorBody>;
 
-// xt-nodes（同时依赖 xt-subs 与 xt-xrayconf，所以转换放在这里）
+// xt-nodes depends on both xt-subs and xt-xrayconf, so the conversion belongs here.
 impl Catalog { pub fn outbound_spec(&self, id: &NodeId) -> Result<xt_xrayconf::OutboundSpec, ErrorBody>; }
 
 // xt-datapath
@@ -91,9 +88,9 @@ pub struct DatapathSpec {
     pub xray_bin: PathBuf,
     pub config_path: PathBuf,
     pub socks_addr: SocketAddr,
-    /// 除 socks 之外**必须一起就绪**的端口（当前是 StatsService 的 api 入站）。
-    /// 为什么不是"就绪后再去连"：api 与 socks 不是同一个就绪事件，
-    /// 就绪后一次性 connect 会撞 refused，整段会话显示"未采样"（真事故，见 ux 的 LIVE-EVIDENCE §4）。
+    /// All these ports must accept connections along with SOCKS (currently the StatsService API inbound).
+    /// SOCKS and API readiness occur separately. Connecting once after SOCKS became ready previously
+    /// got connection refused and left the entire session without samples (see UX LIVE-EVIDENCE §4).
     pub required_addrs: Vec<SocketAddr>,
     pub log_level: LogLevel,
 }
@@ -103,53 +100,33 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody>;
 impl StatsClient { pub async fn connect(api_addr: SocketAddr) -> Result<StatsClient, ErrorBody>; pub async fn sample(&self) -> Result<StatsView, ErrorBody>; }
 ```
 
-daemon 负责算 `api_listen = socks 端口 + 1`（对用户不暴露成设置项）。
+The daemon computes `api_listen = SOCKS port + 1`. It is not a user setting.
 
-## 3.1 能力宣告（新增的硬规则）
+## 3.1 Capability advertisement (new requirement)
 
-`DaemonHello.capabilities` 是**唯一**的能力事实来源：
+`DaemonHello.capabilities` is the sole source of capability information.
 
-* 界面**不得渲染**未在 `capabilities` 里宣告的入口（这是 I3 的机制化：未实现的能力 = 看不见，
-  而不是一个按不动的灰按钮）。
-* daemon 收到未宣告能力的请求时返回 `ErrorCode::Unsupported`。
-  这个错误码**只能**用于"本版本不提供该能力"，**绝不能**用来包装"我试了但失败了"
-  （那必须用具体失败码：config_invalid / core_exited_early / io …），否则它就成了新的兜底。
-* 本轮能力现状：proxy 模式 + stats = 要宣告；probe = 实现成功才宣告；
-  `Subscriptions`（**本地订阅原文解析**）= 要宣告；
-  `SubscriptionFetch`（http/https 拉取）与 `TunMode` = 本轮不宣告。
-  `AddSubscription` / `RefreshSubscription` 属于拉取语义 → 返回 `Unsupported`。
-* **2026-10-01 更新（T2）**：上面那句「`TunMode` = 本轮不宣告」已被用户裁决更新——daemon
-  能力表现已**宣告** `Capability::TunMode`（`crates/xt-daemon/src/lib.rs` 的 `hello()`），
-  本版 TUN 通路已打开。**宣告 =「本版本提供这条通路」（代码事实），不等于「TUN 已验证可用」**；
-  `SubscriptionFetch` 仍不宣告。旧结论保留，仅作 2026-10-01 之前的历史口径。
-* **2026-10-16 更新**：上面「`SubscriptionFetch` 不宣告」与「`AddSubscription` / `RefreshSubscription`
-  → `Unsupported`」也已被实现更新——daemon `hello()` 能力表现含
+* Render controls only for operations present in `capabilities` (I3). Hide unimplemented controls.
+* Requests for unadvertised capabilities return `ErrorCode::Unsupported`. Reserve this code for capabilities absent in this version. Report operational failures with their actual code, such as config_invalid, core_exited_early or io.
+* Original scope: advertise proxy, stats and `Subscriptions` (local parsing). Advertise probe only when implemented. Do not advertise `SubscriptionFetch` (HTTP/HTTPS) or `TunMode`. Return `Unsupported` for `AddSubscription` and `RefreshSubscription`, which require a fetch.
+* **2026-10-01 update (T2):** the daemon now advertises `Capability::TunMode` in `hello()` in `crates/xt-daemon/src/lib.rs`. The code path is reachable. Real TUN operation still needs verification. At this date, `SubscriptionFetch` was still absent. The earlier scope remains here as history.
+* **2026-10-16 update:** fetch and refresh have since been implemented. The capability list in the daemon's `hello()` now includes
   `ProxyMode, TunMode, Stats, Probe, Subscriptions, NodeImport, SubscriptionFetch`
-  （`crates/xt-daemon/src/lib.rs:343-355`，`SubscriptionFetch` 在 `:354`）；两条订阅请求由
-  `lib.rs:408`（`add_subscription`）/ `:457`（`refresh_subscription`）**真执行**，当前生产路径上
-  `Unsupported` 只剩 `crates/xt-macosnet/src/stub.rs`（非 macOS 的 TUN 桩）。
-  上面两条纪律**不变**：`Unsupported` 仍只能表示「本版本不提供」、绝不能包装真实失败
-  （`lib.rs` 里订阅失败一律原样上报 `InvalidRequest`/`Io`/解析错误）；界面仍只渲染已宣告能力。
-  **「已宣告」≠「已验证」**：订阅 e2e 用例已存在（`crates/xt-daemon/tests/e2e_real_xray.rs:734` /
-  `:834`），本机不能编译、CI 未跑 —— 是否通过看 CI。旧结论保留，仅作 2026-10-16 之前的历史口径。
-* 能力粒度必须与**用户可做的动作**对齐：`Subscriptions` 与 `SubscriptionFetch` 之所以分开，
-  是因为合成一个会让界面只剩两个坏选择——显示一个按不动的"刷新"（假控件），
-  或者把本地解析也一起藏掉。
+  (`crates/xt-daemon/src/lib.rs:343-355`, with `SubscriptionFetch` at `:354`). The handlers at `lib.rs:408` (`add_subscription`) and `:457` (`refresh_subscription`) perform both operations. Only the non-macOS TUN stub in `crates/xt-macosnet/src/stub.rs` returns `Unsupported` in production.
+  The rules above still apply: report actual subscription failures as `InvalidRequest`, `Io` or parse errors, and expose only advertised operations in the UI. End-to-end cases exist at `crates/xt-daemon/tests/e2e_real_xray.rs:734` and `:834`. The development machine could not compile them, and CI had not run when this note was written. Check CI before claiming they passed. Earlier statements record the pre-October 16 scope.
+* Capabilities should correspond to user actions. Splitting `Subscriptions` from `SubscriptionFetch` lets a client offer local parsing without showing a nonfunctional Refresh button.
 
-## 3. 协议
+## 3. Protocol
 
-以 `crates/xt-contract/src/protocol.rs` 为准。三条容易踩的：
+See `crates/xt-contract/src/protocol.rs`. Three details matter:
 
-* 一条新连接的第一个请求**必须**是 `hello`；`protocol_version != PROTOCOL_VERSION`
-  一律 `invalid_request` 并关闭连接（不做兼容）。
-* `connect`/`disconnect`/`switch_node`/`probe_nodes` 只返回 `Accepted`；
-  终态**一定**以 `Event` 到达（成功或失败都会到达，不允许石沉大海）。
-* `Event` 帧的 `seq` 从 1 连续自增；客户端发现跳号要如实报告（别静默）。
+* The first request on a new connection **must** be `hello`. If `protocol_version != PROTOCOL_VERSION`, return `invalid_request` and close the connection.
+* `connect`, `disconnect`, `switch_node` and `probe_nodes` acknowledge with `Accepted`. An `Event` **must** report the final success or failure.
+* `Event` sequence numbers (`seq`) start at 1 and increase consecutively. Clients must report gaps.
 
-## 4. 状态机（`xt-state`）
+## 4. State machine (`xt-state`)
 
-内部状态机与 wire 形状**不必同形**（内部服务于正确性，wire 服务于消费者），
-但只允许一个方向转换 `state → ConnectionView`，并且必须有穷举测试。
+Internal state serves correctness. The wire representation serves clients. Convert only `state → ConnectionView` and cover all cases with tests.
 
 ```
 Disconnected ──connect──▶ Connecting{PreparingConfig→StartingCore→AwaitingReady}
@@ -157,110 +134,88 @@ Disconnected ──connect──▶ Connecting{PreparingConfig→StartingCore→
                                    ▼
                               Connected ──disconnect──▶ Disconnecting ──▶ Disconnected
                                    │
-                                   └─ 数据面提前退出/失败 ──▶ Disconnected + last_error（不重试、不切下一个节点）
+                                   └─ Early datapath exit/failure ──▶ Disconnected + last_error (no retry or next node)
 ```
 
-不变量：
-* `stage == Connected` ⟺ 数据面**已被证明可连**（proxy：SOCKS 端口接受连接）。
-  界面显示「已连接」当且仅当它成立。
-* 进入 `Connected` 时 `connected_since_ms` 必须来自真实时钟，不是计数器。
-* 任何失败路径都必须落到 `Disconnected` 或 `Disconnecting`，且带 `last_error`。
+Invariants:
 
-## 5. 无等待（I1）细则
+* `stage == Connected` if and only if the datapath has demonstrated readiness (in proxy mode, SOCKS accepts a connection). Only then may the UI show Connected.
+* On entry to `Connected`, set `connected_since_ms` from the actual clock. A counter cannot supply this timestamp.
+* Every failure ends at `Disconnected` or `Disconnecting` with a `last_error`.
 
-**禁止**：`tokio::time::sleep`、`std::thread::sleep`、`Instant::now()` 循环轮询、
-`setInterval`/`setTimeout`（UI 动画除外）、任何「先等 X 毫秒再检查」的写法。
+## 5. Event-driven waiting (I1)
 
-**允许**：
-* `tokio::time::timeout(deadline, fut)` —— 只能作为**失败上限**，超时必须产生
-  一个具体的 `ErrorBody`（例如 `CoreExitedEarly`），并且**不得**用来循环重试。
-* 子进程的 stdout/stderr 逐行事件：核心每输出一行就触发一次「试连」判断
-  （v0.9.2 已验证过的 `wait_ready` 思路）。
-* `tokio::select!` 等事件源。
+**Forbidden:** `tokio::time::sleep`, `std::thread::sleep`, loops polling `Instant::now()`, `setInterval`/`setTimeout` outside UI animations, and fixed delays before a check.
 
-自检：`bash scripts/guard.sh`。
+**Allowed:**
 
-## 6. 无回落（I2）细则
+* `tokio::time::timeout(deadline, fut)` sets a failure deadline. Expiration produces a specific `ErrorBody` such as `CoreExitedEarly`. Never use it to drive a retry loop.
+* Each line of child stdout/stderr can trigger one readiness connection attempt, as in v0.9.2's `wait_ready`.
+* `tokio::select!` waits on event sources.
 
-* 节点切换 = 「选择就用」。切过去失败就停在失败，报真实原因，**不**自动换下一个节点。
-* 启动失败不自动重连、不重试、不降级到直连。
-* 不写「兼容旧版」分支；版本不符就拒绝。
-* 允许的**回滚**只有一种：崩溃/退出时把已经改掉的本机状态还原（helper 快照）——
-  那是清理，不是「换一条路成功」。**2026-10-01 更新（T2）**：「本轮 helper 未实现」已不成立——
-  helper 已在发布包内（`xt-helperd`），这条从「只是设计约束」变成**已落代码、但真机未验收**：
-  helper 安装/回滚与快照还原仍无真机证据（S6 未做）。
+Run `bash scripts/guard.sh` to check.
 
-## 7. 真实数据（I3）细则
+## 6. No fallback (I2)
 
-* UI 不许有 `preview*` / `mock*` / 假 fixture 作为**运行时**数据源。
-  测试里构造 fixture 允许，但必须由契约类型构造，且必须标注为测试数据。
-* 统计只有两个来源：真实 `StatsService` 采样、真实进程事件。没有第三条。
-  采样未成功 → `stats: null` → 界面显示「未采样」，**不显示 0**。
-* 版本号、pid、启动耗时、TTFB、字节数全部来自真实观测。
+* Selecting a node means using that node. Report its failure and stop. Never select the next node automatically.
+* A startup failure does not reconnect, retry or switch to a direct route.
+* Reject protocol version mismatches.
+* Rollback restores local changes on exit or crash using the helper snapshot. It is cleanup. **2026-10-01 update (T2):** releases now include `xt-helperd`. Installation, rollback and snapshot restoration exist in code and still lack real-Mac acceptance evidence (S6).
 
-## 8. 本轮纵切面（要交付并验证的东西）
+## 7. Observed data (I3)
 
-**范围**：`proxy` 模式下的 连接 / 断开 / 切节点 / 真实流量统计 + UI 真实绑定。
+* Runtime UI data must not come from `preview*`, `mock*` or fixtures. Tests may use explicitly labeled fixtures built with contract types.
+* Statistics come from actual `StatsService` samples and real process events. An unsuccessful sample yields `stats: null` and displays “Not sampled.”
+* Version, PID, startup duration, TTFB and byte counts must come from observation.
 
-> **2026-10-01 更新（T2）**：本节原先的「明确不做：macOS TUN、特权 helper」已被用户
-> 2026-10-01 裁决（T2）更新——**本版打开 TUN 通路**（daemon 去掉「非 proxy 一律
-> `unsupported`」的早退、能力表宣告 `Capability::TunMode`；helper 存在，发布包内 `xt-helperd`）。
-> **被推翻的只是「不做」，不是「不许声称已验证」**：真机接管（helper 安装/回滚、utun、
-> 路由与 DNS 提交）仍未经 S6 验收 ⇒ **仍然不做的是「声称 TUN 已验证 / 已可用」**。
-> 产品面只保留 TUN；`RunMode::Proxy` 与 proxy 通路本身保留——它是 CI 里唯一能跑的真数据面，
-> `xt-cli` 继续用它。其余各项（账号体系、审计上传、地理可视化）不变。
+## 8. Scope and acceptance for this iteration
 
-**明确不做（并因此不作任何声明）**：订阅之外的账号体系、审计上传、地理可视化。
-旧仓库 `xray-tun/` 一行都不改。
+**Scope:** connect, disconnect, switch nodes and measure traffic in `proxy` mode, with the UI bound to actual values.
 
-**端到端验收（本机 Linux，真实进程、真实字节）**：
+> **2026-10-01 update (T2):** the decision to defer macOS TUN and its privileged helper was superseded. The daemon removed the early `unsupported` return for non-proxy modes and advertises `Capability::TunMode`; the release includes `xt-helperd`. Helper installation and rollback, utun, and committing routes and DNS still await S6 hardware acceptance. Do not claim verified TUN operation. The product UI exposes TUN only. Keep `RunMode::Proxy` as the real datapath runnable in CI; at this stage `xt-cli` still uses it. Account management, audit uploads and geographic visualization remain out of scope.
+
+**Out of scope:** accounts beyond subscriptions, audit uploads and geographic visualization. Leave the released `xray-tun/` tree untouched.
+
+**End-to-end acceptance on the local Linux machine (real processes and bytes):**
 
 ```
-# 真 xray（已下载）：/Users/xbtg-/deepseek-harness/.scratch/bin/xray  (Xray 26.3.27 linux/amd64)
-bash scripts/guard.sh                 # I1/I2/I3 的机器判据
+# Downloaded Xray: /Users/xbtg-/deepseek-harness/.scratch/bin/xray (Xray 26.3.27 linux/amd64)
+bash scripts/guard.sh                 # Automated I1/I2/I3 checks
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run -p xt-cli -- --socket <sock> connect <node>     # 真实事件驱动，无 sleep
-# E2E 测试内部：本地 HTTP 源站 + 真 xray（vless 本地服务端，环回，无外网）
-#   → 真实 SOCKS 请求 → 真实 StatsService 字节数 → 切节点 → 再请求 → 断开
+cargo run -p xt-cli -- --socket <sock> connect <node>     # Event-driven, without sleep
+# E2E: local HTTP origin + real Xray VLESS server on loopback, no external network
+#   -> real SOCKS request -> StatsService byte count -> switch node -> request again -> disconnect
 ```
 
-E2E 必须是**真实进程**：本机 HTTP 源站（真 socket，真字节）、真 xray 二进制、
-真 AF_UNIX 传输。允许「为了不依赖外网」把服务端也放在环回，**不允许**在
-被测路径上放 mock。
+Use a real local HTTP origin, real sockets, real bytes, the Xray executable and AF_UNIX transport. Running the server on loopback removes the external network dependency. Keep mocks off the path under test.
 
-## 9. 文件所有权（写之前先看这里；越界即返工）
+## 9. File ownership (check before editing)
 
-| 所有者 | 独占写入路径 |
+| Owner | Exclusive write access |
 | --- | --- |
-| lead | `Cargo.toml`、`crates/xt-contract/**`、`scripts/guard.sh`、`docs/architecture/ARCHITECTURE.md`、`docs/verification/**` |
-| backend-1 | `crates/xt-bus/**`、`crates/xt-state/**`、`crates/xt-ipc/**` |
-| backend-2 | `crates/xt-settings/**`、`crates/xt-subs/**`、`crates/xt-xrayconf/**`、`crates/xt-nodes/**`、`crates/xt-cli/**` |
-| backend-3 | `crates/xt-datapath/**`、`crates/xt-stats/**`、`crates/xt-probe/**`、`crates/xt-daemon/**` |
-| frontend | `apps/ui/**`（除 `src/components/**`、`src/pages/**`、`src/App.tsx`、`src/main.tsx`、`tests/**`） |
-| ui | `apps/ui/src/components/**`、`apps/ui/src/pages/**`、`apps/ui/src/App.tsx`、`apps/ui/src/main.tsx` |
-| design | `apps/ui/src/styles.css`、`docs/design/**` |
-| ux | `apps/ui/tests/**`、`docs/ux/**` |
+| lead | `Cargo.toml`, `crates/xt-contract/**`, `scripts/guard.sh`, `docs/architecture/ARCHITECTURE.md`, `docs/verification/**` |
+| backend-1 | `crates/xt-bus/**`, `crates/xt-state/**`, `crates/xt-ipc/**` |
+| backend-2 | `crates/xt-settings/**`, `crates/xt-subs/**`, `crates/xt-xrayconf/**`, `crates/xt-nodes/**`, `crates/xt-cli/**` |
+| backend-3 | `crates/xt-datapath/**`, `crates/xt-stats/**`, `crates/xt-probe/**`, `crates/xt-daemon/**` |
+| frontend | `apps/ui/**`, except `src/components/**`, `src/pages/**`, `src/App.tsx`, `src/main.tsx` and `tests/**` |
+| ui | `apps/ui/src/components/**`, `apps/ui/src/pages/**`, `apps/ui/src/App.tsx`, `apps/ui/src/main.tsx` |
+| design | `apps/ui/src/styles.css`, `docs/design/**` |
+| ux | `apps/ui/tests/**`, `docs/ux/**` |
 | product | `docs/product/**` |
 
-共享只读：`crates/xt-contract/**`（要改 → 找 lead）。
-需要别人改动的，发消息说明「哪个文件、什么形状、为什么」，不要自己动手。
+Shared and read-only: `crates/xt-contract/**`. Request changes through the lead. When another owner needs to edit a file, send the filename, required interface and reason.
 
-## 10. 环境与协作硬规则
+## 10. Environment and collaboration rules
 
-* 工具链（每个 shell 都要先 export，工作目录是 fresh shell）：
+* Export the toolchain variables in each new shell:
   ```
   export RUSTUP_HOME=/Users/xbtg-/deepseek-harness/.rustup
   export CARGO_HOME=/Users/xbtg-/deepseek-harness/.cargo
   export PATH="$CARGO_HOME/bin:$PATH"
   ```
-* **并行编译不能共用 target 目录**（会互相等锁 = 浪费）：每人用自己的
-  `export CARGO_TARGET_DIR=/Users/xbtg-/deepseek-harness/.cargo-targets/<你的名字>`。
-* 不改 `xray-tun/`（v0.9.2 是已发布产品，冻结）；不执行任何 `git push`；
-  不写密钥进任何文件。
-* 证据分级：没跑过就不写「通过」；跑过就把命令和输出摘要贴在
-  `docs/verification/` 或自己的报告里。**没有证据 ≠ 干净。**
-* **改契约的人（含 lead）必须先本机编译验证再广播变更**。已经发生过一次：
-  给 `ErrorCode` 加变体却漏了 `as_str()` 的 match 分支，全队 build 立刻失败。
-  契约变更 = 一次 `cargo clippy -p xt-contract --all-targets -- -D warnings`。
-* 注释写「为什么」，不写「是什么」。中文注释，代码标识符英文。
+* Give each concurrent build its own target directory to avoid locking: `export CARGO_TARGET_DIR=/Users/xbtg-/deepseek-harness/.cargo-targets/<your-name>`.
+* Leave the released v0.9.2 `xray-tun/` frozen. Do not `git push` or write secrets to files.
+* Claim a pass only after running the check. Record its command and output summary in `docs/verification/` or your report. Missing evidence is inconclusive.
+* Anyone changing the contract, including the lead, must build it locally before announcing the change. Adding an `ErrorCode` variant once broke every build because `as_str()` lacked the corresponding match arm. Run `cargo clippy -p xt-contract --all-targets -- -D warnings`.
+* Comments explain design reasons. The original convention used Chinese comments and English identifiers.

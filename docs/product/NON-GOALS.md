@@ -1,192 +1,158 @@
-# NON-GOALS · 不做什么，以及我们因此放弃的收益
+# Excluded features and what users give up
 
-> 作者：product · 配套 `SCOPE.md`（做什么）与 `ACCEPTANCE.md`（怎么验）
-> **本文件的第一要求是诚实**：每一项不做，都必须写清「用户会因此失去什么」，
-> 包括**用户确实用过、或确实会想念**的东西。只写「不做」不写代价，等于把成本藏起来。
->
-> 证据口径同 `SCOPE.md §1`：`[证据]` 可复核 / `[裁决]` 用户或 lead 明确记录 / `[推断]` / `[假设·未验证]`。
+> Owner: product. See `SCOPE.md` for the features included and `ACCEPTANCE.md` for their acceptance criteria.
+> Each exclusion must document the cost to users, including capabilities they have used or will miss.
+> The evidence labels follow `SCOPE.md §1`: `[Evidence]` is independently verifiable, `[Decision]` records a user or lead decision, `[Inference]` draws a conclusion from evidence, and `[Assumption: unverified]` marks a claim without supporting evidence.
 
-## 0. 怎么读
+## 0. How to read this document
 
-每条「不做」有三段：**为什么不做**（证据 + 推理）、**用户看到什么 / 失去什么**、
-**什么时候才该做**。§2 是旧仓库优化分析里**已被证明「没人用」或「用复杂度换来更少东西」**的清单——
-本轮不重建它们即等于继承那些结论。§3 集中写代价（「我们放弃的收益」）。§4 是**禁止发明**清单。
-§5 是重新引入的门槛。§6 是未决项（未决 ≠ 已做）。
+Each exclusion explains the reasoning, the cost to users and the conditions for reconsideration. Section 2 lists legacy code and designs that analysis found unused or too complex for their benefit. Section 3 describes what users give up. Sections 4–6 cover unsupported claims, requirements for reintroducing features, and recorded decisions and open questions.
 
----
-
-## 1. 本轮明确不做
+## 1. Original exclusions
 
 ### 1.1 macOS TUN
 
-> **2026-10-01 更新（T2）**：本条被用户 2026-10-01 裁决（T2）更新——**本版打开 TUN 通路**
-> （daemon 去掉「非 proxy 一律 `unsupported`」的早退 + 能力表宣告 `Capability::TunMode`；
-> helper 存在，发布包内 `xt-helperd`）。**被推翻的只是「不做」，不是「不许声称已验证」**：
-> 下面「什么时候才该做」里那条**「必须有真机证据」仍然成立**——S6 真机验收（helper 安装/回滚、
-> utun 接管、路由与 DNS 提交）**仍待做**，所以「TUN 已工作 / 已可用」依旧不许说。
+> **2026-10-01 update (T2).** The user's T2 decision enabled the TUN path. The daemon removed the early `unsupported` return for non-proxy modes, advertises `Capability::TunMode`, and ships the helper as `xt-helperd`. Verification on a physical Mac is still required. Until S6 covers helper installation and rollback, utun, routes and DNS, the release cannot claim working TUN support.
 
-* **为什么不做**：TUN 需要 `RunMode::Tun` + 特权 helper + 路由/DNS 接管；契约冻结 I5 写明「helper 本轮**不实现**，因此任何『TUN 已工作』的说法都是假话」；§8 把 TUN 列为明确不做。而且**验证手段不存在**：开发机不是 macOS（`HANDOFF.md §4`「本机没有 cargo/gcc/docker」，真机验收只有用户能做，§2.2「开发机不是 macOS ⇒ 本版 TUN/切换的真实行为**没有**证据」）。
-* **旧仓库的现场还在**：`xray-tun/docs/incidents/OPEN-FINDINGS.md` F-1（`127/8` 回环被指进隧道，`route -n get 127.0.0.2 → utun6`，用户机器不重启**不会自愈**）、F-4（换节点后旧节点的旁路 `/32` 残留）。在**一个已经发布、有真机用户**的版本上，这类问题都还开着；在重写里先做 TUN 等于把无法验证的风险再复制一遍。
-* **用户会看到 / 失去什么**：只能用一个本机 SOCKS 入口——**每个 App 要单独配代理**，没有「全机自动走节点」。对只浏览器上网的用户影响小，对期望「系统级代理」的用户是**功能缺失**。这是本轮最大的一块功能放弃。
-* **什么时候才该做**：有 macOS 真机、有 helper、且能对「建卡 / 路由 / DNS / 崩溃回滚」给出真机证据之后。
+* **Why it was excluded.** TUN requires `RunMode::Tun`, a privileged helper and control of routes and DNS. Frozen contract I5 originally excluded the helper and prohibited claiming working TUN, which §8 explicitly excluded. Only the user had the hardware to test this: the development machine did not run macOS. `HANDOFF.md §4` also records that the machine had no cargo/gcc/docker, and §2.2 states there was no evidence for TUN and switching on hardware.
+* **Open legacy incidents.** `xray-tun/docs/incidents/OPEN-FINDINGS.md` records F-1, where loopback `127/8` routed into the tunnel (`route -n get 127.0.0.2 → utun6`) until the user rebooted. In F-4, the old node's bypass `/32` route remained after switching nodes. Starting the rewrite with TUN would replicate risks still open in a shipping release.
+* **User impact.** With only a local SOCKS listener, users must configure every app individually. This costs little for browser-only use but removes system-wide routing for users who depend on it. It was the largest feature excluded from the original scope.
+* **When to revisit.** With a physical Mac, the helper and reproducible evidence for interface creation, routing, DNS and rollback after a crash.
 
-### 1.2 特权 helper
+### 1.2 Privileged helper
 
-> **2026-10-01 更新（T2）**：本条被用户 2026-10-01 裁决（T2）更新——本版打开 TUN 通路后
-> helper 有了服务对象，且 helper 已存在（发布包内 `xt-helperd`）。**被推翻的只是「不做」，
-> 不是「不许声称已验证」**：helper 的安装 / 回滚 / 真机接管仍未经 S6 验收，下面
-> 「什么时候才该做」里的「必须带真实回滚验证，不许只有设计文档」**仍然成立**。
+> **2026-10-01 update (T2).** Enabling TUN gave the helper a consumer. The release bundle contains `xt-helperd`. S6 still requires on-device verification of helper installation, rollback and network takeover. The rollback requirement below needs a real test.
 
-* **为什么不做**：它只做一件事——改系统网络状态；一旦做了就必须同时做**会话快照 + 启动回滚 + 崩溃后还原**。旧仓库自己把这一层称为「本项目**最不能省**的一层复杂度」（`IA-AND-OVERBUILD.md §4.2`：「崩溃/断电/被 kill -9 之后网络还能回来」）。本轮没有 TUN，helper 也就没有服务对象。
-* **用户会看到 / 失去什么**：没有特权组件 ⇒ 没有系统级网络改动，也就**没有「改坏系统网络」的风险**（这是收益）；代价是与 1.1 相同的功能缺失——以及**失去崩溃后自动还原系统网络的安全网**（因为这个安全网只为 helper 的改动存在）。
-* **什么时候才该做**：与 TUN 同批；且必须带真实回滚验证，不许只有设计文档。
+* **Why it was excluded.** A helper modifies system network state. That requires session snapshots, rollback at startup and recovery after crashes. The legacy audit calls this essential complexity because the network must recover even after a crash, power loss or `kill -9` (`IA-AND-OVERBUILD.md §4.2`). Without TUN, the helper had no consumer.
+* **User impact.** Omitting the helper excludes system-wide routing (§1.1) and automatic restoration of the network after a crash. It also removes the risk of the helper breaking the network, since the app makes no system-wide changes.
+* **When to revisit.** Alongside TUN, with an actual rollback test. Design documentation alone cannot establish recovery.
 
-### 1.3 审计上传
+### 1.3 Audit uploads
 
-* **为什么不做**：契约冻结 §8 明确不做。旧仓库 v0.9.1 做过完整实现（`docs/design/AUDIT-SYNC.md`、`docs/verification/AUDIT-SYNC-VERIFY.md`，接收端 Cloudflare Worker + R2 已上线），`HANDOFF.md §1.1` 记录它**默认关闭**、开了要填 token。把「端到端加密客户端 + 定时器 + 上传 token + 服务端」搬进重写，会显著扩大依赖面与验证面，而它**不在 proxy 纵切面的关键路径上**。
-* **用户会看到 / 失去什么**：失去「自动、加密地把问题报告送到开发者」的能力。出问题时用户只能：自己描述现象 + 手动贴日志。旧版默认关闭这一点说明它**不是刚需**，但「出问题后开发者能不能拿到现场」这件事会变差。
-* **什么时候才该做**：用户明确要求一条支持通道，且隐私模型（端到端加密、撤回、默认关闭）被重新验证之后。
+* **Why excluded.** Frozen contract §8 excludes uploads. v0.9.1 implemented them with a live Cloudflare Worker and R2 receiver (`docs/design/AUDIT-SYNC.md`, `docs/verification/AUDIT-SYNC-VERIFY.md`). Uploads were disabled by default and required a token (`HANDOFF.md §1.1`). Porting the end-to-end encrypted client, timer, token and server would add dependencies and verification work outside the proxy's critical path.
+* **User impact.** Users cannot automatically send encrypted incident reports to developers. They have to describe the problem and share logs manually. The legacy default suggests uploads were optional, but developers have less information when investigating failures.
+* **When to revisit.** When a user asks for a support channel and the privacy model (end-to-end encryption, revocation, default off) has been reverified.
 
-### 1.4 地理 / 拓扑可视化
+### 1.4 Geographic and topology views
 
-* **为什么不做**：契约冻结 §8 明确不做。更根本的是**数据源不存在**：旧仓库的「最近连接」来自访问日志、「某个地址走哪条路」来自运行配置与规则链、「位置」来自公网 IP 查询（`xray-tun/docs/release-notes/v0.9.1.md §1`），这些在 proxy 纵切面里都还没有。先画图等于**先做视觉、后做数据**——旧仓库的实测教训正是这个：拓扑页 1890 px（2.97 屏）里**装饰性流图占首屏 99%，三块真实数据落在第 1.2 / 1.5 / 2.3 屏**（`xray-tun/docs/product/PRD.md §2`、`IA-AND-OVERBUILD.md §2.2`）。
-* **用户会看到 / 失去什么**：没有流向图，也没有地球仪。**诚实地说：用户确实用过它**——PRD §3.3 决策 C 记录「用户刚要求过放大倍数，说明他在用」。所以这不是删掉一个没人用的装饰，而是**砍掉一个用户看得见的功能**，代价必须写在明面上。
-* **什么时候才该做**：proxy 主通路真机验证通过、日志/规则/位置三类数据源存在之后；并且不许再把装饰放在真实数据前面。
+* **Why excluded.** Frozen contract §8 excludes them. The proxy implementation lacks the sources the old version used: access logs for recent connections, runtime configuration and rule chains for routing decisions, and public IP lookups for location (`xray-tun/docs/release-notes/v0.9.1.md §1`). Its 1890 px topology page spanned 2.97 screens. The decorative flow map occupied 99% of the first screen, with the three blocks of measured data at 1.2, 1.5 and 2.3 screens (`xray-tun/docs/product/PRD.md §2`, `IA-AND-OVERBUILD.md §2.2`).
+* **User impact.** Users lose the flow map and globe. The zoom request recorded in PRD §3.3 decision C shows that the feature was used.
+* **When to revisit.** After the proxy path passes on-device verification and all three data sources exist. Place the measured data ahead of decorative elements.
 
-### 1.5 自动重连 / 回落 / 重试
+### 1.5 Automatic reconnect, fallback and retry
 
-* **为什么不做**：I2（没有回落）是**可机器检查**的不变量：`ErrorCode` 是封闭枚举且**没有** `Retry`/`Fallback`/`Degraded` 成员（`crates/xt-contract/src/error.rs:8-9` 注释与 `:10-33` 定义），`guard.sh` 扫 `fallback`/`retry`/`backoff` 标识符。用户的裁决也已经写进产品：`xray-tun/docs/release-notes/v0.9.2.md §1` 引用用户原话「自动重连和看门狗本来就没什么用，解决不了网络问题，**每一次都是我去连**」，并给出三层理由（探不到 ≠ 连不上；会把「连不上」变成一次你没同意的操作；判定等待落在用户操作路径上）。v0.9.2 据此删掉了这些机制（净删 5455 行）。
-* **用户会看到 / 失去什么**：换网（咖啡厅→家）、合盖唤醒、节点临时抖动之后，**隧道不会自愈**——失败就是失败，用户必须自己点重连或换节点。换来的东西是**明确性**：现在出口永远是他选的那台，不会有人替他偷偷操作。代价是**每次断网都要手动点一下**，这一点不能含糊。
-* **什么时候才该做**：默认永不。若将来要有，必须先在 `ErrorCode` 里加成员并过评审（`error.rs:8-9` 明说「加成员要过评审」），而且不许重新引入「自动换到另一个节点」这类改变出口归属的行为。
+* **Why excluded.** I2 prohibits fallback. The closed `ErrorCode` enum has no `Retry`, `Fallback` or `Degraded` variants (`crates/xt-contract/src/error.rs:8-9`, `:10-33`). `guard.sh` scans for `fallback`, `retry` and `backoff` identifiers. The user said, “Automatic reconnect and the watchdog weren't much use. They don't fix network problems. I connect manually every time.” The v0.9.2 notes give three reasons: a failed probe does not establish that connecting will fail, automatic actions lack the user's consent, and waiting for the decision delays the user's operation. Removing the mechanisms cut a net 5455 lines (`xray-tun/docs/release-notes/v0.9.2.md §1`).
+* **User impact.** Moving from a café network to home, waking the laptop or encountering a temporary node failure can require a manual reconnect or node switch. The user keeps control over the exit node at the cost of another click each time the connection drops.
+* **When to revisit.** Never by default. A future change requires adding a reviewed `ErrorCode` variant first (`error.rs:8-9`). It must preserve the user's choice of exit node.
 
-### 1.6 订阅之外的账号体系
+### 1.6 Accounts beyond subscriptions
 
-* **为什么不做**：契约里**没有任何**账号 / 用户 / 设备身份类型（`model.rs` 全文只有 `NodeId`、`SubscriptionId`、`DaemonHello.pid` 等本机标识）；也无证据表明用户有多设备同步需求（`[假设·未验证]`，没有相关记录）。
-* **用户会看到 / 失去什么**：没有登录、没有跨设备同步的节点与设置。**每台机器都要重新配一次**；设备丢了也没有「从账号恢复」这条路。代价是真实的，只是没有证据说用户现在需要它。
-* **什么时候才该做**：用户明确有多设备需求时。
+* **Why excluded.** The contract has no account, user or device identity type. `model.rs` uses local identifiers such as `NodeId`, `SubscriptionId` and `DaemonHello.pid`. Demand for multi-device sync is an `[Assumption: unverified]`.
+* **User impact.** There is no login, cross-device sync or account-based recovery after losing a device. Users must set up subscriptions and settings on each machine.
+* **When to revisit.** When a user explicitly needs multiple devices.
 
-### 1.7 订阅远端拉取（http/https）
+### 1.7 Remote subscription fetching over HTTP(S)
 
-> **2026-10-16 更新**：本条已被实现推翻（下面的原文保留为 2026-09-29 的历史口径）——
-> daemon 已宣告 `Capability::SubscriptionFetch` 并**真执行**远端拉取：`hello()` 能力表见
-> `crates/xt-daemon/src/lib.rs:343-355`（`SubscriptionFetch` 在 `:354`），实现为 `/usr/bin/curl`
-> 绝对路径 + argv（`crates/xt-daemon/src/subs.rs:196` `fetch_body`，零新增依赖）；`AddSubscription` /
-> `RefreshSubscription`（`crates/xt-contract/src/protocol.rs:44/45`）由 `lib.rs:408` / `:457` 执行，
-> 生产路径不再返回 `Unsupported`。**「已宣告」≠「已验证」**：订阅 e2e 用例已存在
-> （`crates/xt-daemon/tests/e2e_real_xray.rs:734` / `:834`），本机不能编译、CI 未跑 —— 是否通过看 CI。
+> **2026-10-16 update.** The daemon advertises `Capability::SubscriptionFetch` in `hello()` (`crates/xt-daemon/src/lib.rs:343-355`, specifically `:354`). `fetch_body` calls `/usr/bin/curl` by absolute path with a separate argument list and adds no dependencies (`crates/xt-daemon/src/subs.rs:196`). The production handlers for `AddSubscription` and `RefreshSubscription` (`crates/xt-contract/src/protocol.rs:44/45`, `lib.rs:408` / `:457`) now perform the fetch. E2E tests exist at `crates/xt-daemon/tests/e2e_real_xray.rs:734` / `:834`. The local environment could not compile them and CI had not run. The September decision below records the original scope.
 
-* **为什么不做**：`[裁决]` lead 2026-09-29（team-message-5f45ef69）：不在纵切面的关键路径上，且引入 TLS 客户端会扩大依赖与验证面。本轮 `xt-subs` 只实现「解析订阅原文」，节点来源是本地 `--subscription-file`（默认 `$state_dir/subscription.txt`）。
-* **本轮做的是它的另一半**（别把它读成「订阅整块不做」）：本地解析**做**并宣告 `Capability::Subscriptions`；拉取侧**不宣告** `Capability::SubscriptionFetch`（lead 2026-09-29 拆分裁定）。界面订阅区块**只读**：`id` / `url` / `node_count` / `fetched_at_ms` / `last_error`，**没有「添加订阅 / 刷新」入口**；`AddSubscription` / `RefreshSubscription` 属拉取语义 ⇒ daemon 返回 `Unsupported`（该错误码**已落地**：`error.rs:33/52/105-106`；能力宣告与使用纪律见契约冻结 §3.1）。 **2026-10-16 更新**：以上三个结论均已过时——拉取侧**已宣告** `SubscriptionFetch`（`lib.rs:354`）；`AddSubscription` / `RefreshSubscription` 已由 daemon 真执行（`lib.rs:408` / `:457`），不再返回 `Unsupported`（当前生产路径上的 `Unsupported` 仅存于 `crates/xt-macosnet/src/stub.rs`）；界面「添加订阅 / 刷新」入口由 `subscription_fetch` 能力门控渲染（`apps/ui/src/pages/Settings.tsx:174` / `:358` / `:399`）。是否通过 CI 未验证。
-* **用户会看到 / 失去什么**：**失去「贴一条订阅 URL 就自动更新」**。用户必须自己把订阅文本保存到 `$state_dir/subscription.txt`；服务端换了线路，App 不会自己发现。对习惯「订阅地址=自动更新」的用户，这是明确的退步。 **2026-10-16 更新**：远端拉取已落代码，用户现在可以贴 URL 添加并手动「刷新」（`lib.rs:408` / `:457`）；但**仍没有定时自动刷新**（无轮询/定时器，见 I1）——所以「服务端换了线路，App 不会自己发现」这半句仍然成立，只是从「完全不能」变成「要用户点一下刷新」。
-* **什么时候才该做**：主通路稳定、且愿意承担 TLS 客户端（依赖 + 证书/超时/错误分类）之后。 **2026-10-16 更新**：该门槛已达成——用系统自带 `/usr/bin/curl`（`subs.rs:39` `CURL_BIN`、绝对路径 + argv，`:196` `fetch_body`），没有引入新的 HTTP/TLS 客户端库，`xt-subs` 仍是纯解析。
+* **Why it was excluded.** On 2026-09-29 the lead judged remote fetching outside the critical path and declined to add a TLS client and its verification burden (team-message-5f45ef69). `xt-subs` parsed the local `--subscription-file`, defaulting to `$state_dir/subscription.txt`.
+* **What was included.** The lead separated the capabilities on 2026-09-29. The daemon advertised `Capability::Subscriptions` for local parsing and withheld `Capability::SubscriptionFetch`. The read-only UI listed `id`, `url`, `node_count`, `fetched_at_ms` and `last_error`. It showed no Add Subscription or Refresh control. The daemon returned `Unsupported` for `AddSubscription` / `RefreshSubscription` (`error.rs:33/52/105-106`, frozen contract §3.1). **2026-10-16 update:** It now advertises `SubscriptionFetch` (`lib.rs:354`) and handles both requests (`lib.rs:408` / `:457`). The only remaining production use of `Unsupported` is in `crates/xt-macosnet/src/stub.rs`. The UI gates both controls on `subscription_fetch` (`apps/ui/src/pages/Settings.tsx:174` / `:358` / `:399`). CI status was unverified.
+* **User impact.** Originally users saved subscription text to `$state_dir/subscription.txt` themselves. The app could not discover provider changes from a URL. **2026-10-16 update:** Users can now paste a URL and refresh manually (`lib.rs:408` / `:457`). There is still no polling or scheduled refresh (I1), so detecting provider changes requires a click.
+* **When to revisit.** The original criteria required a stable proxy path and the ability to support a TLS client, including certificates, timeouts and error classification. **2026-10-16 update:** The implementation met that requirement with the system `/usr/bin/curl` (`subs.rs:39`, `CURL_BIN`; `:196`, `fetch_body`). It introduced no HTTP/TLS client library, and `xt-subs` remains a parser.
 
-### 1.8 延迟探测是「条件交付」而不是「不做」
+### 1.8 Conditional latency probing
 
-* **口径**（`[裁决]` lead 2026-09-29）：probe **做成才做**——只有在 `DaemonHello.capabilities` 里宣告 `Capability::Probe` 之后，界面才能有探测入口；没做成就不宣告，**界面里连入口都不存在**（不是灰按钮、不是「即将推出」）。
-* **为什么这样处理**：契约冻结 §7 禁止假控件；界面陈述的能力必须是真的（I3）。预先把「测延迟」写进产品文档、而实现没做，就是发明功能。
-* **用户会看到 / 失去什么**：如果本轮没做，用户**无法在选节点前对比延迟**，只能连上才知道快不快。这是 T3（换节点）体验上的实打实损失，必须如实写在界面上没有这个入口，而不是假装有。
+* **Decision (lead, 2026-09-29).** Only show the probe control when the daemon advertises `Capability::Probe` in `DaemonHello.capabilities`. Until implemented, the control is absent, including disabled and “coming soon” variants.
+* **Reason.** Frozen contract §7 prohibits controls without an implementation. I3 requires every capability shown to users to be real. The same standard applies to feature claims in product documentation.
+* **User impact.** Without probing, people switching nodes (T3) cannot compare latency beforehand. They have to connect to find out how a node performs.
 
----
+## 2. Legacy code and features excluded from the rewrite
 
-## 2. 过度建设清单（旧仓库优化分析里已证明「没人用 / 复杂度换不来东西」的东西 —— 本轮不重建）
+The legacy optimization reviews identified the following unused code, costly designs and unsupported measurements. The sources are `xray-tun/docs/optimization/IA-AND-OVERBUILD.md` (IA), `COMPLEXITY-AND-PERF.md` (CP), `xray-tun/docs/product/0.9-PLAN.md` and `xray-tun/docs/release-notes/v0.9.2.md`. An exclusion carries no commitment to implement the feature later.
 
-> 来源：`xray-tun/docs/optimization/IA-AND-OVERBUILD.md`（下称 IA）、`COMPLEXITY-AND-PERF.md`（下称 CP）、
-> `xray-tun/docs/product/0.9-PLAN.md`、`xray-tun/docs/release-notes/v0.9.2.md`。
-> 「本轮」列的含义：**不重建 / 不引入**，而不是「以后一定做」。
-
-| # | 旧仓库对象 | 证据（可复核） | 本轮 | 为什么 |
+| # | Legacy item | Evidence | Decision | Reason |
 | --- | --- | --- | --- | --- |
-| O1 | `probe_helper` 完整链路（命令 + 注册 + 前端封装） | IA §1.1 C1 `[E1]`：`grep -rn "probeHelper" apps/ui/src` → 只有定义行；前端 **0 调用点** | 不重建 | 有入口无调用者；界面里的 helper 状态来自快照，不需要单独探一次 |
-| O2 | `nearestLength()` | IA §1.1 C2 `[E1]`：全仓只有定义处，**连测试都没有** | 不重建 | 死代码；留着会让「这函数到底服务什么」成为下一个人的疑问 |
-| O3 | `.stat` / `.stat__label` / `.stat__value` / `.stat__sub` | IA §1.1 C3 `[E1]`：`grep -rn "stat__" apps/ui/src` → 只有 `styles.css` 自己 | 不重建 | 0.8.0 仪表盘重设计留下的死样式，从未渲染过 |
-| O4 | `styles.css` 尾部 **189 行逐字重复** | IA §1.1 C6 `[E1]`：`diff` 两份 230 行区间 → 189 行逐字相同 | 不重建 | 零渲染差异（同名同权重后者覆盖）；重写时更没有理由复制 |
-| O5 | 3 张无人引用的截图 | IA §1.1 C5 `[E1]`：文件名全仓 grep = 0 | 不重建 | 文档层的历史证据，与产品能力无关 |
-| O6 | `restore_system_proxy_on_exit` 开关 | IA §1.2 C7 `[E1][E3]`：设置页有复选框，`.rs` 侧**只有字段定义与默认值，逻辑引用 0 处**；全仓没有任何 `networksetup -setwebproxy` 调用。`0.9-PLAN.md §2 裁决 1` 决定**隐藏该开关** | 不重建（连字段也不引入） | 「勾了什么都不变」= 界面在陈述不实事实。要重引入必须先有实现 |
-| O7 | `auto_reconnect` 机制与开关 | IA §1.2 C8 / §5（逻辑活着、默认开、界面 0 引用）；v0.9.2 §1 已整体删除（`AppSettings.auto_reconnect`/`was_connected`） | 不重建 | 与 1.5 同因；「不可见的自动行为」正是用户裁决要删的东西 |
-| O8 | 看门狗 / 网络监视 / 启动自动重连 / `RecoveryState` / `MonitorGuard` / `slept_for` | v0.9.2「具体删掉了什么」列出全部函数与常量；`HANDOFF.md §1.3` 记录删掉约 55 条测试 | 不重建 | 见 1.5；它的复杂度（10s 探测、连续 2 次失败重建、按 pid 去重）只在「自动操作」成立时才有价值 |
-| O9 | 节点回落计划 `switch_plan` / `SwitchEnd::FellBackUp` / 回退出场点 | `HANDOFF.md §1.2`、v0.9.2 §2 | 不重建 | 回落到「上一个好节点」会让用户不知道当前出口是哪台（I2） |
-| O10 | 接管默认路由**之前**的直连 TCP 门禁（含重试等待） | v0.9.2 §2：判据本身错（TCP 通 ≠ 代理可用），且等待全落在点「切换」之后 | 不重建 | 用错误判据阻塞用户操作，是「用等待换不存在的确定性」 |
-| O11 | 拓扑视觉大改造（回程腿去重、线型、车朝向、图例线段等成组改动） | PRD §4 P2-1：要求「成组原子交付」，任一项单独做都更糟 | 不重建 | 本轮没有拓扑可视化（1.4），也就没有这些视觉项 |
-| O12 | canvas 地球仪 + 确定性步进动画 + `getPointAtLength` 采样管线 | PRD §4「明确不做」；CP §3 第 2 条（不换采样方式） | 不重建 | 归 1.4；且 CP 实测它 CPU 代价小（3.6% 单核）、风险大，没必要为「简单」重写 |
-| O13 | dev-only 预览桥 / mock 运行时数据源（`installPreviewBridge`、`installTopologyProbe` 等） | CP §1 第 5 条（260 行 / 206 行、35/39 分支，只在 `?preview=1` 生效）；契约冻结 §7 明令禁止运行时 mock | **不引入**（测试 fixture 允许，但必须由契约类型构造并标注为测试数据） | 预览桥是旧仓库「用 mock 否定真实时序问题」的教训来源（`0.9-USER-TEST.md §5.1` 记了那次踩坑） |
-| O14 | 「规则可视化编辑器」 | PRD §4「明确不做」：`07-roadmap §R6` 已裁「先用 JSON」；不能正确表达优先级顺序的编辑器比没有更糟 | 不做 | 本轮连规则系统都不在范围内 |
-| O15 | 每条连接的字节数 / 持续时间 / 「活跃连接数」 | PRD §4 红线：上游 `StatsService` 只有聚合计数器；日志只记 `accepted` 不记结束；「列表消失 ≠ 连接关闭」⇒ **「一个字都不许出现在界面上」** | 不做 | 契约里**没有**这些字段（`StatsView` 只有 uplink/downlink/sampled_at），也不许为它造字段 |
-| O16 | 按出口字节给「支线」加权 | PRD §4：会把「出口总量」投影到「入口→出口」边上，暗示一个不存在的归属 | 不做 | 用一个真实总量去暗示不存在的归属 = 撞 I3 红线 |
-| O17 | 「在全部历史连接里搜一个域名」 | PRD §7.2：环形缓冲只有 1000 条（`dropped=7455` 是真实重放数字），会让人以为「搜遍了历史」 | 不做 | 把局部当全部，与自己的诚实口径矛盾；要做必须先有持久化历史（含磁盘/隐私议题） |
-| O18 | 浅色主题 / 国际化 / 流量曲线 | PRD §4：`docs/05 §9` 已列未实现，与用户四类痛点（J1–J4）零重叠 | 不做 | 消耗窗口预算但不解决用户提出的问题 |
-| O19 | 微服务化 / 跨 TCP 的「服务」拆分 | 契约冻结 §1：这些「服务」没有独立伸缩与独立部署需求，跨 TCP 只会带来端口冲突、延迟与打包复杂度 | 不做 | 本轮**只有一处**进程边界（UI ↔ daemon），且理由已写明（UI 崩溃不牵连隧道、可脱 WebView 验证、CLI 与 UI 同契约、错误归属清楚） |
+| O1 | `probe_helper` command, registration and frontend wrapper | IA §1.1 C1 `[E1]`: `grep -rn "probeHelper" apps/ui/src` finds only the definition. There are 0 frontend call sites. | Omit | The UI reads helper status from its snapshot. |
+| O2 | `nearestLength()` | IA §1.1 C2 `[E1]`: only the definition exists, without tests. | Omit | The function has no consumer. |
+| O3 | `.stat` / `.stat__label` / `.stat__value` / `.stat__sub` | IA §1.1 C3 `[E1]`: `grep -rn "stat__" apps/ui/src` finds only `styles.css`. | Omit | These unused styles date to the 0.8.0 dashboard redesign and were never rendered. |
+| O4 | 189 duplicate lines at the end of `styles.css` | IA §1.1 C6 `[E1]`: a `diff` of two 230-line sections found 189 identical lines. | Omit | Identical selectors have the same specificity, so the latter copy overrides the former without changing the result. |
+| O5 | 3 unreferenced screenshots | IA §1.1 C5 `[E1]`: searching the repository for their filenames found 0 references. | Omit | They document history and have no bearing on product capabilities. |
+| O6 | `restore_system_proxy_on_exit` | IA §1.2 C7 `[E1][E3]`: the UI had a checkbox, but the Rust field had only a declaration and default, with 0 logic references. The repository had no `networksetup -setwebproxy` call. `0.9-PLAN.md §2` decision 1 hid the switch. | Omit both field and switch | A control needs an implementation before it can be shown. |
+| O7 | `auto_reconnect` and its toggle | IA §1.2 C8 / §5: the logic ran by default but had 0 UI references. v0.9.2 §1 removed `AppSettings.auto_reconnect` and `was_connected`. | Omit | The user rejected hidden automatic actions (§1.5). |
+| O8 | Watchdog, network monitor, startup reconnection, `RecoveryState`, `MonitorGuard`, `slept_for` | v0.9.2 lists the deleted functions and constants. `HANDOFF.md §1.3` records about 55 deleted tests. | Omit | The 10 s probe, rebuild after 2 consecutive failures and PID deduplication existed to automate recovery (§1.5). |
+| O9 | `switch_plan`, `SwitchEnd::FellBackUp` and the fallback exit path | `HANDOFF.md §1.2`, v0.9.2 §2 | Omit | Falling back to the previous working node obscures which exit the user is using (I2). |
+| O10 | Direct TCP check, including retries, before taking over the default route | v0.9.2 §2: TCP reachability does not establish proxy availability, and all waiting happened after the user clicked Switch. | Omit | The check blocked the action without establishing its success. |
+| O11 | Topology overhaul (deduplicate return paths, change line styles, vehicle direction and legend segments) | PRD §4 P2-1 required the changes to ship together because individual changes made the display worse. | Omit | The topology view is outside scope (§1.4). |
+| O12 | Canvas globe, fixed-step animation and `getPointAtLength` sampling | PRD §4 excludes it. CP §3 item 2 keeps the existing sampling method. | Omit | Outside scope under §1.4. CP measured 3.6% of one CPU core, too little to justify the risk of rewriting it for simplicity. |
+| O13 | Development preview bridge and mock runtime data (`installPreviewBridge`, `installTopologyProbe`) | CP §1 item 5: 260 / 206 lines and 35/39 branches, active only with `?preview=1`. Frozen contract §7 prohibits runtime mocks. | Omit. Tests may use labeled fixtures built from contract types. | The preview bridge masked a real timing problem (`0.9-USER-TEST.md §5.1`). |
+| O14 | Visual rule editor | PRD §4 and `07-roadmap §R6` specify “use JSON first.” An editor that misrepresents precedence introduces errors. | Omit | The rule system itself is out of scope. |
+| O15 | Per-connection bytes, duration and active connection counts | PRD §4: upstream `StatsService` exposes aggregate counters. Logs record `accepted` but no end event. Disappearing from a list cannot establish closure. | Omit from the UI entirely | `StatsView` only has uplink/downlink/sampled_at. Do not create contract fields for measurements the source cannot supply. |
+| O16 | Weight individual branches by outbound bytes | PRD §4: assigning an outbound total to a specific inbound-to-outbound edge implies an attribution the data cannot support. | Omit | Violates I3 even when the total is accurate. |
+| O17 | Search all historical connections for a domain | PRD §7.2: the ring buffer holds 1000 entries. A replay reported `dropped=7455`. | Omit | A partial search would look complete. Persistent history, with its storage and privacy implications, is a prerequisite. |
+| O18 | Light theme, internationalization and traffic graphs | PRD §4 and `docs/05 §9` list these as unimplemented. They address none of J1–J4. | Omit | They consume development time without addressing a reported issue. |
+| O19 | Microservices and services split across TCP | Frozen contract §1 found no need for independent scaling or deployment. TCP adds port conflicts, latency and packaging work. | Omit | The single UI ↔ daemon process boundary isolates the tunnel from UI crashes, enables testing without a WebView, gives the CLI and UI the same contract, and identifies which component failed. |
 
-### 2.1 顺带记下：旧仓库判定「不该简化」的东西（本轮同样不为了简洁去删）
+### 2.1 Correctness constraints to retain
 
-旧仓库的审计结论里有一批「看起来复杂、其实是正确性」的东西——`CP §3` 十条、`IA §4` 七条。重写时**最容易犯的错**是以「新代码更简洁」为名把它们丢掉。本轮明确**不因简洁而放弃**下列设计约束（它们在本轮以契约/状态机形式存在）：
+The legacy audit identified ten items in CP §3 and seven in IA §4 whose complexity served correctness. The following constraints carry into the contract and state machine:
 
-* 「默认路由已接管但数据面没起来」的流量黑洞窗口 → 契约冻结 §4：`stage == Connected` ⟺ 数据面**已被证明可连**（proxy：SOCKS 端口接受连接）。
-* 「失败之后界面说成功」→ I3 + `last_error` 不被后续成功替换。
-* 「退出/崩溃后系统网络状态留在坏状态」→ 本轮因为没有 helper 而不存在；**若将来引入 helper，`restore_stale` 这类机制必须一起引入，不许省**（IA §4.2、CP §3 第 9 条）。**2026-10-01 更新（T2）**：helper 已在发布包内、TUN 通路已打开 ⇒「因为没有 helper 而不存在」不再成立；这条从设计约束变成**真机验收范围**（S6 未做，`restore_stale` 仍无真机证据）。
-* 「五档状态色 / 绿色只属于 on」等旧 UI 红线 → 归 ux/design，本轮至少不引入「靠颜色单独表意」的新界面。
+* Prevent a traffic black hole between default-route takeover and data-path readiness. Frozen contract §4 allows `stage == Connected` only when the data path can accept connections (in proxy mode, the SOCKS listener).
+* Preserve a failure instead of reporting success after it. I3 requires that a subsequent success must not overwrite `last_error`.
+* Restore system networking after quit or crash. The original scope made no network changes. Adding a helper requires recovery such as `restore_stale` (IA §4.2, CP §3 item 9). **2026-10-01 update (T2):** The release now includes a helper and enables the TUN path. S6 must verify restoration on a physical Mac. There was no on-device evidence for `restore_stale`.
+* UX/design owns the old five-state color scheme, including the rule reserving green for “on.” New interfaces must convey state through more than color alone.
 
----
+## 3. Cost to users
 
-## 3. 我们放弃的收益（诚实清单）
-
-> 这一节存在的唯一目的：**让代价可见**。每一项都写「谁失去了什么、多久失去一次、有没有别的路」。
-
-| # | 放弃的收益 | 用户具体失去什么 | 有没有替代路 | 影响面 |
+| # | Capability given up | Effect on users | Alternative | Impact |
 | --- | --- | --- | --- | --- |
-| R1 | 全机自动代理（TUN） | 不能「打开 App 就所有程序走节点」；每个 App 要自己配 SOCKS | 手动配每个 App；或用户自己做系统级转发（我们不做、也不承诺） | **大**：这是「代理客户端」的核心价值之一 |
-| R2 | 系统网络状态的崩溃还原（helper 快照） | 失去「崩溃/断电后网络自动回来」的安全网 | 无（本轮不改系统网络，所以暂时也没有这种坏状态） | 中：**只是因为我们没做 TUN/helper 才不痛**，不是它没价值 |
-| R3 | 审计自动上传 | 出问题不能一键送现场；只能手动描述 + 贴日志 | 用户手动导出/复制日志（若本轮做了日志页） | 中：仅影响排障效率 |
-| R4 | 流向图 / 地球仪 | 看不到「流量去了哪」的可视化；**用户确实用过**（PRD §3.3 决策 C） | 无 | 中：可见功能退步 |
-| R5 | 延迟探测入口（若条件交付未达成） | 选节点前无法对比延迟，只能连上才知道 | 无（本轮不宣告 = 界面无入口） | 中：直接影响 T3 体验 |
-| R6 | 自动重连 / 自愈 | **换网、合盖唤醒、节点抖动后必须手动重连**；失败就是失败 | 用户手动点「连接」或换节点 | **大**：每一次网络变化都要用户出手（用户已明确接受，但成本真实存在） |
-| R7 | 失败自动换节点（回落） | 连不上时不会自动换到能用的节点；用户得自己找 | 用户自己在节点列表里换（前提：有节点来源） | 中：换来「出口永远是你选的那台」 |
-| R8 | 订阅 URL 自动更新 | 不能贴一条 URL 就自动更新；服务端换线路后 App 不会自己发现（**2026-10-16 更新**：贴 URL 添加 + 手动「刷新」已可用，`lib.rs:408`/`:457`；**定时自动刷新仍没有**，故「不会自己发现」这半句仍成立） | 手动把订阅文本落到 `$state_dir/subscription.txt`（**2026-10-16 更新**：也可直接贴 URL 添加、点「刷新」） | **大**：对订阅用户是日常退步（**2026-10-16 更新**：部分收回——有拉取、无定时刷新） |
-| R9 | 跨设备同步（账号） | 换机器/重装要重新配订阅与设置 | 无（本机文件可手工拷） | 小到中：取决于用户设备数（`[假设·未验证]`） |
-| R10 | 旧版全部既有能力的**归零**（重写的固有代价） | 新仓库要重新建 TUN、helper、审计、位置、分流、拓扑、日志页、订阅页、开机自启、自更新、托盘等——**本轮用户看到的是「功能比旧版少」** | 无（只能靠时间逐轮补回） | **大**：这是重写最诚实、也最容易被隐瞒的代价 |
-| R11 | 浅色主题 / 国际化 / 流量曲线 | 失去少数审美与语言需求的满足 | 无 | 小：与用户提出的痛点零重叠（PRD §4） |
+| R1 | System-wide proxying with TUN | Opening the app does not route every app through the selected node. | Configure SOCKS per app or independently arrange system-wide forwarding, outside the product's commitments. | **High.** System-wide routing is a primary use of a proxy client. |
+| R2 | Restoring network state after a crash using a helper snapshot | Users lose automatic network recovery after a crash or power loss. | None. The original scope made no system-wide network changes. | Medium. The original exclusion of TUN and the helper limited the immediate impact. |
+| R3 | Automatic audit upload | Reporting an incident requires a written description and pasted logs. | Export or copy logs manually if a log page ships. | Medium. Troubleshooting takes longer. |
+| R4 | Flow map and globe | Users lose a view of traffic destinations that they demonstrably used (PRD §3.3, decision C). | None. | Medium. A visible feature disappears. |
+| R5 | Latency probing if it does not ship | Users must connect before comparing nodes. | None. If the capability is unadvertised, the UI omits probing. | Medium. Directly affects T3. |
+| R6 | Automatic reconnection and recovery | Users must reconnect after a network change, laptop wake or node instability. | Click Connect or choose another node. | **High.** Each outage requires action, a cost the user explicitly accepted. |
+| R7 | Node fallback on failure | Users must find a working node themselves. | Select one from the list, if nodes are available. | Medium. The exit stays under the user's control. |
+| R8 | Automatic subscription URL updates | Initially users could not add a URL and the app did not discover route changes. **2026-10-16 update:** Users can now add a URL and refresh manually (`lib.rs:408` / `:457`). There is no scheduled refresh. | Save the subscription to `$state_dir/subscription.txt`, or, since October 16, paste a URL and click Refresh. | **High.** The original exclusion affected daily use. Manual fetching restores part of the functionality. |
+| R9 | Cross-device sync through an account | Changing machines or reinstalling requires setting up subscriptions and preferences again. | Local files can be copied manually. | Low to medium, depending on device count (`[Assumption: unverified]`). |
+| R10 | All legacy capabilities have to be rebuilt | The rewrite starts over on TUN, helper, audit, location, split routing, topology, log and subscription pages, launch at startup, auto-update, tray and more. Users see fewer features than in the old app. | Restore features over subsequent releases. | **High.** This is an inherent cost of the rewrite. |
+| R11 | Light theme, internationalization and traffic graphs | Some visual and language preferences go unmet. | None. | Low. These did not address the problems users reported (PRD §4). |
 
-**一句总账**：本轮交付的是一个**能真实跑通、每句话都有出处**的 proxy 最小纵切面；代价是功能总量**倒退**（R10），并且其中 R1/R6/R8 是用户每天都会碰到的。**2026-10-16 更新**：R8 已部分收回——订阅可贴 URL 添加并手动刷新（`crates/xt-daemon/src/lib.rs:408`/`:457`），但无定时自动更新；R1/R6 仍成立。这个账必须由 lead 在对外口径里如实表达，不许用「v1.0.0」这个版本号暗示功能完整。
+This release delivers a working proxy path with traceable UI data but fewer features overall (R10). R1, R6 and R8 affect daily use. **2026-10-16 update:** R8 is partially addressed by URL entry and manual refresh (`crates/xt-daemon/src/lib.rs:408` / `:457`). Scheduled refresh is absent. R1 and R6 still apply. The lead must communicate those limits externally. The version number v1.0.0 does not establish feature completeness.
 
----
+## 4. Claims that require evidence from this repository
 
-## 4. 禁止发明（「旧版有 / 计划过」≠「本轮有」）
+Documentation, UI and commit messages must describe features on the basis of implementation and evidence in this repository.
 
-> 硬规则：任何文档、界面、提交信息里，下列说法只要没有**本仓库的实现 + 证据**，就是假话。
-
-| 说法 | 事实 | 证据 |
+| Claim | What the evidence supports | Evidence |
 | --- | --- | --- |
-| 「TUN 已工作 / 支持 TUN」 | **2026-10-01 更新（T2）**：本版已提供 TUN 通路并宣告 `Capability::TunMode`，但真机接管（helper 安装/回滚、utun、路由/DNS）未经 S6 验收——**「已宣告」≠「已验证」**；此说法仍然禁止 | 契约冻结 I5/§8、§3.1；`crates/xt-daemon/src/lib.rs` 能力表注释 |
-| 「自动重连 / 自愈已实现」 | v0.9.2 已按用户裁决整体删除 | `release-notes/v0.9.2.md §1`、`HANDOFF.md §1.3` |
-| 「审计同步可用」 | 旧仓库 v0.9.1 有（默认关闭）；新仓库零代码 | `release-notes/v0.9.1.md §3`；`crates/` 现状 |
-| 「位置/地理可视化可用」 | 旧仓库 v0.9.1 有；新仓库零代码 | `release-notes/v0.9.1.md §1` |
-| 「`restore_system_proxy_on_exit` 是功能」 | 旧仓库有开关**从未实现**；`0.9-PLAN.md §2 裁决 1` 决定隐藏 | IA §1.2 C7 |
-| 「规则可视化编辑器计划中=将有」 | 旧 roadmap 阶段 4 计划过，PRD §4 明确裁为**不做** | PRD §4、`07-roadmap §R6` |
-| 「有每条连接的字节/时长/活跃连接数」 | 上游 `StatsService` 没有 per-connection 计数；契约也没有字段 | PRD §4 红线；`model.rs:110-118` |
-| 「订阅可以贴 URL 自动更新」 | 原判：本轮明确不做远端拉取（1.7）。**2026-10-16 更新**：贴 URL 添加与手动刷新已实现（`SubscriptionFetch` 已宣告，`lib.rs:354`/`:408`/`:457`）；但**没有定时自动刷新**，「自动更新」这半句仍不许说 | lead 2026-09-29 裁决；`SCOPE.md §4`；`crates/xt-daemon/src/lib.rs:354` |
-| 「延迟探测已有」 | **条件交付**：未宣告 `Capability::Probe` 就是没有 | `SCOPE.md §5.1 N2`、`ACCEPTANCE.md` COND-PROBE-01 |
-| 「订阅能添加/刷新」 | 原判：本轮只做**本地订阅原文解析**（宣告 `Capability::Subscriptions`）；拉取不宣告 `Capability::SubscriptionFetch`，界面订阅区块只读、无添加/刷新入口。**2026-10-16 更新**：拉取已宣告并实现 ⇒ 「添加/刷新」现在是**真话**（`lib.rs:354` 宣告、`:408`/`:457` 执行；界面入口 `apps/ui/src/pages/Settings.tsx:174` 门控）；唯一仍禁止的是把「已宣告」写成「已验证」——e2e 用例在 `crates/xt-daemon/tests/e2e_real_xray.rs:734`/`:834`，CI 未跑 | lead 2026-09-29 裁定；`SCOPE.md §3 D8/D9`、`§5.1 N1` |
-| 「日志/设置不在本轮」 | 已裁定**本轮做**（`TailLogs`/`Event::Log`、`GetSettings`/`PatchSettings` 真实现 + 界面绑定真数据） | lead 2026-09-29 裁定；`SCOPE.md §5.1 N3/N4`、`ACCEPTANCE.md §2.8/§2.9` |
+| “TUN works” or “TUN is supported” | **2026-10-01 update (T2):** The path exists and the daemon advertises `Capability::TunMode`. S6 has yet to verify helper installation and rollback, utun, routes or DNS on hardware. | Frozen contract I5 / §8 and §3.1, capability comments in `crates/xt-daemon/src/lib.rs` |
+| “Automatic reconnection and recovery are implemented” | v0.9.2 removed them at the user's request. | `release-notes/v0.9.2.md §1`, `HANDOFF.md §1.3` |
+| “Audit sync is available” | v0.9.1 had an implementation disabled by default. The rewrite has none. | `release-notes/v0.9.1.md §3`, current `crates/` tree |
+| “Location or geographic visualization is available” | v0.9.1 had it. The rewrite has no implementation. | `release-notes/v0.9.1.md §1` |
+| “`restore_system_proxy_on_exit` works” | The old switch never had an implementation. Decision 1 in `0.9-PLAN.md §2` hid it. | IA §1.2 C7 |
+| “A visual rule editor is coming” | The legacy roadmap considered it in phase 4. PRD §4 excluded it. | PRD §4, `07-roadmap §R6` |
+| “Per-connection bytes, duration or active connection counts are available” | `StatsService` has no per-connection counter. The contract exposes no corresponding fields. | PRD §4, `model.rs:110-118` |
+| “Pasting a subscription URL enables automatic updates” | Originally remote fetching was excluded (§1.7). **2026-10-16 update:** URL entry and manual refresh are implemented (`SubscriptionFetch`, `lib.rs:354` / `:408` / `:457`). Automatic scheduled updates are still absent. | Lead decision on 2026-09-29, `SCOPE.md §4`, `crates/xt-daemon/src/lib.rs:354` |
+| “Latency probing is available” | Conditional on the daemon advertising `Capability::Probe`. | `SCOPE.md §5.1 N2`, `ACCEPTANCE.md` COND-PROBE-01 |
+| “Subscriptions can be added and refreshed” | Originally only local parsing was advertised (`Capability::Subscriptions`), with a read-only UI and no `Capability::SubscriptionFetch`. **2026-10-16 update:** Add and Refresh are implemented (`lib.rs:354`, `:408` / `:457`) and gated in the UI (`apps/ui/src/pages/Settings.tsx:174`). E2E tests exist at `crates/xt-daemon/tests/e2e_real_xray.rs:734` / `:834`, but CI had not run. | Lead decision on 2026-09-29, `SCOPE.md §3 D8/D9`, `§5.1 N1` |
+| “Logs and settings are out of scope” | Both were included: actual `TailLogs` / `Event::Log` and `GetSettings` / `PatchSettings` implementations with the UI bound to real data. | Lead decision on 2026-09-29, `SCOPE.md §5.1 N3/N4`, `ACCEPTANCE.md §2.8/§2.9` |
 
-**反向要求（同样硬）**：任何「不做」也不许被写成「已实现只是暂时关闭」——没有代码的开关就是假控件（旧仓库已经修过一轮这类问题，见 §2 O6）。
+An excluded feature cannot be described as implemented but temporarily disabled. A control without an implementation repeats the legacy defect in §2 O6.
 
----
+## 5. Requirements for reintroducing features
 
-## 5. 重新引入的门槛（防止「以后顺手加回来」）
+1. **Automatic changes of route** (retry, fallback, degradation, recovery) require a reviewed `ErrorCode` addition (`error.rs:8-9`). `guard.sh` checks `fallback`, `retry` and `backoff` identifiers. Change the contract first, then the code and then this document.
+2. **New process boundaries and microservices** require evidence that the benefit outweighs the cost. Frozen contract §1 gives four reasons for the current boundary. A proposal for a TCP service must explain why an in-process module is insufficient.
+3. **Protocol compatibility.** A `PROTOCOL_VERSION` mismatch returns `invalid_request` and closes the connection (`lib.rs:23-25`, frozen contract §3). Do not introduce compatibility branches or best-effort behavior.
+4. **New UI capabilities** must be represented in `DaemonHello.capabilities`. Display controls only for advertised features. The original example advertised local parsing (`Subscriptions`) while hiding Add and Refresh because remote fetching (`SubscriptionFetch`) was unadvertised. **2026-10-16 update:** Both are now advertised (`lib.rs:348`, `lib.rs:354`). Settings checks each capability independently and shows both controls (`apps/ui/src/pages/Settings.tsx:174`).
+5. **Unknown values** are `None` (`model.rs:3-5`). Never display a fabricated zero or empty value.
 
-1. **自动换路类行为**（重试/回落/降级/自愈）：必须先在 `ErrorCode` 加成员并过评审——`error.rs:8-9` 把这件事刻意做成「加成员要过评审」，`guard.sh` 扫 `fallback`/`retry`/`backoff` 标识符。加回来必须先改契约、再改代码、最后改本文档。
-2. **新的进程边界 / 微服务**：必须证明收益 > 代价（契约冻结 §1 已给本轮唯一一处边界的四条理由）；跨 TCP 的服务要解释为什么不是进程内模块。
-3. **兼容旧版本 / 分支式演进**：直接拒绝——`PROTOCOL_VERSION` 不符即 `invalid_request` 并关闭连接（`lib.rs:23-25`、契约冻结 §3），不许写「尽量兼容」。
-4. **任何新界面能力**：必须在 `DaemonHello.capabilities` 里先有可宣告的能力；界面只渲染已宣告项（未实现 = 入口不存在，不是灰按钮）。本轮的正例就是订阅：`Subscriptions`（本地解析）宣告、`SubscriptionFetch`（远端拉取）不宣告 ⇒ 界面没有「添加/刷新」入口。 **2026-10-16 更新**：该正例已变——`Subscriptions`（`lib.rs:348`）与 `SubscriptionFetch`（`lib.rs:354`）**都**已宣告，界面用两个独立门控分别渲染（`apps/ui/src/pages/Settings.tsx:174`），所以「添加/刷新」入口会出现；能力分粒度与「未宣告 = 入口不存在」的纪律本身不变。
-5. **任何「未知显示成 0/空」的字段**：直接拒绝——没有数据就是 `None`（`model.rs:3-5`）。
+## 6. Decisions and open questions
 
----
+**Lead decisions on 2026-09-29.** N1 originally specified `AddSubscription` / `RefreshSubscription` → `Unsupported`. N2 made probing conditional. N3 and N4 included logs and settings. N6 split `Capability` into `Subscriptions` (advertised) and `SubscriptionFetch` (unadvertised). See `SCOPE.md §5.1`. **2026-10-16 update:** The daemon now advertises `SubscriptionFetch` (`crates/xt-daemon/src/lib.rs:354`) and performs both requests (`lib.rs:408` / `:457`). The original N1/N6 decisions are retained as history.
 
-## 6. 裁定记录与仍未决（与 `SCOPE.md §5` 保持一致）
+**Ownership.** N5 assigns pages, navigation, copy and visuals to UX/design.
 
-**已裁定（lead 2026-09-29）**：`N1` 订阅拉取契约面（`AddSubscription`/`RefreshSubscription` → `Unsupported`）、`N2` probe 条件交付、`N3` 日志本轮做、`N4` 设置本轮做、`N6` `Capability` 拆分为 `Subscriptions`（宣告）+ `SubscriptionFetch`（不宣告）——详见 `SCOPE.md §5.1`。 **2026-10-16 更新**：`N1`/`N6` 的实现口径已变——`SubscriptionFetch` 现已宣告（`crates/xt-daemon/src/lib.rs:354`），两条订阅请求由 `lib.rs:408`/`:457` 真执行，`Unsupported` 不再是它们的应答；原裁定作为历史保留。
+**Contract changes.** On 2026-09-29 product confirmed `Capability::SubscriptionFetch` (`model.rs:317`) and `ErrorCode::Unsupported` (`error.rs:33` / `:52` / `:105-106`) were implemented. Frozen contract §3.1 reserves `Unsupported` for a feature absent from this version. Actual failures require their specific error. Implementers cannot invent capability strings or error codes outside the contract. See `SCOPE.md §5.3` and `ACCEPTANCE.md §7`. **2026-10-16 update:** The daemon advertises `SubscriptionFetch` (`crates/xt-daemon/src/lib.rs:354`). The remaining production use of `ErrorCode::Unsupported` is the non-macOS TUN stub in `crates/xt-macosnet/src/stub.rs`.
 
-**仍是归属问题**：`N5` 页面/导航/文案/视觉归 ux/design。
-
-**契约变更已落地（2026-09-29 复核，不再是阻塞）**：`Capability::SubscriptionFetch`（`model.rs:317`）与 `ErrorCode::Unsupported`（`error.rs:33` / `:52` / `:105-106`）都已存在；能力宣告与 `Unsupported` 的使用纪律成文于契约冻结 **§3.1**（该码只能表示「本版本不提供」，不得包装真实失败）。实现者仍不得自造契约外的能力串或错误码。详见 `SCOPE.md §5.3`、`ACCEPTANCE.md §7`。 **2026-10-16 更新**：`SubscriptionFetch` 现已由 daemon 宣告（`crates/xt-daemon/src/lib.rs:354`）；`ErrorCode::Unsupported` 在当前生产路径上只剩 `crates/xt-macosnet/src/stub.rs`（非 macOS 的 TUN 桩）在使用。
-
-处理规则：**已裁定 ≠ 已实现**（是否实现看 `ACCEPTANCE.md` 状态列）；**未决 ≠ 已做**，也不许写成「本轮不做」。lead 后续裁定由 product 回改 `SCOPE.md`。
+Use the `ACCEPTANCE.md` status column for implementation and verification. A decision alone does not establish that a feature exists. An open question establishes neither completion nor exclusion. Product records later lead decisions in `SCOPE.md`.

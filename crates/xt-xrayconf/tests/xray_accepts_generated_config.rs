@@ -1,12 +1,10 @@
-//! 真核心验收：把 `generate()` 的产物交给**真实 Xray 二进制**做 `run -test -c`。
+//! Validate generate() output with a real Xray executable using run -test -c.
 //!
-//! 单元测试只能证明「我们写出的 JSON 是我们以为的那个形状」，
-//! 证明不了「Xray 认这个形状」。字段名拼错时 serde_json 不会报错，
-//! 只有核心自己会拒绝启动 —— 所以这一层验证不可省。
+//! Unit tests can assert the expected JSON shape without proving that Xray accepts it. Run the core to
+//! catch field names or configurations it rejects.
 //!
-//! 二进制路径：`XT_XRAY_BIN`（或旧名 `XRAY_BIN`）→ PATH 里的 `xray`。
-//! **不写死绝对路径**（那让 CI 必红，也不该出现在公开仓库里）。
-//! **二进制不存在就失败**，不静默跳过：跳过会让「合法」这个结论失去依据。
+//! Find Xray via XT_XRAY_BIN, the legacy XRAY_BIN, or PATH. If missing, fail rather than silently skipping
+//! validation.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -30,24 +28,22 @@ fn xray_bin() -> PathBuf {
         }
     }
     panic!(
-        "这个测试要把生成的配置交给真核心做 `xray run -test -c` 校验，需要真 xray 二进制：\
-         设置 XT_XRAY_BIN=/path/to/xray，或把它放进 PATH。"
+        "This test requires the Xray executable to validate generated configs with xray run -test -c. Set XT_XRAY_BIN or add xray to PATH."
     );
 }
 
-/// 用 xt-subs 真解析一条链接，确保测的是「生产路径产出的 outbound」而不是手写夹具。
+/// Use xt-subs to parse an actual link, exercising the production outbound representation.
 fn node_from_link(link: &str) -> (NodeId, serde_json::Value) {
-    let nodes = xt_subs::parse_links(link).expect("解析测试链接");
+    let nodes = xt_subs::parse_links(link).expect("parse test link");
     (nodes[0].id.clone(), nodes[0].outbound.clone())
 }
 
 fn assert_xray_accepts(config: &str, label: &str) {
-    // `xray_bin()` 已经保证"要么拿到真实路径，要么带着怎么配置的提示 panic"，
-    // 所以这里不再多写一条 exists 断言（那条会让人误以为还有第二种给法）。
+    // xray_bin() returns a real path or panics with setup instructions; no extra existence check is needed.
     let bin = xray_bin();
 
     let path = std::env::temp_dir().join(format!("xt-xrayconf-{}-{label}.json", std::process::id()));
-    std::fs::write(&path, config).expect("写临时配置");
+    std::fs::write(&path, config).expect("write temporary configuration");
 
     let output = Command::new(&bin)
         .arg("run")
@@ -55,21 +51,21 @@ fn assert_xray_accepts(config: &str, label: &str) {
         .arg("-c")
         .arg(&path)
         .output()
-        .expect("执行 xray");
+        .expect("execute xray");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "xray run -test 拒绝了我们生成的配置（{label}，退出码 {:?}）\n配置文件: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        "xray run -test rejected the generated configuration ({label}, exit code {:?})\nconfiguration file: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status.code(),
         path.display()
     );
-    eprintln!("[{label}] xray -test 通过：{}", stdout.trim());
+    eprintln!("[{label}] xray -test passed: {}", stdout.trim());
     let _ = std::fs::remove_file(&path);
 }
 
-/// 主实例：socks + api + vless 节点 + direct。
+/// Main instance: SOCKS, API, VLESS node and direct.
 #[test]
 fn real_xray_accepts_the_proxy_config() {
     let (id, outbound) = node_from_link(
@@ -81,11 +77,11 @@ fn real_xray_accepts_the_proxy_config() {
         selected: OutboundSpec { node_id: id, outbound },
         log_level: LogLevel::Info,
     };
-    let config = generate(&inputs).expect("生成配置");
+    let config = generate(&inputs).expect("generate configuration");
     assert_xray_accepts(&config, "proxy");
 }
 
-/// 探测实例：多个独立 socks 入站 + 各自的 outbound。
+/// Probe instance with separate SOCKS inbounds and corresponding outbounds.
 #[test]
 fn real_xray_accepts_the_probe_config() {
     let (id_a, outbound_a) = node_from_link(
@@ -98,12 +94,12 @@ fn real_xray_accepts_the_probe_config() {
         OutboundSpec { node_id: id_a, outbound: outbound_a },
         OutboundSpec { node_id: id_b, outbound: outbound_b },
     ];
-    let (config, ports) = generate_probe(&specs, 17600).expect("生成探测配置");
+    let (config, ports) = generate_probe(&specs, 17600).expect("generate probe configuration");
     assert_eq!(ports, vec![17600, 17601]);
     assert_xray_accepts(&config, "probe");
 }
 
-/// REALITY + gRPC 节点：最容易写错字段名的一种组合。
+/// A REALITY/gRPC node exercises a combination prone to field-name mistakes.
 #[test]
 fn real_xray_accepts_a_reality_grpc_node() {
     let (id, outbound) = node_from_link(
@@ -115,5 +111,5 @@ fn real_xray_accepts_a_reality_grpc_node() {
         selected: OutboundSpec { node_id: id, outbound },
         log_level: LogLevel::Debug,
     };
-    assert_xray_accepts(&generate(&inputs).expect("生成配置"), "reality-grpc");
+    assert_xray_accepts(&generate(&inputs).expect("generate configuration"), "reality-grpc");
 }

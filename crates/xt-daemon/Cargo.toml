@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "控制面 daemon：组合根，装配服务并对外提供 IPC"
+description = "Control daemon that assembles services and exposes local IPC"
 
 [dependencies]
 xt-contract.workspace = true
@@ -25,5 +25,5 @@ tracing-subscriber.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# helper 客户端要用 libc 手工拼 cmsghdr / 调 recvmsg(SCM_RIGHTS) 收 utun fd。
+# Receive the utun descriptor via libc recvmsg and SCM_RIGHTS ancillary data.
 libc.workspace = true

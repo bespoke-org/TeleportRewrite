@@ -1,38 +1,37 @@
-//! 上层字符串 → 内部类型 的解析与校验。
+//! Parse and validate strings supplied by callers.
 //!
-//! 所有来自上层（daemon 经 IPC 转达）的字符串都必须先过这里：接口名、CIDR、
-//! 服务名。这一层是 helper 攻击面的第一道闸——任何带空格/元字符的字符串
-//! 都不许进入 argv（尽管 argv 数组本就不经过 shell，多一层校验更稳）。
+//! Validate interface names, CIDRs and service names before using values passed from the daemon over IPC in
+//! privileged command arguments.
 
 use xt_contract::error::{bad_request, ErrorBody};
 
 use crate::model::Cidr;
 
-/// 接口名白名单：`[a-zA-Z0-9]+`，且不含任何路径分隔符/空格/元字符。
-/// utun 名（`utun4`）、物理网卡名（`en0`）都满足；`-rf`、`utun0;rm` 不满足。
+/// Interface names allow only ASCII letters and digits, as in utun4 and en0. Reject separators, whitespace,
+/// shell metacharacters and option prefixes.
 pub fn validate_interface_name(name: &str) -> Result<(), ErrorBody> {
     let ok = !name.is_empty()
         && name.len() <= 32
         && name.bytes().all(|b| b.is_ascii_alphanumeric());
     if !ok {
-        return Err(bad_request(format!("非法接口名：{name}")));
+        return Err(bad_request(format!("Invalid interface name: {name}")));
     }
     Ok(())
 }
 
-/// 网络服务名：允许字母数字与常见分隔符（`Wi-Fi`、`USB 10/100/1000 LAN`），
-/// 但禁止换行/制表（它们会污染 `networksetup` 的参数边界）。
+/// Network service names may contain common separators and spaces, as in Wi-Fi or USB 10/100/1000 LAN.
+/// Reject tabs and newlines.
 pub fn validate_service_name(name: &str) -> Result<(), ErrorBody> {
     let ok = !name.is_empty()
         && name.len() <= 128
         && name.chars().all(|c| c.is_ascii() && !c.is_ascii_control());
     if !ok {
-        return Err(bad_request(format!("非法服务名：{name}")));
+        return Err(bad_request(format!("Invalid service name: {name}")));
     }
     Ok(())
 }
 
-/// 把一组 CIDR 字符串解析成 `Vec<Cidr>`，任何一条非法即整体失败。
+/// Parse CIDR strings into a Vec<Cidr>. Any invalid entry rejects the entire list.
 pub fn parse_cidrs(items: &[String]) -> Result<Vec<Cidr>, ErrorBody> {
     items.iter().map(|s| Cidr::parse(s)).collect()
 }

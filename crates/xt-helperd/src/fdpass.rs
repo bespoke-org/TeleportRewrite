@@ -1,70 +1,63 @@
-//! `SCM_RIGHTS` 传 fd + 读对端身份（凭据 / audit token）。
+//! Send descriptors using `SCM_RIGHTS` and read peer credentials and audit tokens.
 //!
-//! # 时序约束：帧先、fd 后
+//! # Send the frame before the descriptor
 //!
-//! macOS 的 `AF_UNIX` **不支持 `SOCK_SEQPACKET`**（实测 `socketpair` 返回
-//! `EPROTONOSUPPORT`），所以 fd 不能和它所属的消息天然同帧到达，只能作为
-//! 「紧跟在响应帧之后的一条独立 1 字节 `SCM_RIGHTS` 消息」发送。正确性依赖
-//! 一条明确的协议约束：
+//! On macOS, an AF_UNIX `socketpair` using `SOCK_SEQPACKET` fails with `EPROTONOSUPPORT`. The
+//! descriptor travels in a separate one-byte `SCM_RIGHTS` message immediately after its response.
 //!
-//! > **连接严格一问一答，且同一时刻只有一条在途消息。**
-//! > 客户端发出 `TakeTunFd` 后必须先读完 `Response::TakeTunFd` 帧，再读 fd。
+//! > Allow only one request in flight per connection. After sending `TakeTunFd`, the client
+//! > must read the complete `Response::TakeTunFd` frame before receiving the descriptor.
 //!
-//! 调用点（[`crate::server`]）先 `write_all` 响应帧并 `flush`，再 `sendmsg`；
-//! 两者是同一条 `SOCK_STREAM` 上的顺序发送，所以 fd 不会被别的帧插队。
+//! [`crate::server`] calls `write_all` and `flush` on the response frame, then calls `sendmsg`. Both
+//! messages travel on the same `SOCK_STREAM` connection, so another frame cannot intervene.
 //!
-//! # fd 的**所有权**不转移
+//! # Descriptor ownership
 //!
-//! `sendmsg(SCM_RIGHTS)` 由内核在接收方**复制**一个新的描述符，发送方原来的
-//! fd 仍然有效。utun 接口的生命周期绑定在描述符上：TakeTunFd 之前 helper 是
-//! 唯一持有者，此时提前关闭接口就消失；TakeTunFd 之后数据面也拿到一份副本，
-//! 接口要等所有副本都关闭才销毁。所以 helper 侧这份不是多余的 —— 它是 helper
-//! 对接口的引用，持有到 `TunDown` 再关闭。
+//! `sendmsg(SCM_RIGHTS)` asks the kernel to duplicate a descriptor in the receiving process.
+//! Until `TakeTunFd`, the helper owns the only reference. Closing it early would destroy the utun.
+//! Afterward the datapath has its own reference. The helper retains its descriptor until
+//! `TunDown`, and the interface disappears once every reference closes.
 //!
-//! # 为什么用 audit token 而不是 pid 做授权
+//! # Peer identity
 //!
-//! pid 可被回收：在「取 pid」到「用 pid 校验签名」之间，该 pid 可能被分配给
-//! 另一个进程（TOCTOU）。`audit_token` 是内核给连接打上的不可伪造标识，
-//! 交给 `SecCodeCopyGuestWithAttributes(kSecGuestAttributeAudit)` 使用。
-//! [`peer_pid`] 只用于日志，**不参与**授权决策。
+//! A PID can be reused between lookup and signature validation. The kernel supplies an
+//! unforgeable audit token for the connected peer. Pass it to
+//! `SecCodeCopyGuestWithAttributes(kSecGuestAttributeAudit)`. Use [`peer_pid`] only for logging.
 
 use std::os::fd::RawFd;
 
-/// `audit_token_t` 是 8 个 `u32`，共 32 字节。
+/// An audit_token_t contains eight u32 values (32 bytes).
 pub const AUDIT_TOKEN_BYTES: usize = 8 * std::mem::size_of::<u32>();
 
-/// 发送一个 fd。**必须在对应的响应帧之后调用**（见模块文档的时序约束）。
-///
-/// 这是绕过 tokio 的**同步** `sendmsg`：数据体只有 1 字节，正常不会碰到发送缓冲
-/// 满（`EAGAIN`）。若真发生，按错误处理并断开连接 —— 宁可让对端看到失败，
-/// 也绝不静默地「帧说给了 fd、fd 却没到」。
+/// Send one descriptor after its corresponding response frame.
+/// This synchronous sendmsg carries one byte. On EAGAIN, fail and close the connection so a client
+/// does not silently miss a promised descriptor.
 pub fn send_fd(socket: RawFd, fd: RawFd) -> std::io::Result<()> {
     if socket < 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "socket fd 为负",
+            "Negative socket descriptor",
         ));
     }
     if fd < 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "要发送的 fd 为负",
+            "Negative descriptor to send",
         ));
     }
 
-    // 只发送、不接收：一个 1 字节的数据体 + 一条 `SCM_RIGHTS` 控制消息。
+    // Send one data byte with an SCM_RIGHTS control message.
     let byte = [0_u8];
     let mut iov = [libc::iovec {
         iov_base: byte.as_ptr() as *mut libc::c_void,
         iov_len: byte.len(),
     }];
-    // `CMSG_SPACE(sizeof(int))` 的缓冲。固定 16 字节对单个 fd 绰绰有余。
+    // Reserve space for CMSG_SPACE(sizeof(int)) for one descriptor.
     const CONTROL_SPACE: usize = 16;
     let mut control = [0_u8; CONTROL_SPACE];
 
-    // SAFETY: 手工构造 `msghdr` / `cmsghdr`。`control` 缓冲长度不小于
-    // `CMSG_SPACE(sizeof(RawFd))`；`iov` 指向的 `byte` 在本调用期间存活。
-    // 控制消息里的 fd 是调用方提供的有效描述符。
+    // SAFETY: the control buffer holds CMSG_SPACE(sizeof(RawFd)); the iovec points to a live byte
+    // throughout the call. The caller provides a valid descriptor.
     unsafe {
         let msg = libc::msghdr {
             msg_name: std::ptr::null_mut(),
@@ -78,7 +71,7 @@ pub fn send_fd(socket: RawFd, fd: RawFd) -> std::io::Result<()> {
 
         let cmsg = libc::CMSG_FIRSTHDR(&msg as *const libc::msghdr);
         if cmsg.is_null() {
-            return Err(std::io::Error::other("构造 SCM_RIGHTS 控制消息失败"));
+            return Err(std::io::Error::other("Could not construct SCM_RIGHTS control message"));
         }
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
@@ -97,14 +90,10 @@ pub fn send_fd(socket: RawFd, fd: RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 接收一个 fd。
-///
-/// **helperd 目前只发不收**：这是给客户端一侧（daemon）准备的同一段实现 ——
-/// 两个方向放在一起，省得「一边改了另一边没改」的 drift。保留它也让
-/// `SCM_RIGHTS` 的往返能在真机上被单测覆盖。
-///
-/// 若对端在这条消息上没有附带 fd 会**阻塞等待**，所以调用方必须只在确实
-/// 期待 fd 的场合调用（刚发过 `TakeTunFd`）。
+/// Receive one descriptor.
+/// The helper currently sends descriptors only. Keeping both sides together supports round-trip
+/// tests. Call only when a descriptor is expected, such as after TakeTunFd, since this receive may
+/// block.
 #[allow(dead_code)]
 pub fn recv_fd(socket: RawFd) -> std::io::Result<RawFd> {
     let mut byte = [0_u8; 1];
@@ -115,8 +104,8 @@ pub fn recv_fd(socket: RawFd) -> std::io::Result<RawFd> {
     const CONTROL_SPACE: usize = 64;
     let mut control = [0_u8; CONTROL_SPACE];
 
-    // SAFETY: 手工构造 `msghdr` 并解析控制消息。所有指针都指向本函数栈上
-    // 存活到调用结束的缓冲；`recvmsg` 只会在 `msg_controllen` 之内写入。
+    // SAFETY: the message fields point into stack buffers valid during recvmsg. The kernel writes
+    // up to msg_controllen bytes in the control buffer.
     unsafe {
         let mut msg = libc::msghdr {
             msg_name: std::ptr::null_mut(),
@@ -135,14 +124,14 @@ pub fn recv_fd(socket: RawFd) -> std::io::Result<RawFd> {
         if read == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                "对端已关闭连接",
+                "Peer closed the connection",
             ));
         }
-        // 控制消息被截断意味着 fd 没拿到 —— 必须显式报错，不能静默地「没有 fd」。
+        // Report truncated ancillary data as a descriptor transfer failure.
         if msg.msg_flags & libc::MSG_CTRUNC != 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "控制消息被截断，fd 传递失败",
+                "Control message truncated. Descriptor transfer failed.",
             ));
         }
 
@@ -156,8 +145,8 @@ pub fn recv_fd(socket: RawFd) -> std::io::Result<RawFd> {
                     std::mem::size_of::<RawFd>(),
                 );
                 if fd >= 0 {
-                    // macOS 没有 `MSG_CMSG_CLOEXEC`，必须手工设置，
-                    // 否则 fd 会泄漏给之后 exec 出去的子进程。
+                    // macOS has no MSG_CMSG_CLOEXEC. Set the flag manually to prevent inheritance
+                    // across exec.
                     set_cloexec(fd);
                     return Ok(fd);
                 }
@@ -166,15 +155,14 @@ pub fn recv_fd(socket: RawFd) -> std::io::Result<RawFd> {
         }
         Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "对端没有在这条消息上附带 fd",
+            "Peer did not attach a descriptor to this message",
         ))
     }
 }
 
-/// 设置 `FD_CLOEXEC`。失败不返回错误：它只是防泄漏的加固，不是功能本身；
-/// 调用方也不该因为一个 best-effort 的加固失败而丢掉 fd。
+/// Try to set FD_CLOEXEC. Keep the descriptor even if this extra protection fails.
 pub fn set_cloexec(fd: RawFd) {
-    // SAFETY: fcntl 只读/写 fd 的标志位，不涉及指针。
+    // SAFETY: fcntl only reads or writes descriptor flags.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
         if flags >= 0 {
@@ -183,14 +171,13 @@ pub fn set_cloexec(fd: RawFd) {
     }
 }
 
-/// `getpeereid`：拿到连接对端的 uid/gid。
-///
-/// 这是访问控制的**第一层**（第二层是 [`crate::trust`] 的代码签名校验）。
-/// 注意它不返回 pid。
+/// Read the peer UID and GID with getpeereid.
+/// This is the first access check. [`crate::trust`] verifies the code signature. getpeereid does
+/// not return a PID.
 pub fn peer_credentials(socket: RawFd) -> std::io::Result<(libc::uid_t, libc::gid_t)> {
     let mut uid: libc::uid_t = 0;
     let mut gid: libc::gid_t = 0;
-    // SAFETY: getpeereid 只会写入这两个由我们提供的有效指针。
+    // SAFETY: getpeereid writes only to the two supplied valid pointers.
     let rc = unsafe { libc::getpeereid(socket, &mut uid, &mut gid) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
@@ -198,13 +185,12 @@ pub fn peer_credentials(socket: RawFd) -> std::io::Result<(libc::uid_t, libc::gi
     Ok((uid, gid))
 }
 
-/// 取对端 pid。**仅用于日志**，不用于授权（pid 复用 ⇒ TOCTOU）。
-///
-/// 取不到返回 `None`：这正是「没有这个信息」的语义，调用方照常工作。
+/// Read the peer PID for logging. PID reuse makes it unsuitable as a standalone identity.
+/// Return None if the kernel does not provide this information.
 pub fn peer_pid(socket: RawFd) -> Option<libc::pid_t> {
     let mut pid: libc::pid_t = -1;
     let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-    // SAFETY: 读 LOCAL_PEERPID 到我们提供的有效缓冲；len 初值为其大小。
+    // SAFETY: LOCAL_PEERPID writes into the supplied buffer, whose size initializes len.
     let rc = unsafe {
         libc::getsockopt(
             socket,
@@ -221,18 +207,14 @@ pub fn peer_pid(socket: RawFd) -> Option<libc::pid_t> {
     }
 }
 
-/// 取对端的 `audit_token_t`（8 个 `u32`，共 32 字节）。
-///
-/// **这是做授权该用的东西**：内核给连接打上的不可伪造标识，没有 pid 那样的
-/// 复用问题。交给 `SecCodeCopyGuestWithAttributes(kSecGuestAttributeAudit)` 使用。
-///
-/// 长度**必须**是 32 字节，否则拒绝：曾把选项号写成 `LOCAL_PEEREUUID`（`0x005`，
-/// 只回 16 字节），结果是「合法对端也一律被拒」——这道门在生产上等于不存在。
-/// 所以这里用 libc 的 `LOCAL_PEERTOKEN`（`0x006`）而不是手写字面量，并当场校验长度。
+/// Read the peer's audit_token_t (eight u32 values).
+/// Use the kernel token for signing checks. It identifies the connecting process despite PID reuse.
+/// Require exactly 32 bytes: LOCAL_PEEREUUID (0x005) returns 16 and previously led to legitimate
+/// peers being rejected. Use libc's LOCAL_PEERTOKEN (0x006) and validate its returned length.
 pub fn peer_audit_token(socket: RawFd) -> std::io::Result<[u32; 8]> {
     let mut token = [0_u32; 8];
     let mut len = AUDIT_TOKEN_BYTES as libc::socklen_t;
-    // SAFETY: 读 LOCAL_PEERTOKEN 到 32 字节缓冲；缓冲正是 token 本身。
+    // SAFETY: the LOCAL_PEERTOKEN output buffer is the 32-byte token itself.
     let rc = unsafe {
         libc::getsockopt(
             socket,
@@ -249,8 +231,7 @@ pub fn peer_audit_token(socket: RawFd) -> std::io::Result<[u32; 8]> {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "对端 audit token 只有 {len} 字节（应为 {AUDIT_TOKEN_BYTES}）—— \
-                 取错了 socket 选项或对端不支持 LOCAL_PEERTOKEN；拒绝授权"
+                "Peer audit token is {len} bytes (expected {AUDIT_TOKEN_BYTES}). Wrong socket option or unsupported LOCAL_PEERTOKEN; authorization denied"
             ),
         ));
     }

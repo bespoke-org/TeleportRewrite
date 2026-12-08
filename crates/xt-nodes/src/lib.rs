@@ -1,22 +1,18 @@
-//! xt-nodes —— 节点目录：订阅 → 节点视图 + 选择（不做回落）
+//! xt-nodes: catalog of imported nodes and explicit node selection.
 //!
-//! 所有者：backend-2。职责边界见 docs/architecture/00-CONTRACT-FREEZE.md。
+//! Owner: backend-2. See docs/architecture/00-CONTRACT-FREEZE.md for the division of responsibilities.
 //!
-//! 这个 crate 是 xt-subs（解析结果）与 xt-xrayconf（配置生成）之间的转换层：
-//! xt-xrayconf 只认识 `OutboundSpec`，不认识 `ParsedNode`，转换只有这一处。
+//! Convert xt-subs parser results into xt-xrayconf's OutboundSpec. The configuration generator does not
+//! depend on ParsedNode.
 //!
-//! ## 选择（selection）的三条硬规则
+//! ## Node selection
 //!
-//! 1. **只记录，不预判**：`select()` 不测延迟、不看历史、不因为节点看起来不可用
-//!    就拒绝 —— 可用性是连接时的事实，不是目录能猜的。
-//! 2. **不自动换下一个**：切过去失败就停在失败（I2）。
-//! 3. **目录里没有就是 `NotFound`**：订阅刷新后旧 id 可能消失，
-//!    这时必须如实报错，而不是悄悄选列表里的第一个 —— 那会让用户以为
-//!    「还是原来那台服务器」。
+//! select() records the user's choice without testing latency or predicting availability. Only a connection
+//! can establish availability. If a switch fails, report failure (I2). If a refresh removes a node, return
+//! NotFound, since choosing the first remaining node would change servers without consent.
 //!
-//! `restore_selection` 与 `select` 的区别正在于此：从设置里恢复记忆时目录可能
-//! 还空着（daemon 启动顺序），所以恢复**不校验**存在性；校验发生在真正要用它的
-//! 那一刻（`selected_view` / `outbound_spec`）。
+//! restore_selection accepts a saved ID before the daemon loads its catalog. selected_view and
+//! outbound_spec validate membership when the selection is used.
 
 use std::path::Path;
 
@@ -25,14 +21,14 @@ use xt_contract::model::{NodeId, NodeSource, NodeView};
 use xt_subs::ParsedNode;
 use xt_xrayconf::OutboundSpec;
 
-/// 一个来源（订阅 / 手工）对应的一组节点。
+/// Nodes from one source, either a subscription or a manual import.
 #[derive(Clone, Debug)]
 struct SourceNodes {
     source: NodeSource,
     nodes: Vec<ParsedNode>,
 }
 
-/// 节点目录。内部是「按来源分组 + 当前选择」，没有索引/缓存这类会过期的派生状态。
+/// Catalog grouped by source, with the current selection. No derived index or cache to go stale.
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
     sources: Vec<SourceNodes>,
@@ -44,10 +40,9 @@ impl Catalog {
         Self::default()
     }
 
-    /// 整份替换某个来源的节点（订阅刷新、手工导入都用这一条路径）。
+    /// Replace every node belonging to a source, for both subscription refreshes and manual imports.
     ///
-    /// 「替换」而不是「合并」：订阅刷新后消失的节点必须从目录里消失，
-    /// 否则用户会看到一个已经下线的节点并且还能选中它。
+    /// Replacing the whole group ensures nodes removed upstream disappear from the catalog.
     pub fn replace_source(&mut self, source: NodeSource, nodes: Vec<ParsedNode>) {
         match self.sources.iter_mut().find(|entry| entry.source == source) {
             Some(entry) => entry.nodes = nodes,
@@ -55,17 +50,15 @@ impl Catalog {
         }
     }
 
-    /// 移除一个来源（订阅被删除时用）。
+    /// Remove a source when its subscription is deleted.
     pub fn remove_source(&mut self, source: &NodeSource) {
         self.sources.retain(|entry| entry.source != *source);
     }
 
-    /// 目录里全部节点，按来源插入顺序、来源内保持解析顺序。
+    /// List nodes in source insertion order, preserving parse order within each source.
     ///
-    /// 同一个 NodeId 只出现一次（不同订阅收录同一台服务器很常见）：
-    /// 保留第一次出现的那个，来源归属因此是确定的。
-    /// `probe` 恒为 `None` —— 目录不产生延迟数据（I3）；探测结果由 xt-probe
-    /// 采样后由调用方合并。
+    /// A NodeId shared across subscriptions appears only once, attributed to the first source. Probe stays
+    /// None (I3); the caller merges results measured by xt-probe.
     pub fn list(&self) -> Vec<NodeView> {
         let mut seen = std::collections::HashSet::new();
         let mut views = Vec::new();
@@ -91,10 +84,10 @@ impl Catalog {
         self.sources.iter().flat_map(|entry| entry.nodes.iter()).find(|node| node.id == *id)
     }
 
-    /// 选择节点。只记录，不预判可用性；目录里没有 → `NotFound`。
+    /// Select an existing catalog node without predicting availability. Missing IDs return NotFound.
     pub fn select(&mut self, id: &NodeId) -> Result<(), ErrorBody> {
         if self.get(id).is_none() {
-            return Err(not_found(format!("节点 {id} 不在当前目录里"))
+            return Err(not_found(format!("Node {id} is absent from the current catalog"))
                 .with_detail(serde_json::json!({ "node_id": id.as_str() })));
         }
         self.selected = Some(id.clone());
@@ -105,16 +98,15 @@ impl Catalog {
         self.selected.clone()
     }
 
-    /// 从设置里恢复记忆。**不校验存在性**：目录可能还没装载，
-    /// 而在恢复这一步「找不到就换一个」正是我们要禁止的回落。
+    /// Restore the remembered ID before loading the catalog. Do not choose another node if the old ID is
+    /// absent.
     pub fn restore_selection(&mut self, id: Option<NodeId>) {
         self.selected = id;
     }
 
-    /// 当前选择对应的视图。
+    /// View for the current selection.
     ///
-    /// * 没有选择 → `Ok(None)`（如实表达「还没选」）；
-    /// * 选了但目录里没有（订阅刷新后旧 id 消失）→ `Err(NotFound)`。
+    /// No selection returns Ok(None). A selected ID missing after refresh returns Err(NotFound).
     pub fn selected_view(&self) -> Result<Option<NodeView>, ErrorBody> {
         let Some(id) = &self.selected else {
             return Ok(None);
@@ -124,29 +116,28 @@ impl Catalog {
             .into_iter()
             .find(|view| view.id == *id)
             .ok_or_else(|| {
-                not_found(format!("已选节点 {id} 已不在当前目录里（订阅可能已刷新），不自动改选"))
+                not_found(format!("Selected node {id} is no longer in the catalog (the subscription may have refreshed); selection unchanged"))
                     .with_detail(serde_json::json!({ "selected_node": id.as_str() }))
             })?;
         Ok(Some(view))
     }
 
-    /// 转成 xt-xrayconf 认识的最小形状。缺失同样是 `NotFound`。
+    /// Convert to the minimal shape used by xt-xrayconf. Return NotFound for a missing ID.
     pub fn outbound_spec(&self, id: &NodeId) -> Result<OutboundSpec, ErrorBody> {
         let node = self.get(id).ok_or_else(|| {
-            not_found(format!("节点 {id} 不在当前目录里，无法生成配置"))
+            not_found(format!("Cannot generate configuration: node {id} is absent from the current catalog"))
                 .with_detail(serde_json::json!({ "node_id": id.as_str() }))
         })?;
         Ok(OutboundSpec { node_id: node.id.clone(), outbound: node.outbound.clone() })
     }
 
-    /// 读取设置文件里记住的选择。文件损坏 → 错误（由 xt-settings 保证），
-    /// 不会退化成「没有选择」。
+    /// Read the saved selection via xt-settings. Corrupt files produce an error rather than an empty
+    /// selection.
     pub fn load_selection(path: &Path) -> Result<Option<NodeId>, ErrorBody> {
         Ok(xt_settings::load(path)?.selected_node)
     }
 
-    /// 把当前选择写回设置文件（原子替换）。选择是用户状态的一部分，
-    /// 与其它设置字段共存于同一个文件，不另开一个存储。
+    /// Atomically persist the current selection alongside other settings.
     pub fn persist_selection(&self, path: &Path) -> Result<(), ErrorBody> {
         let mut settings = xt_settings::load(path)?;
         settings.selected_node = self.selected.clone();
@@ -162,9 +153,9 @@ mod tests {
     use xt_contract::model::SubscriptionId;
 
     fn parsed(protocol: &str, host: &str, name: &str) -> ParsedNode {
-        // 用真实解析器构造测试数据，避免测试夹具与生产形状漂移。
+        // Create fixtures with the real parser to match production data.
         let line = format!("{protocol}://uuid-{name}@{host}:443?encryption=none&security=none#{name}");
-        xt_subs::parse_links(&line).expect("构造测试节点").remove(0)
+        xt_subs::parse_links(&line).expect("build test node").remove(0)
     }
 
     fn sub_source(id: &str) -> NodeSource {
@@ -180,7 +171,7 @@ mod tests {
         let views = catalog.list();
         assert_eq!(views.len(), 2);
         assert_eq!(views[0].source, sub_source("s1"));
-        assert_eq!(views[0].probe, None, "目录不产生延迟数据");
+        assert_eq!(views[0].probe, None, "the catalog does not produce latency measurements");
         assert_eq!(views[1].source, NodeSource::Manual);
     }
 
@@ -197,36 +188,37 @@ mod tests {
     fn select_unknown_node_is_not_found() {
         let mut catalog = Catalog::new();
         catalog.replace_source(sub_source("s1"), vec![parsed("vless", "a.example.com", "A")]);
-        let err = catalog.select(&NodeId::new("does-not-exist")).expect_err("必须 not_found");
+        let err = catalog.select(&NodeId::new("does-not-exist")).expect_err("expected not_found");
         assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
     }
 
-    /// 核心断言：订阅刷新后旧节点 id 变为 not_found，**不自动改选第一个**。
+    /// After subscription refresh, a removed selected ID must report NotFound without switching to the
+    /// first remaining node.
     #[test]
     fn refresh_removing_the_selected_node_reports_not_found() {
         let mut catalog = Catalog::new();
         let old = parsed("vless", "old.example.com", "OLD");
         catalog.replace_source(sub_source("s1"), vec![old.clone()]);
-        catalog.select(&old.id).expect("选择");
-        assert!(catalog.selected_view().expect("还在").is_some());
+        catalog.select(&old.id).expect("select");
+        assert!(catalog.selected_view().expect("still present").is_some());
 
-        // 刷新后旧节点消失，新节点换了主机名。
+        // Refresh removes the old node and replaces it with one with a different hostname.
         catalog.replace_source(sub_source("s1"), vec![parsed("vless", "new.example.com", "NEW")]);
 
-        assert_eq!(catalog.selected(), Some(old.id.clone()), "记忆本身不被改写");
-        let err = catalog.selected_view().expect_err("必须 not_found");
+        assert_eq!(catalog.selected(), Some(old.id.clone()), "remembered selection must remain unchanged");
+        let err = catalog.selected_view().expect_err("expected not_found");
         assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
-        assert!(catalog.outbound_spec(&old.id).is_err(), "旧 id 不能生成配置");
+        assert!(catalog.outbound_spec(&old.id).is_err(), "old ID cannot generate a configuration");
     }
 
     #[test]
     fn restore_selection_does_not_validate_or_replace() {
         let mut catalog = Catalog::default();
-        // 目录还是空的（daemon 启动顺序如此），恢复记忆不应报错。
+        // Restore must succeed with an empty catalog, as it is during daemon startup.
         catalog.restore_selection(Some(NodeId::new("from-settings")));
         assert_eq!(catalog.selected(), Some(NodeId::new("from-settings")));
-        // 但真正要用的时候立刻如实报错。
-        let err = catalog.selected_view().expect_err("必须 not_found");
+        // Actual use of the missing node must fail.
+        let err = catalog.selected_view().expect_err("expected not_found");
         assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
     }
 
@@ -235,25 +227,25 @@ mod tests {
         let mut catalog = Catalog::new();
         let node = parsed("vless", "a.example.com", "A");
         catalog.replace_source(sub_source("s1"), vec![node.clone()]);
-        let spec = catalog.outbound_spec(&node.id).expect("转成 OutboundSpec");
+        let spec = catalog.outbound_spec(&node.id).expect("convert to OutboundSpec");
         assert_eq!(spec.node_id, node.id);
         assert_eq!(spec.outbound["protocol"], json!("vless"));
-        assert!(spec.outbound.get("tag").is_none(), "tag 由 xt-xrayconf 写入");
+        assert!(spec.outbound.get("tag").is_none(), "xt-xrayconf supplies the tag");
     }
 
     #[test]
     fn selection_round_trips_through_settings_file() {
         let dir = std::env::temp_dir().join(format!("xt-nodes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("建目录");
+        std::fs::create_dir_all(&dir).expect("create directory");
         let path = dir.join("settings.json");
 
         let mut catalog = Catalog::new();
         let node = parsed("vless", "a.example.com", "A");
         catalog.replace_source(sub_source("s1"), vec![node.clone()]);
-        catalog.select(&node.id).expect("选择");
-        catalog.persist_selection(&path).expect("落盘");
+        catalog.select(&node.id).expect("select");
+        catalog.persist_selection(&path).expect("save");
 
-        assert_eq!(Catalog::load_selection(&path).expect("读回"), Some(node.id));
+        assert_eq!(Catalog::load_selection(&path).expect("read back"), Some(node.id));
     }
 }

@@ -1,40 +1,34 @@
-# xraytun-next v1.0.0 · macOS universal 核心（proxy 模式）
+# xraytun-next v1.0.0 · macOS universal core (proxy mode)
 
-这个包里是 **xraytun-next**（xraytun 的平行重写）的 macOS **命令行核心**：控制面 daemon 与
-无头客户端，`universal` 二进制（Apple Silicon 与 Intel 同一份）。
+The macOS command-line package for xraytun-next contains the daemon and headless client as universal binaries for Apple Silicon and Intel.
 
-**它不是 XrayTun.app**：这一版还没有 TUN、没有菜单栏界面。完整的 `.app` 在后续阶段交付
-（见 `docs/design/MACOS-APP-PLAN.md`）。这里能用的能力是 proxy（SOCKS）模式：
-连接 / 断开 / 切节点 / 真实流量统计。
+This version supports SOCKS proxy connections, disconnection, switching nodes and traffic statistics. TUN and the menu bar app are scheduled for a later stage (see `docs/design/MACOS-APP-PLAN.md`).
 
-## 包里有什么
+## Package contents
 
 ```
-bin/xt-daemon   控制面：状态机 / 设置 / 订阅解析 / 拉起 xray / 真实统计
-bin/xt-cli      无头客户端：与图形界面走完全相同的契约（AF_UNIX + 长度前缀 JSON 帧）
+bin/xt-daemon   Control plane: state machine, settings, subscription parsing, Xray processes and statistics
+bin/xt-cli      Headless client using the same AF_UNIX length-prefixed JSON protocol as the GUI
 LICENSE         MIT
 ```
 
-## 运行需要什么
+## Requirements
 
-* macOS 13+；`universal`（arm64 + x86_64）。
-* **xray 核心要你自己准备**：本包**不附带** xray（第三方发行物、几十 MB，本仓库一贯不入库）。
-  从 XTLS/Xray-core 取 macOS 版（`Xray-macos-arm64-v8a.zip` 或 `Xray-macos-64.zip`），
-  或直接把两个架构用 `lipo` 合成 universal。实测 `26.3.27`。
-* 节点来源是本机**订阅原文文件**（`--subscription-file`）。远端拉取（http/https）本轮没做。
+* macOS 13 or later. The universal build supports arm64 and x86_64.
+* Supply a macOS Xray executable from XTLS/Xray-core (`Xray-macos-arm64-v8a.zip` or `Xray-macos-64.zip`), or combine the architectures with `lipo`. This third-party binary is tens of megabytes and is distributed separately. Tested with `26.3.27`.
+* Supply a local subscription file (`--subscription-file`). This version does not fetch HTTP(S) subscriptions.
 
-## 首次运行：Gatekeeper
+## Gatekeeper on first launch
 
-这个包**没有做 Apple 公证**（需要开发者账号与凭据）。从浏览器下载后 macOS 会加隔离标记，
-命令行程序会被拦。解除方式：
+This package has not been notarized by Apple. Browser downloads acquire a quarantine attribute that may prevent the tools from running. To remove it:
 
 ```bash
 xattr -dr com.apple.quarantine ./bin/xt-daemon ./bin/xt-cli
 ```
 
-（命令行工具通常不弹窗；如果被拦，上面这条就是解法。真正发行时应当走签名 + 公证。）
+Command-line tools usually do not show a dialog. Use the command above if they are blocked. Production distribution should use signing and notarization.
 
-## 怎么跑（复制即用）
+## Running the client
 
 ```bash
 mkdir -p /tmp/xt/state
@@ -44,26 +38,26 @@ printf 'vless://<uuid>@<host>:<port>?encryption=none&type=tcp&security=none#node
 ./bin/xt-daemon --socket /tmp/xt/daemon.sock --state-dir /tmp/xt/state \
   --xray /path/to/xray --log-level info
 
-# 另一个终端
+# In a second terminal:
 ./bin/xt-cli --socket /tmp/xt/daemon.sock hello
 ./bin/xt-cli --socket /tmp/xt/daemon.sock nodes
 ./bin/xt-cli --socket /tmp/xt/daemon.sock connect <node-id> --timeout-ms 15000
-./bin/xt-cli --socket /tmp/xt/daemon.sock status      # stats 是真实 StatsService 采样
+./bin/xt-cli --socket /tmp/xt/daemon.sock status      # Actual StatsService samples
 ./bin/xt-cli --socket /tmp/xt/daemon.sock disconnect
 ```
 
-默认 SOCKS 监听 `127.0.0.1:1080`，可用
-`xt-cli patch-settings --socks-listen 127.0.0.1:11080` 改。
+SOCKS listens on `127.0.0.1:1080` by default. Change it with
+`xt-cli patch-settings --socks-listen 127.0.0.1:11080`.
 
-## 这个版本的边界（如实说）
+## Scope of this version
 
-| 能用的 | 不能用的 |
+| Available | Unavailable |
 | --- | --- |
-| proxy 模式：连接 / 断开 / 切节点 / 真实流量统计 | TUN（接管全机流量）、特权 helper、菜单栏界面 |
-| 真进程、真字节、真事件驱动（无 sleep / 无轮询） | 远端订阅拉取、签名与公证 |
-| 失败如实上报（无回落、不自动重连、不重试） | — |
+| Proxy connect, disconnect, node switching and measured traffic statistics | System-wide TUN, privileged helper and menu bar UI |
+| Real processes, byte transfers and event-driven readiness without sleeps or polling | Remote subscription fetching, signing and notarization |
+| Report failures without fallback, automatic reconnection or retry | — |
 
-## 校验
+## Verify checksums
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt 2>/dev/null || shasum -a 256 -c ../SHA256SUMS-macos.txt

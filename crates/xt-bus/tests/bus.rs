@@ -1,4 +1,4 @@
-//! xt-bus 的行为测试：主题过滤、多订阅者、watch 视图、关闭语义。
+//! Test topic filtering, multiple subscribers, view updates, and shutdown.
 
 use std::time::Duration;
 
@@ -36,11 +36,11 @@ async fn subscribe_delivers_only_subscribed_topics() {
 
     match states.recv().await {
         Some(Event::State { view }) => assert_eq!(view.stage, Stage::Connected),
-        other => panic!("State 订阅者收到了 {other:?}"),
+        other => panic!("State subscriber received {other:?}"),
     }
     match logs.recv().await {
         Some(Event::Log { line }) => assert_eq!(line.message, "hello"),
-        other => panic!("Log 订阅者收到了 {other:?}"),
+        other => panic!("Log subscriber received {other:?}"),
     }
 }
 
@@ -50,7 +50,7 @@ async fn empty_subscription_receives_nothing() {
     let mut nothing = bus.subscribe(&[]);
     bus.publish(log_event("ignored"));
     let got = tokio::time::timeout(Duration::from_millis(50), nothing.recv()).await;
-    assert!(got.is_err(), "空主题订阅不应收到任何事件");
+    assert!(got.is_err(), "a subscription with no topics must receive no events");
 }
 
 #[tokio::test]
@@ -63,7 +63,7 @@ async fn every_subscriber_gets_its_own_copy() {
     for stream in [&mut a, &mut b] {
         match stream.recv().await {
             Some(Event::Log { line }) => assert_eq!(line.message, "fanout"),
-            other => panic!("订阅者收到了 {other:?}"),
+            other => panic!("subscriber received {other:?}"),
         }
     }
 }
@@ -80,7 +80,7 @@ async fn connection_view_updates_even_without_watchers() {
     let bus = Bus::new(4);
     assert_eq!(bus.connection().stage, Stage::Disconnected);
     bus.set_connection(connected_view(42));
-    // 没有 watcher 时也必须更新：否则 connection() 会返回陈旧快照。
+    // Updates must survive the absence of watchers, or connection() returns a stale snapshot.
     assert_eq!(bus.connection(), connected_view(42));
 }
 
@@ -101,13 +101,13 @@ async fn dropping_bus_closes_streams() {
     let bus = Bus::new(4);
     let mut stream = bus.subscribe(&[Topic::Log]);
     drop(bus);
-    assert!(stream.recv().await.is_none(), "总线关闭后 recv 必须是 None");
+    assert!(stream.recv().await.is_none(), "recv must return None after the bus closes");
 }
 
 #[tokio::test]
 async fn slow_subscriber_loses_frames_but_keeps_working() {
-    // capacity=1：发布 5 条、其间不读，订阅端必然丢帧；丢帧后仍要能收到最新一条，
-    // 而不是卡死或返回 None。
+    // With capacity 1, publishing five events without reading forces a gap. The subscriber must still
+    // receive the newest event.
     let bus = Bus::new(1);
     let mut stream = bus.subscribe(&[Topic::Log]);
     for i in 0..5 {
@@ -115,6 +115,6 @@ async fn slow_subscriber_loses_frames_but_keeps_working() {
     }
     match stream.recv().await {
         Some(Event::Log { line }) => assert_eq!(line.message, "m4"),
-        other => panic!("慢订阅端应拿到最新一帧，实得 {other:?}"),
+        other => panic!("slow subscriber expected the latest frame, got {other:?}"),
     }
 }

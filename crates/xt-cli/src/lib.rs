@@ -1,17 +1,15 @@
-//! xt-cli —— 无头客户端：用与 UI 完全相同的契约驱动 daemon（端到端入口）
+//! xt-cli: headless client for the daemon's UI protocol and end-to-end tests.
 //!
-//! 所有者：backend-2。职责边界见 docs/architecture/00-CONTRACT-FREEZE.md。
+//! Owner: backend-2. See docs/architecture/00-CONTRACT-FREEZE.md for the division of responsibilities.
 //!
-//! 存在的理由：证明「UI 能做的，无头也能做」。它用的是同一个
-//! [`xt_ipc::Client`] 与同一份 `xt-contract`，没有自己的协议分支；
-//! 因此 CI 里不需要 WebView 也能端到端验证（契约 §1）。
+//! The CLI exercises the same operations as the UI using the same [`xt_ipc::Client`] and `xt-contract`. CI
+//! can therefore test the protocol end to end without a WebView (contract §1).
 //!
-//! ## 没有等待（I1）
+//! ## Event-driven completion (I1)
 //!
-//! `connect` / `disconnect` / `switch` 只发意图，终态**等事件**。
-//! `--timeout-ms` 是**失败上限**，不是轮询间隔：超时产生一个具体的 `ErrorBody`
-//! 并以非 0 退出，绝不「睡一会儿再看看」。事件流出现跳帧（Lagged）同样如实报错，
-//! 因为跳帧后我们无法证明终态是否已经过去。
+//! `connect`, `disconnect` and `switch` send intents. An event supplies the final state. `--timeout-ms`
+//! bounds the wait. A timeout returns an `ErrorBody` and a nonzero exit status. A lagged stream also
+//! returns an error because the missing frames may include the final state.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -26,15 +24,14 @@ use xt_contract::model::{
 use xt_contract::protocol::{Event, Request, Response};
 use xt_ipc::Client;
 
-/// `connect` 固定使用的运行模式。
+/// The mode requested by `connect`.
 ///
-/// 用户 2026-10-16 裁决：**产品只做 TUN**（SOCKS/proxy 不再是对外能力）。daemon 里那条 SOCKS
-/// 数据面仍然存在，但它只服务 CI 的端到端验证与无头调试，不是产品入口 —— 所以 CLI 这个
-/// 「无头等价入口」发的也是 tun，和 App 完全一致；助手没装时它会像 App 一样如实报
-/// `helper_unavailable`，不会偷偷换成一条能连上的路。
+/// As decided on 2026-10-16, the product exposes only TUN. The daemon retains its SOCKS data path for CI
+/// and headless debugging. Like the app, the CLI requests TUN and reports `helper_unavailable` when the
+/// helper is missing.
 const CONNECT_MODE: RunMode = RunMode::Tun;
 
-/// 客户端上报给 daemon 的版本，取自 Cargo 包版本（不是手写常量）。
+/// Version sent to the daemon, taken from the Cargo package.
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -43,22 +40,22 @@ const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 #[command(
     name = "xt-cli",
     version,
-    about = "xraytun-next 无头客户端：用与 UI 相同的契约驱动 daemon",
-    long_about = "订阅三条路都真发请求：`subscriptions` 列出订阅、`add-subscription` / `refresh-subscription` 让 daemon 联网拉取、`import-nodes` 导入你粘贴的节点原文。能力没宣告时子命令会如实失败，不会假装成功。"
+    about = "Headless xraytun-next client for the desktop daemon protocol",
+    long_about = "Use `subscriptions` to list subscriptions, `add-subscription` or `refresh-subscription` to fetch them through the daemon, and `import-nodes` to import pasted nodes. Commands fail if the daemon does not advertise the required capability."
 )]
 pub struct Cli {
-    /// daemon 的 AF_UNIX socket 路径。
+    /// Path to the daemon's AF_UNIX socket.
     ///
-    /// 声明成 `Option` 而不是必填：clap 不允许「全局 + 必填」组合，
-    /// 而 `--socket` 必须在子命令前后都能写。缺了就在 `run` 里按用法错误（退出码 2）处理。
+    /// Clap does not accept a required global option. Keep this optional so `--socket` works on either side
+    /// of the subcommand, and report its absence in `run` as a usage error (exit code 2).
     #[arg(long, global = true)]
     pub socket: Option<PathBuf>,
 
-    /// 输出契约的原始 JSON（供脚本消费），而不是给人看的行。
+    /// Print raw protocol JSON for scripts.
     #[arg(long, global = true)]
     pub json: bool,
 
-    /// 等待终态事件的失败上限（毫秒）。超时按真实错误上报，不是重试间隔。
+    /// Maximum time in milliseconds to wait for a final-state event.
     #[arg(long, global = true, default_value_t = DEFAULT_TIMEOUT_MS)]
     pub timeout_ms: u64,
 
@@ -68,36 +65,37 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum CliCommand {
-    /// 显示 daemon 的真实身份（版本 / pid / 协议版本 / 能力）。
+    /// Show daemon version, PID, protocol version and capabilities.
     Hello,
-    /// 当前连接状态快照。
+    /// Show the current connection state.
     Status,
-    /// 节点目录。
+    /// List the node catalog.
     Nodes,
-    /// 连接指定节点（终态以事件到达）。**本版本只有 TUN**：需要机器上装好特权助手。
+    /// Connect to the given node and wait for the final event. This release uses TUN and requires the
+    /// privileged helper.
     Connect {
-        /// 节点 id（`xt-cli nodes` 里的 id）。
+        /// Node ID from `xt-cli nodes`.
         node: String,
     },
-    /// 断开（已经断开时如实说明，不假报「已断开」）。
+    /// Disconnect, reporting if already disconnected.
     Disconnect,
-    /// 切换到另一个节点：切过去失败就停在失败，不自动换下一个。
+    /// Switch to another node. A failed switch stops with an error.
     Switch {
         node: String,
     },
-    /// 探测给定节点的真实 TTFB。
+    /// Measure time to first byte through the specified nodes.
     Probe {
         ids: Vec<String>,
     },
-    /// 持续打印事件，直到 Ctrl-C 或 daemon 断开。
+    /// Print events until Ctrl-C or daemon disconnect.
     Events,
-    /// 取最近 N 行日志。
+    /// Read the last N log lines.
     TailLogs {
         lines: u32,
     },
-    /// 读取设置。
+    /// Read settings.
     GetSettings,
-    /// 局部修改设置（只改给出的字段）。
+    /// Update only the settings supplied.
     PatchSettings {
         #[arg(long)]
         socks_listen: Option<String>,
@@ -106,35 +104,36 @@ pub enum CliCommand {
         #[arg(long)]
         log_level: Option<String>,
     },
-    /// 列出 daemon 已知的订阅（本地文件那条 + 已添加的远端订阅）。
+    /// List subscriptions known to the daemon, including the local file and added remote URLs.
     Subscriptions,
-    /// 添加订阅：daemon 联网拉取正文、解析后落盘（URL 里的令牌不进日志）。
+    /// Add a subscription. The daemon fetches, parses and saves it without logging the URL token.
     AddSubscription {
-        /// 订阅 URL（必须 http:// 或 https://）。
+        /// Subscription URL (http:// or https://).
         url: String,
     },
-    /// 刷新一条订阅：重新联网拉取并按 id 覆盖它的节点。
+    /// Refresh a subscription and replace its nodes by ID.
     RefreshSubscription {
-        /// 订阅 id（`xt-cli subscriptions` 里的第一列）。
+        /// Subscription ID from the first column of `xt-cli subscriptions`.
         id: String,
     },
-    /// 导入你粘贴的节点原文 / 分享链接（**只做本地解析，不联网**）。
+    /// Import pasted node definitions or share links. Parses locally without network access.
     ImportNodes {
-        /// 节点原文；传 `-` 表示从 stdin 读（订阅原文太长时用管道喂，绕开命令行长度限制）。
+        /// Node text, or `-` to read from stdin. Use a pipe for subscriptions that exceed command-line
+        /// length limits.
         ///
-        /// `allow_hyphen_values`：正文可能是 base64，也可能就是单词 `-`；
-        /// 不打开它，clap 会把 `-` 当成「未知选项」直接报用法错误。
+        /// The payload may be base64 or a literal `-`. Allow hyphen values so clap accepts stdin input.
         #[arg(allow_hyphen_values = true)]
         payload: String,
     },
 }
 
-/// 解析参数并以进程退出码返回：0 = 成功，1 = daemon/IO 报错，2 = 用法或能力不支持。
+/// Parse the arguments and return an exit code: 0 for success, 1 for daemon or I/O errors, 2 for invalid
+/// usage or unsupported capability.
 pub async fn run(cli: Cli) -> i32 {
-    // `--socket` 缺失属用法错误：不是「连不上」，也不该被当成 io 错报。
-    // 所有子命令都要连 daemon —— 订阅拉取执行在 daemon 侧（CLI 自己不联网）。
+    // A missing socket argument is a usage error. Every command needs the daemon, including remote
+    // subscription fetches.
     if cli.socket.is_none() {
-        eprintln!("必须指定 --socket <path>（用 --help 看用法）");
+        eprintln!("--socket <path> is required (see --help)");
         return 2;
     }
     match execute(&cli).await {
@@ -150,20 +149,19 @@ fn report_error(error: &ErrorBody, json: bool) {
     if json {
         match serde_json::to_string_pretty(error) {
             Ok(text) => eprintln!("{text}"),
-            Err(err) => eprintln!("{{\"code\":\"internal\",\"message\":\"错误序列化失败: {err}\"}}"),
+            Err(err) => eprintln!("{{\"code\":\"internal\",\"message\":\"failed to serialize error: {err}\"}}"),
         }
     } else {
-        eprintln!("错误 [{}] {}", error.code, error.message);
+        eprintln!("error [{}] {}", error.code, error.message);
         if let Some(detail) = &error.detail {
-            eprintln!("  详情: {detail}");
+            eprintln!("  detail: {detail}");
         }
     }
 }
 
 async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
     match &cli.command {
-        // `Subscriptions`（本地原文解析）本轮**已实现**，所以这里真发请求：
-        // CLI 是「无头等价入口」，它比 UI 少一个能力就等于把等价性破坏了。
+        // Subscriptions from local source text are supported. Send a real request, as the UI does.
         CliCommand::Subscriptions => {
             let client = connect(cli).await?;
             let subscriptions = match client.request(Request::ListSubscriptions).await? {
@@ -173,14 +171,14 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             if cli.json {
                 print_json(&subscriptions)?;
             } else if subscriptions.is_empty() {
-                println!("（没有订阅；本轮只认本地订阅原文文件，未拉取过任何远端）");
+                println!("(no subscriptions; no local subscription file or fetched remote subscription)");
             } else {
                 for subscription in subscriptions {
-                    // fetched_at_ms 为 None 就是「从未拉取」：不打印 0 伪装成时间。
+                    // None means never fetched. Zero would look like a timestamp.
                     let fetched = subscription
                         .fetched_at_ms
-                        .map_or_else(|| "未拉取".to_string(), |ms| ms.to_string());
-                    print!("{}\t{}\t节点数={}\tfetched_at_ms={}", subscription.id, subscription.url, subscription.node_count, fetched);
+                        .map_or_else(|| "never fetched".to_string(), |ms| ms.to_string());
+                    print!("{}\t{}\tnodes={}\tfetched_at_ms={}", subscription.id, subscription.url, subscription.node_count, fetched);
                     if let Some(error) = &subscription.last_error {
                         print!("\tlast_error=[{}] {}", error.code, error.message);
                     }
@@ -190,14 +188,13 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             client.close().await;
             Ok(0)
         }
-        // 订阅拉取（`subscription_fetch`）已宣告 → 这里真发请求。
-        // CLI 是「无头等价入口」：它比 UI 少一条路，就等于把等价性破坏了。
-        // 打印时只出现 host（URL 里通常带令牌），失败原因由 daemon 原样返回。
+        // The daemon advertises `subscription_fetch`, so send the request. Preserve daemon errors and print
+        // only the host because URLs often contain tokens.
         CliCommand::AddSubscription { url } => {
             let client = connect(cli).await?;
             let outcome = client.request(Request::AddSubscription { url: url.clone() }).await?;
             expect_ok(outcome)?;
-            println!("已添加订阅 {}，用 `xt-cli subscriptions` 看节点数", redact_url(url));
+            println!("Added subscription {}. Use `xt-cli subscriptions` to see its node count.", redact_url(url));
             client.close().await;
             Ok(0)
         }
@@ -207,7 +204,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                 .request(Request::RefreshSubscription { id: SubscriptionId::new(id.clone()) })
                 .await?;
             expect_ok(outcome)?;
-            println!("已刷新订阅 {id}，用 `xt-cli subscriptions` 看节点数");
+            println!("Refreshed subscription {id}. Use `xt-cli subscriptions` to see its node count.");
             client.close().await;
             Ok(0)
         }
@@ -216,14 +213,14 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             let client = connect(cli).await?;
             let outcome = client.request(Request::ImportNodes { payload }).await?;
             expect_ok(outcome)?;
-            // 只报从 daemon 真拿到的数字，不凭「发送成功」推断导入了几个。
+            // Report the daemon's count. Sending a request does not establish how many nodes were imported.
             let nodes = match client.request(Request::ListNodes).await? {
                 Response::Nodes { nodes } => nodes,
                 other => return Err(unexpected("nodes", &other)),
             };
             let manual =
                 nodes.iter().filter(|node| matches!(node.source, NodeSource::Manual)).count();
-            println!("已导入：手工来源共 {manual} 个，节点总数 {}", nodes.len());
+            println!("Imported nodes: {manual} manual, {} total", nodes.len());
             client.close().await;
             Ok(0)
         }
@@ -262,7 +259,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             if cli.json {
                 print_json(&nodes)?;
             } else if nodes.is_empty() {
-                println!("（目录为空：没有订阅文件或手工节点）");
+                println!("(empty catalog: no subscription file or manual nodes)");
             } else {
                 for node in nodes {
                     println!("{}\t{}\t{}\t{}", node.id, node.protocol, node.endpoint, node.name);
@@ -274,7 +271,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
         CliCommand::Connect { node } => {
             let client = connect(cli).await?;
             let node_id = NodeId::new(node.clone());
-            // 先建事件订阅再发意图：否则意图被受理后、订阅建立前的事件会丢。
+            // Subscribe before sending the intent so an immediate completion event cannot be missed.
             let events = client.events();
             match client
                 .request(Request::Connect { node_id: node_id.clone(), mode: CONNECT_MODE })
@@ -290,13 +287,13 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
         }
         CliCommand::Disconnect => {
             let client = connect(cli).await?;
-            // 先如实看一眼现在是什么状态：已经断开就不发意图，也不假装「断开成功」。
+            // Read the current state first to avoid issuing a disconnect when already disconnected.
             let current = match client.request(Request::Status).await? {
                 Response::Status(view) => view,
                 other => return Err(unexpected("status", &other)),
             };
             if current.stage == Stage::Disconnected {
-                println!("当前已经是断开状态（未发送 disconnect 意图）");
+                println!("Already disconnected (no disconnect request sent)");
                 client.close().await;
                 return Ok(0);
             }
@@ -325,7 +322,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
         }
         CliCommand::Probe { ids } => {
             if ids.is_empty() {
-                return Err(bad_request("probe 至少需要一个节点 id"));
+                return Err(bad_request("probe requires at least one node ID"));
             }
             let client = connect(cli).await?;
             let node_ids: Vec<NodeId> = ids.iter().map(NodeId::new).collect();
@@ -341,9 +338,10 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                 for result in &results {
                     match (&result.ttfb_ms, &result.error) {
                         (Some(ttfb), _) => println!("{}\t{} ms", result.node_id, ttfb),
-                        (None, Some(error)) => println!("{}\t失败 [{}] {}", result.node_id, error.code, error.message),
-                        // 契约保证「恰好一个字段为 Some」；两个都没有是契约被破坏，如实说。
-                        (None, None) => println!("{}\t无结果（探测结果不自洽）", result.node_id),
+                        (None, Some(error)) => println!("{}\tfailed [{}] {}", result.node_id, error.code, error.message),
+                        // The contract requires exactly one field to be Some. Report a violation if both
+                        // are missing.
+                        (None, None) => println!("{}\tno result (inconsistent probe response)", result.node_id),
                     }
                 }
             }
@@ -358,17 +356,17 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                     received = events.recv() => match received {
                         Ok(event) => print_event(&event, cli.json)?,
                         Err(broadcast::error::RecvError::Closed) => {
-                            return Err(ErrorBody::new(ErrorCode::Io, "事件流已关闭：daemon 断开了连接"));
+                            return Err(ErrorBody::new(ErrorCode::Io, "Event stream closed: daemon disconnected"));
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             return Err(internal(format!(
-                                "事件流积压，跳过了 {skipped} 条事件：终态是否已经出现无法证明"
+                                "Event stream lagged and skipped {skipped} events; the final state may have been missed"
                             )));
                         }
                     },
                     signal = tokio::signal::ctrl_c() => {
-                        signal.map_err(|err| ErrorBody::new(ErrorCode::Io, format!("监听 Ctrl-C 失败: {err}")))?;
-                        eprintln!("收到 Ctrl-C，停止打印事件");
+                        signal.map_err(|err| ErrorBody::new(ErrorCode::Io, format!("Failed to listen for Ctrl-C: {err}")))?;
+                        eprintln!("Received Ctrl-C; ending event output");
                         return Ok(0);
                     }
                 }
@@ -402,7 +400,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
         }
         CliCommand::PatchSettings { socks_listen, selected_node, log_level } => {
             if socks_listen.is_none() && selected_node.is_none() && log_level.is_none() {
-                return Err(bad_request("patch-settings 至少要给一个要改的字段"));
+                return Err(bad_request("patch-settings requires at least one field to change"));
             }
             let patch = SettingsPatch {
                 socks_listen: socks_listen.clone(),
@@ -414,8 +412,8 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             };
             let client = connect(cli).await?;
             match client.request(Request::PatchSettings { patch }).await? {
-                // daemon 可以回 Ok（没有要展示的新状态）或 Settings（回传改完的设置）。
-                Response::Ok => println!("设置已更新"),
+                // The daemon can acknowledge with Ok or return the updated Settings.
+                Response::Ok => println!("Settings updated"),
                 Response::Settings(settings) => print_settings(&settings, cli.json)?,
                 other => return Err(unexpected("patch-settings", &other)),
             }
@@ -426,21 +424,21 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
 }
 
 async fn connect(cli: &Cli) -> Result<Client, ErrorBody> {
-    let socket = cli.socket.as_ref().ok_or_else(|| bad_request("必须指定 --socket <path>"))?;
+    let socket = cli.socket.as_ref().ok_or_else(|| bad_request("--socket <path> is required"))?;
     Client::connect(socket, CLIENT_VERSION).await
 }
 
-/// 终态判据。只有这两个状态算「一次意图有了结果」，其余一律继续等。
+/// Final-state criteria. Wait until one of these outcomes completes the intent.
 #[derive(Clone, Copy)]
 enum Terminal<'a> {
-    /// 连接（或切换）成功到指定节点。
+    /// Connected or switched to the requested node.
     Connected { node: &'a NodeId },
-    /// 已断开。
+    /// Disconnected.
     Disconnected,
 }
 
-/// 等终态事件。`timeout` 只做失败上限：超时说明 daemon 既没报成功也没报失败，
-/// 这是需要如实告诉用户的事实，不能靠重试或再等一会儿掩盖。
+/// Wait for the final-state event. A timeout means the daemon reported neither success nor failure; surface
+/// that outcome.
 async fn wait_for_state(
     mut events: broadcast::Receiver<Event>,
     timeout_ms: u64,
@@ -456,7 +454,7 @@ async fn wait_for_state(
                     }
                     (Terminal::Connected { .. }, Stage::Disconnected) if view.last_error.is_some() => {
                         return Err(view.last_error.clone().unwrap_or_else(|| {
-                            internal("状态为 Disconnected 且 last_error 为空，契约被破坏")
+                            internal("Disconnected with no last_error; protocol violation")
                         }));
                     }
                     (Terminal::Disconnected, Stage::Disconnected) => return Ok(view),
@@ -465,15 +463,15 @@ async fn wait_for_state(
                 Ok(Event::Notice { notice }) if notice.severity == NoticeSeverity::Error => {
                     return Err(ErrorBody::new(
                         notice.code,
-                        format!("daemon 报告失败（notice）: {}", notice.message),
+                        format!("Daemon reported failure (notice): {}", notice.message),
                     ));
                 }
                 Ok(_) => continue,
                 Err(broadcast::error::RecvError::Closed) => {
-                    return Err(ErrorBody::new(ErrorCode::Io, format!("{what} 等待中事件流关闭：daemon 断开")));
+                    return Err(ErrorBody::new(ErrorCode::Io, format!("Event stream closed while waiting for {what}: daemon disconnected")));
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    return Err(internal(format!("{what} 等待中事件流积压，跳过 {skipped} 条，终态无法证明")));
+                    return Err(internal(format!("Event stream skipped {skipped} events while waiting for {what}; final state unknown")));
                 }
             }
         }
@@ -484,12 +482,12 @@ async fn wait_for_state(
         .map_err(|_| {
             ErrorBody::new(
                 ErrorCode::Io,
-                format!("等待 {what} 终态超时（上限 {timeout_ms}ms）：daemon 既未报告成功，也未报告失败"),
+                format!("Timed out waiting for {what} after {timeout_ms}ms: the daemon reported neither success nor failure"),
             )
         })?
 }
 
-/// 等 `expected` 条 Probe 事件。少一条就是少一条，不拿「没测到」当成功。
+/// Wait for `expected` Probe events. Missing samples cannot count as success.
 async fn wait_for_probes(
     mut events: broadcast::Receiver<Event>,
     timeout_ms: u64,
@@ -504,11 +502,11 @@ async fn wait_for_probes(
                 Err(broadcast::error::RecvError::Closed) => {
                     return Err(ErrorBody::new(
                         ErrorCode::Io,
-                        format!("探测等待中事件流关闭：已收到 {}/{} 条结果", results.len(), expected),
+                        format!("Event stream closed after {}/{} probe results", results.len(), expected),
                     ));
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    return Err(internal(format!("探测等待中事件流积压，跳过 {skipped} 条")));
+                    return Err(internal(format!("Event stream lagged while waiting for probes; skipped {skipped} events")));
                 }
             }
         }
@@ -520,7 +518,7 @@ async fn wait_for_probes(
         .map_err(|_| {
             ErrorBody::new(
                 ErrorCode::Io,
-                format!("等待探测结果超时（上限 {timeout_ms}ms），期望 {expected} 条"),
+                format!("Timed out waiting for {expected} probe results after {timeout_ms}ms"),
             )
         })?
 }
@@ -531,11 +529,11 @@ fn parse_log_level(text: &str) -> Result<LogLevel, ErrorBody> {
         "warn" | "warning" => Ok(LogLevel::Warn),
         "info" => Ok(LogLevel::Info),
         "debug" => Ok(LogLevel::Debug),
-        other => Err(bad_request(format!("未知日志级别: {other}（error/warn/info/debug）"))),
+        other => Err(bad_request(format!("Unknown log level: {other} (expected error/warn/info/debug)"))),
     }
 }
 
-/// 只接受同步完成的 `Ok`。`Accepted` 是「已受理、终态等事件」，不是这里要的语义。
+/// Accept only synchronous `Ok`. An `Accepted` response requires a later event.
 fn expect_ok(response: Response) -> Result<(), ErrorBody> {
     match response {
         Response::Ok => Ok(()),
@@ -543,7 +541,7 @@ fn expect_ok(response: Response) -> Result<(), ErrorBody> {
     }
 }
 
-/// `payload` 参数 → 要发给 daemon 的正文；`-` 表示从 stdin 读。
+/// Use the supplied payload or read from stdin if the argument is `-`.
 fn read_payload(payload: &str) -> Result<String, ErrorBody> {
     if payload != "-" {
         return Ok(payload.to_string());
@@ -552,11 +550,11 @@ fn read_payload(payload: &str) -> Result<String, ErrorBody> {
     let mut body = String::new();
     std::io::stdin()
         .read_to_string(&mut body)
-        .map_err(|err| internal(format!("从 stdin 读取节点原文失败: {err}")))?;
+        .map_err(|err| internal(format!("Failed to read node definitions from stdin: {err}")))?;
     Ok(body)
 }
 
-/// 把 URL 压成 `scheme://host/…`：CLI 的输出会进日志文件与聊天记录，令牌不能跟着走。
+/// Print only `scheme://host/…`. CLI output may reach logs or chat transcripts.
 fn redact_url(url: &str) -> String {
     match url.split_once("://") {
         Some((scheme, rest)) => {
@@ -567,17 +565,17 @@ fn redact_url(url: &str) -> String {
                 format!("{scheme}://{authority}/…")
             }
         }
-        None => "订阅 URL".to_string(),
+        None => "subscription URL".to_string(),
     }
 }
 
 fn unexpected(what: &str, response: &Response) -> ErrorBody {
-    internal(format!("{what} 收到了非预期的应答: {response:?}"))
+    internal(format!("Unexpected response for {what}: {response:?}"))
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), ErrorBody> {
     let text = serde_json::to_string_pretty(value)
-        .map_err(|err| internal(format!("序列化输出失败: {err}")))?;
+        .map_err(|err| internal(format!("Failed to serialize output: {err}")))?;
     println!("{text}");
     Ok(())
 }
@@ -596,11 +594,11 @@ fn print_view(view: &ConnectionView, json: bool) -> Result<(), ErrorBody> {
     if let Some(since) = view.connected_since_ms {
         println!("connected_since_ms: {since}");
     }
-    println!("pid: {}", view.datapath.pid.map_or_else(|| "未运行".into(), |p| p.to_string()));
-    // 未采样就是未采样：不打印 0，那会让人以为「没有流量」。
+    println!("pid: {}", view.datapath.pid.map_or_else(|| "not running".into(), |p| p.to_string()));
+    // A missing sample must remain distinguishable from zero traffic.
     match &view.stats {
         Some(stats) => println!("stats: up={} down={} @{}", stats.uplink_bytes, stats.downlink_bytes, stats.sampled_at_ms),
-        None => println!("stats: 未采样"),
+        None => println!("stats: not sampled"),
     }
     if let Some(error) = &view.last_error {
         println!("last_error: [{}] {}", error.code, error.message);
@@ -617,10 +615,8 @@ fn stage_str(stage: Stage) -> &'static str {
     }
 }
 
-/// 能力的线上字符串。手写 match 而不是 `Debug` 小写化的理由：
-/// 契约新增能力时会**编译失败**，逼我们决定这一栏打印什么；
-/// 而 `Debug` 会把 `SubscriptionFetch` 打成 `subscriptionfetch`，
-/// 与线上的 `subscription_fetch` 不一致，读起来像另一个能力。
+/// Map each capability explicitly to its wire name. New variants require a decision at compile time.
+/// Lowercasing Debug would turn SubscriptionFetch into subscriptionfetch instead of subscription_fetch.
 fn capability_str(capability: Capability) -> &'static str {
     match capability {
         Capability::ProxyMode => "proxy_mode",
@@ -640,7 +636,7 @@ fn print_settings(settings: &SettingsView, json: bool) -> Result<(), ErrorBody> 
     println!("socks_listen: {}", settings.socks_listen);
     println!(
         "selected_node: {}",
-        settings.selected_node.as_ref().map_or_else(|| "（未选择）".into(), |id| id.to_string())
+        settings.selected_node.as_ref().map_or_else(|| "(none selected)".into(), |id| id.to_string())
     );
     println!("log_level: {}", settings.log_level.as_str());
     Ok(())
@@ -664,8 +660,8 @@ fn print_event(event: &Event, json: bool) -> Result<(), ErrorBody> {
         Event::Log { line } => println!("log [{}] {} {}", line.level.as_str(), line.target, line.message),
         Event::Probe { result } => match (&result.ttfb_ms, &result.error) {
             (Some(ttfb), _) => println!("probe {} = {ttfb}ms", result.node_id),
-            (None, Some(error)) => println!("probe {} 失败 [{}] {}", result.node_id, error.code, error.message),
-            (None, None) => println!("probe {} 无结果（结果不自洽）", result.node_id),
+            (None, Some(error)) => println!("probe {} failed [{}] {}", result.node_id, error.code, error.message),
+            (None, None) => println!("probe {} has no result (inconsistent response)", result.node_id),
         },
         Event::Notice { notice } => println!("notice [{:?}] [{}] {}", notice.severity, notice.code, notice.message),
     }
@@ -677,12 +673,12 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Cli {
-        Cli::try_parse_from(args).expect("参数应合法")
+        Cli::try_parse_from(args).expect("valid arguments")
     }
 
     #[test]
     fn every_documented_subcommand_parses() {
-        // 命令面就是验收单，缺一个都会在这里红。
+        // Each required command must parse.
         parse(&["xt-cli", "--socket", "/tmp/x.sock", "hello"]);
         parse(&["xt-cli", "--socket", "/tmp/x.sock", "status"]);
         parse(&["xt-cli", "--socket", "/tmp/x.sock", "nodes"]);
@@ -719,25 +715,25 @@ mod tests {
         assert!(parse_log_level("loud").is_err());
     }
 
-    /// 能力宣告了就必须**真发请求**：没有 daemon 时这三个子命令一律 io 失败（exit 1），
-    /// 而不是像「不支持」那样固定 exit 2 —— 否则 CLI 会谎报「本版本不提供」。
+    /// Advertised commands send real requests. With no daemon, all three must report I/O failure (exit 1),
+    /// rather than unsupported capability (exit 2).
     #[tokio::test]
     async fn subscription_commands_need_a_daemon_and_report_io() {
         let dir = std::env::temp_dir().join(format!("xt-cli-fetch-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("建目录");
+        std::fs::create_dir_all(&dir).expect("create directory");
         let socket = dir.join("nope.sock");
-        let socket = socket.to_str().expect("路径");
+        let socket = socket.to_str().expect("path");
         for args in [
             vec!["xt-cli", "--socket", socket, "add-subscription", "https://example.com/sub"],
             vec!["xt-cli", "--socket", socket, "refresh-subscription", "sub-1"],
             vec!["xt-cli", "--socket", socket, "import-nodes", "vless://a@b:443"],
         ] {
-            assert_eq!(run(parse(&args)).await, 1, "应报 io 错：{args:?}");
+            assert_eq!(run(parse(&args)).await, 1, "expected an I/O error: {args:?}");
         }
     }
 
-    /// 缺 `--socket` 仍是用法错误（exit 2）：连不上与写错命令是两回事。
+    /// A missing `--socket` is a usage error (exit 2), distinct from a connection failure.
     #[tokio::test]
     async fn subscription_commands_still_need_the_socket_flag() {
         let add = parse(&["xt-cli", "add-subscription", "https://example.com/sub"]);
@@ -746,8 +742,8 @@ mod tests {
         assert_eq!(run(refresh).await, 2);
     }
 
-    /// 产品只做 TUN：`connect` 发的模式**必须**是 tun。以前这里写死 proxy —— 那是
-    /// 「界面只做 TUN、CLI 偷偷走 SOCKS」的等价性裂缝，也是 v1.2.2 那条静默降级 bug 的同类。
+    /// The CLI must request TUN just like the UI. Requesting proxy here used to select SOCKS silently,
+    /// similar to the silent downgrade in v1.2.2.
     #[test]
     fn connect_uses_tun_because_the_product_is_tun_only() {
         assert_eq!(CONNECT_MODE, RunMode::Tun);
@@ -755,24 +751,23 @@ mod tests {
 
     #[test]
     fn read_payload_passes_literal_through_and_only_dash_means_stdin() {
-        assert_eq!(read_payload("vless://a@b:443").expect("直传"), "vless://a@b:443");
+        assert_eq!(read_payload("vless://a@b:443").expect("direct input"), "vless://a@b:443");
     }
 
     #[test]
     fn redact_url_keeps_only_scheme_and_host() {
         assert_eq!(redact_url("https://a.com/p?token=SECRET"), "https://a.com/…");
         assert!(!redact_url("https://a.com/p?token=SECRET").contains("SECRET"));
-        assert_eq!(redact_url("不是 URL"), "订阅 URL");
+        assert_eq!(redact_url("not a URL"), "subscription URL");
     }
 
-    /// `subscriptions` 是真实现：没有 daemon 时它应报 io 失败（exit 1），
-    /// 而不是像「不支持」那样固定 exit 2。
+    /// `subscriptions` is implemented. A missing daemon must produce an I/O failure (exit 1).
     #[tokio::test]
     async fn subscriptions_needs_a_daemon_and_reports_io() {
         let dir = std::env::temp_dir().join(format!("xt-cli-sub-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("建目录");
-        let cli = parse(&["xt-cli", "--socket", dir.join("nope.sock").to_str().expect("路径"), "subscriptions"]);
+        std::fs::create_dir_all(&dir).expect("create directory");
+        let cli = parse(&["xt-cli", "--socket", dir.join("nope.sock").to_str().expect("path"), "subscriptions"]);
         assert_eq!(run(cli).await, 1);
     }
 
@@ -784,13 +779,13 @@ mod tests {
         assert_eq!(capability_str(Capability::ProxyMode), "proxy_mode");
     }
 
-    /// 连不上 socket 要如实报 io 错并以非 0 退出（不做重试、不假装成功）。
+    /// Socket connection failure must report an I/O error and exit with nonzero status.
     #[tokio::test]
     async fn missing_socket_is_an_io_error() {
         let dir = std::env::temp_dir().join(format!("xt-cli-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("建目录");
-        let cli = parse(&["xt-cli", "--socket", dir.join("nope.sock").to_str().expect("路径"), "status"]);
+        std::fs::create_dir_all(&dir).expect("create directory");
+        let cli = parse(&["xt-cli", "--socket", dir.join("nope.sock").to_str().expect("path"), "status"]);
         let code = run(cli).await;
         assert_eq!(code, 1);
     }

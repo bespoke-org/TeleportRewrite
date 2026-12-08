@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# xraytun-next · 不变量机器判据
+# xraytun-next invariant checks
 #
-# 存在理由：本项目三条主张（无等待 / 无回落 / 无假数据）如果只写在文档里，
-# 几周后一定会有人「临时」加一个 sleep 或一个 fallback。所以把它们变成脚本：
-# 每个人提交前自己跑一遍，CI 跑同一条命令。
+# Run these checks locally before committing and in CI. They catch sleeps used for synchronization,
+# fallback paths, and fabricated data that could otherwise slip past a written policy.
 #
-# 用法：bash scripts/guard.sh          # 全量
-#       bash scripts/guard.sh --quiet  # 只打印结论
+# Usage: bash scripts/guard.sh          # Full output
+#        bash scripts/guard.sh --quiet  # Print only the result
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,22 +20,20 @@ bad() { printf 'NOT OK  %s\n' "$*"; violations=$((violations + 1)); }
 warn() { printf 'WARN    %s\n' "$*"; warnings=$((warnings + 1)); }
 ok() { say "ok      $*"; }
 
-# 去掉注释与字符串字面量后再匹配。
+# Strip comments and string literals before matching.
 #
-# 为什么要连字符串一起去掉：测试里列一张"被禁词表"（`["retry","fallback"]`）是**证伪用**的
-# 数据，不是代码。只去注释会把它当违规——守卫误报一次，人就会开始绕过守卫。
-# 反过来，真实代码里的 `fn retry()` / `.retry()` 是标识符，一定会被扫到。
+# Tests list forbidden names as data (e.g. ["retry","fallback"]). Matching those strings would
+# cause false positives. Identifiers such as fn retry() and .retry() still match.
 #
-# 全部替换都保留换行数，这样 grep -n 的行号仍然对得上原文件。
+# Preserve newlines so grep -n reports the original line numbers.
 strip_comments() {
   python3 - "$1" <<'PY'
 import re, sys
 
 src = open(sys.argv[1], encoding='utf-8', errors='replace').read()
 
-# 单次扫描（不是多次 sub）：分段的多次替换会互相污染——
-# 例如先替换 `"retry"` 再替换剩下的引号对，会把 `", "` 也当成字符串吃掉。
-# 一次性 token 化最不容易出错。
+# Tokenize in one pass. Successive substitutions can mistake the quotes and comma
+# between adjacent strings for another string literal.
 pattern = re.compile(
     r'''
       (?P<block> /\*.*?\*/ )
@@ -49,7 +46,7 @@ pattern = re.compile(
     re.S | re.X,
 )
 
-# 只保留换行数：行号不漂，且被替换内容不再可能被后续规则二次解释。
+# Preserve only the newlines. Later rules cannot reinterpret the removed text.
 src = pattern.sub(lambda m: '\n' * m.group(0).count('\n'), src)
 sys.stdout.write(src)
 PY
@@ -70,31 +67,31 @@ scan_code() {
 
 say "== xraytun-next guard =="
 
-# ---------------------------------------------------------------- I1 无等待
+# I1: No timed waits
 #
-# 用 while-read 而不是 `mapfile`：macOS 自带的是 bash 3.2，没有 `mapfile`
-# （CI 上真红过一次）。这个脚本要在 Linux 与 macOS 上都跑得起来 ——
-# 「本机能过、换台机器就过不了」正是这个仓库反复在消除的那类问题。
+# Use a read loop for macOS Bash 3.2, which lacks mapfile. CI previously failed on macOS here.
 CRATES=()
 while IFS= read -r _f; do CRATES+=("$_f"); done < <(find "$ROOT/crates" -name '*.rs' -type f)
-scan_code "I1 无 sleep / 无轮询（Rust）" \
+scan_code "I1: no sleep or polling (Rust)" \
   '\b(sleep|sleep_ms|usleep|nanosleep)\s*\(|\bpoll_interval\b|\bspin_loop\b' "${CRATES[@]}"
-# ----------------------------------------------------------------- I2 无回落
-scan_code "I2 无回落 / 无重试 / 无降级（Rust）" \
-  '\b(fn|let|mut)?\s*_?(fallback|fall_back|failover|backoff|retry|retries|retrying|reattempt)\b|回落|兜底|降级' "${CRATES[@]}"
-# ------------------------------------------------- 未完成 / 被跳过的测试
+# I2: No automatic fallback
+# Keep matching the original Chinese identifiers for "fall back", "last resort", and "downgrade".
+legacy_fallback_terms="$(python3 -c 'print("\u56de\u843d|\u515c\u5e95|\u964d\u7ea7")')"
+scan_code "I2: no fallback, retry or degradation (Rust)" \
+  '\b(fn|let|mut)?\s*_?(fallback|fall_back|failover|backoff|retry|retries|retrying|reattempt)\b|'"$legacy_fallback_terms" "${CRATES[@]}"
+# Unfinished code and skipped tests
 if [ ${#CRATES[@]} -gt 0 ]; then
   hits="$(grep -nE 'todo!\(|unimplemented!\(|#\[ignore\]|TODO\(|FIXME' "${CRATES[@]}" 2>/dev/null | sed "s|$ROOT/||")"
-  if [ -n "$hits" ]; then bad "禁止 todo!/unimplemented!/#[ignore]/FIXME（占位与跳过都是隐性假话）"; printf '%s\n' "$hits" | head -20 | sed 's/^/          /'; else ok "无占位与跳过测试"; fi
+  if [ -n "$hits" ]; then bad "Found todo!, unimplemented!, #[ignore] or FIXME"; printf '%s\n' "$hits" | head -20 | sed 's/^/          /'; else ok "No placeholders or skipped tests"; fi
 
-  # unwrap 在**非测试**代码里 = 隐藏的 panic 路径，记为警告而不是违规（锁中毒等场景有合理用法）。
-  # 约定：crates 里的测试模块写在文件末尾的 `#[cfg(test)]` 之后，所以只统计它之前的行。
-  # 报出位置而不是只报数量 —— 只给数字等于让人去猜。
+  # An unwrap outside tests may panic. Warn so a reviewer can check legitimate cases such as poisoned locks.
+  # Test modules conventionally start at the first #[cfg(test)] near the end of each file.
+  # Report the locations as well as the count.
   n_unwrap="$(python3 - "${CRATES[@]}" <<'PY'
 import re, sys
 hits = []
 for path in sys.argv[1:]:
-    # 集成测试文件（crates/*/tests/*.rs）允许 unwrap：那里的 panic 就是测试失败
+    # Integration tests may unwrap: a panic fails the test.
     if '/tests/' in path:
         continue
     try:
@@ -116,28 +113,28 @@ PY
 )"
   n="$(printf '%s\n' "$n_unwrap" | sed -n 's/^COUNT=//p')"
   if [ "${n:-0}" -gt 0 ]; then
-    warn "非测试 src 里有 $n 处 .unwrap()（需人工确认不是隐藏失败路径）"
+    warn "$n .unwrap() calls outside tests (check for unexpected panic paths)"
     printf '%s\n' "$n_unwrap" | grep -v '^COUNT=' | sed 's/^/          /'
   else
-    ok "非测试 src 无 .unwrap()"
+    ok "No .unwrap() calls outside tests"
   fi
 fi
 
-# ----------------------------------------------------- I4 依赖方向（单向）
+# I4: One-way dependencies
 check_deps() {
   local crate="$1"; shift
   local allowed=" $* "
   local manifest="$ROOT/crates/$crate/Cargo.toml"
   [ -f "$manifest" ] || return 0
-  # 只看 [dependencies] 段（dev-dependencies 允许任意，测试可以依赖任何东西）
+  # Check [dependencies] only. Tests can use arbitrary dev-dependencies.
   local deps
-  # 形如 `xt-contract.workspace = true` → 取第一个点之前的部分
+  # For xt-contract.workspace = true, read the crate name before the first dot.
   deps="$(awk '/^\[dependencies\]/{f=1;next} /^\[/{f=0} f && /^xt-[a-z-]+/{n=split($1,p,"."); if (n>0) print p[1]}' "$manifest")"
   local d
   for d in $deps; do
     case "$allowed" in
       *" $d "*) ;;
-      *) bad "I4 $crate 依赖了 $d —— 违反分层表（见 00-CONTRACT-FREEZE.md §2）";;
+      *) bad "I4: $crate depends on $d, contrary to the layers in 00-CONTRACT-FREEZE.md section 2";;
     esac
   done
 }
@@ -155,16 +152,16 @@ check_deps xt-probe xt-contract xt-subs
 check_deps xt-datapath xt-contract xt-bus xt-xrayconf
 check_deps xt-daemon $ALL
 check_deps xt-cli xt-contract xt-ipc
-# macOS 层（S1/S2）：helperd → helperproto/macosnet → contract；macosnet 不认识协议、只认系统调用。
+# macOS (S1/S2): helperd -> helperproto/macosnet -> contract. macosnet handles system calls only.
 check_deps xt-helperproto xt-contract xt-ipc
 check_deps xt-macosnet xt-contract
 check_deps xt-helperd xt-contract xt-ipc xt-helperproto xt-macosnet
-[ "$violations" -eq 0 ] && ok "I4 依赖方向与分层表一致"
+[ "$violations" -eq 0 ] && ok "I4: dependencies follow the layer table"
 
-# ------------------------------------------------------------------- 汇总
+# Summary
 say ""
 say "Rust files: ${#CRATES[@]}"
-say "违规=$violations 警告=$warnings"
+say "Violations=$violations warnings=$warnings"
 if [ "$violations" -gt 0 ]; then
   echo "GUARD FAILED"
   exit 1
