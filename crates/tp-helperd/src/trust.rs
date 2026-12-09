@@ -70,9 +70,6 @@ struct AuditToken {
 const K_SEC_CS_DEFAULT_FLAGS: SecCSFlags = 0;
 /// Signing information flag for SecCodeCopySigningInformation, including cdhash.
 const K_SEC_CS_SIGNING_INFORMATION: SecCSFlags = 1 << 1;
-/// CFNumber type for the kSecGuestAttributePid value.
-const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
-
 /// CoreFoundation exports callback structures. Their addresses alone are needed for
 /// CFDictionaryCreate, so declare zero-sized placeholders.
 #[repr(C)]
@@ -113,11 +110,6 @@ extern "C" {
         encoding: u32,
         is_external: bool,
     ) -> CFRawStringRef;
-    fn CFNumberCreate(
-        allocator: CFAllocatorRef,
-        number_type: i32,
-        value_ptr: *const c_void,
-    ) -> *const c_void;
     fn CFRelease(cf: *const c_void);
 }
 
@@ -125,9 +117,6 @@ extern "C" {
 extern "C" {
     /// Audit-token attribute for looking up the peer.
     static kSecGuestAttributeAudit: CFRawStringRef;
-    /// PID attribute used only for compatibility if audit-token lookup fails.
-    static kSecGuestAttributePid: CFRawStringRef;
-
     /// The unique cdhash (CFData) derives from the signed binary's bytes, including ad-hoc
     /// signatures.
     static kSecCodeInfoUnique: CFRawStringRef;
@@ -232,8 +221,12 @@ impl TrustPolicy {
         }
     }
 
-    /// Choose the default policy using the Team ID from the build.
+    /// Packaged helpers authenticate the daemon signed alongside them. Standalone builds use
+    /// the configured Team ID or the installed reference binary.
     pub fn from_build_env() -> Self {
+        if let Some(requirement) = option_env!("TP_DAEMON_REQUIREMENT") {
+            return TrustPolicy::RequireSignature { requirement: requirement.to_owned() };
+        }
         let team = option_env!("TP_TEAM_ID");
         TrustPolicy::policy_for(team, Path::new(INSTALLED_APP_BINARY))
     }
@@ -319,7 +312,7 @@ fn identify(fd: RawFd) -> Result<PeerIdentity, ErrorBody> {
 /// Return SecCode for the peer. The caller must call CFRelease.
 /// On 2026-10-17, SecCodeCopyGuestWithAttributes returned errSecCSBadObjectFormat (-67049) for a
 /// valid peer on a real Mac. First call SecCodeCreateWithAuditToken directly, then try generic
-/// lookup using the audit-token dictionary. Use PID lookup only if both fail. Preserve each
+/// lookup using the audit-token dictionary. Both identify the same socket peer. Preserve each
 /// OSStatus to distinguish framework errors from mismatched signatures.
 fn peer_guest(fd: RawFd) -> Result<SecCodeRef, ErrorBody> {
     let token = crate::fdpass::peer_audit_token(fd)
@@ -336,18 +329,8 @@ fn peer_guest(fd: RawFd) -> Result<SecCodeRef, ErrorBody> {
         Err(error) => attempts.push(format!("SecCodeCopyGuestWithAttributes(audit): {error}")),
     }
 
-    // Last resort after both token lookups fail: locate the peer by PID.
-    if let Some(pid) = crate::fdpass::peer_pid(fd) {
-        match peer_guest_with_pid(pid) {
-            Ok(guest) => return Ok(guest),
-            Err(error) => attempts.push(format!("SecCodeCopyGuestWithAttributes(pid={pid}): {error}")),
-        }
-    } else {
-        attempts.push("LOCAL_PEERPID is also unavailable".to_string());
-    }
-
     Err(unauthorized(format!(
-        "Could not obtain peer SecCode by audit token or PID: {}",
+        "Could not obtain peer SecCode by audit token: {}",
         attempts.join("; ")
     )))
 }
@@ -404,55 +387,6 @@ fn peer_guest_with_audit_attributes(token: &[u32; 8]) -> Result<SecCodeRef, Erro
         );
         CFRelease(attributes);
         CFRelease(token_data);
-        if status != 0 || guest.is_null() {
-            return Err(unauthorized(format!("OSStatus {status}")));
-        }
-        Ok(guest)
-    }
-}
-
-/// Use PID lookup only after audit-token lookup fails.
-/// PID reuse weakens identity binding. The caller still verifies the code signature or compares
-/// cdhashes, and only authorizes at connection time. Log a warning whenever this path is used.
-fn peer_guest_with_pid(pid: libc::pid_t) -> Result<SecCodeRef, ErrorBody> {
-    tracing::warn!(
-        pid,
-        "Audit-token SecCode lookup failed. Using weaker PID lookup for compatibility."
-    );
-    // SAFETY: the CFNumber and dictionary have standard CoreFoundation lifetimes and remain valid
-    // in this scope.
-    unsafe {
-        let number = CFNumberCreate(
-            std::ptr::null(),
-            K_CF_NUMBER_SINT32_TYPE,
-            &pid as *const libc::pid_t as *const c_void,
-        );
-        if number.is_null() {
-            return Err(internal_error("CFNumberCreate failed"));
-        }
-        let keys: [*const c_void; 1] = [kSecGuestAttributePid];
-        let values: [*const c_void; 1] = [number];
-        let attributes = CFDictionaryCreate(
-            std::ptr::null(),
-            keys.as_ptr(),
-            values.as_ptr(),
-            1,
-            &kCFTypeDictionaryKeyCallBacks,
-            &kCFTypeDictionaryValueCallBacks,
-        );
-        if attributes.is_null() {
-            CFRelease(number);
-            return Err(internal_error("CFDictionaryCreate failed"));
-        }
-        let mut guest: SecCodeRef = std::ptr::null();
-        let status = SecCodeCopyGuestWithAttributes(
-            std::ptr::null(),
-            attributes,
-            K_SEC_CS_DEFAULT_FLAGS,
-            &mut guest,
-        );
-        CFRelease(attributes);
-        CFRelease(number);
         if status != 0 || guest.is_null() {
             return Err(unauthorized(format!("OSStatus {status}")));
         }

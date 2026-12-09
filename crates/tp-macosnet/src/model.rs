@@ -95,7 +95,7 @@ pub struct TunRequest {
     /// Interface addresses in 198.18.0.1/15 form.
     pub addresses: Vec<String>,
     pub mtu: u16,
-    /// LAN and gateway host routes installed through the physical gateway during interface creation.
+    /// LAN and gateway host routes installed through the physical gateway before the default routes at commit.
     pub bypass_routes: Vec<String>,
     /// IPv4 half-defaults (0.0.0.0/1 and 128.0.0.0/1) installed through utun at commit.
     pub default_routes: Vec<String>,
@@ -150,11 +150,10 @@ pub struct Snapshot {
     /// Assigned addresses recorded for reference. They disappear with the interface when the fd closes.
     #[serde(default)]
     pub addresses: Vec<Cidr>,
-    /// Installed bypass and default routes in installation order, for reverse rollback.
+    /// Routes this session owns or is about to install, in installation order.
     #[serde(default)]
     pub installed_routes: Vec<InstalledRoute>,
-    /// Default routes prepared but pending in two-phase startup. Persisting these identifies a crash
-    /// between tun_up and commit_routes.
+    /// Bypass and default routes awaiting commit.
     #[serde(default)]
     pub pending_routes: Vec<InstalledRoute>,
     /// DNS servers from TunRequest, applied during commit_routes.

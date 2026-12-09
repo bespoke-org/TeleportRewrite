@@ -1,7 +1,7 @@
 //! macOS setup orchestrates utun, addressing, routes, DNS and snapshots in two phases.
 //!
-//! Section 5 specifies two phases: tun_up creates the interface, assigns addresses, installs bypass routes
-//! and saves a snapshot. commit_routes then installs default routes, changes DNS and marks the session Up.
+//! tun_up prepares the interface. commit_routes installs bypass routes before the default routes,
+//! then applies DNS and marks the session Up.
 //!
 //! tun_down reverses setup from the snapshot. restore_stale handles interrupted sessions.
 
@@ -11,13 +11,13 @@ pub(crate) mod route;
 pub(crate) mod snapshot;
 pub(crate) mod utun;
 
-use std::os::fd::RawFd;
+use std::os::fd::{IntoRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Mutex;
 
 use tp_contract::error::{bad_request, conflict, internal, not_found, ErrorBody, ErrorCode};
 
-use crate::model::{InstalledRoute, RouteVia, SessionState, Snapshot, TunRequest, TunSession};
+use crate::model::{Cidr, InstalledRoute, RouteVia, SessionState, Snapshot, TunRequest, TunSession};
 use crate::validate;
 
 /// Root helper state directory for session snapshots. Session functions use this default; restore_stale
@@ -67,7 +67,7 @@ pub(crate) fn args(items: &[&str]) -> Vec<String> {
 /// The helper serves one active TUN session and owns the fd between tun_up and take_fd.
 struct ActiveSession {
     id: String,
-    fd: Option<RawFd>,
+    fd: Option<OwnedFd>,
 }
 
 static ACTIVE: Mutex<Option<ActiveSession>> = Mutex::new(None);
@@ -81,12 +81,13 @@ pub(crate) fn discover_physical() -> Result<crate::model::PhysicalUplink, ErrorB
 }
 
 pub(crate) fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
-    // Only one TUN session may be active at a time.
-    {
-        let guard = ACTIVE.lock().map_err(|_| internal("session lock poisoned"))?;
-        if guard.is_some() {
-            return Err(conflict("a TUN session is already active"));
-        }
+    let mut active = ACTIVE.lock().map_err(|_| internal("session lock poisoned"))?;
+    if active.is_some() {
+        return Err(conflict("a TUN session is already active"));
+    }
+    // A restarted helper may still have the previous session's routes and DNS to restore.
+    if snapshot::load(Path::new(DEFAULT_STATE_DIR))?.is_some() {
+        return Err(conflict("The previous TUN session still needs cleanup"));
     }
 
     let addresses = validate::parse_cidrs(&req.addresses)?;
@@ -100,60 +101,34 @@ pub(crate) fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
 
     let (fd, interface) = utun::create()?;
 
-    // Any failure after interface creation must close the fd to destroy the utun.
-    let built = (|| -> Result<Snapshot, ErrorBody> {
-        for addr in &addresses {
-            netif::configure_address(&interface, addr, req.mtu)?;
-        }
-        let mut installed = Vec::new();
-        for dest in &bypass {
-            let via = RouteVia::Gateway { addr: gateway };
-            let replaced = route::existing_route(dest);
-            route::add(dest, &via)?;
-            installed.push(InstalledRoute { destination: *dest, via, replaced });
-        }
-        let pending: Vec<InstalledRoute> = defaults
-            .iter()
-            .map(|d| InstalledRoute {
-                destination: *d,
-                via: RouteVia::Interface { name: interface.clone() },
-                replaced: None,
-            })
-            .collect();
-
-        let snap = Snapshot {
-            session_id: new_session_id(),
-            interface: interface.clone(),
-            state: SessionState::BringingUp,
-            addresses,
-            installed_routes: installed,
-            pending_routes: pending,
-            physical: Some(physical),
-            dns_servers: req.dns_servers.clone(),
-            dns: None,
-        };
-        snapshot::save(&snap, Path::new(DEFAULT_STATE_DIR))?;
-        Ok(snap)
-    })();
-
-    match built {
-        Ok(snap) => {
-            let session = TunSession {
-                id: snap.session_id.clone(),
-                interface: snap.interface.clone(),
-            };
-            *ACTIVE.lock().map_err(|_| internal("session lock poisoned"))? = Some(ActiveSession {
-                id: snap.session_id,
-                fd: Some(fd),
-            });
-            Ok(session)
-        }
-        Err(e) => {
-            // SAFETY: this process just created the utun fd and still owns it.
-            unsafe { libc::close(fd) };
-            Err(e)
-        }
+    for addr in &addresses {
+        netif::configure_address(&interface, addr, req.mtu)?;
     }
+    let mut pending_routes = Vec::new();
+    for destination in bypass {
+        let via = RouteVia::Gateway { addr: gateway };
+        pending_routes.push(InstalledRoute { destination, via, replaced: None });
+    }
+    for destination in defaults {
+        let via = RouteVia::Interface { name: interface.clone() };
+        pending_routes.push(InstalledRoute { destination, via, replaced: None });
+    }
+
+    let id = new_session_id();
+    let snap = Snapshot {
+        session_id: id.clone(),
+        interface: interface.clone(),
+        state: SessionState::BringingUp,
+        addresses,
+        installed_routes: Vec::new(),
+        pending_routes,
+        physical: Some(physical),
+        dns_servers: req.dns_servers.clone(),
+        dns: None,
+    };
+    snapshot::save(&snap, Path::new(DEFAULT_STATE_DIR))?;
+    *active = Some(ActiveSession { id: id.clone(), fd: Some(fd) });
+    Ok(TunSession { id, interface })
 }
 
 pub(crate) fn take_fd(session: &TunSession) -> Result<RawFd, ErrorBody> {
@@ -162,57 +137,90 @@ pub(crate) fn take_fd(session: &TunSession) -> Result<RawFd, ErrorBody> {
     if active.id != session.id {
         return Err(not_found("session ID mismatch"));
     }
-    active.fd.take().ok_or_else(|| conflict("fd was already handed off"))
+    active.fd.take().map(OwnedFd::into_raw_fd).ok_or_else(|| conflict("fd was already handed off"))
 }
 
 pub(crate) fn commit_routes(session: &TunSession) -> Result<(), ErrorBody> {
-    {
-        let guard = ACTIVE.lock().map_err(|_| internal("session lock poisoned"))?;
-        let active = guard.as_ref().ok_or_else(|| not_found("no active TUN session"))?;
-        if active.id != session.id {
-            return Err(not_found("session ID mismatch"));
-        }
-    }
-
-    let mut snap = snapshot::load(Path::new(DEFAULT_STATE_DIR))?
-        .ok_or_else(|| not_found("no session snapshot"))?;
-
-    // Install pending default routes through utun.
-    let pending = std::mem::take(&mut snap.pending_routes);
-    for r in &pending {
-        route::add(&r.destination, &r.via)?;
-    }
-    snap.installed_routes.extend(pending);
-
-    // Back up DNS before changing it.
-    let backup = dns::backup()?;
-    dns::set(&snap.dns_servers)?;
-    snap.dns = Some(backup);
-
-    snap.state = SessionState::Up;
-    snapshot::save(&snap, Path::new(DEFAULT_STATE_DIR))?;
-    Ok(())
-}
-
-pub(crate) fn tun_down(session: &TunSession) -> Result<(), ErrorBody> {
-    let mut guard = ACTIVE.lock().map_err(|_| internal("session lock poisoned"))?;
-    let active = guard.as_mut().ok_or_else(|| not_found("no active TUN session"))?;
+    // Serialize the entire commit with teardown, including a retry from a restarted daemon.
+    let guard = ACTIVE.lock().map_err(|_| internal("session lock poisoned"))?;
+    let active = guard.as_ref().ok_or_else(|| not_found("no active TUN session"))?;
     if active.id != session.id {
         return Err(not_found("session ID mismatch"));
     }
 
-    let snap = snapshot::load(Path::new(DEFAULT_STATE_DIR))?
+    if active.fd.is_some() {
+        return Err(conflict("Claim the tunnel descriptor before committing routes"));
+    }
+    let dir = Path::new(DEFAULT_STATE_DIR);
+    let mut snap = snapshot::load(dir)?
         .ok_or_else(|| not_found("no session snapshot"))?;
 
-    rollback(&snap)?;
-    snapshot::clear(Path::new(DEFAULT_STATE_DIR))?;
-
-    // Close the fd to destroy the interface if take_fd has not handed it off.
-    if let Some(fd) = active.fd.take() {
-        // SAFETY: this process owns the fd.
-        unsafe { libc::close(fd) };
+    if snap.state == SessionState::Up {
+        return Ok(());
     }
-    *guard = None;
+
+    if !snap.installed_routes.is_empty() || snap.dns.is_some() {
+        return Err(conflict("The interrupted route commit needs teardown before retrying"));
+    }
+    let physical = snap.physical.as_ref().ok_or_else(|| not_found("missing physical uplink in snapshot"))?;
+    let backup = dns::backup(&physical.interface)?;
+
+    install_routes(&mut snap, dir, route::existing_route, route::add)?;
+
+    snap.dns = Some(backup.clone());
+    snapshot::save(&snap, dir)?;
+    dns::set(&backup.service, &snap.dns_servers)?;
+
+    snap.state = SessionState::Up;
+    snapshot::save(&snap, dir)?;
+    Ok(())
+}
+
+/// Save the rollback record before the first add. A later add can fail, or the helper can exit.
+fn install_routes(
+    snap: &mut Snapshot,
+    dir: &Path,
+    existing: impl Fn(&Cidr) -> Result<Option<RouteVia>, ErrorBody>,
+    mut add: impl FnMut(&Cidr, &RouteVia) -> Result<(), ErrorBody>,
+) -> Result<(), ErrorBody> {
+    for route in std::mem::take(&mut snap.pending_routes) {
+        match existing(&route.destination)? {
+            None => snap.installed_routes.push(route),
+            Some(via) if via == route.via => {} // Already usable and owned by someone else.
+            Some(_) => {
+                // TODO: Support automatic handoff from another VPN or proxy on Connect.
+                // Account for the previous client's route and DNS cleanup when it disconnects.
+                return Err(conflict(format!("A different route already exists for {}", route.destination))
+                    .with_detail(serde_json::json!({ "reason": "route_conflict" })));
+            }
+        }
+    }
+    snapshot::save(snap, dir)?;
+    for route in &snap.installed_routes {
+        add(&route.destination, &route.via)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn tun_down(session: &TunSession) -> Result<(), ErrorBody> {
+    tun_down_in(session, Path::new(DEFAULT_STATE_DIR))
+}
+
+fn tun_down_in(session: &TunSession, dir: &Path) -> Result<(), ErrorBody> {
+    let mut active = ACTIVE.lock().map_err(|_| internal("session lock poisoned"))?;
+    if active.as_ref().is_some_and(|s| s.id != session.id) {
+        return Err(not_found("session ID mismatch"));
+    }
+    // After helper restart there is no in-memory handle. The matching snapshot still owns rollback.
+    match snapshot::load(dir)? {
+        Some(snap) if snap.session_id == session.id && snap.interface == session.interface => {
+            rollback(&snap)?;
+            snapshot::clear(dir)?;
+        }
+        _ if active.is_some() => return Err(not_found("no matching snapshot for the active TUN")),
+        _ => return Ok(()), // Already removed, or the snapshot belongs to another session.
+    }
+    active.take();
     Ok(())
 }
 
@@ -236,7 +244,11 @@ fn rollback(snap: &Snapshot) -> Result<(), ErrorBody> {
         dns::restore(backup)?;
     }
     for r in snap.installed_routes.iter().rev() {
-        route::delete(&r.destination, &r.via)?;
+        match route::existing_route(&r.destination)? {
+            Some(via) if via == r.via => route::delete(&r.destination, &r.via)?,
+            Some(_) => continue, // Another route now owns this prefix.
+            None => {} // Setup never reached this route, or a previous cleanup removed it.
+        }
         if let Some(replaced) = &r.replaced {
             route::add(&r.destination, replaced)?;
         }

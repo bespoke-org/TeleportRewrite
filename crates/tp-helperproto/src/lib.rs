@@ -27,9 +27,8 @@ use tp_contract::error::{bad_request, ErrorBody};
 use tp_contract::MAX_FRAME_BYTES;
 
 /// Helper protocol version, independent of the daemon's PROTOCOL_VERSION.
-/// Version 2 adds DiscoverPhysical. A Status handshake against a version 1 helper now reports
-/// HelperUnavailable with both versions before an unknown-command decode failure can occur.
-pub const HELPER_PROTOCOL_VERSION: u32 = 2;
+/// Version 3 ties unclaimed TunUp sessions to their socket and defers all route changes to CommitRoutes.
+pub const HELPER_PROTOCOL_VERSION: u32 = 3;
 
 /// Wire arguments for TunUp mirror tp_macosnet::model::TunRequest. helperproto does not depend on
 /// tp-macosnet; helperd maps between them.
@@ -37,7 +36,7 @@ pub const HELPER_PROTOCOL_VERSION: u32 = 2;
 pub struct TunUpArgs {
     pub addresses: Vec<String>,
     pub mtu: u16,
-    /// Install when creating the interface, via the physical gateway.
+    /// Install via the physical gateway before the default routes at commit.
     pub bypass_routes: Vec<String>,
     /// Install on commit, via utun.
     pub default_routes: Vec<String>,

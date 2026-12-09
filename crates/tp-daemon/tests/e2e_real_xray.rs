@@ -368,6 +368,41 @@ impl ControlHarness {
     }
 }
 
+/// A stale switch must not select a node or start a proxy after the tunnel has stopped.
+#[tokio::test]
+async fn disconnected_switch_is_rejected() {
+    let source = format!("vless://{UUID_1}@127.0.0.1:443?encryption=none#Test");
+    let harness = ControlHarness::start("idle-switch", Some(&source)).await;
+    let Response::Nodes { nodes } = harness.client.request(Request::ListNodes).await.unwrap()
+    else { panic!("expected nodes") };
+    let switch = Request::SwitchNode { node_id: nodes[0].id.clone() };
+    assert_eq!(harness.client.request(switch).await.unwrap_err().code, ErrorCode::Conflict);
+    let Response::Settings(settings) = harness.client.request(Request::GetSettings).await.unwrap()
+    else { panic!("expected settings") };
+    assert_eq!(settings.selected_node, None);
+    harness.shutdown().await;
+}
+
+/// A picker write that failed on disk must not show up as a successful selection on the next read.
+#[tokio::test]
+async fn failed_destination_save_keeps_the_previous_selection() {
+    let source = format!("vless://{UUID_1}@127.0.0.1:443?encryption=none#Test");
+    let harness = ControlHarness::start("pick-save", Some(&source)).await;
+    let Response::Nodes { nodes } = harness.client.request(Request::ListNodes).await.unwrap()
+    else { panic!("expected nodes") };
+    let id = nodes[0].id.clone();
+    std::fs::create_dir(harness.dir.join("settings.json")).unwrap(); // Reject atomic replacement.
+
+    let patch = tp_contract::model::SettingsPatch { selected_node: Some(id.clone()), ..Default::default() };
+    for request in [Request::PatchSettings { patch }, Request::Connect { node_id: id, mode: RunMode::Tun }] {
+        assert_eq!(harness.client.request(request).await.unwrap_err().code, ErrorCode::Io);
+        let Response::Settings(settings) = harness.client.request(Request::GetSettings).await.unwrap()
+        else { panic!("expected settings") };
+        assert_eq!(settings.selected_node, None);
+    }
+    harness.shutdown().await;
+}
+
 /// Check the response variant here so the tests can focus on the list contents.
 async fn list_subscriptions(client: &tp_ipc::Client) -> Vec<SubscriptionView> {
     match client.request(Request::ListSubscriptions).await.expect("ListSubscriptions response") {
@@ -428,7 +463,12 @@ async fn real_xray_end_to_end() {
             },
             "streamSettings": { "network": "tcp" }
         }],
-        "outbounds": [{ "tag": "freedom-out", "protocol": "freedom" }]
+        "outbounds": [{
+            "tag": "freedom-out",
+            "protocol": "freedom",
+            // Xray blocks loopback by default. Allow the HTTP origin for this test.
+            "settings": { "finalRules": [{ "action": "allow", "ip": ["127.0.0.1"], "port": origin_addr.port() }] }
+        }]
     });
     let server_config_path = dir.join("server.json");
     std::fs::write(&server_config_path, serde_json::to_vec_pretty(&server_config).unwrap())

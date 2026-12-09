@@ -34,7 +34,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 use tp_contract::error::{bad_request, internal, ErrorBody, ErrorCode};
 use tp_contract::MAX_FRAME_BYTES;
-use tp_helperproto::{Request, Response};
+use tp_helperproto::{Request, Response, SessionRef};
 
 use crate::dispatch::{self, SharedState};
 use crate::fdpass;
@@ -151,6 +151,19 @@ async fn handle_connection(
         "Accepted connection"
     );
 
+    let mut created = None;
+    let result = serve_requests(stream, &mut created, |request| dispatch::dispatch(&state, request)).await;
+    if let Some(session) = created {
+        state.discard_unclaimed(&session)?;
+    }
+    result
+}
+
+async fn serve_requests(
+    stream: UnixStream,
+    created: &mut Option<SessionRef>,
+    dispatch: impl Fn(Request) -> Result<dispatch::Outcome, ErrorBody>,
+) -> Result<(), ErrorBody> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = FrameReader::new(read_half);
 
@@ -170,13 +183,17 @@ async fn handle_connection(
             }
         };
 
-        match dispatch::dispatch(state.as_ref(), request) {
+        match dispatch(request) {
             Ok(outcome) => {
+                // Remember it before writing: the daemon may never receive the TunUp reply.
+                if let Response::TunUp { session } = &outcome.response {
+                    *created = Some(session.clone());
+                }
                 // Send the response frame before its descriptor (see fdpass).
                 write_response(&mut write_half, &outcome.response).await?;
                 if let Some(fd) = outcome.fd {
                     let socket = write_half.as_ref().as_raw_fd();
-                    fdpass::send_fd(socket, fd)
+                    fdpass::send_fd(socket, fd.as_raw_fd())
                         .map_err(|e| io_error("Could not send utun descriptor with sendmsg(SCM_RIGHTS)", e))?;
                 }
             }
@@ -306,4 +323,29 @@ fn peer_closed(clean: bool) -> ErrorBody {
 
 fn io_error(what: impl std::fmt::Display, error: std::io::Error) -> ErrorBody {
     ErrorBody::new(ErrorCode::Io, format!("{what}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failed reply must still leave the connection handler the session ID it needs for cleanup.
+    #[tokio::test]
+    async fn lost_tun_up_reply_keeps_session_for_cleanup() {
+        let session = SessionRef { id: "session".into(), interface: "utun4".into() };
+        let args = tp_helperproto::TunUpArgs {
+            addresses: vec![], mtu: 1420, bypass_routes: vec![], default_routes: vec![], dns_servers: vec![],
+        };
+        let request = Request::TunUp { args };
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(&tp_helperproto::encode_request(&request).unwrap()).await.unwrap();
+        drop(client);
+
+        let mut created = None;
+        let _ = serve_requests(server, &mut created, |received| {
+            assert_eq!(received, request);
+            Ok(dispatch::Outcome { response: Response::TunUp { session: session.clone() }, fd: None })
+        }).await;
+        assert_eq!(created, Some(session));
+    }
 }

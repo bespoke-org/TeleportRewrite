@@ -193,16 +193,11 @@ fn build_args(action: &str, destination: &Cidr, via: &RouteVia) -> Result<Vec<St
 /// Parse netstat -rn -f inet or inet6. Match both the normalized destination network and prefix length,
 /// using [`parse_netstat_destination`]. Neither IPv4 /1 can match the /0 default or the other /1.
 ///
-/// # fail-open
-///
-/// Skip unparseable rows. If netstat fails or nothing matches, return None. Rollback then deletes only our
-/// route instead of inventing a replacement. This may leave a previously replaced route unrestored, but
-/// avoids creating a persistent route that diverts half the address space. This fail-open lookup does not
-/// log or propagate errors.
-pub(crate) fn existing_route(destination: &crate::model::Cidr) -> Option<crate::model::RouteVia> {
+/// Propagate a failed lookup so setup and rollback only act on a known route table.
+pub(crate) fn existing_route(destination: &Cidr) -> Result<Option<RouteVia>, ErrorBody> {
     let family = if destination.addr.is_ipv6() { "inet6" } else { "inet" };
-    let table = run(tools::NETSTAT, &args(&["-rn", "-f", family])).ok()?;
-    existing_route_in_netstat(&table, destination)
+    let table = run(tools::NETSTAT, &args(&["-rn", "-f", family]))?;
+    Ok(existing_route_in_netstat(&table, destination))
 }
 
 /// Find an exact network and prefix in netstat -rn -f <family> output.
@@ -220,9 +215,9 @@ fn existing_route_in_netstat(table: &str, destination: &Cidr) -> Option<RouteVia
         }
         let (dest, gateway, flags, netif) = (f[0], f[1], f[2], f[3]);
 
-        // L (RTF_LLINFO) entries are ARP or neighbor cache records with MAC gateways. They cannot be
-        // reinstalled as routes.
-        if flags.contains('L') {
+        // Our route commands use the unscoped table. Neighbor-cache and interface-scoped rows
+        // can share the destination of a route we added.
+        if flags.contains('L') || flags.contains('I') {
             continue;
         }
 
@@ -237,12 +232,12 @@ fn existing_route_in_netstat(table: &str, destination: &Cidr) -> Option<RouteVia
             continue; // Skip unparseable rows (fail open).
         };
         if net == want_addr && prefix == want_prefix {
-            // An IP in the Gateway column indicates a gateway route. For link#14, MACs or scoped link-local
-            // values that do not parse, use the Netif column as an interface route.
-            return Some(match gateway.parse::<IpAddr>() {
-                Ok(addr) => RouteVia::Gateway { addr },
-                Err(_) => RouteVia::Interface { name: netif.to_string() },
-            });
+            if flags.contains('G') {
+                if let Ok(addr) = gateway.parse::<IpAddr>() {
+                    return Some(RouteVia::Gateway { addr });
+                }
+            }
+            return Some(RouteVia::Interface { name: netif.to_string() });
         }
     }
     None
@@ -559,7 +554,7 @@ Routing tables
 
 Internet:
 Destination        Gateway            Flags        Netif Expire
-0/1                utun6              UScg                utun6
+0/1                198.18.0.1         UScg                utun6
 default            192.168.0.1        UGScg                 en0
 128.0/1            utun6              USc                 utun6
 192.168.0/16       192.168.0.1        UGSc                  en0
@@ -590,6 +585,7 @@ default            192.168.0.1        UGScg                 en0
 Destination        Gateway            Flags        Netif Expire
 default            192.168.0.1        UGScg                 en0
 192.168.0.1/32     link#14            UCS                   en0
+34.135.247.136     10.1.0.1           UGHSI                 en7
 34.135.247.136     192.168.0.1        UGHS                  en0
 192.168.0.1        f8:ce:21:e5:36:2a  UHLWI                 en0   1194
 ";

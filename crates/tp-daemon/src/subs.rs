@@ -26,7 +26,6 @@
 //! `tests/e2e_real_xray.rs` exercise fetching, parsing and catalog updates against a local HTTP
 //! server, so CI can run them without public internet access.
 
-use std::io::Write;
 use std::path::Path;
 
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
@@ -83,39 +82,6 @@ pub(crate) async fn load(path: &Path) -> Vec<SubscriptionRecord> {
             Vec::new()
         }
     }
-}
-
-/// Write atomically with mode 0600 because the records contain full subscription URLs.
-/// The small file is written infrequently. Synchronous I/O supports setting mode 0600 on creation.
-pub(crate) fn save(path: &Path, records: &[SubscriptionRecord]) -> Result<(), ErrorBody> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|error| {
-            ErrorBody::new(ErrorCode::Io, format!("Could not create state directory {}: {error}", dir.display()))
-        })?;
-    }
-    let body = serde_json::to_vec_pretty(records)
-        .map_err(|error| ErrorBody::new(ErrorCode::Internal, format!("Could not serialize subscriptions: {error}")))?;
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|error| {
-                ErrorBody::new(ErrorCode::Io, format!("Could not write {}: {error}", tmp.display()))
-            })?;
-        file.write_all(&body).map_err(|error| {
-            ErrorBody::new(ErrorCode::Io, format!("Could not write {}: {error}", tmp.display()))
-        })?;
-    }
-    std::fs::rename(&tmp, path).map_err(|error| {
-        ErrorBody::new(ErrorCode::Io, format!("Could not atomically replace {}: {error}", path.display()))
-    })?;
-    Ok(())
 }
 
 /// Generate sub-<n> using one more than the highest existing number so IDs survive restarts.
@@ -392,7 +358,12 @@ mod tests {
         let path = dir.join("subscriptions.json");
 
         let records = vec![record("sub-1", "https://example.com/sub?token=SECRET")];
-        save(&path, &records).expect("persist records");
+        // Daemon startup owns directory creation.
+        let error = crate::write_json(&path, &records).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Io);
+        assert!(!dir.exists());
+        std::fs::create_dir(&dir).expect("create test state directory");
+        crate::write_json(&path, &records).expect("persist records");
 
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "subscription state with tokens must have mode 0600");

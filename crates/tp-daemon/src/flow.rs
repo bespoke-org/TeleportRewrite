@@ -2,10 +2,10 @@
 //! Translate actual events into state-machine signals. Writing the configuration yields
 //! ConfigReady, a running process yields CoreStarted with its PID, and a listening SOCKS port
 //! yields CoreReady with its timestamp. A failure or exit yields CoreExited with the cause and
-//! transitions to Disconnected. Do not retry or silently select another node.
+//! transitions to Disconnected. Connection attempts never silently retry or select another node.
 
 use std::net::SocketAddr;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,9 +15,9 @@ use tp_contract::model::{
     LogLevel, LogLine, NodeId, NoticeSeverity, ProbeResult, RunMode, Stage,
 };
 use tp_contract::protocol::Event;
-use tp_datapath::{DatapathSpec, RunningDatapath};
+use tp_datapath::{DatapathSpec, ReadyInfo, RunningDatapath};
 use tp_probe::{ProbePlan, ProbeTarget, Prober};
-use tp_state::{apply, begin_connect, begin_switch, Signal};
+use tp_state::{apply, begin_connect, begin_switch, Signal, State};
 use tp_stats::StatsClient;
 use tp_helperproto::{SessionRef, TunUpArgs};
 use tp_xrayconf::OutboundSpec;
@@ -28,12 +28,20 @@ use crate::{
     api_addr_for, now_ms, parse_loopback_addr, Shared, CORE_STOP_DEADLINE, PROBE_BASE_PORT,
 };
 
-/// Connect specifies a mode. Switch retains the current session mode. See
-/// [`switch_needs_tun_flow`].
+/// Connect specifies a mode. Switch requires an existing session and retains its mode.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Intent {
     Connect(RunMode),
     Switch,
+}
+
+impl Intent {
+    pub(super) fn transition(self, state: &tp_state::State, node: &NodeId) -> Result<tp_state::Transition, ErrorBody> {
+        match self {
+            Self::Connect(mode) => begin_connect(state, mode, node.clone()),
+            Self::Switch => begin_switch(state, node.clone()),
+        }
+    }
 }
 
 /// Maximum wait for the statistics service at startup.
@@ -46,7 +54,7 @@ const STATS_WARMUP_DEADLINE: Duration = Duration::from_secs(5);
 /// Disconnect waits for that notification.
 pub(crate) struct CoreSession {
     stop_tx: tokio::sync::mpsc::Sender<()>,
-    exit_rx: Option<tokio::sync::oneshot::Receiver<CoreExit>>,
+    exit_rx: tokio::sync::oneshot::Receiver<CoreExit>,
 }
 
 /// Distinguish a requested stop from a crash.
@@ -56,21 +64,14 @@ pub(crate) enum CoreExit {
     Died(Option<i32>),
 }
 
-/// Keep the helper connection and session reference for tun_down.
-pub(crate) struct TunSession {
-    pub helper: HelperClient,
-    pub session: SessionRef,
-}
-
 /// Default TUN parameters until settings expose them.
 const TUN_ADDRESS: &str = "198.18.0.1/15";
 const TUN_GATEWAY: &str = "198.18.0.1";
 const TUN_MTU: u16 = 1420;
-const TUN_DNS_SERVER: &str = "198.18.0.2";
+// DNS packets follow the TUN route to the selected node. The destination must be a real resolver.
+// TODO: Support split DNS by routing tunnel DNS queries to Xray so it can select a resolver per domain.
+const TUN_DNS_SERVER: &str = "1.1.1.1";
 const TUN_DEFAULT_ROUTES: &[&str] = &["0.0.0.0/1", "128.0.0.0/1"];
-/// AF_UNIX socket shared with helperd's default --socket.
-const HELPER_SOCKET: &str = "/var/run/teleport-helper.sock";
-
 struct PreparedConfig {
     socks_addr: SocketAddr,
     api_addr: SocketAddr,
@@ -78,53 +79,48 @@ struct PreparedConfig {
     xray_bin: PathBuf,
 }
 
-/// Determine whether a node switch must use the TUN flow.
-/// begin_switch preserves the session mode. A TUN session waits for RoutesCommitted, which SOCKS
-/// never emits. Running the proxy flow here would leave the old routes in place and the session
-/// stuck in CommittingRoutes. Disconnect the old TUN session before connecting the replacement.
-/// This pure predicate can be tested independently.
-pub(crate) fn switch_needs_tun_flow(state: &tp_state::State) -> bool {
-    // Use matches! to satisfy the match_like_matches_macro lint in CI.
-    matches!(
-        state,
-        tp_state::State::Connected { mode: RunMode::Tun, .. }
-            | tp_state::State::Connecting { mode: RunMode::Tun, .. }
-            | tp_state::State::Disconnecting { mode: RunMode::Tun, .. }
-    )
+/// Keep the outer proxy connection on the uplink when the two IPv4 half-default routes move to utun.
+/// Resolve before changing DNS or routes. IPv6 traffic is outside those routes already.
+async fn proxy_host_routes(endpoint: &str) -> Result<Vec<String>, ErrorBody> {
+    let addresses = tokio::net::lookup_host(endpoint).await.map_err(|error| {
+        ErrorBody::new(ErrorCode::DatapathUnavailable, format!("Could not resolve the proxy endpoint: {error}"))
+    })?;
+    let mut routes = Vec::new();
+    for address in addresses {
+        if let std::net::IpAddr::V4(ip) = address.ip() {
+            if !ip.is_loopback() && !ip.is_link_local() {
+                routes.push(format!("{ip}/32"));
+            }
+        }
+    }
+    routes.sort_unstable();
+    routes.dedup();
+    Ok(routes)
 }
 
 impl Shared {
     /// Connect to a node, including reconnecting after a switch.
     pub(crate) async fn connect_flow(self: &Arc<Self>, node_id: NodeId, intent: Intent) {
+        let Ok(_session) = self.session_gate.acquire().await else { return };
         if matches!(intent, Intent::Connect(RunMode::Tun)) {
             self.connect_tun_flow(node_id).await;
             return;
         }
-        // TUN switches stop Xray and restore routes and DNS before connecting the replacement.
-        // Observers see Disconnected, Connecting, then Connected.
-        if matches!(intent, Intent::Switch) && switch_needs_tun_flow(&self.snapshot_state().await) {
-            self.disconnect_flow().await;
-            self.connect_tun_flow(node_id).await;
-            return;
+        let state = self.snapshot_state().await;
+        if matches!(intent, Intent::Switch) && matches!(state, State::Connected { mode: RunMode::Tun, .. }) {
+            if let Err(error) = self.disconnect(None).await {
+                return self.emit_intent_error(error).await;
+            }
+            return self.connect_tun_flow(node_id).await;
         }
         // This SOCKS path supports CI's real-Xray loopback test and headless debugging. The
         // 2026-10-16 product decision limits the UI and CLI to TUN. Never expose SOCKS as a
         // successful TUN connection.
-        let _op = self.op_lock.lock().await;
         // Measure startup latency from this instant.
         let connect_started_ms = now_ms();
 
         // Submit the intent to the state machine.
-        let state = self.snapshot_state().await;
-        let transition = match intent {
-            Intent::Connect(mode) => begin_connect(&state, mode, node_id.clone()),
-            // Selecting a node while disconnected starts a connection.
-            Intent::Switch => match state.stage() {
-                Stage::Disconnected => begin_connect(&state, RunMode::Proxy, node_id.clone()),
-                _ => begin_switch(&state, node_id.clone()),
-            },
-        };
-        let transition = match transition {
+        let transition = match intent.transition(&state, &node_id) {
             Ok(transition) => transition,
             Err(error) => {
                 self.emit_intent_error(error).await;
@@ -138,27 +134,22 @@ impl Shared {
         self.set_datapath_version(None).await;
         self.commit(transition).await; // Connecting{PreparingConfig}
 
-        // Stop the previous core before reusing its SOCKS port.
-        self.stop_core_session().await;
+        if let Err(error) = self.stop_session().await {
+            return self.report_core_failure(error).await;
+        }
 
         // PreparingConfig: generate, write, and validate the configuration.
         let prepared = match self.prepare_config(&node_id).await {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.fail_connect(error).await;
+                self.report_core_failure(error).await;
                 return;
             }
         };
 
-        let state = self.snapshot_state().await;
-        let transition = match apply(&state, Signal::ConfigReady, now_ms()) {
-            Ok(transition) => transition,
-            Err(error) => {
-                self.fail_connect(error).await;
-                return;
-            }
-        };
-        self.commit(transition).await; // Connecting{StartingCore}
+        if let Err(error) = self.advance(Signal::ConfigReady).await {
+            return self.report_core_failure(error).await;
+        }
 
         // StartingCore: launch the process.
         let spec = DatapathSpec {
@@ -174,7 +165,7 @@ impl Shared {
         let mut datapath = match tp_datapath::start(&spec).await {
             Ok(datapath) => datapath,
             Err(error) => {
-                self.fail_connect(error).await;
+                self.report_core_failure(error).await;
                 return;
             }
         };
@@ -183,21 +174,16 @@ impl Shared {
             None => {
                 // Fail if no PID is available. Zero would misrepresent the process.
                 let _ = datapath.stop().await;
-                self.fail_connect(internal("Core started but its PID is unavailable")).await;
+                self.report_core_failure(internal("Core started but its PID is unavailable")).await;
                 return;
             }
         };
         self.set_datapath_version(datapath.version()).await;
         self.log_daemon(LogLevel::Info, format!("Core started with PID {pid}")).await;
 
-        let state = self.snapshot_state().await;
-        match apply(&state, Signal::CoreStarted { pid }, now_ms()) {
-            Ok(transition) => self.commit(transition).await, // AwaitingReady
-            Err(error) => {
-                let _ = datapath.stop().await;
-                self.fail_connect(error).await;
-                return;
-            }
+        if let Err(error) = self.advance(Signal::CoreStarted { pid }).await {
+            let _ = datapath.stop().await;
+            return self.report_core_failure(error).await;
         }
 
         // AwaitingReady: each output line triggers a SOCKS connection check.
@@ -206,7 +192,7 @@ impl Shared {
             Err(error) => {
                 // Reap the core before reporting a startup failure.
                 let _ = datapath.stop().await;
-                self.fail_connect(error).await;
+                self.report_core_failure(error).await;
                 return;
             }
         };
@@ -258,21 +244,13 @@ impl Shared {
             .await;
         }
 
-        let state = self.snapshot_state().await;
-        match apply(&state, Signal::CoreReady { at_ms: ready.ready_at_ms }, now_ms()) {
-            Ok(transition) => self.commit(transition).await, // Connected
-            Err(error) => {
-                let _ = datapath.stop().await;
-                self.fail_connect(error).await;
-                return;
-            }
+        if let Err(error) = self.advance(Signal::CoreReady { at_ms: ready.ready_at_ms }).await {
+            let _ = datapath.stop().await;
+            return self.report_core_failure(error).await;
         }
 
         // Supervise the core so an unexpected exit triggers a transition.
-        let (stop_tx, stop_rx) = tokio::sync::mpsc::channel(1);
-        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(supervise(Arc::clone(self), datapath, stop_rx, exit_tx));
-        self.install_core(CoreSession { stop_tx, exit_rx: Some(exit_rx) }).await;
+        self.supervise_core(datapath).await;
         self.publish_view().await;
         self.log_daemon(
             LogLevel::Info,
@@ -284,8 +262,15 @@ impl Shared {
         .await;
     }
 
-    /// Report failed startup as Disconnected with last_error.
-    async fn fail_connect(&self, error: ErrorBody) {
+    async fn supervise_core(self: &Arc<Self>, datapath: RunningDatapath) {
+        let (stop_tx, stop_rx) = tokio::sync::mpsc::channel(1);
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(supervise(Arc::clone(self), datapath, stop_rx, exit_tx));
+        *self.core.lock().await = Some(CoreSession { stop_tx, exit_rx });
+    }
+
+    /// Report a startup failure or an unexpected exit as Disconnected with last_error.
+    async fn report_core_failure(&self, error: ErrorBody) {
         let state = self.snapshot_state().await;
         match apply(&state, Signal::CoreExited { error: error.clone() }, now_ms()) {
             Ok(transition) => self.commit(transition).await,
@@ -311,82 +296,66 @@ impl Shared {
         };
         // tp-xrayconf generates the configuration. The daemon writes and validates it.
         let json = tp_xrayconf::generate(&inputs)?;
-        let config_path = self.config.active_config_path();
-        if let Some(dir) = config_path.parent() {
-            tokio::fs::create_dir_all(dir).await.map_err(|e| {
-                ErrorBody::new(ErrorCode::Io, format!("Could not create configuration directory: {e}"))
-            })?;
-        }
-        tokio::fs::write(&config_path, json.as_bytes()).await.map_err(|e| {
-            ErrorBody::new(
-                ErrorCode::Io,
-                format!("Could not write configuration {}: {e}", config_path.display()),
-            )
-        })?;
+        let config_path = self.config.write_xray_config(&json).await?;
 
         // Validate before spawning to report config_invalid instead of an unexpected process exit.
         tp_datapath::validate_config(&xray_bin, &config_path).await?;
         Ok(PreparedConfig { socks_addr, api_addr, config_path, xray_bin })
     }
 
-    /// TUN connect: discover the uplink, prepare the configuration, acquire the descriptor from the
-    /// helper, start Xray, check readiness, then commit routes.
-    /// Since T2 (2026-10-01), TUN requests can reach this path. Real-Mac acceptance for helper
-    /// installation and rollback, utun, routes and DNS remains pending. Discover the uplink before
-    /// generating the configuration: Xray needs its name for autoOutboundsInterface and
-    /// sockopt.interface. Fail discovery rather than assume en0.
+    /// Discover the physical uplink, start Xray, then let the helper commit routes.
     async fn connect_tun_flow(self: &Arc<Self>, node_id: NodeId) {
-        let _op = self.op_lock.lock().await;
-        let connect_started_ms = now_ms();
-
+        let started = now_ms();
         let state = self.snapshot_state().await;
         let transition = match begin_connect(&state, RunMode::Tun, node_id.clone()) {
-            Ok(t) => t,
-            Err(e) => return self.emit_intent_error(e).await,
+            Ok(transition) => transition,
+            Err(error) => return self.emit_intent_error(error).await,
         };
         self.log_daemon(LogLevel::Info, format!("Connecting to node {node_id} (TUN)")).await;
-        self.clear_stats().await;
-        self.set_datapath_version(None).await;
-        self.commit(transition).await; // Connecting{PreparingConfig}
-        self.stop_core_session().await;
+        self.commit(transition).await;
 
-        // PreparingConfig: generate the TUN configuration.
+        // A previous core may have exited without releasing its TUN. Finish its cleanup first.
+        if let Err(error) = self.stop_session().await {
+            return self.report_core_failure(error).await;
+        }
+        match self.start_tun(&node_id).await {
+            Ok((datapath, ready)) => {
+                self.supervise_core(datapath).await;
+                self.publish_view().await;
+                self.log_daemon(LogLevel::Info, format!(
+                    "Connected to {node_id} (TUN, ready in {}ms)", ready.ready_at_ms.saturating_sub(started)
+                )).await;
+            }
+            Err(error) => {
+                if let Err(cleanup) = self.tun.release().await {
+                    self.log_daemon(LogLevel::Error, format!("TUN cleanup pending: {cleanup}")).await;
+                }
+                self.report_core_failure(error).await;
+            }
+        }
+    }
+
+    async fn start_tun(&self, node: &NodeId) -> Result<(RunningDatapath, ReadyInfo), ErrorBody> {
         let settings = self.settings_view().await;
-        let api_addr = match parse_loopback_addr(&settings.socks_listen, "API address") {
-            Ok(socks) => match api_addr_for(socks) {
-                Ok(a) => a,
-                Err(e) => return self.fail_connect(e).await,
-            },
-            Err(e) => return self.fail_connect(e).await,
+        let api_addr = api_addr_for(parse_loopback_addr(&settings.socks_listen, "API address")?)?;
+        let xray_bin = self.config.resolve_xray_bin()?;
+        let (selected, endpoint) = {
+            let catalog = self.catalog.lock().await;
+            let node = catalog.get(node).ok_or_else(|| {
+                ErrorBody::new(ErrorCode::NotFound, "The selected destination is no longer in the catalog")
+            })?;
+            (OutboundSpec { node_id: node.id.clone(), outbound: node.outbound.clone() }, node.endpoint.clone())
         };
-        let selected = match self.outbound_spec(&node_id).await {
-            Ok(s) => s,
-            Err(e) => return self.fail_connect(e).await,
+        let bypass_routes = proxy_host_routes(&endpoint).await?;
+        let (mut helper, _) = HelperClient::connect(&self.tun.socket).await?;
+        let (physical_interface, gateway) = helper.discover_physical().await?;
+        let uplink = match gateway {
+            Some(gateway) => format!("Physical uplink: {physical_interface} (gateway {gateway})"),
+            None => format!("Physical uplink: {physical_interface} (no gateway entry, using interface route)"),
         };
-        let xray_bin = match self.config.resolve_xray_bin() {
-            Ok(path) => path,
-            Err(error) => return self.fail_connect(error).await,
-        };
-        // Connect to the helper and discover the physical uplink before generating the
-        // configuration.
-        let helper = match HelperClient::connect(std::path::Path::new(HELPER_SOCKET)).await {
-            Ok(h) => h,
-            Err(e) => return self.fail_connect(e).await,
-        };
-        let (physical_interface, physical_gateway) = match helper.discover_physical().await {
-            Ok(uplink) => uplink,
-            // Assuming en0 might route direct traffic through the wrong interface.
-            Err(e) => return self.fail_connect(e).await,
-        };
-        self.log_daemon(
-            LogLevel::Info,
-            match physical_gateway {
-                Some(gateway) => format!("Physical uplink: {physical_interface} (gateway {gateway})"),
-                None => format!("Physical uplink: {physical_interface} (no gateway entry, using interface route)"),
-            },
-        )
-        .await;
-        let json = match tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
+        self.log_daemon(LogLevel::Info, uplink).await;
+
+        let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
             api_listen: api_addr,
             selected,
             log_level: settings.log_level,
@@ -395,224 +364,123 @@ impl Shared {
             mtu: TUN_MTU,
             dns_server_addr: TUN_DNS_SERVER.to_string(),
             physical_interface,
-        }) {
-            Ok(j) => j,
-            Err(e) => return self.fail_connect(e).await,
-        };
-        let config_path = self.config.active_config_path();
-        if let Some(dir) = config_path.parent() {
-            if let Err(e) = tokio::fs::create_dir_all(dir).await {
-                return self
-                    .fail_connect(ErrorBody::new(ErrorCode::Io, format!("Could not create configuration directory: {e}")))
-                    .await;
-            }
-        }
-        if let Err(e) = tokio::fs::write(&config_path, json.as_bytes()).await {
-            return self
-                .fail_connect(ErrorBody::new(ErrorCode::Io, format!("Could not write configuration: {e}")))
-                .await;
-        }
-        // Skip static preflight for TUN. Upstream main/run.go starts Xray before checking -test, so
-        // preflight tries to create a real utun. On macOS that requires root or XRAY_TUN_FD, which
-        // arrives after TunUp. A preflight failure here would incorrectly label the configuration
-        // invalid.
-        // A real Mac reported the misleading error "interface name must be utunN" on 2026-10-16.
-        // Let the running core report actual configuration errors through tp_datapath.
-        let state = self.snapshot_state().await;
-        match apply(&state, Signal::ConfigReady, now_ms()) {
-            Ok(t) => self.commit(t).await, // StartingCore
-            Err(e) => return self.fail_connect(e).await,
-        }
+        })?;
+        let config_path = self.config.write_xray_config(&config).await?;
+        // Xray's static preflight opens a utun. Only the running core gets the inherited descriptor.
+        self.advance(Signal::ConfigReady).await?;
 
-        // Reuse the discovery connection for TunUp and TakeTunFd.
-        let session = match helper
-            .tun_up(TunUpArgs {
-                addresses: vec![TUN_ADDRESS.to_string()],
-                mtu: TUN_MTU,
-                bypass_routes: vec![],
-                default_routes: TUN_DEFAULT_ROUTES.iter().map(|s| s.to_string()).collect(),
-                dns_servers: vec![TUN_DNS_SERVER.to_string()],
-            })
-            .await
-        {
-            Ok(s) => s,
-            Err(e) => return self.fail_connect(e).await,
-        };
-        let tun_fd = match helper.take_tun_fd(&session).await {
-            Ok(fd) => fd,
-            Err(e) => {
-                let _ = helper.tun_down(&session).await;
-                return self.fail_connect(e).await;
-            }
-        };
-
-        // StartingCore: launch Xray with XRAY_TUN_FD.
-        let spec = DatapathSpec {
+        let session = helper.tun_up(TunUpArgs {
+            addresses: vec![TUN_ADDRESS.to_string()],
+            mtu: TUN_MTU,
+            bypass_routes,
+            default_routes: TUN_DEFAULT_ROUTES.iter().map(|s| s.to_string()).collect(),
+            dns_servers: vec![TUN_DNS_SERVER.to_string()],
+        }).await?;
+        // The helper releases an unclaimed session if this connection closes.
+        self.tun.remember(&session)?;
+        let fd = helper.take_tun_fd(&session).await?;
+        let mut datapath = tp_datapath::start(&DatapathSpec {
             xray_bin,
-            config_path: config_path.clone(),
-            // TUN has no SOCKS listener. Check only the API listener.
+            config_path,
             socks_addr: api_addr,
             required_addrs: vec![],
             log_level: settings.log_level,
-            tun_fd: Some(tun_fd),
-        };
-        let spawn_result = tp_datapath::start(&spec).await;
-        // After exec the core owns an inherited descriptor. Close the parent's copy so it cannot
-        // leak or keep the interface alive after tun_down.
-        // SAFETY: the helper passed this unowned descriptor via SCM_RIGHTS. OwnedFd closes this
-        // copy exactly once. A successfully spawned child already has its own copy.
-        let _daemon_fd_copy = unsafe { OwnedFd::from_raw_fd(tun_fd) };
-        let mut datapath = match spawn_result {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = helper.tun_down(&session).await;
-                return self.fail_connect(e).await;
-            }
-        };
-        let pid = match datapath.pid() {
-            Some(pid) => pid,
-            None => {
-                let _ = datapath.stop().await;
-                let _ = helper.tun_down(&session).await;
-                return self.fail_connect(internal("Core started but its PID is unavailable")).await;
-            }
-        };
-        self.set_datapath_version(datapath.version()).await;
-        let state = self.snapshot_state().await;
-        match apply(&state, Signal::CoreStarted { pid }, now_ms()) {
-            Ok(t) => self.commit(t).await, // AwaitingReady
-            Err(e) => {
-                let _ = datapath.stop().await;
-                let _ = helper.tun_down(&session).await;
-                return self.fail_connect(e).await;
-            }
-        }
+            tun_fd: Some(fd.as_raw_fd()),
+        }).await?;
+        drop(fd);
 
-        // AwaitingReady: wait for the API listener.
-        let ready = match datapath.wait_ready().await {
-            Ok(info) => info,
-            Err(e) => {
+        match self.commit_tun_routes(&mut datapath, &mut helper, &session).await {
+            Ok(ready) => Ok((datapath, ready)),
+            Err(error) => {
                 let _ = datapath.stop().await;
-                let _ = helper.tun_down(&session).await;
-                return self.fail_connect(e).await;
-            }
-        };
-        let state = self.snapshot_state().await;
-        match apply(&state, Signal::CoreReady { at_ms: ready.ready_at_ms }, now_ms()) {
-            Ok(t) => self.commit(t).await, // CommittingRoutes
-            Err(e) => {
-                let _ = datapath.stop().await;
-                let _ = helper.tun_down(&session).await;
-                return self.fail_connect(e).await;
+                Err(error)
             }
         }
-
-        // ---- CommittingRoutes: helper.CommitRoutes → RoutesCommitted ---------
-        if let Err(e) = helper.commit_routes(&session).await {
-            let _ = datapath.stop().await;
-            let _ = helper.tun_down(&session).await;
-            return self.fail_connect(e).await;
-        }
-        let state = self.snapshot_state().await;
-        match apply(&state, Signal::RoutesCommitted, now_ms()) {
-            Ok(t) => self.commit(t).await, // Connected
-            Err(e) => {
-                let _ = datapath.stop().await;
-                let _ = helper.tun_down(&session).await;
-                return self.fail_connect(e).await;
-            }
-        }
-
-        // Start supervision and retain the TUN session for tun_down.
-        let (stop_tx, stop_rx) = tokio::sync::mpsc::channel(1);
-        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(supervise(Arc::clone(self), datapath, stop_rx, exit_tx));
-        self.install_core(CoreSession { stop_tx, exit_rx: Some(exit_rx) }).await;
-        *self.tun.lock().await = Some(TunSession { helper, session });
-        self.publish_view().await;
-        self.log_daemon(
-            LogLevel::Info,
-            format!(
-                "Connected to {node_id} (TUN, ready in {}ms)",
-                ready.ready_at_ms.saturating_sub(connect_started_ms)
-            ),
-        )
-        .await;
     }
 
-    /// Stop the core and transition to Disconnected. Clear last_error and retain log history.
+    async fn commit_tun_routes(
+        &self,
+        datapath: &mut RunningDatapath,
+        helper: &mut HelperClient,
+        session: &SessionRef,
+    ) -> Result<ReadyInfo, ErrorBody> {
+        let pid = datapath.pid().ok_or_else(|| internal("Datapath process PID is unavailable"))?;
+        self.set_datapath_version(datapath.version()).await;
+        self.advance(Signal::CoreStarted { pid }).await?;
+        let ready = datapath.wait_ready().await?;
+        self.advance(Signal::CoreReady { at_ms: ready.ready_at_ms }).await?;
+        helper.commit_routes(session).await?;
+        self.advance(Signal::RoutesCommitted).await?;
+        Ok(ready)
+    }
+
+    async fn advance(&self, signal: Signal) -> Result<(), ErrorBody> {
+        let transition = apply(&self.snapshot_state().await, signal, now_ms())?;
+        self.commit(transition).await;
+        Ok(())
+    }
+
     pub(crate) async fn disconnect_flow(self: &Arc<Self>) {
-        let _op = self.op_lock.lock().await;
-        let state = self.snapshot_state().await;
-        match state.stage() {
-            // The intent is already satisfied. Publish the current terminal view so the caller can
-            // finish.
-            Stage::Disconnected | Stage::Disconnecting => {
-                self.publish_view().await;
-                return;
-            }
-            _ => {}
+        let Ok(_session) = self.session_gate.acquire().await else { return };
+        if let Err(error) = self.disconnect(None).await {
+            self.emit_intent_error(error).await;
         }
+    }
 
-        let transition = match apply(&state, Signal::Disconnected, now_ms()) {
-            Ok(transition) => transition,
-            Err(error) => {
-                self.emit_intent_error(error).await;
-                return;
-            }
-        };
-        self.log_daemon(LogLevel::Info, "Disconnecting").await;
-        self.commit(transition).await; // Disconnecting
+    /// The caller holds the session permit through teardown. Publish the cause of a crash after cleanup.
+    async fn disconnect(&self, cause: Option<ErrorBody>) -> Result<(), ErrorBody> {
+        let stage = self.snapshot_state().await.stage();
+        if matches!(stage, Stage::Connected | Stage::Connecting) {
+            self.log_daemon(LogLevel::Info, "Disconnecting").await;
+            self.advance(Signal::Disconnected).await?;
+        }
         self.stop_core_session().await;
-        // Stop the datapath first, then restore routes and DNS through the helper (architecture
-        // section 4.2).
-        if let Some(tun) = self.tun.lock().await.take() {
-            let _ = tun.helper.tun_down(&tun.session).await;
-        }
-
-        let state = self.snapshot_state().await;
-        if state.stage() == Stage::Disconnecting {
-            match apply(&state, Signal::Disconnected, now_ms()) {
-                // A normal stop clears last_error.
-                Ok(transition) => self.commit(transition).await,
-                Err(error) => self.emit_intent_error(error).await,
+        // A helper restart can lose the teardown reply. Keep the session until cleanup is confirmed.
+        let mut shutdown = self.shutting_down.subscribe();
+        let mut delay = Duration::from_secs(1);
+        while let Err(error) = self.tun.release().await {
+            self.log_daemon(LogLevel::Warn, format!("TUN cleanup pending: {error}")).await;
+            if tokio::time::timeout(delay, shutdown.wait_for(|&stopping| stopping)).await.is_ok() {
+                return Err(error);
             }
-        } else {
-            // Preserve any unexpected exit already reported by the supervisor.
-            self.publish_view().await;
+            delay = (delay * 2).min(Duration::from_secs(30));
         }
-        self.log_daemon(LogLevel::Info, "Disconnected").await;
+        if let Some(error) = cause {
+            self.report_core_failure(error).await;
+        } else if stage == Stage::Disconnected {
+            self.publish_view().await; // Preserve a previously reported core error.
+        } else {
+            self.advance(Signal::Disconnected).await?;
+            self.log_daemon(LogLevel::Info, "Disconnected").await;
+        }
+        Ok(())
+    }
+
+    /// Xray releases its descriptor before the helper restores routes and DNS.
+    pub(crate) async fn stop_session(&self) -> Result<(), ErrorBody> {
+        self.stop_core_session().await;
+        self.tun.release().await
     }
 
     /// Request a stop and wait for confirmation. Calling this without an active session does
     /// nothing.
     pub(crate) async fn stop_core_session(&self) {
-        let session = self.take_core().await;
-        if let Some(mut session) = session {
+        if let Some(session) = self.take_core().await {
             let _ = session.stop_tx.send(()).await;
-            if let Some(exit_rx) = session.exit_rx.take() {
-                match tokio::time::timeout(CORE_STOP_DEADLINE, exit_rx).await {
-                    Ok(_) => {}
-                    Err(_) => {
-                        // If the supervisor misses the deadline, the process may still be running.
-                        // kill_on_drop provides cleanup when the session is dropped.
-                        tracing::warn!("Core stop was not confirmed before the deadline. The process may still be running.");
-                    }
-                }
+            if tokio::time::timeout(CORE_STOP_DEADLINE, session.exit_rx).await.is_err() {
+                tracing::warn!("Core stop was not confirmed before the deadline. The process may still be running.");
             }
         }
         self.clear_stats().await;
         self.set_datapath_version(None).await;
     }
 
-    /// An unexpected core exit ends the session in failure without restarting it.
-    pub(crate) async fn on_core_died(self: &Arc<Self>, code: Option<i32>) {
-        let _op = self.op_lock.lock().await;
-        let state = self.snapshot_state().await;
-        match state.stage() {
-            // Let disconnect finish its own transition from Disconnecting to Disconnected.
-            Stage::Disconnected | Stage::Disconnecting => return,
-            _ => {}
+    /// Restore networking before reporting the exit of the current core.
+    pub(crate) async fn on_core_died(&self, code: Option<i32>, stop_rx: &tokio::sync::mpsc::Receiver<()>) {
+        let Ok(_session) = self.session_gate.acquire().await else { return };
+        // A switch or disconnect drops this core's stop sender before releasing the permit.
+        if stop_rx.is_closed() {
+            return;
         }
 
         let code_text = code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".to_string());
@@ -620,16 +488,10 @@ impl Shared {
             ErrorCode::CoreExitedEarly,
             format!("Datapath process exited unexpectedly (exit code {code_text})"),
         )
-        .with_detail(serde_json::json!({ "exit_code": code }));
-        match apply(&state, Signal::CoreExited { error: error.clone() }, now_ms()) {
-            Ok(transition) => self.commit(transition).await,
-            Err(_) => self.publish_view().await,
+        .with_detail(serde_json::json!({ "exit_code": code, "reason": "connection_interrupted" }));
+        if let Err(error) = self.disconnect(Some(error)).await {
+            self.log_daemon(LogLevel::Error, format!("TUN cleanup pending: {error}")).await;
         }
-        // Clear the handle so a subsequent stop cannot wait for an exit that already happened.
-        let _ = self.take_core().await;
-        self.clear_stats().await;
-        self.set_datapath_version(None).await;
-        self.emit_notice(NoticeSeverity::Error, error.code, error.message).await;
     }
 
     /// Measure TTFB sequentially through an auxiliary core with a SOCKS listener per node.
@@ -715,7 +577,7 @@ async fn supervise(
     // Notify the disconnect operation before handling the state transition.
     let _ = exit_tx.send(outcome);
     if let CoreExit::Died(code) = outcome {
-        shared.on_core_died(code).await;
+        shared.on_core_died(code, &stop_rx).await;
     }
 }
 
@@ -733,55 +595,5 @@ async fn pump_logs(
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tp_state::State;
-
-    fn node() -> NodeId {
-        NodeId::new("node-1")
-    }
-
-    fn connecting(mode: RunMode) -> State {
-        State::Connecting {
-            phase: tp_contract::model::ConnectPhase::AwaitingReady,
-            mode,
-            node_id: node(),
-            pid: Some(1),
-            ready_at_ms: Some(1),
-        }
-    }
-
-    /// Cover every branch so the reported mode matches the datapath.
-    #[test]
-    fn only_tun_sessions_route_a_switch_through_the_tun_flow() {
-        assert!(switch_needs_tun_flow(&State::Connected {
-            mode: RunMode::Tun,
-            node_id: node(),
-            pid: 1,
-            ready_at_ms: 1,
-            connected_since_ms: 2,
-        }));
-        assert!(switch_needs_tun_flow(&connecting(RunMode::Tun)));
-        assert!(switch_needs_tun_flow(&State::Disconnecting {
-            mode: RunMode::Tun,
-            node_id: node(),
-            pid: Some(1),
-        }));
-
-        // Proxy sessions use the proxy flow.
-        assert!(!switch_needs_tun_flow(&State::Connected {
-            mode: RunMode::Proxy,
-            node_id: node(),
-            pid: 1,
-            ready_at_ms: 1,
-            connected_since_ms: 2,
-        }));
-        assert!(!switch_needs_tun_flow(&connecting(RunMode::Proxy)));
-        // While idle, begin_switch reports a conflict. Do not change flows here.
-        assert!(!switch_needs_tun_flow(&State::Disconnected { last_error: None }));
     }
 }

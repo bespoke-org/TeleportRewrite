@@ -1,8 +1,7 @@
 //! Back up, set and restore system DNS.
 //!
 //! macOS configures DNS per network service. For example, en0 may belong to Wi-Fi and en1 to USB
-//! 10/100/1000 LAN. Read `networksetup -listnetworkserviceorder` and use the first service with a Device
-//! entry as the primary service.
+//! 10/100/1000 LAN. Read `networksetup -listnetworkserviceorder` to match the physical uplink to its service.
 //!
 //! The orchestration layer in [`crate::imp`] uses three entry points:
 //!
@@ -58,8 +57,8 @@ const TUN_NETMASK_V4: u32 = 0xFF_FE_00_00; // 255.254.0.0 (/15)
 /// Back up DNS for the current primary network service.
 ///
 /// Discard leftover tunnel resolvers from earlier sessions. An empty server list restores DHCP.
-pub(crate) fn backup() -> Result<DnsBackup, ErrorBody> {
-    let service = discover_primary_service()?;
+pub(crate) fn backup(interface: &str) -> Result<DnsBackup, ErrorBody> {
+    let service = service_for_interface(interface)?;
     let current = get_dns(&service)?;
 
     let (poisoned, servers): (Vec<String>, Vec<String>) =
@@ -78,7 +77,7 @@ pub(crate) fn backup() -> Result<DnsBackup, ErrorBody> {
 ///
 /// Every entry must parse as an IP address and be outside the tunnel range. Invalid entries return
 /// [`ErrorCode::InvalidRequest`].
-pub(crate) fn set(servers: &[String]) -> Result<(), ErrorBody> {
+pub(crate) fn set(service: &str, servers: &[String]) -> Result<(), ErrorBody> {
     let mut ips = Vec::with_capacity(servers.len());
     for raw in servers {
         let ip: IpAddr = raw.parse().map_err(|_| {
@@ -98,8 +97,7 @@ pub(crate) fn set(servers: &[String]) -> Result<(), ErrorBody> {
         ips.push(ip);
     }
 
-    let service = discover_primary_service()?;
-    apply_servers(&service, &ips)
+    apply_servers(service, &ips)
 }
 
 /// Restore DNS for the backed-up network service.
@@ -133,13 +131,13 @@ pub(crate) fn restore(backup: &DnsBackup) -> Result<(), ErrorBody> {
 // networksetup calls
 // ---------------------------------------------------------------------------
 
-/// Find the first service that includes a Device entry in -listnetworkserviceorder output.
-fn discover_primary_service() -> Result<String, ErrorBody> {
+/// Find the enabled network service for the physical uplink used by Xray.
+fn service_for_interface(interface: &str) -> Result<String, ErrorBody> {
     let out = run(NETWORKSETUP, &args(&["-listnetworkserviceorder"]))?;
-    parse_first_service_with_device(&out).ok_or_else(|| {
+    parse_service_for_interface(&out, interface).ok_or_else(|| {
         ErrorBody::new(
             ErrorCode::Conflict,
-            "No network service has a device. Connect to Wi-Fi or Ethernet before changing DNS.",
+            format!("No enabled network service found for {interface}"),
         )
         .with_detail(serde_json::json!({ "output": out }))
     })
@@ -194,22 +192,23 @@ fn flush_cache() {
 /// ```
 ///
 /// Check hardware records first: "(Hardware Port: ..., Device: en0)" also begins with a parenthesis.
-fn parse_first_service_with_device(output: &str) -> Option<String> {
+fn parse_service_for_interface(output: &str, interface: &str) -> Option<String> {
     let mut current: Option<String> = None;
     for line in output.lines() {
         let line = line.trim();
 
         if line.starts_with("(Hardware Port:") {
-            if line.contains("Device:") {
-                if let Some(name) = current {
-                    return Some(name);
-                }
+            let device = line.strip_suffix(')').and_then(|line| line.rsplit_once("Device:"));
+            let name = current.take();
+            if name.is_some() && device.is_some_and(|(_, device)| device.trim() == interface) {
+                return name;
             }
             continue;
         }
 
         // For example, "(1) Wi-Fi".
         if let Some(rest) = line.strip_prefix('(') {
+            current = None;
             if let Some((idx, name)) = rest.split_once(')') {
                 // Accept only numeric service indices. Ignore hardware and informational lines.
                 if !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()) {
@@ -269,7 +268,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn picks_first_service_with_a_device() {
+    fn selects_the_uplinks_service_regardless_of_order() {
         let sample = "\
 An asterisk (*) denotes that a network service is disabled.
 (1) Wi-Fi
@@ -281,7 +280,8 @@ An asterisk (*) denotes that a network service is disabled.
 (3) USB 10/100/1000 LAN
 (Hardware Port: USB 10/100/1000 LAN, Device: en7)
 ";
-        assert_eq!(parse_first_service_with_device(sample).as_deref(), Some("Wi-Fi"));
+        assert_eq!(parse_service_for_interface(sample, "en7").as_deref(), Some("USB 10/100/1000 LAN"));
+        assert_eq!(parse_service_for_interface(sample, "en0").as_deref(), Some("Wi-Fi"));
     }
 
     #[test]
@@ -293,7 +293,7 @@ An asterisk (*) denotes that a network service is disabled.
 (2) Wi-Fi
 (Hardware Port: Wi-Fi, Device: en0)
 ";
-        assert_eq!(parse_first_service_with_device(sample).as_deref(), Some("Wi-Fi"));
+        assert_eq!(parse_service_for_interface(sample, "en0").as_deref(), Some("Wi-Fi"));
     }
 
     #[test]
@@ -304,17 +304,17 @@ An asterisk (*) denotes that a network service is disabled.
 (1) Wi-Fi
 (Hardware Port: Wi-Fi, Device: en0)
 ";
-        let picked = parse_first_service_with_device(sample).unwrap();
+        let picked = parse_service_for_interface(sample, "en0").unwrap();
         assert!(!picked.contains("Hardware"), "hardware line was mistaken for a service name: {picked}");
         assert_eq!(picked, "Wi-Fi");
     }
 
     #[test]
     fn no_device_anywhere_yields_none() {
-        assert!(parse_first_service_with_device("").is_none());
-        assert!(parse_first_service_with_device("(1) Wi-Fi\n").is_none());
+        assert!(parse_service_for_interface("", "en0").is_none());
+        assert!(parse_service_for_interface("(1) Wi-Fi\n", "en0").is_none());
         assert!(
-            parse_first_service_with_device("(1) Wi-Fi\n(Hardware Port: Wi-Fi)\n").is_none(),
+            parse_service_for_interface("(1) Wi-Fi\n(Hardware Port: Wi-Fi)\n", "en0").is_none(),
             "a service without a Device line cannot be primary"
         );
     }
@@ -326,7 +326,7 @@ An asterisk (*) denotes that a network service is disabled.
 (Hardware Port: USB 10/100/1000 LAN, Device: en7)
 ";
         assert_eq!(
-            parse_first_service_with_device(sample).as_deref(),
+            parse_service_for_interface(sample, "en7").as_deref(),
             Some("USB 10/100/1000 LAN")
         );
     }

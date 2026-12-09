@@ -32,8 +32,7 @@ fn io_error(action: &str, path: &Path, e: std::io::Error) -> ErrorBody {
         .with_detail(serde_json::json!({ "path": path.display().to_string() }))
 }
 
-/// Save after each successful change. Recording progress lets recovery undo exactly the steps that
-/// completed before a crash.
+/// Atomically replace the recovery record before changing system routes or DNS.
 pub(crate) fn save(snap: &Snapshot, state_dir: &Path) -> Result<(), ErrorBody> {
     // Create the directory on first launch and for temporary test locations.
     std::fs::create_dir_all(state_dir)
@@ -135,6 +134,62 @@ mod tests {
                 servers: vec!["192.168.1.1".into()],
             }),
         }
+    }
+
+    /// Two tunnels can request the same half-default route through different interfaces.
+    #[test]
+    fn occupied_route_reports_a_route_conflict() {
+        let error = super::super::install_routes(
+            &mut sample(), &temp_state_dir("occupied-route"),
+            |_| Ok(Some(RouteVia::Interface { name: "utun5".into() })),
+            |_, _| panic!("the existing route must be left alone"),
+        ).unwrap_err();
+        assert_eq!(error.code, tp_contract::error::ErrorCode::Conflict);
+        assert_eq!(error.detail.unwrap()["reason"], "route_conflict");
+    }
+
+    /// If the second add fails, recovery knows about the first and leaves a pre-existing route alone.
+    #[test]
+    fn partial_route_installation_records_only_owned_routes() {
+        let dir = temp_state_dir("partial-routes");
+        let via = RouteVia::Gateway { addr: "192.0.2.1".parse().unwrap() };
+        let routes = ["203.0.113.1/32", "203.0.113.2/32", "203.0.113.3/32"].map(|cidr| InstalledRoute {
+            destination: Cidr::parse(cidr).unwrap(), via: via.clone(), replaced: None,
+        });
+        let mut snap = Snapshot { installed_routes: vec![], pending_routes: routes.to_vec(), dns: None, ..sample() };
+        let existing = |dest: &Cidr| Ok((*dest == routes[0].destination).then(|| via.clone()));
+        let mut attempted = Vec::new();
+        let result = super::super::install_routes(&mut snap, &dir, existing, |dest, _| {
+            assert_eq!(load(&dir).unwrap().unwrap().installed_routes, routes[1..]);
+            attempted.push(*dest);
+            if *dest == routes[2].destination {
+                return Err(tp_contract::error::internal("route add failed"));
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(attempted, [routes[1].destination, routes[2].destination]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A restarted helper can roll back a committed session using only its saved identity.
+    #[test]
+    fn teardown_only_removes_the_matching_snapshot() {
+        use crate::TunSession;
+        let dir = temp_state_dir("restart");
+        let snap = Snapshot {
+            state: SessionState::Up, installed_routes: vec![], pending_routes: vec![], dns: None,
+            ..sample()
+        };
+        save(&snap, &dir).unwrap();
+        let mut session = TunSession { id: "another-session".into(), interface: snap.interface.clone() };
+        super::super::tun_down_in(&session, &dir).unwrap();
+        assert_eq!(load(&dir).unwrap(), Some(snap.clone()));
+        session.id = snap.session_id;
+        super::super::tun_down_in(&session, &dir).unwrap();
+        assert!(load(&dir).unwrap().is_none());
+        super::super::tun_down_in(&session, &dir).unwrap(); // Previous acknowledgment may have been lost.
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,11 +1,12 @@
 //! tp-daemon executable: parse arguments, initialize logging and services, then listen.
 //! All service behavior lives in the library. This entry point converts paths into DaemonConfig and
-//! Ctrl-C into a shutdown event.
+//! termination signals into a shutdown event.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use tokio::signal::unix::{signal, SignalKind};
 use tp_contract::model::LogLevel;
 use tp_daemon::{Daemon, DaemonConfig};
 
@@ -15,6 +16,11 @@ struct Cli {
     /// AF_UNIX socket path
     #[arg(long, default_value = "/tmp/teleport.sock")]
     socket: PathBuf,
+
+    /// Use the LaunchAgent's private per-user socket.
+    #[cfg(target_os = "macos")]
+    #[arg(long, conflicts_with = "socket")]
+    user_service: bool,
 
     /// State directory for settings.json, subscription.txt and generated Xray configurations
     #[arg(long, default_value_os_t = default_state_dir())]
@@ -53,6 +59,23 @@ fn default_state_dir() -> PathBuf {
     std::env::temp_dir().join("teleport")
 }
 
+/// Resolve the same per-user directory as the menu bar app, independent of shell environment.
+#[cfg(target_os = "macos")]
+fn service_socket() -> std::io::Result<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut buffer = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: confstr writes at most buffer.len() bytes, including the terminating NUL.
+    let len = unsafe {
+        libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, buffer.as_mut_ptr().cast(), buffer.len())
+    };
+    if len == 0 || len > buffer.len() {
+        return Err(std::io::Error::other("Could not resolve the macOS user temporary directory"));
+    }
+    Ok(PathBuf::from(OsStr::from_bytes(&buffer[..len - 1])).join("dev.bespoke.teleport.sock"))
+}
+
 fn parse_level(raw: &str) -> LogLevel {
     match raw {
         "error" => LogLevel::Error,
@@ -64,7 +87,14 @@ fn parse_level(raw: &str) -> LogLevel {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    if let Err(error) = run(Cli::parse()).await {
+        eprintln!("tp-daemon: {error}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let level = parse_level(&cli.log_level);
 
     // If a tracing subscriber is already installed, proceed. Core logs still reach the bus and
@@ -73,6 +103,14 @@ async fn main() -> ExitCode {
         .with_env_filter(tracing_subscriber::EnvFilter::new(cli.log_level.clone()))
         .try_init();
 
+    // Install both handlers before publishing a ready socket. launchd sends SIGTERM on logout.
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+
+    #[cfg(target_os = "macos")]
+    let socket_path = if cli.user_service { service_socket()? } else { cli.socket };
+    #[cfg(not(target_os = "macos"))]
+    let socket_path = cli.socket;
     let subscription_file =
         cli.subscription_file.unwrap_or_else(|| cli.state_dir.join("subscription.txt"));
     let xray_bin = cli
@@ -80,7 +118,7 @@ async fn main() -> ExitCode {
         .or_else(|| std::env::var_os("TP_XRAY_BIN").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("xray"));
     let config = DaemonConfig {
-        socket_path: cli.socket,
+        socket_path,
         state_dir: cli.state_dir,
         xray_bin,
         log_level: level,
@@ -88,50 +126,20 @@ async fn main() -> ExitCode {
         probe_url: cli.probe_url,
     };
 
-    let daemon = match Daemon::bootstrap(config).await {
-        Ok(daemon) => daemon,
-        Err(error) => {
-            eprintln!("Could not start tp-daemon: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let bound = Daemon::bootstrap(config).await?.bind().await?;
 
-    // Expose the point at which the socket becomes ready. Bind separately from serving so the
-    // desktop shell can create its window after the readiness signal without polling.
-    let socket_display = daemon.socket_path().display().to_string();
-    let bound = match daemon.bind().await {
-        Ok(bound) => bound,
-        Err(error) => {
-            eprintln!("Could not bind tp-daemon to {socket_display}: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    // Write the readiness signal to stdout and flush immediately.
-    // The shell consumes stdout as a readiness event. Tracing goes to stderr and log files. Keep
-    // the prefix in sync with the launcher's READY_PREFIX.
-    {
-        use std::io::Write;
-        println!("tp-daemon: listening {}", bound.socket_path().display());
-        if let Err(error) = std::io::stdout().flush() {
-            // Failure to flush can prevent the shell from observing readiness but does not stop the
-            // daemon from serving.
-            eprintln!("tp-daemon: could not flush readiness signal: {error}");
-        }
+    // Standalone launchers read this line as soon as the socket is ready.
+    use std::io::Write;
+    println!("tp-daemon: listening {}", bound.socket_path().display());
+    if let Err(error) = std::io::stdout().flush() {
+        eprintln!("tp-daemon: could not flush readiness signal: {error}");
     }
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = shutdown_tx.send(());
+    bound.serve(async {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
         }
-    });
-
-    match bound.serve(shutdown_rx).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("tp-daemon exited: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    }).await?;
+    Ok(())
 }

@@ -22,8 +22,7 @@ use std::path::Path;
 
 use tp_contract::error::ErrorBody;
 
-/// Create an interface, configure addresses and bypass routes, and save a snapshot. Leave default routes
-/// and DNS for the commit phase.
+/// Create the interface, configure its addresses and save the routes to apply at commit.
 pub fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
     #[cfg(target_os = "macos")]
     {
@@ -47,7 +46,7 @@ pub fn take_fd(session: &TunSession) -> Result<RawFd, ErrorBody> {
     }
 }
 
-/// Install default routes and DNS. All changes must be reversible after failure.
+/// Install bypass routes, default routes and DNS, in that order.
 pub fn commit_routes(session: &TunSession) -> Result<(), ErrorBody> {
     #[cfg(target_os = "macos")]
     {

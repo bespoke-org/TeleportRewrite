@@ -28,17 +28,21 @@ mod subs;
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Mutex;
 use tp_bus::{Bus, EventStream};
-use tp_contract::error::{bad_request, internal, not_found, ErrorBody, ErrorCode};
+use tp_contract::error::{bad_request, not_found, ErrorBody, ErrorCode};
 use tp_contract::model::{
     Capability, ConnectionView, DaemonHello, LogLevel, LogLine, NodeId, NodeSource, NodeView,
-    Notice, NoticeSeverity, RunMode, SettingsView, StatsView, SubscriptionId, SubscriptionView,
+    Notice, NoticeSeverity, SettingsPatch, SettingsView, StatsView, SubscriptionId, SubscriptionView,
 };
 use tp_contract::protocol::{Event, Frame, Outcome, Request, Response};
 use tp_ipc::{Connection, Server};
@@ -86,13 +90,20 @@ impl DaemonConfig {
     pub fn active_config_path(&self) -> PathBuf {
         self.state_dir.join("xray.json")
     }
+    async fn write_xray_config(&self, json: &str) -> Result<PathBuf, ErrorBody> {
+        let path = self.active_config_path();
+        tokio::fs::create_dir_all(&self.state_dir).await.map_err(|e| file_error(&self.state_dir, e))?;
+        tokio::fs::write(&path, json).await.map_err(|e| file_error(&path, e))?;
+        Ok(path)
+    }
+
     /// File for manually imported nodes from Request::ImportNodes.
     /// Keep manual imports separate from subscription records so a bad source does not affect the
     /// other. The catalog distinguishes NodeSource::Subscription from NodeSource::Manual.
     pub fn imported_nodes_path(&self) -> PathBuf {
         self.state_dir.join("imported-nodes.json")
     }
-    /// Subscription state contains full URL tokens. subs::save writes it with mode 0600.
+    /// Subscription state contains full URL tokens. write_json writes it with mode 0600.
     pub fn subscriptions_path(&self) -> PathBuf {
         self.state_dir.join("subscriptions.json")
     }
@@ -120,6 +131,7 @@ pub struct Daemon {
 
 /// Process-wide observations. Only timestamped statistics and recent log lines are cached.
 pub(crate) struct Shared {
+    _state_dir_lock: File,
     pub(crate) config: DaemonConfig,
     bus: Bus,
     state: Mutex<State>,
@@ -127,14 +139,15 @@ pub(crate) struct Shared {
     settings: Mutex<Settings>,
     logs: Mutex<VecDeque<LogLine>>,
     core: Mutex<Option<flow::CoreSession>>,
-    /// Helper client and session reference for calling tun_down when disconnecting.
-    tun: Mutex<Option<flow::TunSession>>,
+    tun: helper::TunCleanup,
     stats: Mutex<Option<Arc<StatsClient>>>,
     /// Last successful sample and its timestamp, or None before any successful sample.
     stats_gate: Mutex<Option<(StatsView, Instant)>>,
     datapath_version: Mutex<Option<String>>,
-    /// Serialize connect, disconnect and node switching.
-    op_lock: Mutex<()>,
+    /// One connection change at a time. Shutdown closes the gate while holding the final permit.
+    session_gate: tokio::sync::Semaphore,
+    /// Wake disconnect recovery so shutdown can take the gate and make its final cleanup attempt.
+    shutting_down: tokio::sync::watch::Sender<bool>,
     /// Serialize probes separately because they use their own temporary core.
     probe_lock: Mutex<()>,
     subscriptions: Mutex<Vec<subs::SubscriptionRecord>>,
@@ -177,23 +190,6 @@ impl Shared {
         id: &NodeId,
     ) -> Result<tp_xrayconf::OutboundSpec, ErrorBody> {
         self.catalog.lock().await.outbound_spec(id)
-    }
-
-    /// Record and persist the selection. The connection attempt establishes availability.
-    pub(crate) async fn select_node(&self, id: &NodeId) -> Result<NodeView, ErrorBody> {
-        let view = {
-            let mut catalog = self.catalog.lock().await;
-            catalog.select(id)?;
-            catalog
-                .list()
-                .into_iter()
-                .find(|view| view.id == *id)
-                .ok_or_else(|| internal("Selected node disappeared from the catalog"))?
-        };
-        let mut settings = self.settings.lock().await;
-        settings.selected_node = Some(id.clone());
-        tp_settings::save(&self.config.settings_path(), &settings)?;
-        Ok(view)
     }
 
     // Logging.
@@ -294,10 +290,6 @@ impl Shared {
 
     pub(crate) async fn set_stats_client(&self, client: Option<Arc<StatsClient>>) {
         *self.stats.lock().await = client;
-    }
-
-    pub(crate) async fn install_core(&self, session: flow::CoreSession) {
-        *self.core.lock().await = Some(session);
     }
 
     pub(crate) async fn take_core(&self) -> Option<flow::CoreSession> {
@@ -436,7 +428,7 @@ impl Shared {
                 nodes: parsed.nodes.iter().map(StoredNode::from).collect(),
                 last_error: None,
             });
-            if let Err(error) = subs::save(&path, &next) {
+            if let Err(error) = write_json(&path, &next) {
                 return Outcome::error(error);
             }
             *records = next;
@@ -495,7 +487,7 @@ impl Shared {
             next[index].fetched_at_ms = Some(now_ms());
             next[index].last_error = None;
             // save is synchronous, writes a few KiB, and holds no lock across an await point.
-            if let Err(error) = subs::save(&path, next.as_slice()) {
+            if let Err(error) = write_json(&path, next.as_slice()) {
                 return Outcome::error(error);
             }
             *records = next;
@@ -524,7 +516,7 @@ impl Shared {
             if let Some(index) = records.iter().position(|record| record.id == id.as_str()) {
                 records[index].last_error = Some(error.clone());
                 let next = records.clone();
-                if let Err(save_error) = subs::save(path, &next) {
+                if let Err(save_error) = write_json(path, &next) {
                     return Outcome::error(save_error);
                 }
                 *records = next;
@@ -535,54 +527,22 @@ impl Shared {
 
     // Intent acceptance.
 
-    async fn begin_connect_intent(self: &Arc<Self>, node_id: NodeId, mode: RunMode) -> Outcome {
-        // T2 enabled TUN requests on 2026-10-01 before S6 real-Mac acceptance. connect_tun_flow
-        // asks the helper for the interface and descriptor, starts Xray, waits for readiness and
-        // commits routes. Helper, socket and route errors become terminal states with the specific
-        // ErrorBody.
-        let exists = { self.catalog.lock().await.get(&node_id).is_some() };
-        if !exists {
-            return Outcome::error(tp_contract::error::not_found(format!(
-                "Node {node_id} is not in the current catalog"
-            )));
+    async fn begin_connect_intent(self: &Arc<Self>, node_id: NodeId, intent: flow::Intent) -> Outcome {
+        let catalog = self.catalog.lock().await;
+        if catalog.get(&node_id).is_none() {
+            return Outcome::error(not_found(format!("Node {node_id} is not in the current catalog")));
         }
-        // Reject invalid intents immediately rather than accepting them and failing later.
-        let state = self.snapshot_state().await;
-        if let Err(error) = tp_state::begin_connect(&state, mode, node_id.clone()) {
+        if let Err(error) = intent.transition(&self.snapshot_state().await, &node_id) {
             return Outcome::error(error);
         }
-        if let Err(error) = self.select_node(&node_id).await {
+        let patch = SettingsPatch { selected_node: Some(node_id.clone()), ..Default::default() };
+        if let Err(error) = self.patch_settings(&patch).await {
             return Outcome::error(error);
         }
-        let shared = Arc::clone(self);
-        tokio::spawn(async move { shared.connect_flow(node_id, flow::Intent::Connect(mode)).await });
-        Outcome::ok(Response::Accepted)
-    }
+        drop(catalog);
 
-    async fn begin_switch_intent(self: &Arc<Self>, node_id: NodeId) -> Outcome {
-        let exists = { self.catalog.lock().await.get(&node_id).is_some() };
-        if !exists {
-            return Outcome::error(tp_contract::error::not_found(format!(
-                "Node {node_id} is not in the current catalog"
-            )));
-        }
-        let state = self.snapshot_state().await;
-        // Selecting a node connects when idle. An active session stops the old core and starts a
-        // new one.
-        let check = match state.stage() {
-            tp_contract::model::Stage::Disconnected => {
-                tp_state::begin_connect(&state, RunMode::Proxy, node_id.clone())
-            }
-            _ => tp_state::begin_switch(&state, node_id.clone()),
-        };
-        if let Err(error) = check {
-            return Outcome::error(error);
-        }
-        if let Err(error) = self.select_node(&node_id).await {
-            return Outcome::error(error);
-        }
         let shared = Arc::clone(self);
-        tokio::spawn(async move { shared.connect_flow(node_id, flow::Intent::Switch).await });
+        tokio::spawn(async move { shared.connect_flow(node_id, intent).await });
         Outcome::ok(Response::Accepted)
     }
 
@@ -598,23 +558,19 @@ impl Shared {
         Outcome::ok(Response::Accepted)
     }
 
-    async fn patch_settings(
-        &self,
-        patch: &tp_contract::model::SettingsPatch,
-    ) -> Result<(), ErrorBody> {
-        let was_connected =
-            self.snapshot_state().await.stage() == tp_contract::model::Stage::Connected;
+    async fn patch_settings(&self, patch: &SettingsPatch) -> Result<(), ErrorBody> {
         {
             let mut settings = self.settings.lock().await;
-            settings.apply_patch(patch);
-            tp_settings::save(&self.config.settings_path(), &settings)?;
-        }
-        if let Some(id) = &patch.selected_node {
-            self.catalog.lock().await.restore_selection(Some(id.clone()));
+            let mut next = settings.clone();
+            next.apply_patch(patch);
+            tp_settings::save(&self.config.settings_path(), &next)?;
+            *settings = next;
         }
         // A saved change cannot alter the running core's listener or log level. Tell the user when
         // it will take effect.
-        if was_connected && (patch.socks_listen.is_some() || patch.log_level.is_some()) {
+        if (patch.socks_listen.is_some() || patch.log_level.is_some())
+            && self.snapshot_state().await.stage() == tp_contract::model::Stage::Connected
+        {
             self.emit_notice(
                 NoticeSeverity::Info,
                 ErrorCode::Conflict,
@@ -626,15 +582,34 @@ impl Shared {
     }
 }
 
+/// Hold this descriptor for the daemon's lifetime so two daemons cannot use the same state.
+fn lock_directory(path: &Path) -> Result<File, ErrorBody> {
+    fs::create_dir_all(path).map_err(|e| file_error(path, e))?;
+    let dir = File::open(path).map_err(|e| file_error(path, e))?;
+    // SAFETY: dir owns the descriptor until the lock is released by closing the file.
+    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(dir);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return Err(tp_contract::error::conflict(format!(
+            "Another daemon is using {}",
+            path.display()
+        )));
+    }
+    Err(file_error(path, error))
+}
+
 impl Daemon {
-    /// Initialize settings, local subscriptions, catalog and bus without network access.
+    /// Recover any owned TUN before accepting requests for this state directory.
     pub async fn bootstrap(config: DaemonConfig) -> Result<Daemon, ErrorBody> {
-        tokio::fs::create_dir_all(&config.state_dir).await.map_err(|e| {
-            ErrorBody::new(
-                ErrorCode::Io,
-                format!("Could not create state directory {}: {e}", config.state_dir.display()),
-            )
-        })?;
+        Self::bootstrap_with_helper(config, Path::new("/var/run/teleport-helper.sock")).await
+    }
+
+    async fn bootstrap_with_helper(config: DaemonConfig, helper_socket: &Path) -> Result<Self, ErrorBody> {
+        let directory = lock_directory(&config.state_dir)?;
+        let tun = helper::TunCleanup::new(&config.state_dir, helper_socket);
+        tun.release().await?;
 
         let settings_path = config.settings_path();
         let mut settings = tp_settings::load(&settings_path)?;
@@ -665,6 +640,7 @@ impl Daemon {
         load_imported_nodes_into(&config, &mut catalog).await;
 
         let shared = Arc::new(Shared {
+            _state_dir_lock: directory,
             config,
             bus: Bus::new(256),
             state: Mutex::new(State::disconnected()),
@@ -672,11 +648,12 @@ impl Daemon {
             settings: Mutex::new(settings),
             logs: Mutex::new(VecDeque::new()),
             core: Mutex::new(None),
-            tun: Mutex::new(None),
+            tun,
             stats: Mutex::new(None),
             stats_gate: Mutex::new(None),
             datapath_version: Mutex::new(None),
-            op_lock: Mutex::new(()),
+            session_gate: tokio::sync::Semaphore::new(1),
+            shutting_down: tokio::sync::watch::Sender::new(false),
             probe_lock: Mutex::new(()),
             subscriptions: Mutex::new(subscriptions),
             started_at_ms: now_ms(),
@@ -744,18 +721,18 @@ impl BoundDaemon {
     }
 
     /// Serve clients until shutdown, then stop any running datapath.
-    pub async fn serve(
-        self,
-        mut shutdown: tokio::sync::oneshot::Receiver<()>,
-    ) -> Result<(), ErrorBody> {
+    pub async fn serve(self, shutdown: impl std::future::Future) -> Result<(), ErrorBody> {
         let BoundDaemon { shared, server } = self;
+        tokio::pin!(shutdown);
+        let mut clients = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
+                _ = clients.join_next(), if !clients.is_empty() => {}
                 accepted = server.accept() => {
                     match accepted {
                         Ok(conn) => {
                             let shared = Arc::clone(&shared);
-                            tokio::spawn(async move { handle_connection(shared, conn).await });
+                            clients.spawn(handle_connection(shared, conn));
                         }
                         Err(error) => {
                             // A single accept error must not terminate the daemon.
@@ -766,7 +743,13 @@ impl BoundDaemon {
                 _ = &mut shutdown => break,
             }
         }
-        shared.stop_core_session().await;
+        shared.shutting_down.send_replace(true);
+        drop(server);
+        clients.shutdown().await;
+        // Let an in-flight connection finish installing its core and TUN session before teardown.
+        let _session = shared.session_gate.acquire().await.expect("only serve closes the session gate");
+        shared.session_gate.close();
+        shared.stop_session().await?;
         shared.log_daemon(LogLevel::Info, "Daemon stopped").await;
         Ok(())
     }
@@ -848,6 +831,30 @@ async fn read_imported_nodes(path: &Path) -> Vec<StoredNode> {
             Vec::new()
         }
     }
+}
+
+fn file_error(path: &Path, error: impl std::fmt::Display) -> ErrorBody {
+    ErrorBody::new(ErrorCode::Io, format!("{}: {error}", path.display()))
+}
+
+/// Replace a private JSON file atomically. The state directory lock serializes daemon processes.
+fn write_json(
+    path: &Path,
+    value: &(impl serde::Serialize + ?Sized),
+) -> Result<(), ErrorBody> {
+    let tmp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| {
+        tp_contract::error::internal(format!("Could not encode {}: {e}", path.display()))
+    })?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| file_error(&tmp, e))?;
+    file.write_all(&bytes).map_err(|e| file_error(&tmp, e))?;
+    fs::rename(&tmp, path).map_err(|e| file_error(path, e))
 }
 
 /// Write to a temporary file and rename atomically so a crash cannot leave partial JSON.
@@ -1053,10 +1060,10 @@ async fn dispatch(
             false,
         ),
         Request::Connect { node_id, mode } => {
-            (shared.begin_connect_intent(node_id, mode).await, false)
+            (shared.begin_connect_intent(node_id, flow::Intent::Connect(mode)).await, false)
         }
         Request::Disconnect => (shared.begin_disconnect_intent(), false),
-        Request::SwitchNode { node_id } => (shared.begin_switch_intent(node_id).await, false),
+        Request::SwitchNode { node_id } => (shared.begin_connect_intent(node_id, flow::Intent::Switch).await, false),
         Request::ProbeNodes { node_ids } => (shared.begin_probe_intent(node_ids), false),
         Request::GetSettings => {
             (Outcome::ok(Response::Settings(shared.settings_view().await)), false)

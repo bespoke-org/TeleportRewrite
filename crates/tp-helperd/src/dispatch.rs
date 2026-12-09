@@ -20,7 +20,7 @@
 //!
 //! The handlers are synchronous. They hold the lock briefly around each call, never across `.await`.
 
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -43,7 +43,7 @@ struct ActiveSession {
     /// Keep this descriptor until TunDown. Before handoff the helper holds the only reference.
     /// After handoff, the kernel keeps the interface until both the helper and datapath close their
     /// descriptors.
-    tun_fd: Option<RawFd>,
+    tun_fd: Option<Arc<OwnedFd>>,
 }
 
 /// In-process state for the single active TUN session.
@@ -75,12 +75,6 @@ impl State {
         Ok(())
     }
 
-    fn clear_active(&self) -> Result<(), ErrorBody> {
-        let mut guard = self.active.lock().map_err(|_| internal("Session lock is poisoned"))?;
-        *guard = None;
-        Ok(())
-    }
-
     /// Return NotFound for stale session IDs so a request cannot act on the wrong session.
     fn expect_active(&self, session: &SessionRef) -> Result<(), ErrorBody> {
         let guard = self.active.lock().map_err(|_| internal("Session lock is poisoned"))?;
@@ -96,24 +90,28 @@ impl State {
         Ok(())
     }
 
-    /// Take ownership of the utun descriptor. Reject repeated handoff instead of overwriting an
-    /// already owned descriptor.
-    fn retain_fd(&self, fd: RawFd) -> Result<(), ErrorBody> {
-        let mut guard = self.active.lock().map_err(|_| internal("Session lock is poisoned"))?;
-        let active = guard
-            .as_mut()
-            .ok_or_else(|| not_found("No active TUN session"))?;
-        if active.tun_fd.is_some() {
-            return Err(conflict("The utun descriptor for this session has already been handed off"));
+    /// The daemon saves the session ID before taking the descriptor. Until then, the socket
+    /// that created the session is responsible for cleaning it up.
+    pub fn discard_unclaimed(&self, session: &SessionRef) -> Result<(), ErrorBody> {
+        let mut active = self.active.lock().map_err(|_| internal("Session lock is poisoned"))?;
+        if active.as_ref().is_some_and(|s| s.session == *session && s.tun_fd.is_none()) {
+            Self::release(&mut active, session)?;
         }
-        active.tun_fd = Some(fd);
         Ok(())
     }
 
-    /// Take the helper's descriptor for closing during TunDown.
-    fn take_fd(&self) -> Result<Option<RawFd>, ErrorBody> {
-        let mut guard = self.active.lock().map_err(|_| internal("Session lock is poisoned"))?;
-        Ok(guard.as_mut().and_then(|active| active.tun_fd.take()))
+    fn tun_down(&self, session: &SessionRef) -> Result<(), ErrorBody> {
+        let mut active = self.active.lock().map_err(|_| internal("Session lock is poisoned"))?;
+        if active.as_ref().is_some_and(|s| s.session != *session) {
+            return Err(not_found("TUN session ID mismatch"));
+        }
+        Self::release(&mut active, session)
+    }
+
+    fn release(active: &mut Option<ActiveSession>, session: &SessionRef) -> Result<(), ErrorBody> {
+        tp_macosnet::tun_down(&to_macosnet(session))?;
+        active.take();
+        Ok(())
     }
 }
 
@@ -124,7 +122,7 @@ impl State {
 pub struct Outcome {
     pub response: Response,
     /// Descriptor to send via SCM_RIGHTS after the response frame.
-    pub fd: Option<RawFd>,
+    pub fd: Option<Arc<OwnedFd>>,
 }
 
 impl Outcome {
@@ -160,16 +158,7 @@ pub fn dispatch(state: &State, request: Request) -> Result<Outcome, ErrorBody> {
             Ok(Outcome::reply(Response::Ok))
         }
         Request::TunDown { session } => {
-            state.expect_active(&session)?;
-            tp_macosnet::tun_down(&to_macosnet(&session))?;
-            // Close the helper's descriptor. The interface disappears after the last reference
-            // closes.
-            if let Some(fd) = state.take_fd()? {
-                // SAFETY: State had exclusive ownership of this descriptor from TakeTunFd. Taking
-                // it removed it from State before closing.
-                unsafe { libc::close(fd) };
-            }
-            state.clear_active()?;
+            state.tun_down(&session)?;
             tracing::info!(id = %session.id, "TUN session removed");
             Ok(Outcome::reply(Response::Ok))
         }
@@ -224,11 +213,15 @@ fn tun_up(state: &State, args: TunUpArgs) -> Result<Outcome, ErrorBody> {
 
 /// Take the descriptor from tp-macosnet, retain it in helperd and expose it to the transport.
 fn take_tun_fd(state: &State, session: SessionRef) -> Result<Outcome, ErrorBody> {
-    state.expect_active(&session)?;
+    let mut guard = state.active.lock().map_err(|_| internal("Session lock is poisoned"))?;
+    let active = guard.as_mut().filter(|s| s.session == session)
+        .ok_or_else(|| not_found("No matching active TUN session"))?;
     let fd = tp_macosnet::take_fd(&to_macosnet(&session))?;
-    // State retains the descriptor until TunDown to keep the interface alive.
-    state.retain_fd(fd)?;
-    tracing::info!(id = %session.id, fd, "utun descriptor ready for handoff after the response frame");
+    // SAFETY: take_fd transfers ownership. The reply keeps the descriptor open through sendmsg,
+    // even if another socket requests teardown before the reply is delivered.
+    let fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+    active.tun_fd = Some(Arc::clone(&fd));
+    tracing::info!(id = %session.id, fd = fd.as_raw_fd(), "utun descriptor ready for handoff after the response frame");
     Ok(Outcome { response: Response::TakeTunFd { session }, fd: Some(fd) })
 }
 

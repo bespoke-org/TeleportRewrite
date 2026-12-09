@@ -27,7 +27,7 @@
 //! a layout mismatch can produce a misleading syscall error.
 
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
 use tp_contract::error::{ErrorBody, ErrorCode};
 
@@ -95,18 +95,17 @@ struct SockaddrCtl {
 ///
 /// EPERM from connect() maps to [`ErrorCode::PermissionDenied`]. Other syscall failures map to
 /// [`ErrorCode::Io`] with errno and the operation in detail.
-pub(crate) fn create() -> Result<(std::os::fd::RawFd, String), ErrorBody> {
+pub(crate) fn create() -> Result<(OwnedFd, String), ErrorBody> {
     // SAFETY: arguments match the Darwin ABI and all buffers remain alive throughout their syscalls.
-    // FdGuard closes the fd on failure.
     unsafe {
         let fd = libc::socket(PF_SYSTEM, libc::SOCK_DGRAM, SYSPROTO_CONTROL);
         if fd < 0 {
             return Err(syscall_err("socket(PF_SYSTEM)", io::Error::last_os_error()));
         }
-        // The guard owns the fd from this point and closes it on early returns.
-        let guard = FdGuard(fd);
+        // Closing the socket on any early return also destroys the unfinished interface.
+        let socket = OwnedFd::from_raw_fd(fd);
 
-        set_cloexec(guard.0)?;
+        set_cloexec(fd)?;
 
         // Copy the NUL-terminated control name into the zero-initialized fixed-size array.
         let mut info = CtlInfo { ctl_id: 0, ctl_name: [0; 96] };
@@ -115,7 +114,7 @@ pub(crate) fn create() -> Result<(std::os::fd::RawFd, String), ErrorBody> {
         }
 
         // SAFETY: info points to a valid CtlInfo matching CTLIOCGINFO's argument type.
-        if libc::ioctl(guard.0, CTLIOCGINFO, &mut info as *mut CtlInfo as *mut libc::c_void) < 0 {
+        if libc::ioctl(fd, CTLIOCGINFO, &mut info as *mut CtlInfo as *mut libc::c_void) < 0 {
             return Err(syscall_err("ioctl(CTLIOCGINFO)", io::Error::last_os_error()));
         }
 
@@ -131,7 +130,7 @@ pub(crate) fn create() -> Result<(std::os::fd::RawFd, String), ErrorBody> {
 
         // SAFETY: addr has Darwin's sockaddr_ctl layout and the length is its size.
         if libc::connect(
-            guard.0,
+            fd,
             &addr as *const SockaddrCtl as *const libc::sockaddr,
             std::mem::size_of::<SockaddrCtl>() as libc::socklen_t,
         ) < 0
@@ -159,7 +158,7 @@ pub(crate) fn create() -> Result<(std::os::fd::RawFd, String), ErrorBody> {
         let mut len = name_buf.len() as libc::socklen_t;
         // SAFETY: name_buf is writable and len describes its capacity, limiting the kernel write.
         if libc::getsockopt(
-            guard.0,
+            fd,
             SYSPROTO_CONTROL,
             UTUN_OPT_IFNAME,
             name_buf.as_mut_ptr() as *mut libc::c_void,
@@ -170,7 +169,7 @@ pub(crate) fn create() -> Result<(std::os::fd::RawFd, String), ErrorBody> {
         }
 
         let name = interface_name(&name_buf, len)?;
-        Ok((guard.into_raw(), name))
+        Ok((socket, name))
     }
 }
 
@@ -227,29 +226,6 @@ fn syscall_err(op: &str, e: io::Error) -> ErrorBody {
     }))
 }
 
-/// Own the fd until success transfers it via into_raw. Close it automatically on early return.
-struct FdGuard(RawFd);
-
-impl FdGuard {
-    /// Transfer ownership so Drop no longer closes the fd.
-    fn into_raw(mut self) -> RawFd {
-        let fd = self.0;
-        self.0 = -1;
-        fd
-    }
-}
-
-impl Drop for FdGuard {
-    fn drop(&mut self) {
-        if self.0 >= 0 {
-            // SAFETY: the guard exclusively owns this fd and closes it only once.
-            unsafe {
-                libc::close(self.0);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,9 +260,7 @@ mod tests {
     #[test]
     fn create_without_root_is_permission_denied() {
         match create() {
-            Ok((fd, name)) => {
-                // SAFETY: this test freshly created and exclusively owns the fd.
-                unsafe { libc::close(fd) };
+            Ok((_socket, name)) => {
                 eprintln!("running as root; skipping privilege assertion (created {name})");
             }
             Err(e) => {
