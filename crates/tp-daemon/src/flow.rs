@@ -347,7 +347,7 @@ impl Shared {
             (OutboundSpec { node_id: node.id.clone(), outbound: node.outbound.clone() }, node.endpoint.clone())
         };
         let bypass_routes = proxy_host_routes(&endpoint).await?;
-        let (mut helper, _) = HelperClient::connect(&self.tun.socket).await?;
+        let mut helper = HelperClient::connect_for_tun(&self.tun.socket).await?;
         let (physical_interface, gateway) = helper.discover_physical().await?;
         let uplink = match gateway {
             Some(gateway) => format!("Physical uplink: {physical_interface} (gateway {gateway})"),

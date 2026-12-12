@@ -106,7 +106,23 @@ impl HelperClient {
     /// Connect and verify the protocol version with a Status handshake.
     /// Status checks the helper protocol without altering system state.
     pub async fn connect(socket_path: &Path) -> Result<(Self, Option<SessionRef>), ErrorBody> {
-        let stream = UnixStream::connect(socket_path).await.map_err(|e| {
+        Self::handshake(socket_path, UnixStream::connect(socket_path).await).await
+    }
+
+    /// Only a new tunnel may race the helper's first launch. Cleanup opens its socket directly.
+    pub(super) async fn connect_for_tun(socket_path: &Path) -> Result<Self, ErrorBody> {
+        #[cfg(target_os = "macos")]
+        let stream = tp_helperproto::ready::connect(socket_path).await;
+        #[cfg(not(target_os = "macos"))]
+        let stream = UnixStream::connect(socket_path).await;
+        Self::handshake(socket_path, stream).await.map(|(client, _)| client)
+    }
+
+    async fn handshake(
+        socket_path: &Path,
+        stream: std::io::Result<UnixStream>,
+    ) -> Result<(Self, Option<SessionRef>), ErrorBody> {
+        let stream = stream.map_err(|e| {
             ErrorBody::new(
                 ErrorCode::HelperUnavailable,
                 format!("Could not connect to helper socket {}: {e}", socket_path.display()),
@@ -631,11 +647,11 @@ mod tests {
             let error = ErrorBody::new(ErrorCode::Io, "DNS restore failed");
             write_response_frame(&mut first, &Response::Error { error }).await;
 
-            let mut retry = accept_status(&listener, Some(&owned)).await;
-            assert_eq!(read_request_frame(&mut retry).await, down);
+            let mut second = accept_status(&listener, Some(&owned)).await;
+            assert_eq!(read_request_frame(&mut second).await, down);
             assert_eq!(daemon.shared.snapshot_state().await.stage(), Stage::Disconnecting);
             assert!(daemon.shared.tun.record.exists());
-            write_response_frame(&mut retry, &Response::Ok).await;
+            write_response_frame(&mut second, &Response::Ok).await;
         };
         let crash = async {
             let (old_sender, old_core) = tokio::sync::mpsc::channel(1);

@@ -106,6 +106,7 @@ mod app {
                 return ExitCode::FAILURE;
             }
         };
+        tp_helperproto::ready::announce();
         let state = Arc::new(crate::dispatch::State::new());
 
         let mut code = ExitCode::SUCCESS;

@@ -19,6 +19,9 @@
 //! `cmd` or `result` tags. This crate defines the wire vocabulary. The helper enforces the allowlist
 //! for datapath executable paths at runtime.
 
+#[cfg(target_os = "macos")]
+pub mod ready;
+
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
