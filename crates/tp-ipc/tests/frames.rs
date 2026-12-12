@@ -24,7 +24,12 @@ fn samples() -> Vec<Frame> {
     vec![
         Frame::request(1, Request::Status),
         Frame::response(2, Outcome::ok(Response::Status(ConnectionView::default()))),
-        Frame::event(3, Event::State { view: ConnectionView::default() }),
+        Frame::event(
+            3,
+            Event::State {
+                view: ConnectionView::default(),
+            },
+        ),
         log_frame(4, "hello 🌍"),
     ]
 }
@@ -51,7 +56,11 @@ fn oversized_frame_is_rejected_at_encode_time() {
     };
     let error = encode(&Frame::event(1, Event::Log { line: huge })).unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
-    assert!(error.message.contains("Fragmentation is not allowed"), "{}", error.message);
+    assert!(
+        error.message.contains("Fragmentation is not allowed"),
+        "{}",
+        error.message
+    );
 }
 
 #[test]
@@ -69,13 +78,22 @@ fn partial_or_extra_bytes_are_rejected() {
 
     let mut truncated = frame.clone();
     truncated.pop();
-    assert!(decode(&truncated).is_err(), "missing payload bytes must be rejected");
+    assert!(
+        decode(&truncated).is_err(),
+        "missing payload bytes must be rejected"
+    );
 
     let mut extended = frame.clone();
     extended.push(0);
-    assert!(decode(&extended).is_err(), "trailing bytes must be rejected");
+    assert!(
+        decode(&extended).is_err(),
+        "trailing bytes must be rejected"
+    );
 
-    assert!(decode(&frame[..2]).is_err(), "truncated length prefix must be rejected");
+    assert!(
+        decode(&frame[..2]).is_err(),
+        "truncated length prefix must be rejected"
+    );
     assert!(decode(&[]).is_err());
 }
 

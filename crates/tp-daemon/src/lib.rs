@@ -41,7 +41,8 @@ use tp_bus::{Bus, EventStream};
 use tp_contract::error::{bad_request, not_found, ErrorBody, ErrorCode};
 use tp_contract::model::{
     Capability, ConnectionView, DaemonHello, LogLevel, LogLine, NodeId, NodeSource, NodeView,
-    Notice, NoticeSeverity, SettingsPatch, SettingsView, StatsView, SubscriptionId, SubscriptionView,
+    Notice, NoticeSeverity, SettingsPatch, SettingsView, StatsView, SubscriptionId,
+    SubscriptionView,
 };
 use tp_contract::protocol::{Event, Frame, Outcome, Request, Response};
 use tp_ipc::{Connection, Server};
@@ -80,7 +81,11 @@ pub struct DaemonConfig {
 impl DaemonConfig {
     /// Resolve Xray in the daemon's environment before a child switches to its asset directory.
     fn resolve_xray_bin(&self) -> Result<PathBuf, ErrorBody> {
-        resolve_xray_in(&self.xray_bin, Path::new("."), std::env::var_os("PATH").as_deref())
+        resolve_xray_in(
+            &self.xray_bin,
+            Path::new("."),
+            std::env::var_os("PATH").as_deref(),
+        )
     }
 
     pub fn settings_path(&self) -> PathBuf {
@@ -91,8 +96,12 @@ impl DaemonConfig {
     }
     async fn write_xray_config(&self, json: &str) -> Result<PathBuf, ErrorBody> {
         let path = self.active_config_path();
-        tokio::fs::create_dir_all(&self.state_dir).await.map_err(|e| file_error(&self.state_dir, e))?;
-        tokio::fs::write(&path, json).await.map_err(|e| file_error(&path, e))?;
+        tokio::fs::create_dir_all(&self.state_dir)
+            .await
+            .map_err(|e| file_error(&self.state_dir, e))?;
+        tokio::fs::write(&path, json)
+            .await
+            .map_err(|e| file_error(&path, e))?;
         Ok(path)
     }
 
@@ -108,17 +117,27 @@ impl DaemonConfig {
     }
 }
 
-fn resolve_xray_in(binary: &Path, cwd: &Path, search_path: Option<&OsStr>) -> Result<PathBuf, ErrorBody> {
+fn resolve_xray_in(
+    binary: &Path,
+    cwd: &Path,
+    search_path: Option<&OsStr>,
+) -> Result<PathBuf, ErrorBody> {
     // macOS searches these system directories when PATH is unset. An empty PATH searches cwd.
     let directories = search_path.unwrap_or_else(|| OsStr::new("/usr/bin:/bin"));
     let executable = which::which_in(binary, Some(directories), cwd).map_err(|e| {
-        ErrorBody::new(ErrorCode::DatapathUnavailable, format!("Cannot locate executable {}: {e}", binary.display()))
+        ErrorBody::new(
+            ErrorCode::DatapathUnavailable,
+            format!("Cannot locate executable {}: {e}", binary.display()),
+        )
     })?;
     if executable.is_absolute() {
         return Ok(executable);
     }
     let daemon_dir = std::env::current_dir().map_err(|e| {
-        ErrorBody::new(ErrorCode::Io, format!("Cannot read daemon working directory: {e}"))
+        ErrorBody::new(
+            ErrorCode::Io,
+            format!("Cannot read daemon working directory: {e}"),
+        )
     })?;
     Ok(daemon_dir.join(executable))
 }
@@ -230,7 +249,14 @@ impl Shared {
             message: message.clone(),
         })
         .await;
-        self.bus.publish(Event::Notice { notice: Notice { severity, code, message, at_ms } });
+        self.bus.publish(Event::Notice {
+            notice: Notice {
+                severity,
+                code,
+                message,
+                at_ms,
+            },
+        });
     }
 
     // Views.
@@ -268,7 +294,8 @@ impl Shared {
     /// An accepted intent may become invalid before execution if a concurrent operation changes
     /// state. It still needs a terminal event.
     pub(crate) async fn emit_intent_error(&self, error: ErrorBody) {
-        self.emit_notice(NoticeSeverity::Error, error.code, error.message.clone()).await;
+        self.emit_notice(NoticeSeverity::Error, error.code, error.message.clone())
+            .await;
         self.publish_view().await;
     }
 
@@ -390,7 +417,10 @@ impl Shared {
         let total = merged.len();
         let nodes: Vec<tp_subs::ParsedNode> =
             merged.into_iter().map(tp_subs::ParsedNode::from).collect();
-        self.catalog.lock().await.replace_source(NodeSource::Manual, nodes);
+        self.catalog
+            .lock()
+            .await
+            .replace_source(NodeSource::Manual, nodes);
         self.log_daemon(
             LogLevel::Info,
             format!("Imported {added} new nodes ({total} manual nodes total)"),
@@ -433,14 +463,19 @@ impl Shared {
             *records = next;
             drop(records);
             self.catalog.lock().await.replace_source(
-                NodeSource::Subscription { id: SubscriptionId::new(id) },
+                NodeSource::Subscription {
+                    id: SubscriptionId::new(id),
+                },
                 parsed.nodes,
             );
         }
         self.log_daemon(
             LogLevel::Info,
             // Log only the host because subscription URLs can contain access tokens.
-            format!("Added subscription {} with {node_count} nodes", subs::redact_url(&url)),
+            format!(
+                "Added subscription {} with {node_count} nodes",
+                subs::redact_url(&url)
+            ),
         )
         .await;
         Outcome::ok(Response::Ok)
@@ -460,7 +495,9 @@ impl Shared {
             let records = self.subscriptions.lock().await;
             match records.iter().find(|record| record.id == id.as_str()) {
                 Some(record) => record.url.clone(),
-                None => return Outcome::error(not_found(format!("Subscription {id} does not exist"))),
+                None => {
+                    return Outcome::error(not_found(format!("Subscription {id} does not exist")))
+                }
             }
         };
         let path = self.config.subscriptions_path();
@@ -491,13 +528,16 @@ impl Shared {
             }
             *records = next;
         }
-        self.catalog.lock().await.replace_source(
-            NodeSource::Subscription { id: id.clone() },
-            parsed.nodes,
-        );
+        self.catalog
+            .lock()
+            .await
+            .replace_source(NodeSource::Subscription { id: id.clone() }, parsed.nodes);
         self.log_daemon(
             LogLevel::Info,
-            format!("Refreshed subscription {} with {node_count} nodes", subs::redact_url(&url)),
+            format!(
+                "Refreshed subscription {} with {node_count} nodes",
+                subs::redact_url(&url)
+            ),
         )
         .await;
         Outcome::ok(Response::Ok)
@@ -526,15 +566,24 @@ impl Shared {
 
     // Intent acceptance.
 
-    async fn begin_connect_intent(self: &Arc<Self>, node_id: NodeId, intent: flow::Intent) -> Outcome {
+    async fn begin_connect_intent(
+        self: &Arc<Self>,
+        node_id: NodeId,
+        intent: flow::Intent,
+    ) -> Outcome {
         let catalog = self.catalog.lock().await;
         if catalog.get(&node_id).is_none() {
-            return Outcome::error(not_found(format!("Node {node_id} is not in the current catalog")));
+            return Outcome::error(not_found(format!(
+                "Node {node_id} is not in the current catalog"
+            )));
         }
         if let Err(error) = intent.transition(&self.snapshot_state().await, &node_id) {
             return Outcome::error(error);
         }
-        let patch = SettingsPatch { selected_node: Some(node_id.clone()), ..Default::default() };
+        let patch = SettingsPatch {
+            selected_node: Some(node_id.clone()),
+            ..Default::default()
+        };
         if let Err(error) = self.patch_settings(&patch).await {
             return Outcome::error(error);
         }
@@ -605,7 +654,10 @@ impl Daemon {
         Self::bootstrap_with_helper(config, Path::new("/var/run/teleport-helper.sock")).await
     }
 
-    async fn bootstrap_with_helper(config: DaemonConfig, helper_socket: &Path) -> Result<Self, ErrorBody> {
+    async fn bootstrap_with_helper(
+        config: DaemonConfig,
+        helper_socket: &Path,
+    ) -> Result<Self, ErrorBody> {
         let directory = lock_directory(&config.state_dir)?;
         let tun = helper::TunCleanup::new(&config.state_dir, helper_socket);
         tun.release().await?;
@@ -631,9 +683,15 @@ impl Daemon {
             if record.nodes.is_empty() {
                 continue;
             }
-            let source =
-                NodeSource::Subscription { id: SubscriptionId::new(record.id.clone()) };
-            let nodes = record.nodes.iter().cloned().map(tp_subs::ParsedNode::from).collect();
+            let source = NodeSource::Subscription {
+                id: SubscriptionId::new(record.id.clone()),
+            };
+            let nodes = record
+                .nodes
+                .iter()
+                .cloned()
+                .map(tp_subs::ParsedNode::from)
+                .collect();
             catalog.replace_source(source, nodes);
         }
         load_imported_nodes_into(&config, &mut catalog).await;
@@ -660,7 +718,10 @@ impl Daemon {
 
         let node_count = shared.list_nodes().await.len();
         shared
-            .log_daemon(LogLevel::Info, format!("Daemon initialized with {node_count} nodes"))
+            .log_daemon(
+                LogLevel::Info,
+                format!("Daemon initialized with {node_count} nodes"),
+            )
             .await;
         // Collect messages under the lock, then log after releasing it. log_daemon also acquires
         // locks.
@@ -694,9 +755,15 @@ impl Daemon {
     pub async fn bind(self) -> Result<BoundDaemon, ErrorBody> {
         let server = Server::bind(&self.shared.config.socket_path).await?;
         self.shared
-            .log_daemon(LogLevel::Info, format!("Listening on {}", server.path().display()))
+            .log_daemon(
+                LogLevel::Info,
+                format!("Listening on {}", server.path().display()),
+            )
             .await;
-        Ok(BoundDaemon { shared: self.shared, server })
+        Ok(BoundDaemon {
+            shared: self.shared,
+            server,
+        })
     }
 
     /// Bind and serve connections until shutdown.
@@ -746,7 +813,11 @@ impl BoundDaemon {
         drop(server);
         clients.shutdown().await;
         // Let an in-flight connection finish installing its core and TUN session before teardown.
-        let _session = shared.session_gate.acquire().await.expect("only serve closes the session gate");
+        let _session = shared
+            .session_gate
+            .acquire()
+            .await
+            .expect("only serve closes the session gate");
         shared.session_gate.close();
         shared.stop_session().await?;
         shared.log_daemon(LogLevel::Info, "Daemon stopped").await;
@@ -837,10 +908,7 @@ fn file_error(path: &Path, error: impl std::fmt::Display) -> ErrorBody {
 }
 
 /// Replace a private JSON file atomically. The state directory lock serializes daemon processes.
-fn write_json(
-    path: &Path,
-    value: &(impl serde::Serialize + ?Sized),
-) -> Result<(), ErrorBody> {
+fn write_json(path: &Path, value: &(impl serde::Serialize + ?Sized)) -> Result<(), ErrorBody> {
     let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| {
         tp_contract::error::internal(format!("Could not encode {}: {e}", path.display()))
@@ -862,19 +930,31 @@ async fn save_imported_nodes(path: &Path, nodes: &[StoredNode]) -> Result<(), Er
         tokio::fs::create_dir_all(dir).await.map_err(|error| {
             ErrorBody::new(
                 ErrorCode::Io,
-                format!("Could not create state directory {}: {error}", dir.display()),
+                format!(
+                    "Could not create state directory {}: {error}",
+                    dir.display()
+                ),
             )
         })?;
     }
     let body = serde_json::to_vec_pretty(nodes).map_err(|error| {
-        ErrorBody::new(ErrorCode::Internal, format!("Could not serialize imported nodes: {error}"))
+        ErrorBody::new(
+            ErrorCode::Internal,
+            format!("Could not serialize imported nodes: {error}"),
+        )
     })?;
     let tmp = path.with_extension("json.tmp");
-    tokio::fs::write(&tmp, &body)
-        .await
-        .map_err(|error| ErrorBody::new(ErrorCode::Io, format!("Could not write {}: {error}", tmp.display())))?;
+    tokio::fs::write(&tmp, &body).await.map_err(|error| {
+        ErrorBody::new(
+            ErrorCode::Io,
+            format!("Could not write {}: {error}", tmp.display()),
+        )
+    })?;
     tokio::fs::rename(&tmp, path).await.map_err(|error| {
-        ErrorBody::new(ErrorCode::Io, format!("Could not atomically replace {}: {error}", path.display()))
+        ErrorBody::new(
+            ErrorCode::Io,
+            format!("Could not atomically replace {}: {error}", path.display()),
+        )
     })?;
     Ok(())
 }
@@ -927,7 +1007,9 @@ async fn load_subscription(
         Ok(parsed) => {
             let fetched_at_ms = file_mtime_ms(&config.subscription_file);
             catalog.replace_source(
-                NodeSource::Subscription { id: SubscriptionId::new(id.clone()) },
+                NodeSource::Subscription {
+                    id: SubscriptionId::new(id.clone()),
+                },
                 parsed.nodes.clone(),
             );
             subscriptions.push(subs::SubscriptionRecord {
@@ -1029,7 +1111,9 @@ async fn dispatch(
     if !*hellod {
         // The first request must be hello. Reject version mismatches and close the connection.
         return match request {
-            Request::Hello { protocol_version, .. } => {
+            Request::Hello {
+                protocol_version, ..
+            } => {
                 if protocol_version != tp_contract::PROTOCOL_VERSION {
                     (
                         Outcome::error(bad_request(format!(
@@ -1043,38 +1127,68 @@ async fn dispatch(
                     (Outcome::ok(Response::Hello(shared.hello())), false)
                 }
             }
-            _ => (Outcome::error(bad_request("First request must be hello")), true),
+            _ => (
+                Outcome::error(bad_request("First request must be hello")),
+                true,
+            ),
         };
     }
 
     match request {
-        Request::Hello { .. } => (Outcome::error(bad_request("hello may only be sent once")), false),
+        Request::Hello { .. } => (
+            Outcome::error(bad_request("hello may only be sent once")),
+            false,
+        ),
         Request::Subscribe { topics } => {
             *events = Some(shared.bus.subscribe(&topics));
             (Outcome::ok(Response::Subscribed { topics }), false)
         }
-        Request::Status => (Outcome::ok(Response::Status(shared.status_view().await)), false),
-        Request::ListNodes => (
-            Outcome::ok(Response::Nodes { nodes: shared.list_nodes().await }),
+        Request::Status => (
+            Outcome::ok(Response::Status(shared.status_view().await)),
             false,
         ),
-        Request::Connect { node_id, mode } => {
-            (shared.begin_connect_intent(node_id, flow::Intent::Connect(mode)).await, false)
-        }
+        Request::ListNodes => (
+            Outcome::ok(Response::Nodes {
+                nodes: shared.list_nodes().await,
+            }),
+            false,
+        ),
+        Request::Connect { node_id, mode } => (
+            shared
+                .begin_connect_intent(node_id, flow::Intent::Connect(mode))
+                .await,
+            false,
+        ),
         Request::Disconnect => (shared.begin_disconnect_intent(), false),
-        Request::SwitchNode { node_id } => (shared.begin_connect_intent(node_id, flow::Intent::Switch).await, false),
+        Request::SwitchNode { node_id } => (
+            shared
+                .begin_connect_intent(node_id, flow::Intent::Switch)
+                .await,
+            false,
+        ),
         Request::ProbeNodes { node_ids } => (shared.begin_probe_intent(node_ids), false),
-        Request::GetSettings => {
-            (Outcome::ok(Response::Settings(shared.settings_view().await)), false)
-        }
+        Request::GetSettings => (
+            Outcome::ok(Response::Settings(shared.settings_view().await)),
+            false,
+        ),
         Request::PatchSettings { patch } => match shared.patch_settings(&patch).await {
             Ok(()) => (Outcome::ok(Response::Ok), false),
             Err(error) => (Outcome::error(error), false),
         },
         Request::ListSubscriptions => {
-            let list: Vec<SubscriptionView> =
-                shared.subscriptions.lock().await.iter().map(subs::view).collect();
-            (Outcome::ok(Response::Subscriptions { subscriptions: list }), false)
+            let list: Vec<SubscriptionView> = shared
+                .subscriptions
+                .lock()
+                .await
+                .iter()
+                .map(subs::view)
+                .collect();
+            (
+                Outcome::ok(Response::Subscriptions {
+                    subscriptions: list,
+                }),
+                false,
+            )
         }
         // Parse manual imports locally, persist them and replace the Manual catalog source.
         Request::ImportNodes { payload } => (shared.import_nodes(payload).await, false),
@@ -1082,7 +1196,9 @@ async fn dispatch(
         Request::AddSubscription { url } => (shared.add_subscription(url).await, false),
         Request::RefreshSubscription { id } => (shared.refresh_subscription(id).await, false),
         Request::TailLogs { lines } => (
-            Outcome::ok(Response::Logs { logs: shared.tail_logs(lines).await }),
+            Outcome::ok(Response::Logs {
+                logs: shared.tail_logs(lines).await,
+            }),
             false,
         ),
     }
@@ -1095,7 +1211,9 @@ pub(crate) fn parse_loopback_addr(raw: &str, what: &str) -> Result<SocketAddr, E
         .parse()
         .map_err(|e| bad_request(format!("Invalid host:port for {what} ({raw}): {e}")))?;
     if !addr.ip().is_loopback() {
-        return Err(bad_request(format!("{what} must use a loopback address (got {addr})")));
+        return Err(bad_request(format!(
+            "{what} must use a loopback address (got {addr})"
+        )));
     }
     Ok(addr)
 }
@@ -1127,14 +1245,25 @@ mod tests {
         assert_eq!(missing.code, ErrorCode::DatapathUnavailable);
 
         std::os::unix::fs::symlink("/bin/sh", &xray).unwrap();
-        assert_eq!(resolve_xray_in(Path::new("xray"), &cwd, search_path).unwrap(), xray);
-        assert_eq!(resolve_xray_in(Path::new("bin/xray"), &cwd, None).unwrap(), xray);
+        assert_eq!(
+            resolve_xray_in(Path::new("xray"), &cwd, search_path).unwrap(),
+            xray
+        );
+        assert_eq!(
+            resolve_xray_in(Path::new("bin/xray"), &cwd, None).unwrap(),
+            xray
+        );
 
         // An unset PATH uses system directories. An empty PATH searches only the current directory.
         let empty_path = Some(OsStr::new(""));
-        assert!(resolve_xray_in(Path::new("sh"), &bin, None).unwrap().is_absolute());
+        assert!(resolve_xray_in(Path::new("sh"), &bin, None)
+            .unwrap()
+            .is_absolute());
         assert!(resolve_xray_in(Path::new("sh"), &bin, empty_path).is_err());
-        assert_eq!(resolve_xray_in(Path::new("xray"), &bin, empty_path).unwrap(), xray);
+        assert_eq!(
+            resolve_xray_in(Path::new("xray"), &bin, empty_path).unwrap(),
+            xray
+        );
         std::fs::remove_dir_all(cwd).unwrap();
     }
 
@@ -1151,7 +1280,9 @@ mod tests {
     /// Build nodes with the production parser so fixture shapes stay current.
     fn parsed(host: &str) -> tp_subs::ParsedNode {
         let line = format!("vless://uuid-{host}@{host}:443?encryption=none&security=none#{host}");
-        tp_subs::parse_links(&line).expect("create test node").remove(0)
+        tp_subs::parse_links(&line)
+            .expect("create test node")
+            .remove(0)
     }
 
     #[test]
@@ -1163,7 +1294,10 @@ mod tests {
 
         // Importing an existing ID again does not duplicate it or count as an addition.
         let (again, added_again) = merge_imported(merged, vec![node.clone()]);
-        assert_eq!(added_again, 0, "repeat import must not count as an addition");
+        assert_eq!(
+            added_again, 0,
+            "repeat import must not count as an addition"
+        );
         assert_eq!(again.len(), 2);
         assert!(again.iter().any(|n| n.id == node.id.as_str()));
     }

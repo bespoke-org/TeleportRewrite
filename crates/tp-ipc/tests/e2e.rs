@@ -26,8 +26,8 @@ impl TempDir {
     fn new(tag: &str) -> TempDir {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir()
-            .join(format!("tp-ipc-{tag}-{}-{unique}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("tp-ipc-{tag}-{}-{unique}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         TempDir { path }
@@ -84,16 +84,27 @@ async fn expect_request(conn: &mut Connection) -> (RequestId, Request) {
 /// Server fixture for hello then subscribe, following the tp-ipc::Client handshake order.
 async fn serve_handshake(conn: &mut Connection, protocol_version: u32) {
     let (id, request) = expect_request(conn).await;
-    assert!(matches!(request, Request::Hello { .. }), "first request must be hello");
-    conn.send(Frame::response(id, Outcome::ok(Response::Hello(hello(protocol_version)))))
-        .await
-        .unwrap();
-
-    let (id, request) = expect_request(conn).await;
-    assert!(matches!(request, Request::Subscribe { .. }), "subscribe must follow hello");
+    assert!(
+        matches!(request, Request::Hello { .. }),
+        "first request must be hello"
+    );
     conn.send(Frame::response(
         id,
-        Outcome::ok(Response::Subscribed { topics: ALL_TOPICS.to_vec() }),
+        Outcome::ok(Response::Hello(hello(protocol_version))),
+    ))
+    .await
+    .unwrap();
+
+    let (id, request) = expect_request(conn).await;
+    assert!(
+        matches!(request, Request::Subscribe { .. }),
+        "subscribe must follow hello"
+    );
+    conn.send(Frame::response(
+        id,
+        Outcome::ok(Response::Subscribed {
+            topics: ALL_TOPICS.to_vec(),
+        }),
     ))
     .await
     .unwrap();
@@ -111,17 +122,24 @@ async fn request_response_and_event_seq_over_real_socket() {
 
         let (id, request) = expect_request(&mut conn).await;
         assert_eq!(request, Request::Status);
-        conn.send(Frame::response(id, Outcome::ok(Response::Status(connected_view(77)))))
-            .await
-            .unwrap();
+        conn.send(Frame::response(
+            id,
+            Outcome::ok(Response::Status(connected_view(77))),
+        ))
+        .await
+        .unwrap();
         for seq in 1..=5 {
-            conn.send(Frame::event(seq, log_event(&format!("e{seq}")))).await.unwrap();
+            conn.send(Frame::event(seq, log_event(&format!("e{seq}"))))
+                .await
+                .unwrap();
         }
         // Wait for EOF when the client closes.
         while conn.next_frame().await.is_ok() {}
     });
 
-    let client = Client::connect(&dir.socket(), "tp-test-cli/1.0").await.unwrap();
+    let client = Client::connect(&dir.socket(), "tp-test-cli/1.0")
+        .await
+        .unwrap();
     assert_eq!(client.hello().daemon_version, "tp-testd 1.0");
     assert_eq!(client.hello().protocol_version, PROTOCOL_VERSION);
 
@@ -150,9 +168,12 @@ async fn daemon_rejecting_hello_propagates_error() {
     tokio::spawn(async move {
         let mut conn = server.accept().await.unwrap();
         let (id, _) = expect_request(&mut conn).await;
-        conn.send(Frame::response(id, Outcome::error(bad_request("protocol version mismatch"))))
-            .await
-            .unwrap();
+        conn.send(Frame::response(
+            id,
+            Outcome::error(bad_request("protocol version mismatch")),
+        ))
+        .await
+        .unwrap();
     });
 
     let error = match Client::connect(&sock, "cli").await {
@@ -185,7 +206,11 @@ async fn daemon_protocol_version_mismatch_is_rejected() {
         Err(error) => error,
     };
     assert_eq!(error.code, ErrorCode::InvalidRequest);
-    assert!(error.message.contains("protocol version"), "{}", error.message);
+    assert!(
+        error.message.contains("protocol version"),
+        "{}",
+        error.message
+    );
 }
 
 #[tokio::test]
@@ -201,12 +226,19 @@ async fn closed_connection_wakes_in_flight_request_with_io() {
     });
 
     let client = Client::connect(&dir.socket(), "cli").await.unwrap();
-    let outcome = tokio::time::timeout(Duration::from_secs(5), client.request(Request::Status)).await;
+    let outcome =
+        tokio::time::timeout(Duration::from_secs(5), client.request(Request::Status)).await;
     match outcome {
         Ok(Err(error)) => {
-            assert_eq!(error.code, ErrorCode::Io, "expected Io after disconnect, got {error:?}");
+            assert_eq!(
+                error.code,
+                ErrorCode::Io,
+                "expected Io after disconnect, got {error:?}"
+            );
         }
-        Ok(Ok(response)) => panic!("closed connection returned an unexpected response: {response:?}"),
+        Ok(Ok(response)) => {
+            panic!("closed connection returned an unexpected response: {response:?}")
+        }
         Err(_) => panic!("pending request hung after peer disconnect instead of returning Io"),
     }
     srv.await.unwrap();
@@ -221,7 +253,9 @@ async fn response_id_mismatch_is_internal() {
         serve_handshake(&mut conn, PROTOCOL_VERSION).await;
         let (id, _) = expect_request(&mut conn).await;
         // Send an incorrect response ID: the client must detect an internal protocol error.
-        conn.send(Frame::response(id + 1000, Outcome::ok(Response::Ok))).await.unwrap();
+        conn.send(Frame::response(id + 1000, Outcome::ok(Response::Ok)))
+            .await
+            .unwrap();
         while conn.next_frame().await.is_ok() {}
     });
 
@@ -240,9 +274,12 @@ async fn event_seq_gap_is_reported_as_notice() {
         let mut conn = server.accept().await.unwrap();
         serve_handshake(&mut conn, PROTOCOL_VERSION).await;
         let (id, _) = expect_request(&mut conn).await;
-        conn.send(Frame::response(id, Outcome::ok(Response::Status(connected_view(1)))))
-            .await
-            .unwrap();
+        conn.send(Frame::response(
+            id,
+            Outcome::ok(Response::Status(connected_view(1))),
+        ))
+        .await
+        .unwrap();
         // Skip sequence 2 so the client must report the gap before event 3.
         conn.send(Frame::event(1, log_event("a"))).await.unwrap();
         conn.send(Frame::event(3, log_event("c"))).await.unwrap();
@@ -299,8 +336,13 @@ async fn bind_replaces_stale_socket_file_only() {
         let server = Server::bind(&sock).await.unwrap();
         drop(server);
     }
-    assert!(sock.exists(), "dropping the listener must leave a stale socket for this test");
-    let server = Server::bind(&sock).await.expect("must remove stale socket and rebind");
+    assert!(
+        sock.exists(),
+        "dropping the listener must leave a stale socket for this test"
+    );
+    let server = Server::bind(&sock)
+        .await
+        .expect("must remove stale socket and rebind");
     assert_eq!(server.path(), sock.as_path());
 }
 
@@ -309,7 +351,10 @@ async fn bind_refuses_to_delete_non_socket_file() {
     let dir = TempDir::new("regular");
     let sock = dir.socket();
     std::fs::write(&sock, b"important user data").unwrap();
-    let error = Server::bind(&sock).await.err().expect("a regular file at the socket path must be rejected");
+    let error = Server::bind(&sock)
+        .await
+        .err()
+        .expect("a regular file at the socket path must be rejected");
     assert_eq!(error.code, ErrorCode::Io);
     assert_eq!(std::fs::read(&sock).unwrap(), b"important user data");
 }

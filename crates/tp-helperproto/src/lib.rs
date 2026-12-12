@@ -59,13 +59,23 @@ pub struct SessionRef {
 pub enum Request {
     /// Handshake and status query for the helper protocol version and active session.
     Status,
-    TunUp { args: TunUpArgs },
+    TunUp {
+        args: TunUpArgs,
+    },
     /// The helper sends the utun descriptor via SCM_RIGHTS after the response frame.
-    TakeTunFd { session: SessionRef },
-    CommitRoutes { session: SessionRef },
-    TunDown { session: SessionRef },
+    TakeTunFd {
+        session: SessionRef,
+    },
+    CommitRoutes {
+        session: SessionRef,
+    },
+    TunDown {
+        session: SessionRef,
+    },
     /// Restore stale state left by a crash at startup.
-    RestoreStale { state_dir: String },
+    RestoreStale {
+        state_dir: String,
+    },
     /// Discover the physical uplink selected by the default route.
     /// Before TunUp, the daemon needs the actual interface name for autoOutboundsInterface and the
     /// direct outbound's sockopt.interface. Waiting for the TunUp response would be too late for
@@ -78,23 +88,37 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
-    Status { version: u32, active_session: Option<SessionRef> },
-    TunUp { session: SessionRef },
+    Status {
+        version: u32,
+        active_session: Option<SessionRef>,
+    },
+    TunUp {
+        session: SessionRef,
+    },
     /// The descriptor follows via SCM_RIGHTS. See fdpass for the ordering contract.
-    TakeTunFd { session: SessionRef },
+    TakeTunFd {
+        session: SessionRef,
+    },
     /// Synchronous success without payload.
     Ok,
     /// Restored interface name, or None when no stale state existed.
-    RestoreStale { interface: Option<String> },
+    RestoreStale {
+        interface: Option<String>,
+    },
     /// Physical interface and gateway from route -n get default.
     /// An interface route can legitimately omit the gateway. Failure to find a default route is a
     /// Response::Error.
-    PhysicalUplink { interface: String, gateway: Option<IpAddr> },
+    PhysicalUplink {
+        interface: String,
+        gateway: Option<IpAddr>,
+    },
     /// Structured helper error response.
     /// The connection handler wraps dispatch failures in a single error response to preserve
     /// ErrorBody's code and message. This lets a client distinguish a missing session from
     /// transport failure. The wire shape is {"result":"error","error":{"code":...,"message":...}}.
-    Error { error: ErrorBody },
+    Error {
+        error: ErrorBody,
+    },
 }
 
 /// Encode a four-byte big-endian length followed by JSON.
@@ -121,8 +145,7 @@ pub fn decode_response(bytes: &[u8]) -> Result<Response, ErrorBody> {
 fn encode_len_prefixed<T: Serialize>(value: &T) -> Result<Vec<u8>, ErrorBody> {
     let body = serde_json::to_vec(value)
         .map_err(|e| bad_request(format!("Frame serialization failed: {e}")))?;
-    let len = u32::try_from(body.len())
-        .map_err(|_| frame_too_big(body.len()))?;
+    let len = u32::try_from(body.len()).map_err(|_| frame_too_big(body.len()))?;
     if len > MAX_FRAME_BYTES {
         return Err(frame_too_big(body.len()));
     }
@@ -134,7 +157,10 @@ fn encode_len_prefixed<T: Serialize>(value: &T) -> Result<Vec<u8>, ErrorBody> {
 
 fn decode_len_prefixed<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, ErrorBody> {
     if bytes.len() < 4 {
-        return Err(bad_request(format!("Frame has only {} bytes. A four-byte length prefix is required.", bytes.len())));
+        return Err(bad_request(format!(
+            "Frame has only {} bytes. A four-byte length prefix is required.",
+            bytes.len()
+        )));
     }
     let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
     if len > MAX_FRAME_BYTES as usize {
@@ -151,7 +177,9 @@ fn decode_len_prefixed<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, Err
 }
 
 fn frame_too_big(len: usize) -> ErrorBody {
-    bad_request(format!("Frame size {len} exceeds the {MAX_FRAME_BYTES}-byte limit. Fragmentation is not allowed."))
+    bad_request(format!(
+        "Frame size {len} exceeds the {MAX_FRAME_BYTES}-byte limit. Fragmentation is not allowed."
+    ))
 }
 
 #[cfg(test)]
@@ -172,14 +200,25 @@ mod tests {
 
     #[test]
     fn every_request_roundtrips() {
-        let session = SessionRef { id: "sess-1".into(), interface: "utun4".into() };
+        let session = SessionRef {
+            id: "sess-1".into(),
+            interface: "utun4".into(),
+        };
         let requests = vec![
             Request::Status,
             tun_up(),
-            Request::TakeTunFd { session: session.clone() },
-            Request::CommitRoutes { session: session.clone() },
-            Request::TunDown { session: session.clone() },
-            Request::RestoreStale { state_dir: "/Library/Application Support/Teleport".into() },
+            Request::TakeTunFd {
+                session: session.clone(),
+            },
+            Request::CommitRoutes {
+                session: session.clone(),
+            },
+            Request::TunDown {
+                session: session.clone(),
+            },
+            Request::RestoreStale {
+                state_dir: "/Library/Application Support/Teleport".into(),
+            },
             Request::DiscoverPhysical,
         ];
         for req in requests {
@@ -191,15 +230,30 @@ mod tests {
 
     #[test]
     fn every_response_roundtrips() {
-        let session = SessionRef { id: "sess-1".into(), interface: "utun4".into() };
+        let session = SessionRef {
+            id: "sess-1".into(),
+            interface: "utun4".into(),
+        };
         let responses = vec![
-            Response::Status { version: HELPER_PROTOCOL_VERSION, active_session: Some(session.clone()) },
-            Response::TunUp { session: session.clone() },
-            Response::TakeTunFd { session: session.clone() },
+            Response::Status {
+                version: HELPER_PROTOCOL_VERSION,
+                active_session: Some(session.clone()),
+            },
+            Response::TunUp {
+                session: session.clone(),
+            },
+            Response::TakeTunFd {
+                session: session.clone(),
+            },
             Response::Ok,
-            Response::RestoreStale { interface: Some("utun4".into()) },
+            Response::RestoreStale {
+                interface: Some("utun4".into()),
+            },
             Response::RestoreStale { interface: None },
-            Response::PhysicalUplink { interface: "en0".into(), gateway: None },
+            Response::PhysicalUplink {
+                interface: "en0".into(),
+                gateway: None,
+            },
             Response::PhysicalUplink {
                 interface: "en7".into(),
                 gateway: Some("192.168.1.1".parse().unwrap()),
@@ -207,10 +261,16 @@ mod tests {
             // Preserve error codes and messages across a round trip so clients can distinguish
             // dispatch failures.
             Response::Error {
-                error: ErrorBody::new(tp_contract::error::ErrorCode::PermissionDenied, "Peer signature verification failed"),
+                error: ErrorBody::new(
+                    tp_contract::error::ErrorCode::PermissionDenied,
+                    "Peer signature verification failed",
+                ),
             },
             Response::Error {
-                error: ErrorBody::new(tp_contract::error::ErrorCode::NotFound, "No active TUN session"),
+                error: ErrorBody::new(
+                    tp_contract::error::ErrorCode::NotFound,
+                    "No active TUN session",
+                ),
             },
         ];
         for resp in responses {
@@ -225,7 +285,10 @@ mod tests {
     #[test]
     fn error_response_has_a_stable_wire_shape() {
         let response = Response::Error {
-            error: ErrorBody::new(tp_contract::error::ErrorCode::Conflict, "Session already active"),
+            error: ErrorBody::new(
+                tp_contract::error::ErrorCode::Conflict,
+                "Session already active",
+            ),
         };
         let bytes = encode_response(&response).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes[4..]).unwrap();
@@ -245,7 +308,11 @@ mod tests {
         bytes.extend_from_slice(body);
         let err = decode_request(&bytes).unwrap_err();
         assert_eq!(err.code, tp_contract::error::ErrorCode::InvalidRequest);
-        assert!(err.message.contains("helper frame"), "error must identify the invalid frame: {}", err.message);
+        assert!(
+            err.message.contains("helper frame"),
+            "error must identify the invalid frame: {}",
+            err.message
+        );
     }
 
     /// Reject payloads that exceed or fall short of their declared length.

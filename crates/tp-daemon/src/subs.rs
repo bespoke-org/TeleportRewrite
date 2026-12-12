@@ -88,7 +88,10 @@ pub(crate) async fn load(path: &Path) -> Vec<SubscriptionRecord> {
 pub(crate) fn next_id(records: &[SubscriptionRecord]) -> String {
     let mut max = 0u32;
     for record in records {
-        let number = record.id.strip_prefix("sub-").and_then(|rest| rest.parse::<u32>().ok());
+        let number = record
+            .id
+            .strip_prefix("sub-")
+            .and_then(|rest| rest.parse::<u32>().ok());
         if let Some(number) = number {
             max = max.max(number);
         }
@@ -119,7 +122,9 @@ pub(crate) fn validate_url(raw: &str) -> Result<String, ErrorBody> {
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
         rest
     } else {
-        return Err(bad_request("Subscription URL must start with http:// or https://"));
+        return Err(bad_request(
+            "Subscription URL must start with http:// or https://",
+        ));
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() {
@@ -138,7 +143,9 @@ pub(crate) fn redact_url(url: &str) -> String {
             let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
             // Strip userinfo up to the @. A valid URL can include a username and token in its
             // authority.
-            let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
             if host.is_empty() {
                 format!("{scheme}://…")
             } else {
@@ -223,13 +230,20 @@ pub(crate) async fn fetch_body(url: &str) -> Result<String, ErrorBody> {
             ErrorCode::Io,
             // Keep curl's diagnostic after redaction and append an explicitly qualified network
             // hint when its exit code supports one.
-            format!("Could not fetch subscription: {}{}", redact_text(&reason, url), network_hint(output.status.code(), url)),
+            format!(
+                "Could not fetch subscription: {}{}",
+                redact_text(&reason, url),
+                network_hint(output.status.code(), url)
+            ),
         ));
     }
     if output.stdout.len() > MAX_BODY_BYTES {
         return Err(ErrorBody::new(
             ErrorCode::Io,
-            format!("Subscription body exceeds {} MiB. Refusing to parse it.", MAX_BODY_BYTES / 1024 / 1024),
+            format!(
+                "Subscription body exceeds {} MiB. Refusing to parse it.",
+                MAX_BODY_BYTES / 1024 / 1024
+            ),
         ));
     }
     String::from_utf8(output.stdout)
@@ -254,11 +268,19 @@ mod tests {
     #[test]
     fn validate_url_accepts_only_http_and_https_with_a_host() {
         assert_eq!(
-            validate_url("  https://example.com/api/v1/client/subscribe?token=abc  ").expect("https"),
+            validate_url("  https://example.com/api/v1/client/subscribe?token=abc  ")
+                .expect("https"),
             "https://example.com/api/v1/client/subscribe?token=abc"
         );
         assert!(validate_url("http://127.0.0.1:8080/sub").is_ok());
-        for bad in ["", "   ", "example.com/sub", "file:///etc/passwd", "https://", "https://a b.com/x"] {
+        for bad in [
+            "",
+            "   ",
+            "example.com/sub",
+            "file:///etc/passwd",
+            "https://",
+            "https://a b.com/x",
+        ] {
             let error = validate_url(bad).expect_err("must reject: {bad}");
             assert_eq!(error.code, ErrorCode::InvalidRequest, "{bad} → {error:?}");
         }
@@ -271,7 +293,10 @@ mod tests {
             redact_url("https://example.com/api/v1/client/subscribe?token=SECRET"),
             "https://example.com/…"
         );
-        assert_eq!(redact_url("http://127.0.0.1:8080/x?t=1"), "http://127.0.0.1:8080/…");
+        assert_eq!(
+            redact_url("http://127.0.0.1:8080/x?t=1"),
+            "http://127.0.0.1:8080/…"
+        );
         assert_eq!(redact_url("invalid URL"), "subscription URL");
         // Redaction must remove the token.
         assert!(!redact_url("https://a.com/p?token=SECRET").contains("SECRET"));
@@ -287,9 +312,15 @@ mod tests {
     fn network_hint_only_speaks_for_network_exit_codes() {
         let url = "https://user:token@example.com/sub";
         let hint = network_hint(Some(7), url);
-        assert!(hint.contains("could not connect to the subscription server"), "{hint}");
+        assert!(
+            hint.contains("could not connect to the subscription server"),
+            "{hint}"
+        );
         assert!(hint.contains("https://example.com/…"), "{hint}");
-        assert!(!hint.contains("token"), "hint must not contain the token: {hint}");
+        assert!(
+            !hint.contains("token"),
+            "hint must not contain the token: {hint}"
+        );
         assert!(network_hint(Some(28), url).contains("timed out"));
         assert!(network_hint(Some(6), url).contains("hostname"));
         // HTTP errors (exit 22 from --fail) concern the subscription or address. Do not present
@@ -302,7 +333,10 @@ mod tests {
     /// Strip userinfo even when validate_url permits credentials in the authority.
     #[test]
     fn redact_url_strips_userinfo_and_never_leaks_a_token() {
-        assert_eq!(redact_url("https://user:token@example.com/sub"), "https://example.com/…");
+        assert_eq!(
+            redact_url("https://user:token@example.com/sub"),
+            "https://example.com/…"
+        );
         assert!(!redact_url("https://user:token@example.com/sub").contains("token"));
         assert!(!redact_text(
             "curl: (22) https://user:token@example.com/sub returned 404",
@@ -310,7 +344,10 @@ mod tests {
         )
         .contains("token"));
         // URLs without userinfo retain the same redacted form.
-        assert_eq!(redact_url("https://example.com/sub"), "https://example.com/…");
+        assert_eq!(
+            redact_url("https://example.com/sub"),
+            "https://example.com/…"
+        );
     }
 
     /// validate_url accepts userinfo for users who need it. The full URL belongs only in the state
@@ -318,14 +355,24 @@ mod tests {
     #[test]
     fn validate_url_keeps_userinfo_but_redaction_hides_it() {
         let url = validate_url("https://user:token@example.com/sub").expect("userinfo is valid");
-        assert!(url.contains("token"), "stored URL must match the original: {url}");
-        assert!(!redact_url(&url).contains("token"), "logs must not contain userinfo: {}", redact_url(&url));
+        assert!(
+            url.contains("token"),
+            "stored URL must match the original: {url}"
+        );
+        assert!(
+            !redact_url(&url).contains("token"),
+            "logs must not contain userinfo: {}",
+            redact_url(&url)
+        );
     }
 
     #[test]
     fn next_id_keeps_numbering_stable_across_restarts() {
         assert_eq!(next_id(&[]), "sub-1");
-        let records = vec![record("sub-1", "https://a.com"), record("sub-3", "https://b.com")];
+        let records = vec![
+            record("sub-1", "https://a.com"),
+            record("sub-3", "https://b.com"),
+        ];
         assert_eq!(next_id(&records), "sub-4");
         // The local file subscription does not participate in sub-<n> numbering.
         let with_local = vec![record("local", "/tmp/subscription.txt")];
@@ -366,10 +413,16 @@ mod tests {
         crate::write_json(&path, &records).expect("persist records");
 
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "subscription state with tokens must have mode 0600");
+        assert_eq!(
+            mode, 0o600,
+            "subscription state with tokens must have mode 0600"
+        );
 
         let back = load(&path).await;
-        assert_eq!(back, records, "reloaded records must match the saved records");
+        assert_eq!(
+            back, records,
+            "reloaded records must match the saved records"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

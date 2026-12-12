@@ -64,7 +64,10 @@ impl Server {
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_socket() => {
                 std::fs::remove_file(path).map_err(|e| {
-                    io_error(format!("Could not remove stale socket {}", path.display()), e)
+                    io_error(
+                        format!("Could not remove stale socket {}", path.display()),
+                        e,
+                    )
                 })?;
                 tracing::info!(path = %path.display(), "Removed stale socket file");
             }
@@ -81,7 +84,10 @@ impl Server {
         if let Some(dir) = path.parent() {
             if !dir.as_os_str().is_empty() {
                 std::fs::create_dir_all(dir).map_err(|e| {
-                    io_error(format!("Could not create socket directory {}", dir.display()), e)
+                    io_error(
+                        format!("Could not create socket directory {}", dir.display()),
+                        e,
+                    )
                 })?;
             }
         }
@@ -90,7 +96,11 @@ impl Server {
             .map_err(|e| io_error(format!("Could not bind {}", path.display()), e))?;
         restrict_socket_permissions(path)?;
 
-        Ok(Server { listener, path: path.to_path_buf(), policy })
+        Ok(Server {
+            listener,
+            path: path.to_path_buf(),
+            policy,
+        })
     }
 
     /// Accept and serve connections indefinitely.
@@ -121,7 +131,9 @@ impl Server {
         match std::fs::remove_file(&self.path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(error = %e, path = %self.path.display(), "Could not remove socket file"),
+            Err(e) => {
+                tracing::warn!(error = %e, path = %self.path.display(), "Could not remove socket file")
+            }
         }
     }
 }
@@ -152,7 +164,10 @@ async fn handle_connection(
     );
 
     let mut created = None;
-    let result = serve_requests(stream, &mut created, |request| dispatch::dispatch(&state, request)).await;
+    let result = serve_requests(stream, &mut created, |request| {
+        dispatch::dispatch(&state, request)
+    })
+    .await;
     if let Some(session) = created {
         state.discard_unclaimed(&session)?;
     }
@@ -193,8 +208,9 @@ async fn serve_requests(
                 write_response(&mut write_half, &outcome.response).await?;
                 if let Some(fd) = outcome.fd {
                     let socket = write_half.as_ref().as_raw_fd();
-                    fdpass::send_fd(socket, fd.as_raw_fd())
-                        .map_err(|e| io_error("Could not send utun descriptor with sendmsg(SCM_RIGHTS)", e))?;
+                    fdpass::send_fd(socket, fd.as_raw_fd()).map_err(|e| {
+                        io_error("Could not send utun descriptor with sendmsg(SCM_RIGHTS)", e)
+                    })?;
                 }
             }
             Err(error) => {
@@ -221,7 +237,10 @@ where
     R: AsyncRead + Unpin,
 {
     fn new(reader: R) -> Self {
-        FrameReader { reader, buffer: Vec::new() }
+        FrameReader {
+            reader,
+            buffer: Vec::new(),
+        }
     }
 
     /// Read the next request. Premature EOF, including a partially received frame, returns an Io
@@ -275,15 +294,22 @@ where
         .write_all(&bytes)
         .await
         .map_err(|e| io_error("Frame write failed", e))?;
-    writer.flush().await.map_err(|e| io_error("Frame flush failed", e))
+    writer
+        .flush()
+        .await
+        .map_err(|e| io_error("Frame flush failed", e))
 }
 
 /// Set socket ownership and permissions to root:admin 0660.
 fn restrict_socket_permissions(path: &Path) -> Result<(), ErrorBody> {
     use std::os::unix::fs::PermissionsExt;
 
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(SOCKET_MODE))
-        .map_err(|e| io_error(format!("Could not set socket permissions: {}", path.display()), e))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(SOCKET_MODE)).map_err(|e| {
+        io_error(
+            format!("Could not set socket permissions: {}", path.display()),
+            e,
+        )
+    })?;
 
     // Resolve the admin GID with getgrnam where possible. It is usually 80 on macOS.
     let gid = admin_gid().unwrap_or(80);
@@ -293,7 +319,10 @@ fn restrict_socket_permissions(path: &Path) -> Result<(), ErrorBody> {
     // the constant 80.
     let rc = unsafe { libc::chown(c_path.as_ptr(), 0, gid) };
     if rc != 0 {
-        return Err(io_error("Could not change socket ownership", std::io::Error::last_os_error()));
+        return Err(io_error(
+            "Could not change socket ownership",
+            std::io::Error::last_os_error(),
+        ));
     }
     Ok(())
 }
@@ -332,20 +361,36 @@ mod tests {
     /// A failed reply must still leave the connection handler the session ID it needs for cleanup.
     #[tokio::test]
     async fn lost_tun_up_reply_keeps_session_for_cleanup() {
-        let session = SessionRef { id: "session".into(), interface: "utun4".into() };
+        let session = SessionRef {
+            id: "session".into(),
+            interface: "utun4".into(),
+        };
         let args = tp_helperproto::TunUpArgs {
-            addresses: vec![], mtu: 1420, bypass_routes: vec![], default_routes: vec![], dns_servers: vec![],
+            addresses: vec![],
+            mtu: 1420,
+            bypass_routes: vec![],
+            default_routes: vec![],
+            dns_servers: vec![],
         };
         let request = Request::TunUp { args };
         let (mut client, server) = UnixStream::pair().unwrap();
-        client.write_all(&tp_helperproto::encode_request(&request).unwrap()).await.unwrap();
+        client
+            .write_all(&tp_helperproto::encode_request(&request).unwrap())
+            .await
+            .unwrap();
         drop(client);
 
         let mut created = None;
         let _ = serve_requests(server, &mut created, |received| {
             assert_eq!(received, request);
-            Ok(dispatch::Outcome { response: Response::TunUp { session: session.clone() }, fd: None })
-        }).await;
+            Ok(dispatch::Outcome {
+                response: Response::TunUp {
+                    session: session.clone(),
+                },
+                fd: None,
+            })
+        })
+        .await;
         assert_eq!(created, Some(session));
     }
 }

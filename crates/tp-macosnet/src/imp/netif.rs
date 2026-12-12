@@ -35,7 +35,11 @@ use crate::validate::validate_interface_name;
 ///
 /// run_ok puts ifconfig's exit code and stderr in ErrorBody.detail so imp::tun_up can roll back the
 /// interface.
-pub(crate) fn configure_address(interface: &str, address: &Cidr, mtu: u16) -> Result<(), ErrorBody> {
+pub(crate) fn configure_address(
+    interface: &str,
+    address: &Cidr,
+    mtu: u16,
+) -> Result<(), ErrorBody> {
     validate_interface_name(interface)?;
     let argv = ifconfig_args(interface, address, mtu)?;
     run_ok(IFCONFIG, &argv)
@@ -52,15 +56,7 @@ fn ifconfig_args(interface: &str, address: &Cidr, mtu: u16) -> Result<Vec<String
             let ip = v4.to_string();
             // Point-to-point: use the same local and peer address.
             args(&[
-                interface,
-                "inet",
-                &ip,
-                &ip,
-                "netmask",
-                &mask,
-                "mtu",
-                &mtu,
-                "up",
+                interface, "inet", &ip, &ip, "netmask", &mask, "mtu", &mtu, "up",
             ])
         }
         std::net::IpAddr::V6(v6) => {

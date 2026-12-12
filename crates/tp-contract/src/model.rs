@@ -216,11 +216,21 @@ pub struct ProbeResult {
 
 impl ProbeResult {
     pub fn measured(node_id: NodeId, ttfb_ms: u32, at_ms: u64) -> Self {
-        Self { node_id, ttfb_ms: Some(ttfb_ms), error: None, at_ms }
+        Self {
+            node_id,
+            ttfb_ms: Some(ttfb_ms),
+            error: None,
+            at_ms,
+        }
     }
 
     pub fn failed(node_id: NodeId, error: crate::error::ErrorBody, at_ms: u64) -> Self {
-        Self { node_id, ttfb_ms: None, error: Some(error), at_ms }
+        Self {
+            node_id,
+            ttfb_ms: None,
+            error: Some(error),
+            at_ms,
+        }
     }
 
     /// Check consistency in tests. Production paths should use the constructors.

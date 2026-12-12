@@ -154,7 +154,10 @@ pub fn encode_grpc_frame(payload: &[u8]) -> Vec<u8> {
 /// Decode the first message in the response body and ignore trailing bytes.
 pub fn decode_grpc_frame(buf: &[u8]) -> Result<&[u8], ErrorBody> {
     if buf.len() < 5 {
-        return Err(malformed(format!("gRPC response is only {} bytes, too short for a frame header", buf.len())));
+        return Err(malformed(format!(
+            "gRPC response is only {} bytes, too short for a frame header",
+            buf.len()
+        )));
     }
     if buf[0] != 0 {
         return Err(malformed("Compressed gRPC responses are unsupported"));
@@ -163,7 +166,12 @@ pub fn decode_grpc_frame(buf: &[u8]) -> Result<&[u8], ErrorBody> {
     let end = 5usize
         .checked_add(len)
         .filter(|e| *e <= buf.len())
-        .ok_or_else(|| malformed(format!("gRPC frame declares {len} bytes but only {} are available", buf.len() - 5)))?;
+        .ok_or_else(|| {
+            malformed(format!(
+                "gRPC frame declares {len} bytes but only {} are available",
+                buf.len() - 5
+            ))
+        })?;
     Ok(&buf[5..end])
 }
 
@@ -179,7 +187,10 @@ mod tests {
     #[test]
     fn query_request_encodes_a_pattern() {
         // field 1, wire 2, len 3, "abc"
-        assert_eq!(encode_query_stats_request("abc"), vec![0x0a, 0x03, b'a', b'b', b'c']);
+        assert_eq!(
+            encode_query_stats_request("abc"),
+            vec![0x0a, 0x03, b'a', b'b', b'c']
+        );
     }
 
     /// Captured response prefix from the original repository's real core sample:
@@ -194,7 +205,10 @@ mod tests {
         let stats = decode_query_stats_response(&raw).unwrap();
         assert_eq!(
             stats,
-            vec![StatEntry { name: "outbound>>>api>>>traffic>>>uplink".into(), value: 0 }]
+            vec![StatEntry {
+                name: "outbound>>>api>>>traffic>>>uplink".into(),
+                value: 0
+            }]
         );
     }
 
@@ -212,7 +226,17 @@ mod tests {
 
     #[test]
     fn varint_roundtrip_over_boundaries() {
-        for v in [0u64, 1, 127, 128, 300, 16_383, 16_384, u32::MAX as u64, u64::MAX] {
+        for v in [
+            0u64,
+            1,
+            127,
+            128,
+            300,
+            16_383,
+            16_384,
+            u32::MAX as u64,
+            u64::MAX,
+        ] {
             let mut buf = Vec::new();
             put_varint(v, &mut buf);
             assert_eq!(read_varint(&buf, 0).unwrap(), (v, buf.len()), "value {v}");

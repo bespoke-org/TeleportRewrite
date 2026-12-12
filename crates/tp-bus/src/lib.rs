@@ -33,7 +33,10 @@ impl Bus {
 
     /// Subscribe to the listed topics. An empty list subscribes to nothing.
     pub fn subscribe(&self, topics: &[Topic]) -> EventStream {
-        EventStream { receiver: self.events.subscribe(), topics: topics.to_vec() }
+        EventStream {
+            receiver: self.events.subscribe(),
+            topics: topics.to_vec(),
+        }
     }
 
     /// Update the current connection view. `send_replace` also updates the value with no watchers, so

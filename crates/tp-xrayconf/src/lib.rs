@@ -144,20 +144,33 @@ pub fn generate(input: &ConfigInputs) -> Result<String, ErrorBody> {
 /// outbound, allowing independent probes without reconfiguration or restarts.
 ///
 /// Return the configuration and a list of ports corresponding to outbounds in order.
-pub fn generate_probe(outbounds: &[OutboundSpec], base_port: u16) -> Result<(String, Vec<u16>), ErrorBody> {
+pub fn generate_probe(
+    outbounds: &[OutboundSpec],
+    base_port: u16,
+) -> Result<(String, Vec<u16>), ErrorBody> {
     if outbounds.is_empty() {
-        return Err(bad_request("Probe configuration requires at least one outbound"));
+        return Err(bad_request(
+            "Probe configuration requires at least one outbound",
+        ));
     }
     if base_port == 0 {
         // Port zero lets the kernel choose. The caller needs to know the listening port.
-        return Err(bad_request("Probe base port cannot be 0 (the kernel would choose an unknown port)"));
+        return Err(bad_request(
+            "Probe base port cannot be 0 (the kernel would choose an unknown port)",
+        ));
     }
-    let count = u16::try_from(outbounds.len())
-        .map_err(|_| bad_request(format!("Node count {} exceeds the range of available probe ports", outbounds.len())))?;
+    let count = u16::try_from(outbounds.len()).map_err(|_| {
+        bad_request(format!(
+            "Node count {} exceeds the range of available probe ports",
+            outbounds.len()
+        ))
+    })?;
     // Validate the entire port range before generation to avoid partially covering nodes on overflow.
-    base_port
-        .checked_add(count - 1)
-        .ok_or_else(|| bad_request(format!("Probe port range exceeds u16: base_port={base_port}, nodes={count}")))?;
+    base_port.checked_add(count - 1).ok_or_else(|| {
+        bad_request(format!(
+            "Probe port range exceeds u16: base_port={base_port}, nodes={count}"
+        ))
+    })?;
 
     let mut inbounds = Vec::with_capacity(outbounds.len());
     let mut rules = Vec::with_capacity(outbounds.len());
@@ -186,7 +199,10 @@ pub fn generate_probe(outbounds: &[OutboundSpec], base_port: u16) -> Result<(Str
 
     let mut root = Map::new();
     // Only TTFB is needed during probes; suppress extra logging.
-    root.insert("log".into(), json!({ "loglevel": "warning", "access": "", "error": "" }));
+    root.insert(
+        "log".into(),
+        json!({ "loglevel": "warning", "access": "", "error": "" }),
+    );
     root.insert("inbounds".into(), Value::Array(inbounds));
     root.insert("outbounds".into(), Value::Array(rendered));
     root.insert(
@@ -254,7 +270,10 @@ pub fn generate_tun(input: &TunConfigInputs) -> Result<String, ErrorBody> {
 
     // Bind direct explicitly to the physical interface to prevent a loop.
     let mut direct_sockopt = Map::new();
-    direct_sockopt.insert("interface".into(), Value::String(input.physical_interface.clone()));
+    direct_sockopt.insert(
+        "interface".into(),
+        Value::String(input.physical_interface.clone()),
+    );
 
     let mut root = Map::new();
     root.insert("log".into(), log_section(input.log_level));
@@ -318,12 +337,17 @@ pub fn generate_tun(input: &TunConfigInputs) -> Result<String, ErrorBody> {
 /// unauthenticated API must still bind only to loopback.
 fn validate_tun(input: &TunConfigInputs) -> Result<(), ErrorBody> {
     if !input.api_listen.ip().is_loopback() {
-        return Err(bad_request(format!("API inbound must listen on loopback, got {}", input.api_listen))
-            .with_detail(json!({ "api_listen": input.api_listen.to_string() })));
+        return Err(bad_request(format!(
+            "API inbound must listen on loopback, got {}",
+            input.api_listen
+        ))
+        .with_detail(json!({ "api_listen": input.api_listen.to_string() })));
     }
 
     let Some(first_address) = input.addresses.first() else {
-        return Err(bad_request("TUN requires at least one CIDR address (for example 198.18.0.1/15)"));
+        return Err(bad_request(
+            "TUN requires at least one CIDR address (for example 198.18.0.1/15)",
+        ));
     };
     // Validate every address. An invalid later entry should fail here with its value instead of reaching
     // the core.
@@ -359,8 +383,10 @@ fn validate_tun(input: &TunConfigInputs) -> Result<(), ErrorBody> {
 
     let dns = input.dns_server_addr.trim();
     if !dns.is_empty() && dns.parse::<IpAddr>().is_err() {
-        return Err(bad_request(format!("Invalid tunnel DNS sentinel IP: {dns}"))
-            .with_detail(json!({ "dns_server_addr": input.dns_server_addr.clone() })));
+        return Err(
+            bad_request(format!("Invalid tunnel DNS sentinel IP: {dns}"))
+                .with_detail(json!({ "dns_server_addr": input.dns_server_addr.clone() })),
+        );
     }
 
     Ok(())
@@ -386,8 +412,10 @@ fn cidr_host(value: &str) -> Result<IpAddr, ErrorBody> {
     };
     let max = if ip.is_ipv4() { 32 } else { 128 };
     if prefix > max {
-        return Err(bad_request(format!("TUN prefix out of range: {value} (maximum /{max})"))
-            .with_detail(json!({ "address": value })));
+        return Err(
+            bad_request(format!("TUN prefix out of range: {value} (maximum /{max})"))
+                .with_detail(json!({ "address": value })),
+        );
     }
     Ok(ip)
 }
@@ -459,16 +487,20 @@ fn validate_socks(addr: SocketAddr) -> Result<SocketAddr, ErrorBody> {
     if !addr.ip().is_loopback() {
         // The unauthenticated inbound serves local clients only. Non-loopback binding would expose the
         // user's proxy to the LAN.
-        return Err(bad_request(format!("SOCKS inbound must listen on loopback, got {addr}"))
-            .with_detail(json!({ "listen_socks": addr.to_string() })));
+        return Err(
+            bad_request(format!("SOCKS inbound must listen on loopback, got {addr}"))
+                .with_detail(json!({ "listen_socks": addr.to_string() })),
+        );
     }
     Ok(addr)
 }
 
 fn validate_api(socks: SocketAddr, api: SocketAddr) -> Result<SocketAddr, ErrorBody> {
     if !api.ip().is_loopback() {
-        return Err(bad_request(format!("API inbound must listen on loopback, got {api}"))
-            .with_detail(json!({ "api_listen": api.to_string() })));
+        return Err(
+            bad_request(format!("API inbound must listen on loopback, got {api}"))
+                .with_detail(json!({ "api_listen": api.to_string() })),
+        );
     }
     let expected = socks
         .port()
@@ -490,7 +522,10 @@ fn validate_api(socks: SocketAddr, api: SocketAddr) -> Result<SocketAddr, ErrorB
 /// Pretty-print JSON so the saved configuration is readable for diagnostics.
 fn serialize(root: Map<String, Value>) -> Result<String, ErrorBody> {
     serde_json::to_string_pretty(&Value::Object(root)).map_err(|err| {
-        ErrorBody::new(ErrorCode::Internal, format!("Cannot serialize generated configuration: {err}"))
+        ErrorBody::new(
+            ErrorCode::Internal,
+            format!("Cannot serialize generated configuration: {err}"),
+        )
     })
 }
 
@@ -523,7 +558,9 @@ mod tests {
     #[test]
     fn socks_route_points_at_the_only_node_outbound_with_matching_id() {
         let node = spec("bm9kZS0x", "vless");
-        let config: Value = serde_json::from_str(&generate(&inputs(node.clone())).expect("generate")).expect("valid JSON");
+        let config: Value =
+            serde_json::from_str(&generate(&inputs(node.clone())).expect("generate"))
+                .expect("valid JSON");
 
         let outbounds = config["outbounds"].as_array().expect("outbounds array");
         assert_eq!(outbounds.len(), 2);
@@ -534,7 +571,10 @@ mod tests {
 
         let rules = config["routing"]["rules"].as_array().expect("rules");
         assert_eq!(rules.len(), 2);
-        let socks_rule = rules.iter().find(|r| r["inboundTag"] == json!([SOCKS_TAG])).expect("SOCKS rule");
+        let socks_rule = rules
+            .iter()
+            .find(|r| r["inboundTag"] == json!([SOCKS_TAG]))
+            .expect("SOCKS rule");
         assert_eq!(socks_rule["outboundTag"], json!(node_tag_value));
 
         // Exactly one node-<id> tag exists and it belongs to the selected node.
@@ -544,12 +584,18 @@ mod tests {
             .filter(|t| t.starts_with(NODE_TAG_PREFIX))
             .collect();
         assert_eq!(node_tags, vec![node_tag_value.as_str()]);
-        assert!(config["inbounds"].as_array().expect("inbounds").iter().any(|i| i["tag"] == json!(SOCKS_TAG)));
+        assert!(config["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .any(|i| i["tag"] == json!(SOCKS_TAG)));
     }
 
     #[test]
     fn stats_and_api_are_wired_for_real_counters() {
-        let config: Value = serde_json::from_str(&generate(&inputs(spec("a", "vless"))).expect("generate")).expect("JSON");
+        let config: Value =
+            serde_json::from_str(&generate(&inputs(spec("a", "vless"))).expect("generate"))
+                .expect("JSON");
         assert_eq!(config["stats"], json!({}));
         assert_eq!(config["api"]["services"], json!(["StatsService"]));
         let api_inbound = config["inbounds"]
@@ -560,8 +606,17 @@ mod tests {
             .expect("API inbound");
         assert_eq!(api_inbound["protocol"], json!("dokodemo-door"));
         assert_eq!(api_inbound["port"], json!(1081));
-        for key in ["statsInboundUplink", "statsInboundDownlink", "statsOutboundUplink", "statsOutboundDownlink"] {
-            assert_eq!(config["policy"]["system"][key], json!(true), "{key} must be true");
+        for key in [
+            "statsInboundUplink",
+            "statsInboundDownlink",
+            "statsOutboundUplink",
+            "statsOutboundDownlink",
+        ] {
+            assert_eq!(
+                config["policy"]["system"][key],
+                json!(true),
+                "{key} must be true"
+            );
         }
     }
 
@@ -614,7 +669,8 @@ mod tests {
     fn log_level_is_translated_to_what_xray_accepts() {
         let mut input = inputs(spec("a", "vless"));
         input.log_level = LogLevel::Warn;
-        let config: Value = serde_json::from_str(&generate(&input).expect("generate")).expect("JSON");
+        let config: Value =
+            serde_json::from_str(&generate(&input).expect("generate")).expect("JSON");
         assert_eq!(config["log"]["loglevel"], json!("warning"));
     }
 
@@ -634,7 +690,8 @@ mod tests {
     }
 
     fn tun_config(input: &TunConfigInputs) -> Value {
-        serde_json::from_str(&generate_tun(input).expect("generate TUN configuration")).expect("valid JSON")
+        serde_json::from_str(&generate_tun(input).expect("generate TUN configuration"))
+            .expect("valid JSON")
     }
 
     fn tun_inbound(config: &Value) -> &Value {
@@ -663,13 +720,22 @@ mod tests {
         // Explicitly emit an empty array. The helper manages system routes.
         assert_eq!(tun["settings"]["autoSystemRoutingTable"], json!([]));
         assert_eq!(tun["settings"]["autoOutboundsInterface"], json!("en0"));
-        assert_eq!(tun["streamSettings"]["sockopt"]["tcpFastOpen"], json!(false));
+        assert_eq!(
+            tun["streamSettings"]["sockopt"]["tcpFastOpen"],
+            json!(false)
+        );
         assert_eq!(tun["sniffing"]["enabled"], json!(true));
         assert_eq!(tun["sniffing"]["destOverride"], json!(["http", "tls"]));
 
         // Let the kernel choose a free interface name. Pass the descriptor via XRAY_TUN_FD.
-        assert!(tun["settings"].get("name").is_none(), "utun name must not be hardcoded");
-        assert!(tun["settings"].get("fd").is_none(), "pass the fd only via the environment");
+        assert!(
+            tun["settings"].get("name").is_none(),
+            "utun name must not be hardcoded"
+        );
+        assert!(
+            tun["settings"].get("fd").is_none(),
+            "pass the fd only via the environment"
+        );
     }
 
     /// Route TUN to the node and API to its own tag. Bind direct to the physical interface to avoid a loop.
@@ -693,9 +759,15 @@ mod tests {
 
         let rules = config["routing"]["rules"].as_array().expect("rules");
         assert_eq!(rules.len(), 2);
-        let tun_rule = rules.iter().find(|r| r["inboundTag"] == json!([TUN_TAG])).expect("TUN rule");
+        let tun_rule = rules
+            .iter()
+            .find(|r| r["inboundTag"] == json!([TUN_TAG]))
+            .expect("TUN rule");
         assert_eq!(tun_rule["outboundTag"], json!(node_tag_value));
-        let api_rule = rules.iter().find(|r| r["inboundTag"] == json!([API_TAG])).expect("API rule");
+        let api_rule = rules
+            .iter()
+            .find(|r| r["inboundTag"] == json!([API_TAG]))
+            .expect("API rule");
         assert_eq!(api_rule["outboundTag"], json!(API_TAG));
 
         assert_eq!(config["api"]["services"], json!(["StatsService"]));
@@ -715,7 +787,10 @@ mod tests {
         let mut input = tun_inputs(spec("a", "vless"));
         input.dns_server_addr = "   ".to_string();
         let config = tun_config(&input);
-        assert!(tun_inbound(&config)["settings"].get("dns").is_none(), "empty sentinel should omit the dns field");
+        assert!(
+            tun_inbound(&config)["settings"].get("dns").is_none(),
+            "empty sentinel should omit the dns field"
+        );
     }
 
     /// Every invalid input must return InvalidRequest rather than produce a configuration the core will
@@ -726,41 +801,83 @@ mod tests {
 
         let mut input = tun_inputs(node.clone());
         input.addresses.clear();
-        assert_eq!(generate_tun(&input).expect_err("empty address list must be rejected").code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            generate_tun(&input)
+                .expect_err("empty address list must be rejected")
+                .code,
+            ErrorCode::InvalidRequest
+        );
 
         let mut input = tun_inputs(node.clone());
         input.addresses = vec!["198.18.0.1/15".into(), "garbage".into()];
-        assert_eq!(generate_tun(&input).expect_err("any invalid address must be rejected").code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            generate_tun(&input)
+                .expect_err("any invalid address must be rejected")
+                .code,
+            ErrorCode::InvalidRequest
+        );
 
         let mut input = tun_inputs(node.clone());
         input.addresses = vec!["198.18.0.1/33".into()];
-        assert_eq!(generate_tun(&input).expect_err("out-of-range prefix must be rejected").code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            generate_tun(&input)
+                .expect_err("out-of-range prefix must be rejected")
+                .code,
+            ErrorCode::InvalidRequest
+        );
 
         let mut input = tun_inputs(node.clone());
         input.gateway = "not-an-ip".into();
-        assert_eq!(generate_tun(&input).expect_err("gateway must be an IP").code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            generate_tun(&input)
+                .expect_err("gateway must be an IP")
+                .code,
+            ErrorCode::InvalidRequest
+        );
 
         let mut input = tun_inputs(node.clone());
         input.gateway = "198.18.0.9".into();
         assert_eq!(
-            generate_tun(&input).expect_err("gateway must match the first address").code,
+            generate_tun(&input)
+                .expect_err("gateway must match the first address")
+                .code,
             ErrorCode::InvalidRequest
         );
 
         let mut input = tun_inputs(node.clone());
         input.mtu = 1000;
-        assert_eq!(generate_tun(&input).expect_err("undersized MTU must be rejected").code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            generate_tun(&input)
+                .expect_err("undersized MTU must be rejected")
+                .code,
+            ErrorCode::InvalidRequest
+        );
 
         let mut input = tun_inputs(node.clone());
         input.physical_interface = "   ".into();
-        assert_eq!(generate_tun(&input).expect_err("missing physical interface must be rejected").code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            generate_tun(&input)
+                .expect_err("missing physical interface must be rejected")
+                .code,
+            ErrorCode::InvalidRequest
+        );
 
         let mut input = tun_inputs(node.clone());
         input.dns_server_addr = "dns.local".into();
-        assert_eq!(generate_tun(&input).expect_err("DNS sentinel must be an IP").code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            generate_tun(&input)
+                .expect_err("DNS sentinel must be an IP")
+                .code,
+            ErrorCode::InvalidRequest
+        );
 
         let mut input = tun_inputs(node.clone());
         input.api_listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1081);
-        assert_eq!(generate_tun(&input).expect_err("non-loopback API must be rejected").code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            generate_tun(&input)
+                .expect_err("non-loopback API must be rejected")
+                .code,
+            ErrorCode::InvalidRequest
+        );
     }
 }

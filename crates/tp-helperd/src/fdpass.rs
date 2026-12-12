@@ -71,7 +71,9 @@ pub fn send_fd(socket: RawFd, fd: RawFd) -> std::io::Result<()> {
 
         let cmsg = libc::CMSG_FIRSTHDR(&msg as *const libc::msghdr);
         if cmsg.is_null() {
-            return Err(std::io::Error::other("Could not construct SCM_RIGHTS control message"));
+            return Err(std::io::Error::other(
+                "Could not construct SCM_RIGHTS control message",
+            ));
         }
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;

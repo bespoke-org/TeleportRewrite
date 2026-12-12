@@ -71,7 +71,9 @@ pub struct Subscription {
 pub fn parse(body: &str) -> Result<Subscription, ErrorBody> {
     let trimmed = body.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
-        return Err(bad_request("Subscription body is empty; there are no nodes to parse"));
+        return Err(bad_request(
+            "Subscription body is empty; there are no nodes to parse",
+        ));
     }
 
     match detect(trimmed)? {
@@ -119,7 +121,9 @@ pub fn parse_links(text: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
         nodes.push(uri::parse_share_link(line, idx + 1)?);
     }
     if nodes.is_empty() {
-        return Err(bad_request("Subscription contains no nodes (no vmess/ss/trojan/vless links)"));
+        return Err(bad_request(
+            "Subscription contains no nodes (no vmess/ss/trojan/vless links)",
+        ));
     }
     Ok(nodes)
 }
@@ -166,7 +170,11 @@ pub(crate) fn assemble(
     settings: serde_json::Value,
     stream: serde_json::Value,
 ) -> ParsedNode {
-    let name = if name.trim().is_empty() { format!("{host}:{port}") } else { name };
+    let name = if name.trim().is_empty() {
+        format!("{host}:{port}")
+    } else {
+        name
+    };
     ParsedNode {
         id: node_id(protocol, host, port, &name),
         name,
@@ -194,12 +202,10 @@ pub(crate) fn endpoint_of(host: &str, port: u16) -> String {
 pub(crate) fn entry_error(where_: Where, reason: impl Into<String>) -> ErrorBody {
     let reason = reason.into();
     match where_ {
-        Where::LineRaw(line, raw) => bad_request(format!("Failed to parse line {line}: {reason}")).with_detail(
-            serde_json::json!({ "line": line, "raw": raw, "reason": reason }),
-        ),
-        Where::Index(index, raw) => bad_request(format!("Failed to parse entry {index}: {reason}")).with_detail(
-            serde_json::json!({ "index": index, "raw": raw, "reason": reason }),
-        ),
+        Where::LineRaw(line, raw) => bad_request(format!("Failed to parse line {line}: {reason}"))
+            .with_detail(serde_json::json!({ "line": line, "raw": raw, "reason": reason })),
+        Where::Index(index, raw) => bad_request(format!("Failed to parse entry {index}: {reason}"))
+            .with_detail(serde_json::json!({ "index": index, "raw": raw, "reason": reason })),
     }
 }
 
@@ -235,7 +241,10 @@ mod tests {
         assert_eq!(a, b, "host case must not change the ID");
 
         let decoded = URL_SAFE_NO_PAD.decode(a.as_str()).expect("ID must decode");
-        assert_eq!(String::from_utf8(decoded).expect("utf8"), "vless|a.example.com|443|Tokyo – 01");
+        assert_eq!(
+            String::from_utf8(decoded).expect("utf8"),
+            "vless|a.example.com|443|Tokyo – 01"
+        );
 
         let other = node_id("vless", "a.example.com", 8443, "Tokyo – 01");
         assert_ne!(a, other, "a different port must produce a different ID");

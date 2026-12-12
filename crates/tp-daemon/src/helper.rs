@@ -60,7 +60,10 @@ pub(super) struct TunCleanup {
 
 impl TunCleanup {
     pub(super) fn new(state_dir: &Path, socket: &Path) -> Self {
-        Self { record: state_dir.join("tun-session.json"), socket: socket.to_owned() }
+        Self {
+            record: state_dir.join("tun-session.json"),
+            socket: socket.to_owned(),
+        }
     }
 
     pub(super) fn remember(&self, session: &SessionRef) -> Result<(), ErrorBody> {
@@ -74,8 +77,8 @@ impl TunCleanup {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(crate::file_error(&self.record, e)),
         };
-        let owned: SessionRef = serde_json::from_slice(&contents)
-            .map_err(|e| crate::file_error(&self.record, e))?;
+        let owned: SessionRef =
+            serde_json::from_slice(&contents).map_err(|e| crate::file_error(&self.record, e))?;
         let cleanup = async {
             let (mut helper, active) = HelperClient::connect(&self.socket).await?;
             // A newer session belongs to another connection. An empty helper may still have our snapshot.
@@ -84,8 +87,14 @@ impl TunCleanup {
             }
             Ok(())
         };
-        tokio::time::timeout(std::time::Duration::from_secs(20), cleanup).await
-            .map_err(|_| ErrorBody::new(ErrorCode::HelperUnavailable, "Timed out waiting for TUN cleanup"))??;
+        tokio::time::timeout(std::time::Duration::from_secs(20), cleanup)
+            .await
+            .map_err(|_| {
+                ErrorBody::new(
+                    ErrorCode::HelperUnavailable,
+                    "Timed out waiting for TUN cleanup",
+                )
+            })??;
         std::fs::remove_file(&self.record).map_err(|e| crate::file_error(&self.record, e))
     }
 }
@@ -115,7 +124,9 @@ impl HelperClient {
         let stream = tp_helperproto::ready::connect(socket_path).await;
         #[cfg(not(target_os = "macos"))]
         let stream = UnixStream::connect(socket_path).await;
-        Self::handshake(socket_path, stream).await.map(|(client, _)| client)
+        Self::handshake(socket_path, stream)
+            .await
+            .map(|(client, _)| client)
     }
 
     async fn handshake(
@@ -125,13 +136,19 @@ impl HelperClient {
         let stream = stream.map_err(|e| {
             ErrorBody::new(
                 ErrorCode::HelperUnavailable,
-                format!("Could not connect to helper socket {}: {e}", socket_path.display()),
+                format!(
+                    "Could not connect to helper socket {}: {e}",
+                    socket_path.display()
+                ),
             )
         })?;
         let mut client = Self { stream };
 
         match client.exchange(Request::Status).await? {
-            Response::Status { version, active_session } => {
+            Response::Status {
+                version,
+                active_session,
+            } => {
                 if version != HELPER_PROTOCOL_VERSION {
                     return Err(ErrorBody::new(
                         ErrorCode::HelperUnavailable,
@@ -171,7 +188,13 @@ impl HelperClient {
     /// The caller owns and closes this copy. The helper retains its reference, and utun survives
     /// until every copy is closed.
     pub async fn take_tun_fd(&mut self, session: &SessionRef) -> Result<OwnedFd, ErrorBody> {
-        write_request(&mut self.stream, &Request::TakeTunFd { session: session.clone() }).await?;
+        write_request(
+            &mut self.stream,
+            &Request::TakeTunFd {
+                session: session.clone(),
+            },
+        )
+        .await?;
         let returned = match read_response(&mut self.stream).await? {
             Response::Error { error } => return Err(error),
             Response::TakeTunFd { session } => session,
@@ -199,7 +222,12 @@ impl HelperClient {
 
     /// Commit default routes (second startup phase, idempotent on the helper).
     pub async fn commit_routes(&mut self, session: &SessionRef) -> Result<(), ErrorBody> {
-        match self.exchange(Request::CommitRoutes { session: session.clone() }).await? {
+        match self
+            .exchange(Request::CommitRoutes {
+                session: session.clone(),
+            })
+            .await?
+        {
             Response::Ok => Ok(()),
             other => Err(unexpected_response("CommitRoutes", &other)),
         }
@@ -207,7 +235,12 @@ impl HelperClient {
 
     /// Tear down the session and restore routes and DNS.
     pub async fn tun_down(&mut self, session: &SessionRef) -> Result<(), ErrorBody> {
-        match self.exchange(Request::TunDown { session: session.clone() }).await? {
+        match self
+            .exchange(Request::TunDown {
+                session: session.clone(),
+            })
+            .await?
+        {
             Response::Ok => Ok(()),
             other => Err(unexpected_response("TunDown", &other)),
         }
@@ -220,7 +253,9 @@ impl HelperClient {
     #[allow(dead_code)]
     pub async fn restore_stale(&mut self, state_dir: &str) -> Result<Option<String>, ErrorBody> {
         match self
-            .exchange(Request::RestoreStale { state_dir: state_dir.to_string() })
+            .exchange(Request::RestoreStale {
+                state_dir: state_dir.to_string(),
+            })
             .await?
         {
             Response::RestoreStale { interface } => Ok(interface),
@@ -362,7 +397,10 @@ fn set_cloexec(fd: RawFd) {
 /// Give premature EOF a specific message. Preserve other read errors.
 fn read_error(what: &str, error: std::io::Error) -> ErrorBody {
     if error.kind() == std::io::ErrorKind::UnexpectedEof {
-        ErrorBody::new(ErrorCode::Io, format!("{what}: peer closed the connection before the frame was complete"))
+        ErrorBody::new(
+            ErrorCode::Io,
+            format!("{what}: peer closed the connection before the frame was complete"),
+        )
     } else {
         io_error(what, error)
     }
@@ -374,7 +412,9 @@ fn io_error(what: impl std::fmt::Display, error: std::io::Error) -> ErrorBody {
 
 /// An unexpected response variant is a protocol error.
 fn unexpected_response(expected: &str, actual: &Response) -> ErrorBody {
-    internal(format!("Unexpected helper response to {expected} (expected {expected}, got {actual:?})"))
+    internal(format!(
+        "Unexpected helper response to {expected} (expected {expected}, got {actual:?})"
+    ))
 }
 
 #[cfg(test)]
@@ -451,12 +491,20 @@ mod tests {
 
         send_fd(sender.as_raw_fd(), read_end).expect("send descriptor");
         let received = recv_fd_once(receiver.as_raw_fd()).expect("receive descriptor");
-        assert_eq!(read_one_byte(received.as_raw_fd()), b'x', "received descriptor must refer to the same pipe");
+        assert_eq!(
+            read_one_byte(received.as_raw_fd()),
+            b'x',
+            "received descriptor must refer to the same pipe"
+        );
 
         // SAFETY: F_GETFD reads descriptor flags.
         let flags = unsafe { libc::fcntl(received.as_raw_fd(), libc::F_GETFD) };
         assert!(flags >= 0, "F_GETFD should succeed");
-        assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC, "received descriptor must have FD_CLOEXEC");
+        assert_eq!(
+            flags & libc::FD_CLOEXEC,
+            libc::FD_CLOEXEC,
+            "received descriptor must have FD_CLOEXEC"
+        );
 
         // SAFETY: close the two original pipe descriptors.
         unsafe {
@@ -486,7 +534,10 @@ mod tests {
     #[tokio::test]
     async fn take_tun_fd_reads_the_frame_before_the_fd() {
         let (helper_side, daemon_side) = UnixStream::pair().unwrap();
-        let session = SessionRef { id: "sess-1".into(), interface: "utun4".into() };
+        let session = SessionRef {
+            id: "sess-1".into(),
+            interface: "utun4".into(),
+        };
         let expected = session.clone();
 
         let helper = tokio::spawn(async move {
@@ -509,9 +560,18 @@ mod tests {
             }
         });
 
-        let mut client = HelperClient { stream: daemon_side };
-        let fd = client.take_tun_fd(&expected).await.expect("receive descriptor");
-        assert_eq!(read_one_byte(fd.as_raw_fd()), b'x', "received descriptor must refer to the pipe written by the helper");
+        let mut client = HelperClient {
+            stream: daemon_side,
+        };
+        let fd = client
+            .take_tun_fd(&expected)
+            .await
+            .expect("receive descriptor");
+        assert_eq!(
+            read_one_byte(fd.as_raw_fd()),
+            b'x',
+            "received descriptor must refer to the pipe written by the helper"
+        );
         helper.await.unwrap();
     }
 
@@ -528,10 +588,16 @@ mod tests {
         }
     }
 
-    async fn accept_status(listener: &tokio::net::UnixListener, active: Option<&SessionRef>) -> UnixStream {
+    async fn accept_status(
+        listener: &tokio::net::UnixListener,
+        active: Option<&SessionRef>,
+    ) -> UnixStream {
         let (mut stream, _) = listener.accept().await.unwrap();
         assert_eq!(read_request_frame(&mut stream).await, Request::Status);
-        let status = Response::Status { version: HELPER_PROTOCOL_VERSION, active_session: active.cloned() };
+        let status = Response::Status {
+            version: HELPER_PROTOCOL_VERSION,
+            active_session: active.cloned(),
+        };
         write_response_frame(&mut stream, &status).await;
         stream
     }
@@ -545,7 +611,10 @@ mod tests {
         let older_helper = async {
             let (mut stream, _) = listener.accept().await.unwrap();
             assert_eq!(read_request_frame(&mut stream).await, Request::Status);
-            let status = Response::Status { version: HELPER_PROTOCOL_VERSION - 1, active_session: None };
+            let status = Response::Status {
+                version: HELPER_PROTOCOL_VERSION - 1,
+                active_session: None,
+            };
             write_response_frame(&mut stream, &status).await;
         };
         let (result, ()) = tokio::join!(HelperClient::connect(&socket), older_helper);
@@ -562,25 +631,46 @@ mod tests {
         use tp_contract::protocol::{Event, Outcome, Response};
         let mut config = daemon_config("queued-switch");
         config.xray_bin = config.state_dir.join("missing-xray");
-        std::fs::write(&config.subscription_file,
-            "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?encryption=none#Test").unwrap();
-        let daemon = crate::Daemon::bootstrap_with_helper(config.clone(), &config.state_dir.join("h")).await.unwrap();
+        std::fs::write(
+            &config.subscription_file,
+            "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?encryption=none#Test",
+        )
+        .unwrap();
+        let daemon =
+            crate::Daemon::bootstrap_with_helper(config.clone(), &config.state_dir.join("h"))
+                .await
+                .unwrap();
         let shared = &daemon.shared;
         let target = shared.list_nodes().await[0].id.clone();
         let connected = |mode| tp_state::State::Connected {
-            mode, node_id: NodeId::new("original"), pid: 1, ready_at_ms: 1, connected_since_ms: 1,
+            mode,
+            node_id: NodeId::new("original"),
+            pid: 1,
+            ready_at_ms: 1,
+            connected_since_ms: 1,
         };
         let gate = shared.session_gate.acquire().await.unwrap();
         *shared.state.lock().await = connected(RunMode::Tun);
         let mut states = shared.bus.subscribe(&[Topic::State]);
-        let reply = shared.begin_connect_intent(target.clone(), crate::flow::Intent::Switch).await;
-        assert!(matches!(reply, Outcome::Ok { response: Response::Accepted }));
+        let reply = shared
+            .begin_connect_intent(target.clone(), crate::flow::Intent::Switch)
+            .await;
+        assert!(matches!(
+            reply,
+            Outcome::Ok {
+                response: Response::Accepted
+            }
+        ));
         *shared.state.lock().await = connected(RunMode::Proxy);
         drop(gate);
 
-        let event = tokio::time::timeout(std::time::Duration::from_secs(3), states.recv()).await.unwrap();
-        assert!(matches!(event, Some(Event::State { view }) if view.stage == Stage::Connecting
-            && view.mode == Some(RunMode::Proxy) && view.node_id == Some(target)));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(3), states.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(event, Some(Event::State { view }) if view.stage == Stage::Connecting
+            && view.mode == Some(RunMode::Proxy) && view.node_id == Some(target))
+        );
         let _finished = shared.session_gate.acquire().await.unwrap();
         std::fs::remove_dir_all(config.state_dir).unwrap();
     }
@@ -590,21 +680,36 @@ mod tests {
     async fn restart_finishes_failed_shutdown() {
         let config = daemon_config("shutdown");
         let socket = config.state_dir.join("h");
-        let daemon = crate::Daemon::bootstrap_with_helper(config.clone(), &socket).await.unwrap();
+        let daemon = crate::Daemon::bootstrap_with_helper(config.clone(), &socket)
+            .await
+            .unwrap();
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let owned = SessionRef { id: "session".into(), interface: "utun-test".into() };
+        let owned = SessionRef {
+            id: "session".into(),
+            interface: "utun-test".into(),
+        };
         daemon.shared.tun.remember(&owned).unwrap();
 
         let (shutdown, stopping) = tokio::sync::oneshot::channel();
         let service = async {
             daemon.shared.begin_disconnect_intent();
-            let error = daemon.bind().await.unwrap().serve(stopping).await.unwrap_err();
+            let error = daemon
+                .bind()
+                .await
+                .unwrap()
+                .serve(stopping)
+                .await
+                .unwrap_err();
             assert_eq!(error.message, "DNS restore failed");
-            let restarted = crate::Daemon::bootstrap_with_helper(config.clone(), &socket).await.unwrap();
+            let restarted = crate::Daemon::bootstrap_with_helper(config.clone(), &socket)
+                .await
+                .unwrap();
             assert!(!restarted.shared.tun.record.exists());
         };
         let helper = async {
-            let down = Request::TunDown { session: owned.clone() };
+            let down = Request::TunDown {
+                session: owned.clone(),
+            };
             let mut interrupted = accept_status(&listener, Some(&owned)).await;
             assert_eq!(read_request_frame(&mut interrupted).await, down);
             drop(interrupted);
@@ -612,16 +717,21 @@ mod tests {
 
             let mut first = accept_status(&listener, Some(&owned)).await;
             assert_eq!(read_request_frame(&mut first).await, down);
-            assert!(matches!(crate::Daemon::bootstrap_with_helper(config.clone(), &socket).await,
-                Err(error) if error.code == ErrorCode::Conflict));
+            assert!(
+                matches!(crate::Daemon::bootstrap_with_helper(config.clone(), &socket).await,
+                Err(error) if error.code == ErrorCode::Conflict)
+            );
             let error = ErrorBody::new(ErrorCode::Io, "DNS restore failed");
             write_response_frame(&mut first, &Response::Error { error }).await;
             let mut next = accept_status(&listener, Some(&owned)).await;
             assert_eq!(read_request_frame(&mut next).await, down);
             write_response_frame(&mut next, &Response::Ok).await;
         };
-        tokio::time::timeout(std::time::Duration::from_secs(3), async { tokio::join!(service, helper) })
-            .await.expect("startup should complete after rollback");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(service, helper)
+        })
+        .await
+        .expect("startup should complete after rollback");
         std::fs::remove_dir_all(config.state_dir).unwrap();
     }
 
@@ -631,25 +741,42 @@ mod tests {
         use tp_contract::model::{NodeId, RunMode, Stage};
         let config = daemon_config("core-exit");
         let socket = config.state_dir.join("h");
-        let daemon = crate::Daemon::bootstrap_with_helper(config.clone(), &socket).await.unwrap();
+        let daemon = crate::Daemon::bootstrap_with_helper(config.clone(), &socket)
+            .await
+            .unwrap();
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let owned = SessionRef { id: "session".into(), interface: "utun-test".into() };
+        let owned = SessionRef {
+            id: "session".into(),
+            interface: "utun-test".into(),
+        };
         daemon.shared.tun.remember(&owned).unwrap();
         *daemon.shared.state.lock().await = tp_state::State::Connected {
-            mode: RunMode::Tun, node_id: NodeId::new("test"), pid: 123, ready_at_ms: 1, connected_since_ms: 1,
+            mode: RunMode::Tun,
+            node_id: NodeId::new("test"),
+            pid: 123,
+            ready_at_ms: 1,
+            connected_since_ms: 1,
         };
 
         let helper = async {
-            let down = Request::TunDown { session: owned.clone() };
+            let down = Request::TunDown {
+                session: owned.clone(),
+            };
             let mut first = accept_status(&listener, Some(&owned)).await;
             assert_eq!(read_request_frame(&mut first).await, down);
-            assert_eq!(daemon.shared.snapshot_state().await.stage(), Stage::Disconnecting);
+            assert_eq!(
+                daemon.shared.snapshot_state().await.stage(),
+                Stage::Disconnecting
+            );
             let error = ErrorBody::new(ErrorCode::Io, "DNS restore failed");
             write_response_frame(&mut first, &Response::Error { error }).await;
 
             let mut second = accept_status(&listener, Some(&owned)).await;
             assert_eq!(read_request_frame(&mut second).await, down);
-            assert_eq!(daemon.shared.snapshot_state().await.stage(), Stage::Disconnecting);
+            assert_eq!(
+                daemon.shared.snapshot_state().await.stage(),
+                Stage::Disconnecting
+            );
             assert!(daemon.shared.tun.record.exists());
             write_response_frame(&mut second, &Response::Ok).await;
         };
@@ -657,21 +784,34 @@ mod tests {
             let (old_sender, old_core) = tokio::sync::mpsc::channel(1);
             drop(old_sender); // A switch already stopped this core and installed the replacement.
             daemon.shared.on_core_died(Some(1), &old_core).await;
-            assert_eq!(daemon.shared.snapshot_state().await.stage(), Stage::Connected);
+            assert_eq!(
+                daemon.shared.snapshot_state().await.stage(),
+                Stage::Connected
+            );
             assert!(daemon.shared.tun.record.exists());
 
             let (_sender, current_core) = tokio::sync::mpsc::channel(1);
             daemon.shared.on_core_died(Some(1), &current_core).await;
-            assert!(!daemon.shared.tun.record.exists(), "Xray exited but the tunnel is still active");
-            let tp_state::State::Disconnected { last_error: Some(error) } = daemon.shared.snapshot_state().await
-            else { panic!("expected the crash to be reported after cleanup") };
+            assert!(
+                !daemon.shared.tun.record.exists(),
+                "Xray exited but the tunnel is still active"
+            );
+            let tp_state::State::Disconnected {
+                last_error: Some(error),
+            } = daemon.shared.snapshot_state().await
+            else {
+                panic!("expected the crash to be reported after cleanup")
+            };
             assert_eq!(error.code, ErrorCode::CoreExitedEarly);
             let detail = error.detail.unwrap();
             assert_eq!(detail["exit_code"], 1);
             assert_eq!(detail["reason"], "connection_interrupted");
         };
-        tokio::time::timeout(std::time::Duration::from_secs(3), async { tokio::join!(crash, helper) })
-            .await.expect("cleanup should finish after Xray exits");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(crash, helper)
+        })
+        .await
+        .expect("cleanup should finish after Xray exits");
         std::fs::remove_dir_all(config.state_dir).unwrap();
     }
 
@@ -681,32 +821,52 @@ mod tests {
         use tp_contract::model::{NodeId, RunMode, Stage};
         let config = daemon_config("disconnect");
         let socket = config.state_dir.join("h");
-        let daemon = crate::Daemon::bootstrap_with_helper(config.clone(), &socket).await.unwrap();
+        let daemon = crate::Daemon::bootstrap_with_helper(config.clone(), &socket)
+            .await
+            .unwrap();
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let owned = SessionRef { id: "session".into(), interface: "utun-test".into() };
+        let owned = SessionRef {
+            id: "session".into(),
+            interface: "utun-test".into(),
+        };
         daemon.shared.tun.remember(&owned).unwrap();
         *daemon.shared.state.lock().await = tp_state::State::Connected {
-            mode: RunMode::Tun, node_id: NodeId::new("test"), pid: 123, ready_at_ms: 1, connected_since_ms: 1,
+            mode: RunMode::Tun,
+            node_id: NodeId::new("test"),
+            pid: 123,
+            ready_at_ms: 1,
+            connected_since_ms: 1,
         };
 
         let disconnect = async {
             daemon.shared.disconnect_flow().await;
-            assert_eq!(daemon.shared.snapshot_state().await.stage(), Stage::Disconnected);
+            assert_eq!(
+                daemon.shared.snapshot_state().await.stage(),
+                Stage::Disconnected
+            );
             assert!(!daemon.shared.tun.record.exists());
         };
         let helper = async {
-            let down = Request::TunDown { session: owned.clone() };
+            let down = Request::TunDown {
+                session: owned.clone(),
+            };
             let mut first = accept_status(&listener, Some(&owned)).await;
             assert_eq!(read_request_frame(&mut first).await, down);
             drop(first);
-            assert_eq!(daemon.shared.snapshot_state().await.stage(), Stage::Disconnecting);
+            assert_eq!(
+                daemon.shared.snapshot_state().await.stage(),
+                Stage::Disconnecting
+            );
             // The new helper has lost its in-memory handle. Ask it to check the saved snapshot.
             let mut next = accept_status(&listener, None).await;
             assert_eq!(read_request_frame(&mut next).await, down);
             write_response_frame(&mut next, &Response::Ok).await;
         };
-        tokio::time::timeout(std::time::Duration::from_secs(3), async { tokio::join!(disconnect, helper) })
-            .await.expect("disconnect should complete over the new helper connection");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(disconnect, helper)
+        })
+        .await
+        .expect("disconnect should complete over the new helper connection");
         drop(daemon);
         std::fs::remove_dir_all(config.state_dir).unwrap();
     }
@@ -722,7 +882,9 @@ mod tests {
             write_response_frame(&mut stream, &Response::Ok).await;
         });
 
-        let mut client = HelperClient { stream: daemon_side };
+        let mut client = HelperClient {
+            stream: daemon_side,
+        };
         let error = client
             .tun_up(TunUpArgs {
                 addresses: vec!["198.18.0.1/15".into()],
@@ -741,7 +903,10 @@ mod tests {
     #[tokio::test]
     async fn helper_errors_are_propagated_verbatim() {
         let (helper_side, daemon_side) = UnixStream::pair().unwrap();
-        let original = ErrorBody::new(ErrorCode::PermissionDenied, "Peer signature verification failed");
+        let original = ErrorBody::new(
+            ErrorCode::PermissionDenied,
+            "Peer signature verification failed",
+        );
         let sent = original.clone();
 
         let helper = tokio::spawn(async move {
@@ -750,7 +915,9 @@ mod tests {
             write_response_frame(&mut stream, &Response::Error { error: sent }).await;
         });
 
-        let mut client = HelperClient { stream: daemon_side };
+        let mut client = HelperClient {
+            stream: daemon_side,
+        };
         let error = client
             .exchange(Request::Status)
             .await

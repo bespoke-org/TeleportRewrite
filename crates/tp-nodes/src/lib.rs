@@ -79,14 +79,19 @@ impl Catalog {
     }
 
     pub fn get(&self, id: &NodeId) -> Option<&ParsedNode> {
-        self.sources.iter().flat_map(|entry| entry.nodes.iter()).find(|node| node.id == *id)
+        self.sources
+            .iter()
+            .flat_map(|entry| entry.nodes.iter())
+            .find(|node| node.id == *id)
     }
 
     /// Select an existing catalog node without predicting availability. Missing IDs return NotFound.
     pub fn select(&mut self, id: &NodeId) -> Result<(), ErrorBody> {
         if self.get(id).is_none() {
-            return Err(not_found(format!("Node {id} is absent from the current catalog"))
-                .with_detail(serde_json::json!({ "node_id": id.as_str() })));
+            return Err(
+                not_found(format!("Node {id} is absent from the current catalog"))
+                    .with_detail(serde_json::json!({ "node_id": id.as_str() })),
+            );
         }
         self.selected = Some(id.clone());
         Ok(())
@@ -123,10 +128,15 @@ impl Catalog {
     /// Convert to the minimal shape used by tp-xrayconf. Return NotFound for a missing ID.
     pub fn outbound_spec(&self, id: &NodeId) -> Result<OutboundSpec, ErrorBody> {
         let node = self.get(id).ok_or_else(|| {
-            not_found(format!("Cannot generate configuration: node {id} is absent from the current catalog"))
-                .with_detail(serde_json::json!({ "node_id": id.as_str() }))
+            not_found(format!(
+                "Cannot generate configuration: node {id} is absent from the current catalog"
+            ))
+            .with_detail(serde_json::json!({ "node_id": id.as_str() }))
         })?;
-        Ok(OutboundSpec { node_id: node.id.clone(), outbound: node.outbound.clone() })
+        Ok(OutboundSpec {
+            node_id: node.id.clone(),
+            outbound: node.outbound.clone(),
+        })
     }
 
     /// Read the saved selection via tp-settings. Corrupt files produce an error rather than an empty
@@ -152,24 +162,38 @@ mod tests {
 
     fn parsed(protocol: &str, host: &str, name: &str) -> ParsedNode {
         // Create fixtures with the real parser to match production data.
-        let line = format!("{protocol}://uuid-{name}@{host}:443?encryption=none&security=none#{name}");
-        tp_subs::parse_links(&line).expect("build test node").remove(0)
+        let line =
+            format!("{protocol}://uuid-{name}@{host}:443?encryption=none&security=none#{name}");
+        tp_subs::parse_links(&line)
+            .expect("build test node")
+            .remove(0)
     }
 
     fn sub_source(id: &str) -> NodeSource {
-        NodeSource::Subscription { id: SubscriptionId::new(id) }
+        NodeSource::Subscription {
+            id: SubscriptionId::new(id),
+        }
     }
 
     #[test]
     fn replace_and_list_keeps_source_attribution() {
         let mut catalog = Catalog::new();
-        catalog.replace_source(sub_source("s1"), vec![parsed("vless", "a.example.com", "A")]);
-        catalog.replace_source(NodeSource::Manual, vec![parsed("trojan", "b.example.com", "B")]);
+        catalog.replace_source(
+            sub_source("s1"),
+            vec![parsed("vless", "a.example.com", "A")],
+        );
+        catalog.replace_source(
+            NodeSource::Manual,
+            vec![parsed("trojan", "b.example.com", "B")],
+        );
 
         let views = catalog.list();
         assert_eq!(views.len(), 2);
         assert_eq!(views[0].source, sub_source("s1"));
-        assert_eq!(views[0].probe, None, "the catalog does not produce latency measurements");
+        assert_eq!(
+            views[0].probe, None,
+            "the catalog does not produce latency measurements"
+        );
         assert_eq!(views[1].source, NodeSource::Manual);
     }
 
@@ -185,8 +209,13 @@ mod tests {
     #[test]
     fn select_unknown_node_is_not_found() {
         let mut catalog = Catalog::new();
-        catalog.replace_source(sub_source("s1"), vec![parsed("vless", "a.example.com", "A")]);
-        let err = catalog.select(&NodeId::new("does-not-exist")).expect_err("expected not_found");
+        catalog.replace_source(
+            sub_source("s1"),
+            vec![parsed("vless", "a.example.com", "A")],
+        );
+        let err = catalog
+            .select(&NodeId::new("does-not-exist"))
+            .expect_err("expected not_found");
         assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
     }
 
@@ -201,12 +230,22 @@ mod tests {
         assert!(catalog.selected_view().expect("still present").is_some());
 
         // Refresh removes the old node and replaces it with one with a different hostname.
-        catalog.replace_source(sub_source("s1"), vec![parsed("vless", "new.example.com", "NEW")]);
+        catalog.replace_source(
+            sub_source("s1"),
+            vec![parsed("vless", "new.example.com", "NEW")],
+        );
 
-        assert_eq!(catalog.selected(), Some(old.id.clone()), "remembered selection must remain unchanged");
+        assert_eq!(
+            catalog.selected(),
+            Some(old.id.clone()),
+            "remembered selection must remain unchanged"
+        );
         let err = catalog.selected_view().expect_err("expected not_found");
         assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
-        assert!(catalog.outbound_spec(&old.id).is_err(), "old ID cannot generate a configuration");
+        assert!(
+            catalog.outbound_spec(&old.id).is_err(),
+            "old ID cannot generate a configuration"
+        );
     }
 
     #[test]
@@ -225,10 +264,15 @@ mod tests {
         let mut catalog = Catalog::new();
         let node = parsed("vless", "a.example.com", "A");
         catalog.replace_source(sub_source("s1"), vec![node.clone()]);
-        let spec = catalog.outbound_spec(&node.id).expect("convert to OutboundSpec");
+        let spec = catalog
+            .outbound_spec(&node.id)
+            .expect("convert to OutboundSpec");
         assert_eq!(spec.node_id, node.id);
         assert_eq!(spec.outbound["protocol"], json!("vless"));
-        assert!(spec.outbound.get("tag").is_none(), "tp-xrayconf supplies the tag");
+        assert!(
+            spec.outbound.get("tag").is_none(),
+            "tp-xrayconf supplies the tag"
+        );
     }
 
     #[test]
@@ -244,6 +288,9 @@ mod tests {
         catalog.select(&node.id).expect("select");
         catalog.persist_selection(&path).expect("save");
 
-        assert_eq!(Catalog::load_selection(&path).expect("read back"), Some(node.id));
+        assert_eq!(
+            Catalog::load_selection(&path).expect("read back"),
+            Some(node.id)
+        );
     }
 }

@@ -77,7 +77,10 @@ pub(crate) fn render(stream: &Stream, raw: &str) -> Result<Value, ErrorBody> {
             }
             if !stream.fingerprint.is_empty() {
                 // Preserve a supplied uTLS fingerprint because it affects active-probing resistance.
-                tls.insert("fingerprint".into(), Value::String(stream.fingerprint.clone()));
+                tls.insert(
+                    "fingerprint".into(),
+                    Value::String(stream.fingerprint.clone()),
+                );
             }
             out.insert("tlsSettings".into(), Value::Object(tls));
         }

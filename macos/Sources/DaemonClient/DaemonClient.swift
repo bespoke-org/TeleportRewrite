@@ -11,8 +11,10 @@ package struct DaemonClient: Sendable {
     }
 
     @concurrent
-    package func observe(onErrorNotice: @Sendable (DaemonFailure) async -> Void = { _ in },
-                         _ publish: @Sendable (DaemonStatus) async -> Void) async {
+    package func observe(
+        onErrorNotice: @Sendable (DaemonFailure) async -> Void = { _ in },
+        _ publish: @Sendable (DaemonStatus) async -> Void
+    ) async {
         let initialDelay = Duration.milliseconds(250)
         var retryDelay = initialDelay
         while !Task.isCancelled {
@@ -44,7 +46,8 @@ package struct DaemonClient: Sendable {
     package func destinationList() async throws -> DestinationList {
         let (_, list) = try await open { connection in
             guard case .nodes(let nodes) = try await request(.listNodes, on: connection),
-                  case .settings(let savedID) = try await request(.getSettings, on: connection) else {
+                case .settings(let savedID) = try await request(.getSettings, on: connection)
+            else {
                 throw DaemonProtocolError.unexpectedFrame
             }
             return DestinationList(nodes: nodes, savedNodeID: savedID)
@@ -58,7 +61,9 @@ package struct DaemonClient: Sendable {
             try Task.checkCancellation()
             let reply = try await request(.change(change), on: connection)
             switch (change, reply) {
-            case (.save, .ok), (.switchTo, .accepted), (.connect, .accepted), (.disconnect, .accepted): break
+            case (.save, .ok), (.switchTo, .accepted), (.connect, .accepted),
+                (.disconnect, .accepted):
+                break
             default: throw DaemonProtocolError.unexpectedFrame
             }
         }
@@ -67,10 +72,12 @@ package struct DaemonClient: Sendable {
     private func open<Value: Sendable>(
         _ read: @escaping @Sendable (NetworkConnection<TCP>) async throws -> Value
     ) async throws -> (NetworkConnection<TCP>, Value) {
-        let (failures, signal) = AsyncStream<NWError>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let (failures, signal) = AsyncStream<NWError>.makeStream(
+            bufferingPolicy: .bufferingNewest(1))
         let connection = NetworkConnection(to: .unix(path: path)) { TCP() }
             .onStateUpdate { _, state in
-                // Network.framework waits for a missing Unix socket to appear. Retry with a fresh connection.
+                // Network.framework waits for a missing Unix socket to appear. Retry with a fresh
+                // connection.
                 if case .waiting(let error) = state { signal.yield(error) }
             }
         defer { signal.finish() }
@@ -95,15 +102,20 @@ package struct DaemonClient: Sendable {
         return (connection, result)
     }
 
-    private func subscribeAndReadStatus(_ connection: NetworkConnection<TCP>) async throws -> ConnectionSnapshot {
+    private func subscribeAndReadStatus(_ connection: NetworkConnection<TCP>) async throws
+        -> ConnectionSnapshot
+    {
         guard case .subscribed = try await request(.subscribe, on: connection),
-              case .status(let snapshot) = try await request(.status, on: connection) else {
+            case .status(let snapshot) = try await request(.status, on: connection)
+        else {
             throw DaemonProtocolError.unexpectedFrame
         }
         return snapshot
     }
 
-    private func request(_ request: DaemonRequest, on connection: NetworkConnection<TCP>) async throws -> IncomingFrame.Reply {
+    private func request(_ request: DaemonRequest, on connection: NetworkConnection<TCP>)
+        async throws -> IncomingFrame.Reply
+    {
         try await connection.send(request.frame())
         while true {
             let frame = try await readFrame(connection)

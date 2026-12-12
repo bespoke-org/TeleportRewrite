@@ -80,9 +80,13 @@ impl StatsClient {
             tokio::time::timeout(CONNECT_DEADLINE, tokio::net::TcpStream::connect(api_addr))
                 .await
                 .map_err(|_| {
-                    io_error(format!("Timed out connecting to API inbound {api_addr} after {CONNECT_DEADLINE:?}"))
+                    io_error(format!(
+                        "Timed out connecting to API inbound {api_addr} after {CONNECT_DEADLINE:?}"
+                    ))
                 })?
-                .map_err(|e| io_error(format!("Failed to connect to API inbound {api_addr}: {e}")))?;
+                .map_err(|e| {
+                    io_error(format!("Failed to connect to API inbound {api_addr}: {e}"))
+                })?;
         // Disable Nagle's algorithm to reduce round-trip latency for small stats messages.
         let _ = stream.set_nodelay(true);
 
@@ -134,16 +138,26 @@ impl StatsClient {
             .map_err(|e| io_error(format!("Failed to send StatsService request: {e}")))?;
 
         body_tx
-            .send_data(Bytes::from(encode_grpc_frame(&encode_query_stats_request(""))), true)
+            .send_data(
+                Bytes::from(encode_grpc_frame(&encode_query_stats_request(""))),
+                true,
+            )
             .map_err(|e| io_error(format!("Failed to send StatsService request body: {e}")))?;
 
         let response = tokio::time::timeout(SAMPLE_DEADLINE, response)
             .await
-            .map_err(|_| io_error(format!("Timed out waiting for StatsService response after {SAMPLE_DEADLINE:?}")))?
+            .map_err(|_| {
+                io_error(format!(
+                    "Timed out waiting for StatsService response after {SAMPLE_DEADLINE:?}"
+                ))
+            })?
             .map_err(|e| io_error(format!("Failed to receive StatsService response: {e}")))?;
 
         if response.status() != http::StatusCode::OK {
-            return Err(io_error(format!("StatsService returned HTTP {}", response.status())));
+            return Err(io_error(format!(
+                "StatsService returned HTTP {}",
+                response.status()
+            )));
         }
 
         let mut body = response.into_body();
@@ -153,9 +167,9 @@ impl StatsClient {
                 .await
                 .map_err(|_| io_error("Timed out reading StatsService response body"))?;
             match chunk {
-                Some(chunk) => buf.extend_from_slice(
-                    &chunk.map_err(|e| io_error(format!("Failed to read StatsService response body: {e}")))?,
-                ),
+                Some(chunk) => buf.extend_from_slice(&chunk.map_err(|e| {
+                    io_error(format!("Failed to read StatsService response body: {e}"))
+                })?),
                 None => break,
             }
         }
@@ -226,7 +240,11 @@ fn parse_traffic_counter(name: &str) -> Option<CounterParts<'_>> {
     if tag.is_empty() {
         return None;
     }
-    Some(CounterParts { direction, tag, flow })
+    Some(CounterParts {
+        direction,
+        tag,
+        flow,
+    })
 }
 
 /// Epoch milliseconds, clamped to at least 1 for the sampled_at_ms contract.
@@ -243,7 +261,10 @@ mod tests {
     use super::*;
 
     fn stat(name: &str, value: i64) -> StatEntry {
-        StatEntry { name: name.into(), value }
+        StatEntry {
+            name: name.into(),
+            value,
+        }
     }
 
     /// Inbound downlink corresponds to the user's download, matching StatsView.
@@ -306,14 +327,19 @@ mod tests {
     #[test]
     fn sampled_at_is_a_real_nonzero_clock() {
         let ms = now_ms();
-        assert!(ms > 1_700_000_000_000, "expected epoch milliseconds rather than a counter: {ms}");
+        assert!(
+            ms > 1_700_000_000_000,
+            "expected epoch milliseconds rather than a counter: {ms}"
+        );
     }
 
     /// connect must fail when the API is unreachable instead of producing a client that fails only at
     /// sample time.
     #[tokio::test]
     async fn connect_fails_when_nothing_listens() {
-        let err = StatsClient::connect("127.0.0.1:1".parse().unwrap()).await.unwrap_err();
+        let err = StatsClient::connect("127.0.0.1:1".parse().unwrap())
+            .await
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::Io);
     }
 }

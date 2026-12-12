@@ -163,14 +163,26 @@ fn start_subscription_server(body: String) -> (SocketAddr, Arc<AtomicUsize>) {
 
 /// Perform a SOCKS5 handshake and CONNECT, then return the HTTP response body.
 async fn socks5_get(socks: SocketAddr, host: &str, port: u16, path: &str) -> Vec<u8> {
-    let mut stream = TcpStream::connect(socks).await.expect("connect to daemon SOCKS listener");
+    let mut stream = TcpStream::connect(socks)
+        .await
+        .expect("connect to daemon SOCKS listener");
     stream.set_nodelay(true).expect("nodelay");
 
     // 1. Negotiate unauthenticated SOCKS.
-    stream.write_all(&[0x05, 0x01, 0x00]).await.expect("write greeting");
+    stream
+        .write_all(&[0x05, 0x01, 0x00])
+        .await
+        .expect("write greeting");
     let mut greeting = [0u8; 2];
-    stream.read_exact(&mut greeting).await.expect("read greeting reply");
-    assert_eq!(greeting, [0x05, 0x00], "daemon SOCKS listener must accept unauthenticated connections");
+    stream
+        .read_exact(&mut greeting)
+        .await
+        .expect("read greeting reply");
+    assert_eq!(
+        greeting,
+        [0x05, 0x00],
+        "daemon SOCKS listener must accept unauthenticated connections"
+    );
 
     // 2. CONNECT to the origin on 127.0.0.1.
     let ip: std::net::Ipv4Addr = host.parse().expect("test uses IPv4 only");
@@ -179,7 +191,10 @@ async fn socks5_get(socks: SocketAddr, host: &str, port: u16, path: &str) -> Vec
     request.extend_from_slice(&port.to_be_bytes());
     stream.write_all(&request).await.expect("write CONNECT");
     let mut head = [0u8; 4];
-    stream.read_exact(&mut head).await.expect("read CONNECT reply");
+    stream
+        .read_exact(&mut head)
+        .await
+        .expect("read CONNECT reply");
     assert_eq!(head[1], 0x00, "CONNECT must succeed (reply={})", head[1]);
     match head[3] {
         0x01 => {
@@ -200,11 +215,16 @@ async fn socks5_get(socks: SocketAddr, host: &str, port: u16, path: &str) -> Vec
     }
 
     // 3. Send an HTTP GET and read until the peer closes.
-    let request =
-        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).await.expect("write request");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write request");
     let mut all = Vec::new();
-    stream.read_to_end(&mut all).await.expect("read response body");
+    stream
+        .read_to_end(&mut all)
+        .await
+        .expect("read response body");
     let split = all
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -218,7 +238,13 @@ async fn wait_for_stage(
     want: Stage,
     deadline: Duration,
 ) -> ConnectionView {
-    wait_for_state(events, &format!("{want:?}"), move |view| view.stage == want, deadline).await
+    wait_for_state(
+        events,
+        &format!("{want:?}"),
+        move |view| view.stage == want,
+        deadline,
+    )
+    .await
 }
 
 /// Wait for a state event matching a predicate.
@@ -257,7 +283,9 @@ where
     };
     match tokio::time::timeout(deadline, wait).await {
         Ok(view) => view,
-        Err(_) => panic!("Timed out waiting for {what} after {deadline:?} (see daemon events above)"),
+        Err(_) => {
+            panic!("Timed out waiting for {what} after {deadline:?} (see daemon events above)")
+        }
     }
 }
 
@@ -328,7 +356,8 @@ impl ControlHarness {
             std::fs::write(&subscription_file, body).expect("write local subscription file");
         }
         if let Some(state) = saved_subscriptions {
-            std::fs::write(dir.join("subscriptions.json"), state).expect("write subscription state file");
+            std::fs::write(dir.join("subscriptions.json"), state)
+                .expect("write subscription state file");
         }
         let socket_path = dir.join("daemon.sock");
         let daemon = Daemon::bootstrap(DaemonConfig {
@@ -350,14 +379,24 @@ impl ControlHarness {
         let client = tp_ipc::Client::connect(&socket_path, "subs-e2e")
             .await
             .expect("connect IPC client to daemon");
-        ControlHarness { dir, client, shutdown_tx: Some(shutdown_tx), serve }
+        ControlHarness {
+            dir,
+            client,
+            shutdown_tx: Some(shutdown_tx),
+            serve,
+        }
     }
 
     /// Signal shutdown, await serve within its deadline, and remove the temporary directory. Failed
     /// assertions leave artifacts for diagnosis.
     async fn shutdown(self) {
         // Destructure once to avoid holding a partially moved self across await.
-        let ControlHarness { dir, client, shutdown_tx, serve } = self;
+        let ControlHarness {
+            dir,
+            client,
+            shutdown_tx,
+            serve,
+        } = self;
         // Release the IPC client so the daemon can finish the connection.
         drop(client);
         if let Some(tx) = shutdown_tx {
@@ -374,11 +413,20 @@ async fn disconnected_switch_is_rejected() {
     let source = format!("vless://{UUID_1}@127.0.0.1:443?encryption=none#Test");
     let harness = ControlHarness::start("idle-switch", Some(&source)).await;
     let Response::Nodes { nodes } = harness.client.request(Request::ListNodes).await.unwrap()
-    else { panic!("expected nodes") };
-    let switch = Request::SwitchNode { node_id: nodes[0].id.clone() };
-    assert_eq!(harness.client.request(switch).await.unwrap_err().code, ErrorCode::Conflict);
+    else {
+        panic!("expected nodes")
+    };
+    let switch = Request::SwitchNode {
+        node_id: nodes[0].id.clone(),
+    };
+    assert_eq!(
+        harness.client.request(switch).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
     let Response::Settings(settings) = harness.client.request(Request::GetSettings).await.unwrap()
-    else { panic!("expected settings") };
+    else {
+        panic!("expected settings")
+    };
     assert_eq!(settings.selected_node, None);
     harness.shutdown().await;
 }
@@ -389,15 +437,32 @@ async fn failed_destination_save_keeps_the_previous_selection() {
     let source = format!("vless://{UUID_1}@127.0.0.1:443?encryption=none#Test");
     let harness = ControlHarness::start("pick-save", Some(&source)).await;
     let Response::Nodes { nodes } = harness.client.request(Request::ListNodes).await.unwrap()
-    else { panic!("expected nodes") };
+    else {
+        panic!("expected nodes")
+    };
     let id = nodes[0].id.clone();
     std::fs::create_dir(harness.dir.join("settings.json")).unwrap(); // Reject atomic replacement.
 
-    let patch = tp_contract::model::SettingsPatch { selected_node: Some(id.clone()), ..Default::default() };
-    for request in [Request::PatchSettings { patch }, Request::Connect { node_id: id, mode: RunMode::Tun }] {
-        assert_eq!(harness.client.request(request).await.unwrap_err().code, ErrorCode::Io);
-        let Response::Settings(settings) = harness.client.request(Request::GetSettings).await.unwrap()
-        else { panic!("expected settings") };
+    let patch = tp_contract::model::SettingsPatch {
+        selected_node: Some(id.clone()),
+        ..Default::default()
+    };
+    for request in [
+        Request::PatchSettings { patch },
+        Request::Connect {
+            node_id: id,
+            mode: RunMode::Tun,
+        },
+    ] {
+        assert_eq!(
+            harness.client.request(request).await.unwrap_err().code,
+            ErrorCode::Io
+        );
+        let Response::Settings(settings) =
+            harness.client.request(Request::GetSettings).await.unwrap()
+        else {
+            panic!("expected settings")
+        };
         assert_eq!(settings.selected_node, None);
     }
     harness.shutdown().await;
@@ -405,7 +470,11 @@ async fn failed_destination_save_keeps_the_previous_selection() {
 
 /// Check the response variant here so the tests can focus on the list contents.
 async fn list_subscriptions(client: &tp_ipc::Client) -> Vec<SubscriptionView> {
-    match client.request(Request::ListSubscriptions).await.expect("ListSubscriptions response") {
+    match client
+        .request(Request::ListSubscriptions)
+        .await
+        .expect("ListSubscriptions response")
+    {
         Response::Subscriptions { subscriptions } => subscriptions,
         other => panic!("ListSubscriptions expected Subscriptions, got {other:?}"),
     }
@@ -430,12 +499,25 @@ async fn probe_reports_xray_diagnostic_for_config_on_stdin() {
             socks_addr: "127.0.0.1:0".parse().unwrap(),
         }],
     };
-    let results = tp_probe::Prober::new("http://127.0.0.1/").unwrap().run(&plan).await.unwrap();
-    let error = results[0].error.as_ref().expect("Xray must reject the unknown protocol");
+    let results = tp_probe::Prober::new("http://127.0.0.1/")
+        .unwrap()
+        .run(&plan)
+        .await
+        .unwrap();
+    let error = results[0]
+        .error
+        .as_ref()
+        .expect("Xray must reject the unknown protocol");
     assert_eq!(error.code, ErrorCode::CoreExitedEarly);
     let detail = error.detail.as_ref().expect("Xray exit details");
     let lines = detail["recent_output"].as_array().expect("Xray output");
-    assert!(lines.iter().any(|line| line.as_str().unwrap_or("").contains("unknown-probe-protocol")), "{detail}");
+    assert!(
+        lines.iter().any(|line| line
+            .as_str()
+            .unwrap_or("")
+            .contains("unknown-probe-protocol")),
+        "{detail}"
+    );
     std::fs::remove_dir(dir).expect("a failed probe must leave the working directory empty");
 }
 
@@ -473,8 +555,11 @@ async fn real_xray_end_to_end() {
         }]
     });
     let server_config_path = dir.join("server.json");
-    std::fs::write(&server_config_path, serde_json::to_vec_pretty(&server_config).unwrap())
-        .expect("write server configuration");
+    std::fs::write(
+        &server_config_path,
+        serde_json::to_vec_pretty(&server_config).unwrap(),
+    )
+    .expect("write server configuration");
     // Use tp-datapath's event-driven readiness check for the VLESS listener.
     let mut server = tp_datapath::start(&DatapathSpec {
         xray_bin: which::which(&xray).expect("locate the test Xray server executable"),
@@ -546,7 +631,10 @@ async fn real_xray_end_to_end() {
         Capability::NodeImport,
         Capability::SubscriptionFetch,
     ] {
-        assert!(hello.capabilities.contains(&expected), "missing capability {expected:?}");
+        assert!(
+            hello.capabilities.contains(&expected),
+            "missing capability {expected:?}"
+        );
     }
 
     let mut events = client.events();
@@ -554,9 +642,23 @@ async fn real_xray_end_to_end() {
         Response::Nodes { nodes } => nodes,
         other => panic!("ListNodes expected Nodes, got {other:?}"),
     };
-    assert_eq!(nodes.len(), 2, "local subscription must contain two nodes: {nodes:?}");
-    let node1 = nodes.iter().find(|n| n.name == "n1").expect("n1").id.clone();
-    let node2 = nodes.iter().find(|n| n.name == "n2").expect("n2").id.clone();
+    assert_eq!(
+        nodes.len(),
+        2,
+        "local subscription must contain two nodes: {nodes:?}"
+    );
+    let node1 = nodes
+        .iter()
+        .find(|n| n.name == "n1")
+        .expect("n1")
+        .id
+        .clone();
+    let node2 = nodes
+        .iter()
+        .find(|n| n.name == "n2")
+        .expect("n2")
+        .id
+        .clone();
     eprintln!("[e2e] Nodes {node1} / {node2}");
 
     // 4.5. Import a node manually via ImportNodes.
@@ -564,10 +666,15 @@ async fn real_xray_end_to_end() {
     // appears in the catalog under Manual.
     let payload = "vless://11111111-2222-3333-4444-555555555555@imported.example.com:443?encryption=none&security=tls#ImportedNode";
     let response = client
-        .request(Request::ImportNodes { payload: payload.to_string() })
+        .request(Request::ImportNodes {
+            payload: payload.to_string(),
+        })
         .await
         .expect("ImportNodes response");
-    assert!(matches!(response, Response::Ok), "import must succeed, got {response:?}");
+    assert!(
+        matches!(response, Response::Ok),
+        "import must succeed, got {response:?}"
+    );
     let imported = match client.request(Request::ListNodes).await.expect("ListNodes") {
         Response::Nodes { nodes } => nodes,
         other => panic!("ListNodes expected Nodes, got {other:?}"),
@@ -578,25 +685,48 @@ async fn real_xray_end_to_end() {
             .any(|node| node.name == "ImportedNode" && node.source == NodeSource::Manual),
         "imported node must appear in the catalog under Manual: {imported:?}"
     );
-    assert_eq!(imported.len(), 3, "expected two local subscription nodes and one manual node: {imported:?}");
+    assert_eq!(
+        imported.len(),
+        3,
+        "expected two local subscription nodes and one manual node: {imported:?}"
+    );
     eprintln!("[e2e] Node count after manual import: {}", imported.len());
 
     // 5. Request a connection and wait for the Connected event.
     let response = client
-        .request(Request::Connect { node_id: node1.clone(), mode: RunMode::Proxy })
+        .request(Request::Connect {
+            node_id: node1.clone(),
+            mode: RunMode::Proxy,
+        })
         .await
         .expect("Connect response");
-    assert!(matches!(response, Response::Accepted), "Connect must return Accepted first: {response:?}");
+    assert!(
+        matches!(response, Response::Accepted),
+        "Connect must return Accepted first: {response:?}"
+    );
     let connected = wait_for_stage(&mut events, Stage::Connected, CONNECT_DEADLINE).await;
-    let pid1 = connected.datapath.pid.expect("Connected must include a real PID");
-    assert!(connected.datapath.ready_at_ms.is_some(), "Connected must include the readiness timestamp");
+    let pid1 = connected
+        .datapath
+        .pid
+        .expect("Connected must include a real PID");
+    assert!(
+        connected.datapath.ready_at_ms.is_some(),
+        "Connected must include the readiness timestamp"
+    );
     let version = connected.datapath.version.clone().unwrap_or_default();
-    assert!(version.contains("Xray"), "version must come from actual Xray output: {version:?}");
+    assert!(
+        version.contains("Xray"),
+        "version must come from actual Xray output: {version:?}"
+    );
     eprintln!("[e2e] Connected pid={pid1} version={version}");
 
     // 6. Send a SOCKS5 request through the daemon's listener.
     let body = socks5_get(socks_addr, "127.0.0.1", origin_addr.port(), "/generate_204").await;
-    assert_eq!(body.len(), PAYLOAD_LEN, "must receive every byte from the origin");
+    assert_eq!(
+        body.len(),
+        PAYLOAD_LEN,
+        "must receive every byte from the origin"
+    );
     assert_eq!(body, expected_payload(), "body must match the origin");
     eprintln!("[e2e] SOCKS5 request received {} bytes", body.len());
 
@@ -610,8 +740,14 @@ async fn real_xray_end_to_end() {
         stats.downlink_bytes >= PAYLOAD_LEN as u64,
         "downlink must cover the {PAYLOAD_LEN} bytes transferred: {stats:?}"
     );
-    assert!(stats.uplink_bytes > 0, "uplink must include the request bytes: {stats:?}");
-    assert!(stats.sampled_at_ms > 1_700_000_000_000, "sample timestamp must come from the clock");
+    assert!(
+        stats.uplink_bytes > 0,
+        "uplink must include the request bytes: {stats:?}"
+    );
+    assert!(
+        stats.sampled_at_ms > 1_700_000_000_000,
+        "sample timestamp must come from the clock"
+    );
     eprintln!(
         "[e2e] stats uplink={} downlink={} sampled_at_ms={}",
         stats.uplink_bytes, stats.downlink_bytes, stats.sampled_at_ms
@@ -619,10 +755,15 @@ async fn real_xray_end_to_end() {
 
     // 8. Switch nodes, check for a new process, and repeat the request.
     let response = client
-        .request(Request::SwitchNode { node_id: node2.clone() })
+        .request(Request::SwitchNode {
+            node_id: node2.clone(),
+        })
         .await
         .expect("SwitchNode response");
-    assert!(matches!(response, Response::Accepted), "SwitchNode must return Accepted first: {response:?}");
+    assert!(
+        matches!(response, Response::Accepted),
+        "SwitchNode must return Accepted first: {response:?}"
+    );
     let switched = wait_for_state(
         &mut events,
         "Connected on the new PID after switch",
@@ -630,24 +771,43 @@ async fn real_xray_end_to_end() {
         CONNECT_DEADLINE,
     )
     .await;
-    let pid2 = switched.datapath.pid.expect("switched session must have a new PID");
+    let pid2 = switched
+        .datapath
+        .pid
+        .expect("switched session must have a new PID");
     assert_ne!(pid1, pid2, "switching nodes must replace the core process");
-    assert!(!process_alive(pid1), "old core must exit after switching nodes");
+    assert!(
+        !process_alive(pid1),
+        "old core must exit after switching nodes"
+    );
     let body2 = socks5_get(socks_addr, "127.0.0.1", origin_addr.port(), "/generate_204").await;
-    assert_eq!(body2, expected_payload(), "new node must return the entire payload");
-    eprintln!("[e2e] After switch pid={pid2}, received {} bytes again", body2.len());
+    assert_eq!(
+        body2,
+        expected_payload(),
+        "new node must return the entire payload"
+    );
+    eprintln!(
+        "[e2e] After switch pid={pid2}, received {} bytes again",
+        body2.len()
+    );
 
     // Sample the second node's real counters. They must be positive.
     let status = match client.request(Request::Status).await.expect("Status(2)") {
         Response::Status(view) => view,
         other => panic!("Status expected Status, got {other:?}"),
     };
-    let stats2 = status.stats.expect("statistics must be available after switching");
+    let stats2 = status
+        .stats
+        .expect("statistics must be available after switching");
     assert!(stats2.downlink_bytes >= PAYLOAD_LEN as u64, "{stats2:?}");
     eprintln!("[e2e] Post-switch stats downlink={}", stats2.downlink_bytes);
 
     // 9. TailLogs must include the core's own output.
-    let logs = match client.request(Request::TailLogs { lines: 200 }).await.expect("TailLogs") {
+    let logs = match client
+        .request(Request::TailLogs { lines: 200 })
+        .await
+        .expect("TailLogs")
+    {
         Response::Logs { logs } => logs,
         other => panic!("TailLogs expected Logs, got {other:?}"),
     };
@@ -656,10 +816,16 @@ async fn real_xray_end_to_end() {
         "TailLogs must contain actual core output ({} lines returned)",
         logs.len()
     );
-    eprintln!("[e2e] TailLogs returned {} lines including core output", logs.len());
+    eprintln!(
+        "[e2e] TailLogs returned {} lines including core output",
+        logs.len()
+    );
 
     // 10. Disconnect, wait for Disconnected and confirm the process exited.
-    let response = client.request(Request::Disconnect).await.expect("Disconnect response");
+    let response = client
+        .request(Request::Disconnect)
+        .await
+        .expect("Disconnect response");
     assert!(matches!(response, Response::Accepted));
     let disconnected = wait_for_stage(&mut events, Stage::Disconnected, STOP_DEADLINE).await;
     assert!(
@@ -667,24 +833,39 @@ async fn real_xray_end_to_end() {
         "normal disconnect must clear last_error: {:?}",
         disconnected.last_error
     );
-    assert!(!process_alive(pid2), "core process must exit on disconnect (pid={pid2})");
+    assert!(
+        !process_alive(pid2),
+        "core process must exit on disconnect (pid={pid2})"
+    );
     eprintln!("[e2e] Disconnected. PID {pid2} has exited.");
 
     // 11. Probe actual TTFB through an auxiliary core with one SOCKS port per node.
     // Reserve the old config path so writing probe.json would fail even if the probe later deleted it.
     std::fs::create_dir(dir.join("probe.json")).expect("reserve the old probe config path");
     let response = client
-        .request(Request::ProbeNodes { node_ids: vec![node1.clone(), node2.clone()] })
+        .request(Request::ProbeNodes {
+            node_ids: vec![node1.clone(), node2.clone()],
+        })
         .await
         .expect("ProbeNodes response");
     assert!(matches!(response, Response::Accepted));
     let results = wait_for_probes(&mut events, 2, PROBE_DEADLINE).await;
     for result in &results {
-        assert!(result.is_consistent(), "expected exactly one measured value or failure: {result:?}");
-        assert!(result.ttfb_ms.is_some(), "expected a measured TTFB through the node: {result:?}");
+        assert!(
+            result.is_consistent(),
+            "expected exactly one measured value or failure: {result:?}"
+        );
+        assert!(
+            result.ttfb_ms.is_some(),
+            "expected a measured TTFB through the node: {result:?}"
+        );
     }
     for result in &results {
-        eprintln!("[e2e] TTFB {} = {}ms", result.node_id, result.ttfb_ms.unwrap_or(0));
+        eprintln!(
+            "[e2e] TTFB {} = {}ms",
+            result.node_id,
+            result.ttfb_ms.unwrap_or(0)
+        );
     }
 
     // 12. Run three connect/disconnect cycles with a measured sample in each.
@@ -692,9 +873,16 @@ async fn real_xray_end_to_end() {
     // allowed a refused stats connection to leave an entire session without measurements.
     let mut previous_pid = pid2;
     for round in 1..=3u32 {
-        let node = if round % 2 == 1 { node1.clone() } else { node2.clone() };
+        let node = if round % 2 == 1 {
+            node1.clone()
+        } else {
+            node2.clone()
+        };
         let response = client
-            .request(Request::Connect { node_id: node, mode: RunMode::Proxy })
+            .request(Request::Connect {
+                node_id: node,
+                mode: RunMode::Proxy,
+            })
             .await
             .expect("Connect response for this cycle");
         assert!(matches!(response, Response::Accepted));
@@ -706,18 +894,31 @@ async fn real_xray_end_to_end() {
             CONNECT_DEADLINE,
         )
         .await;
-        let pid = connected.datapath.pid.expect("Connected must include the PID");
+        let pid = connected
+            .datapath
+            .pid
+            .expect("Connected must include the PID");
 
         let body = socks5_get(socks_addr, "127.0.0.1", origin_addr.port(), "/generate_204").await;
-        assert_eq!(body.len(), PAYLOAD_LEN, "cycle {round} must return the entire payload");
+        assert_eq!(
+            body.len(),
+            PAYLOAD_LEN,
+            "cycle {round} must return the entire payload"
+        );
 
-        let status = match client.request(Request::Status).await.expect("Status for this cycle") {
+        let status = match client
+            .request(Request::Status)
+            .await
+            .expect("Status for this cycle")
+        {
             Response::Status(view) => view,
             other => panic!("Status expected Status, got {other:?}"),
         };
         let stats = match status.stats {
             Some(stats) => stats,
-            None => panic!("cycle {round} must return measured stats (API listener readiness regression)"),
+            None => panic!(
+                "cycle {round} must return measured stats (API listener readiness regression)"
+            ),
         };
         assert!(
             stats.downlink_bytes >= PAYLOAD_LEN as u64,
@@ -729,10 +930,16 @@ async fn real_xray_end_to_end() {
             stats.uplink_bytes, stats.downlink_bytes
         );
 
-        let response = client.request(Request::Disconnect).await.expect("Disconnect response for this cycle");
+        let response = client
+            .request(Request::Disconnect)
+            .await
+            .expect("Disconnect response for this cycle");
         assert!(matches!(response, Response::Accepted));
         wait_for_stage(&mut events, Stage::Disconnected, STOP_DEADLINE).await;
-        assert!(!process_alive(pid), "cycle {round} must release pid={pid} on disconnect");
+        assert!(
+            !process_alive(pid),
+            "cycle {round} must release pid={pid} on disconnect"
+        );
         previous_pid = pid;
     }
 
@@ -741,7 +948,10 @@ async fn real_xray_end_to_end() {
     // only: a host without the privileged helper will then report a connection error. Attempt
     // cleanup in case the session is still active.
     let response = client
-        .request(Request::Connect { node_id: node1.clone(), mode: RunMode::Tun })
+        .request(Request::Connect {
+            node_id: node1.clone(),
+            mode: RunMode::Tun,
+        })
         .await
         .expect("Connect(tun) response");
     assert!(
@@ -770,14 +980,17 @@ async fn real_xray_end_to_end() {
 async fn remote_subscription_add_list_and_refresh() {
     // Seed a real local subscription with one node. Refusing its refresh must not depend on a
     // missing record.
-    let local = format!(
-        "vless://{UUID_1}@127.0.0.1:443?encryption=none&security=none#local-node\n"
-    );
+    let local =
+        format!("vless://{UUID_1}@127.0.0.1:443?encryption=none&security=none#local-node\n");
     let harness = ControlHarness::start("subs", Some(&local)).await;
 
     // Initially, only the "local" file subscription exists.
     let before = list_subscriptions(&harness.client).await;
-    assert_eq!(before.len(), 1, "expected only the local file subscription on startup: {before:?}");
+    assert_eq!(
+        before.len(),
+        1,
+        "expected only the local file subscription on startup: {before:?}"
+    );
     assert_eq!(before[0].id.as_str(), "local", "{before:?}");
 
     // Serve a subscription body with two VLESS nodes over local HTTP.
@@ -794,34 +1007,67 @@ async fn remote_subscription_add_list_and_refresh() {
         .request(Request::AddSubscription { url: url.clone() })
         .await
         .expect("AddSubscription response");
-    assert!(matches!(response, Response::Ok), "adding subscription must succeed, got {response:?}");
+    assert!(
+        matches!(response, Response::Ok),
+        "adding subscription must succeed, got {response:?}"
+    );
     // A cache hit or old file would not increment the origin's counter.
-    assert_eq!(hits.load(Ordering::SeqCst), 1, "adding the subscription must send one HTTP request");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "adding the subscription must send one HTTP request"
+    );
 
     let views = list_subscriptions(&harness.client).await;
-    assert_eq!(views.len(), 2, "expected local and remote subscriptions: {views:?}");
+    assert_eq!(
+        views.len(),
+        2,
+        "expected local and remote subscriptions: {views:?}"
+    );
     let remote = views
         .iter()
         .find(|view| view.id.as_str() == "sub-1")
-        .unwrap_or_else(|| panic!("new subscription must be sub-1 (local is not numbered): {views:?}"));
-    assert_eq!(remote.url, url, "list must return the URL supplied by the user");
-    assert_eq!(remote.node_count, 2, "expected two VLESS links in the response: {remote:?}");
-    let fetched_at_ms = remote.fetched_at_ms.expect("successful fetch must include a timestamp");
+        .unwrap_or_else(|| {
+            panic!("new subscription must be sub-1 (local is not numbered): {views:?}")
+        });
+    assert_eq!(
+        remote.url, url,
+        "list must return the URL supplied by the user"
+    );
+    assert_eq!(
+        remote.node_count, 2,
+        "expected two VLESS links in the response: {remote:?}"
+    );
+    let fetched_at_ms = remote
+        .fetched_at_ms
+        .expect("successful fetch must include a timestamp");
     assert!(
         fetched_at_ms > 1_700_000_000_000,
         "fetched_at_ms must be a real timestamp: {fetched_at_ms}"
     );
-    assert!(remote.last_error.is_none(), "successful fetch must clear errors: {remote:?}");
+    assert!(
+        remote.last_error.is_none(),
+        "successful fetch must clear errors: {remote:?}"
+    );
 
     // Fetched nodes must enter the catalog under their subscription for grouping in the UI.
-    let nodes = match harness.client.request(Request::ListNodes).await.expect("ListNodes") {
+    let nodes = match harness
+        .client
+        .request(Request::ListNodes)
+        .await
+        .expect("ListNodes")
+    {
         Response::Nodes { nodes } => nodes,
         other => panic!("ListNodes expected Nodes, got {other:?}"),
     };
-    let source = NodeSource::Subscription { id: SubscriptionId::new("sub-1") };
+    let source = NodeSource::Subscription {
+        id: SubscriptionId::new("sub-1"),
+    };
     for name in ["remote-1", "remote-2"] {
         assert!(
-            nodes.iter().any(|node| node.name == name && node.source == source),
+            nodes
+                .iter()
+                .any(|node| node.name == name && node.source == source),
             "remote node {name} must appear under sub-1: {nodes:?}"
         );
     }
@@ -829,15 +1075,24 @@ async fn remote_subscription_add_list_and_refresh() {
         nodes.iter().any(|node| node.name == "local-node"),
         "remote download must preserve local subscription nodes: {nodes:?}"
     );
-    assert_eq!(nodes.len(), 3, "expected one local and two remote nodes: {nodes:?}");
+    assert_eq!(
+        nodes.len(),
+        3,
+        "expected one local and two remote nodes: {nodes:?}"
+    );
 
     // 2. Refresh and check for a second HTTP request.
     let response = harness
         .client
-        .request(Request::RefreshSubscription { id: SubscriptionId::new("sub-1") })
+        .request(Request::RefreshSubscription {
+            id: SubscriptionId::new("sub-1"),
+        })
         .await
         .expect("RefreshSubscription response");
-    assert!(matches!(response, Response::Ok), "refresh must succeed, got {response:?}");
+    assert!(
+        matches!(response, Response::Ok),
+        "refresh must succeed, got {response:?}"
+    );
     assert_eq!(
         hits.load(Ordering::SeqCst),
         2,
@@ -848,18 +1103,33 @@ async fn remote_subscription_add_list_and_refresh() {
         .iter()
         .find(|view| view.id.as_str() == "sub-1")
         .expect("sub-1 must remain listed after refresh");
-    assert_eq!(remote.node_count, 2, "refresh should still return two nodes: {remote:?}");
-    assert!(remote.fetched_at_ms.is_some(), "successful refresh must update fetched_at_ms: {remote:?}");
-    assert!(remote.last_error.is_none(), "successful refresh must clear the last error: {remote:?}");
+    assert_eq!(
+        remote.node_count, 2,
+        "refresh should still return two nodes: {remote:?}"
+    );
+    assert!(
+        remote.fetched_at_ms.is_some(),
+        "successful refresh must update fetched_at_ms: {remote:?}"
+    );
+    assert!(
+        remote.last_error.is_none(),
+        "successful refresh must clear the last error: {remote:?}"
+    );
 
     // 3. File-backed subscriptions cannot be refreshed remotely.
     let error = harness
         .client
-        .request(Request::RefreshSubscription { id: SubscriptionId::new("local") })
+        .request(Request::RefreshSubscription {
+            id: SubscriptionId::new("local"),
+        })
         .await
         .expect_err("refreshing a local file subscription must fail");
     assert_eq!(error.code, ErrorCode::InvalidRequest, "{error:?}");
-    assert_eq!(hits.load(Ordering::SeqCst), 2, "rejected refresh must not issue an HTTP request");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "rejected refresh must not issue an HTTP request"
+    );
 
     harness.shutdown().await;
 }
@@ -879,19 +1149,31 @@ async fn remote_subscription_failure_never_leaks_the_url() {
     let url = "http://127.0.0.1:1/sub?token=SECRET-TOKEN-1234";
     let error = harness
         .client
-        .request(Request::AddSubscription { url: url.to_string() })
+        .request(Request::AddSubscription {
+            url: url.to_string(),
+        })
         .await
         .expect_err("unreachable subscription URL must fail");
-    assert_eq!(error.code, ErrorCode::Io, "fetch failure must be reported as Io: {error:?}");
+    assert_eq!(
+        error.code,
+        ErrorCode::Io,
+        "fetch failure must be reported as Io: {error:?}"
+    );
 
     // curl currently reports only the host and port for connection failures. Keep the assertions so
     // future fetch implementations or error formats cannot expose the full URL.
-    assert!(!error.message.contains(url), "error message must omit the full URL: {error:?}");
+    assert!(
+        !error.message.contains(url),
+        "error message must omit the full URL: {error:?}"
+    );
     assert!(
         !error.message.contains("SECRET-TOKEN-1234"),
         "error message must omit the query token: {error:?}"
     );
-    assert!(!error.message.contains("/sub"), "error message must omit the path: {error:?}");
+    assert!(
+        !error.message.contains("/sub"),
+        "error message must omit the path: {error:?}"
+    );
 
     // A failed subscription must not leave a record that can never be fetched.
     assert!(
@@ -933,7 +1215,12 @@ async fn saved_local_subscription_is_pruned_when_the_file_is_gone() {
         list_subscriptions(&harness.client).await.is_empty(),
         "remove the local record when the subscription file no longer exists"
     );
-    let nodes = match harness.client.request(Request::ListNodes).await.expect("ListNodes") {
+    let nodes = match harness
+        .client
+        .request(Request::ListNodes)
+        .await
+        .expect("ListNodes")
+    {
         Response::Nodes { nodes } => nodes,
         other => panic!("ListNodes expected Nodes, got {other:?}"),
     };

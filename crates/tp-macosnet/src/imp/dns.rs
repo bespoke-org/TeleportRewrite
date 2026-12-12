@@ -81,8 +81,11 @@ pub(crate) fn set(service: &str, servers: &[String]) -> Result<(), ErrorBody> {
     let mut ips = Vec::with_capacity(servers.len());
     for raw in servers {
         let ip: IpAddr = raw.parse().map_err(|_| {
-            ErrorBody::new(ErrorCode::InvalidRequest, format!("DNS server is not a valid IP address: {raw}"))
-                .with_detail(serde_json::json!({ "dns_server": raw }))
+            ErrorBody::new(
+                ErrorCode::InvalidRequest,
+                format!("DNS server is not a valid IP address: {raw}"),
+            )
+            .with_detail(serde_json::json!({ "dns_server": raw }))
         })?;
         if is_sentinel_ip(ip) {
             return Err(ErrorBody::new(
@@ -198,7 +201,9 @@ fn parse_service_for_interface(output: &str, interface: &str) -> Option<String> 
         let line = line.trim();
 
         if line.starts_with("(Hardware Port:") {
-            let device = line.strip_suffix(')').and_then(|line| line.rsplit_once("Device:"));
+            let device = line
+                .strip_suffix(')')
+                .and_then(|line| line.rsplit_once("Device:"));
             let name = current.take();
             if name.is_some() && device.is_some_and(|(_, device)| device.trim() == interface) {
                 return name;
@@ -242,7 +247,11 @@ fn parse_dns_list(output: &str) -> Vec<String> {
 
 /// Match [`SENTINEL_DNS`] or another address in the tunnel subnet.
 fn is_sentinel_ip(ip: IpAddr) -> bool {
-    if SENTINEL_DNS.parse::<IpAddr>().map(|s| s == ip).unwrap_or(false) {
+    if SENTINEL_DNS
+        .parse::<IpAddr>()
+        .map(|s| s == ip)
+        .unwrap_or(false)
+    {
         return true;
     }
     match ip {
@@ -280,8 +289,14 @@ An asterisk (*) denotes that a network service is disabled.
 (3) USB 10/100/1000 LAN
 (Hardware Port: USB 10/100/1000 LAN, Device: en7)
 ";
-        assert_eq!(parse_service_for_interface(sample, "en7").as_deref(), Some("USB 10/100/1000 LAN"));
-        assert_eq!(parse_service_for_interface(sample, "en0").as_deref(), Some("Wi-Fi"));
+        assert_eq!(
+            parse_service_for_interface(sample, "en7").as_deref(),
+            Some("USB 10/100/1000 LAN")
+        );
+        assert_eq!(
+            parse_service_for_interface(sample, "en0").as_deref(),
+            Some("Wi-Fi")
+        );
     }
 
     #[test]
@@ -293,7 +308,10 @@ An asterisk (*) denotes that a network service is disabled.
 (2) Wi-Fi
 (Hardware Port: Wi-Fi, Device: en0)
 ";
-        assert_eq!(parse_service_for_interface(sample, "en0").as_deref(), Some("Wi-Fi"));
+        assert_eq!(
+            parse_service_for_interface(sample, "en0").as_deref(),
+            Some("Wi-Fi")
+        );
     }
 
     #[test]
@@ -305,7 +323,10 @@ An asterisk (*) denotes that a network service is disabled.
 (Hardware Port: Wi-Fi, Device: en0)
 ";
         let picked = parse_service_for_interface(sample, "en0").unwrap();
-        assert!(!picked.contains("Hardware"), "hardware line was mistaken for a service name: {picked}");
+        assert!(
+            !picked.contains("Hardware"),
+            "hardware line was mistaken for a service name: {picked}"
+        );
         assert_eq!(picked, "Wi-Fi");
     }
 
@@ -337,7 +358,10 @@ An asterisk (*) denotes that a network service is disabled.
 
     #[test]
     fn parses_dns_list_and_empty_case() {
-        assert_eq!(parse_dns_list("1.1.1.1\n8.8.8.8\n"), vec!["1.1.1.1", "8.8.8.8"]);
+        assert_eq!(
+            parse_dns_list("1.1.1.1\n8.8.8.8\n"),
+            vec!["1.1.1.1", "8.8.8.8"]
+        );
         assert!(parse_dns_list("There aren't any DNS Servers set on Wi-Fi.").is_empty());
         assert!(parse_dns_list("There aren't any DNS Servers set on USB LAN.").is_empty());
         // Keep only IPs when informational text or blank lines appear.
@@ -390,12 +414,19 @@ An asterisk (*) denotes that a network service is disabled.
         let (poisoned, servers): (Vec<String>, Vec<String>) =
             now.into_iter().partition(|s| is_sentinel(s));
         assert_eq!(poisoned, vec!["198.18.0.2"]);
-        assert_eq!(servers, vec!["1.1.1.1"], "remove only the sentinel and preserve the user's own DNS");
+        assert_eq!(
+            servers,
+            vec!["1.1.1.1"],
+            "remove only the sentinel and preserve the user's own DNS"
+        );
 
         let only_sentinel = parse_dns_list("198.18.0.2\n");
         let (_p, servers): (Vec<String>, Vec<String>) =
             only_sentinel.into_iter().partition(|s| is_sentinel(s));
-        assert!(servers.is_empty(), "a lone sentinel means the original DNS is unset (DHCP)");
+        assert!(
+            servers.is_empty(),
+            "a lone sentinel means the original DNS is unset (DHCP)"
+        );
     }
 
     /// Older snapshots can contain only 198.18.0.2. Restoring them should clear DNS instead of writing an
@@ -414,7 +445,10 @@ An asterisk (*) denotes that a network service is disabled.
                 _ => None,
             })
             .collect();
-        assert!(ips.is_empty(), "an old backup containing only the sentinel should restore DHCP: {ips:?}");
+        assert!(
+            ips.is_empty(),
+            "an old backup containing only the sentinel should restore DHCP: {ips:?}"
+        );
 
         // Mixed list: preserve user values.
         let mixed = DnsBackup {
@@ -449,6 +483,9 @@ An asterisk (*) denotes that a network service is disabled.
     fn service_name_validation_is_wired_in() {
         assert!(validate_service_name("Wi-Fi").is_ok());
         assert!(validate_service_name("Wi-Fi\n").is_err());
-        assert!(validate_service_name("Wi-Fi; rm -rf /").is_ok(), "argv keeps the value out of the shell");
+        assert!(
+            validate_service_name("Wi-Fi; rm -rf /").is_ok(),
+            "argv keeps the value out of the shell"
+        );
     }
 }

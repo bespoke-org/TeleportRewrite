@@ -225,7 +225,9 @@ impl TrustPolicy {
     /// the configured Team ID or the installed reference binary.
     pub fn from_build_env() -> Self {
         if let Some(requirement) = option_env!("TP_DAEMON_REQUIREMENT") {
-            return TrustPolicy::RequireSignature { requirement: requirement.to_owned() };
+            return TrustPolicy::RequireSignature {
+                requirement: requirement.to_owned(),
+            };
         }
         let team = option_env!("TP_TEAM_ID");
         TrustPolicy::policy_for(team, Path::new(INSTALLED_APP_BINARY))
@@ -263,7 +265,10 @@ pub fn authorize(fd: RawFd, policy: &TrustPolicy) -> Result<PeerIdentity, ErrorB
     // Root already has equivalent privileges. A normally deployed client is the ordinary-user
     // daemon.
     if identity.uid == 0 {
-        tracing::debug!(pid = identity.pid, "Peer is root. Skipping signature verification.");
+        tracing::debug!(
+            pid = identity.pid,
+            "Peer is root. Skipping signature verification."
+        );
         return Ok(identity);
     }
 
@@ -275,7 +280,11 @@ pub fn authorize(fd: RawFd, policy: &TrustPolicy) -> Result<PeerIdentity, ErrorB
                     identity.uid, identity.pid
                 ))
             })?;
-            tracing::debug!(uid = identity.uid, pid = identity.pid, "Peer signature verification succeeded");
+            tracing::debug!(
+                uid = identity.uid,
+                pid = identity.pid,
+                "Peer signature verification succeeded"
+            );
         }
         TrustPolicy::RequireInstalledAppCdHash { app_binary } => {
             verify_installed_app_cdhash(fd, app_binary).map_err(|error| {
@@ -284,7 +293,11 @@ pub fn authorize(fd: RawFd, policy: &TrustPolicy) -> Result<PeerIdentity, ErrorB
                     identity.uid, identity.pid
                 ))
             })?;
-            tracing::debug!(uid = identity.uid, pid = identity.pid, "Peer cdhash matches installed component");
+            tracing::debug!(
+                uid = identity.uid,
+                pid = identity.pid,
+                "Peer cdhash matches installed component"
+            );
         }
         TrustPolicy::RefuseService { reason } => {
             return Err(unauthorized(format!(
@@ -405,7 +418,9 @@ fn verify_signature(fd: RawFd, requirement: &str) -> Result<(), ErrorBody> {
 /// Check a SecCode against the requirement and return a readable failure reason.
 fn sec_code_satisfies(code: SecCodeRef, requirement: &str) -> Result<(), ErrorBody> {
     if code.is_null() {
-        return Err(internal_error("SecCode is null (kernel returned no peer code object)"));
+        return Err(internal_error(
+            "SecCode is null (kernel returned no peer code object)",
+        ));
     }
     // SAFETY: release the CFString and SecRequirement created within this function.
     unsafe {
@@ -480,9 +495,7 @@ fn code_cdhashes(code: SecCodeRef) -> Result<Vec<Vec<u8>>, ErrorBody> {
     // SAFETY: SecCodeCopyStaticCode reads code and writes the supplied static_code. We release its
     // returned object.
     let mut static_code: SecStaticCodeRef = std::ptr::null();
-    let status = unsafe {
-        SecCodeCopyStaticCode(code, K_SEC_CS_DEFAULT_FLAGS, &mut static_code)
-    };
+    let status = unsafe { SecCodeCopyStaticCode(code, K_SEC_CS_DEFAULT_FLAGS, &mut static_code) };
     if status != 0 || static_code.is_null() {
         return Err(unauthorized(format!(
             "SecCodeCopyStaticCode failed (OSStatus {status})"
@@ -505,11 +518,7 @@ fn code_cdhashes_from_static(code: SecStaticCodeRef) -> Result<Vec<Vec<u8>>, Err
     // object.
     unsafe {
         let mut info: CFDictionaryRef = std::ptr::null();
-        let status = SecCodeCopySigningInformation(
-            code,
-            K_SEC_CS_SIGNING_INFORMATION,
-            &mut info,
-        );
+        let status = SecCodeCopySigningInformation(code, K_SEC_CS_SIGNING_INFORMATION, &mut info);
         if status != 0 || info.is_null() {
             return Err(unauthorized(format!(
                 "Could not obtain signing information (OSStatus {status}). The peer may be unsigned."
@@ -557,7 +566,9 @@ fn static_cdhashes(path: &Path) -> Result<Vec<Vec<u8>>, ErrorBody> {
             false,
         );
         if url.is_null() {
-            return Err(internal_error("CFURLCreateFromFileSystemRepresentation failed"));
+            return Err(internal_error(
+                "CFURLCreateFromFileSystemRepresentation failed",
+            ));
         }
         let mut code: SecStaticCodeRef = std::ptr::null();
         let status = SecStaticCodeCreateWithPath(url, K_SEC_CS_DEFAULT_FLAGS, &mut code);
@@ -584,7 +595,11 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn hex_all(hashes: &[Vec<u8>]) -> String {
-    hashes.iter().map(|hash| hex(hash)).collect::<Vec<_>>().join(",")
+    hashes
+        .iter()
+        .map(|hash| hex(hash))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Require at least one matching architecture slice between the running peer and installed binary.
@@ -598,7 +613,10 @@ fn verify_installed_app_cdhash(fd: RawFd, app_binary: &Path) -> Result<(), Error
     // SAFETY: peer_guest returns a Security object that we must release.
     unsafe { CFRelease(guest) };
     let got = got?;
-    if !got.iter().any(|hash| want.iter().any(|want_hash| cdhashes_match(hash, want_hash))) {
+    if !got
+        .iter()
+        .any(|hash| want.iter().any(|want_hash| cdhashes_match(hash, want_hash)))
+    {
         return Err(unauthorized(format!(
             "cdhash mismatch: peer {}, installed component {} ({})",
             hex_all(&got),
@@ -637,7 +655,8 @@ mod tests {
         let Some(socket) = std::env::var_os("TP_TRUST_PEER_SOCKET") else {
             return;
         };
-        let _stream = UnixStream::connect(socket).expect("Child could not connect to parent socket");
+        let _stream =
+            UnixStream::connect(socket).expect("Child could not connect to parent socket");
         std::thread::park();
     }
 
@@ -693,11 +712,13 @@ mod tests {
             .recv_timeout(Duration::from_secs(15))
             .expect("peer did not connect within 15 seconds")
             .expect("accept failed");
-        let guest = peer_guest(stream.as_raw_fd()).expect("must locate the valid ad-hoc-signed peer");
+        let guest =
+            peer_guest(stream.as_raw_fd()).expect("must locate the valid ad-hoc-signed peer");
         let got = code_cdhashes(guest).expect("peer cdhash must be readable");
         unsafe { CFRelease(guest) };
         assert!(
-            got.iter().any(|hash| want.iter().any(|want_hash| cdhashes_match(hash, want_hash))),
+            got.iter()
+                .any(|hash| want.iter().any(|want_hash| cdhashes_match(hash, want_hash))),
             "the running slice must belong to the signed file: got={} want={}",
             hex_all(&got),
             hex_all(&want)
@@ -714,7 +735,10 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create test directory");
         let path = dir.join("plain.txt");
         std::fs::write(&path, b"not a mach-o").expect("write test file");
-        assert!(static_cdhashes(&path).is_err(), "unsigned file must not yield a cdhash");
+        assert!(
+            static_cdhashes(&path).is_err(),
+            "unsigned file must not yield a cdhash"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

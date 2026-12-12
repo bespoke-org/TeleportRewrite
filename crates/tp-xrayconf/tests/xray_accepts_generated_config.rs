@@ -42,7 +42,8 @@ fn assert_xray_accepts(config: &str, label: &str) {
     // xray_bin() returns a real path or panics with setup instructions; no extra existence check is needed.
     let bin = xray_bin();
 
-    let path = std::env::temp_dir().join(format!("tp-xrayconf-{}-{label}.json", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("tp-xrayconf-{}-{label}.json", std::process::id()));
     std::fs::write(&path, config).expect("write temporary configuration");
 
     let output = Command::new(&bin)
@@ -75,7 +76,10 @@ fn real_xray_accepts_the_proxy_config() {
     let inputs = ConfigInputs {
         listen_socks: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17580),
         api_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17581),
-        selected: OutboundSpec { node_id: id, outbound },
+        selected: OutboundSpec {
+            node_id: id,
+            outbound,
+        },
         log_level: LogLevel::Info,
     };
     let config = generate(&inputs).expect("generate configuration");
@@ -89,12 +93,17 @@ fn real_xray_accepts_the_probe_config() {
     let (id_a, outbound_a) = node_from_link(
         "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:17443?encryption=none&security=none#A",
     );
-    let (id_b, outbound_b) = node_from_link(
-        "trojan://password@127.0.0.1:17444?security=none&type=tcp#B",
-    );
+    let (id_b, outbound_b) =
+        node_from_link("trojan://password@127.0.0.1:17444?security=none&type=tcp#B");
     let specs = vec![
-        OutboundSpec { node_id: id_a, outbound: outbound_a },
-        OutboundSpec { node_id: id_b, outbound: outbound_b },
+        OutboundSpec {
+            node_id: id_a,
+            outbound: outbound_a,
+        },
+        OutboundSpec {
+            node_id: id_b,
+            outbound: outbound_b,
+        },
     ];
     let (config, ports) = generate_probe(&specs, 17600).expect("generate probe configuration");
     assert_eq!(ports, vec![17600, 17601]);
@@ -111,8 +120,14 @@ fn real_xray_accepts_a_reality_grpc_node() {
     let inputs = ConfigInputs {
         listen_socks: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17582),
         api_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17583),
-        selected: OutboundSpec { node_id: id, outbound },
+        selected: OutboundSpec {
+            node_id: id,
+            outbound,
+        },
         log_level: LogLevel::Debug,
     };
-    assert_xray_accepts(&generate(&inputs).expect("generate configuration"), "reality-grpc");
+    assert_xray_accepts(
+        &generate(&inputs).expect("generate configuration"),
+        "reality-grpc",
+    );
 }

@@ -82,9 +82,9 @@ impl Prober {
     /// Parse an HTTP probe URL. This build has no TLS dependency; reject HTTPS instead of sending
     /// plaintext.
     pub fn new(url: &str) -> Result<Self, ErrorBody> {
-        let rest = url
-            .strip_prefix("http://")
-            .ok_or_else(|| bad_request("Probe URL must use http:// (this build has no TLS support)"))?;
+        let rest = url.strip_prefix("http://").ok_or_else(|| {
+            bad_request("Probe URL must use http:// (this build has no TLS support)")
+        })?;
         let (authority, path) = match rest.find('/') {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/"),
@@ -139,9 +139,17 @@ impl Prober {
         if plan.targets.is_empty() {
             return Err(bad_request("No nodes to probe"));
         }
-        tokio::fs::create_dir_all(&plan.working_dir).await.map_err(|e| {
-            ErrorBody::new(ErrorCode::Io, format!("Cannot create probe working directory {}: {e}", plan.working_dir.display()))
-        })?;
+        tokio::fs::create_dir_all(&plan.working_dir)
+            .await
+            .map_err(|e| {
+                ErrorBody::new(
+                    ErrorCode::Io,
+                    format!(
+                        "Cannot create probe working directory {}: {e}",
+                        plan.working_dir.display()
+                    ),
+                )
+            })?;
         let mut child = spawn_core(plan)?;
         // One task per output stream turns lines into events. The channel closes when both tasks finish.
         let (tick_tx, mut ticks) = mpsc::unbounded_channel::<()>();
@@ -156,9 +164,13 @@ impl Prober {
         }
         drop(tick_tx);
 
-        let results = match wait_until_ready(&mut child, plan, &mut ticks, &recent, READY_DEADLINE).await {
+        let results = match wait_until_ready(&mut child, plan, &mut ticks, &recent, READY_DEADLINE)
+            .await
+        {
             Ok(()) => self.probe_targets(&plan.targets).await,
-            Err(error) => plan.targets.iter()
+            Err(error) => plan
+                .targets
+                .iter()
                 .map(|target| ProbeResult::failed(target.node_id.clone(), error.clone(), now_ms()))
                 .collect(),
         };
@@ -203,7 +215,13 @@ impl Prober {
         );
         // Start timing when sending the request, including the local write in the elapsed time.
         let started = Instant::now();
-        write_before(deadline, &mut stream, request.as_bytes(), "send probe request").await?;
+        write_before(
+            deadline,
+            &mut stream,
+            request.as_bytes(),
+            "send probe request",
+        )
+        .await?;
 
         let mut buf = [0u8; 64];
         let n = read_before(deadline, &mut stream, &mut buf, "await first byte").await?;
@@ -225,24 +243,41 @@ async fn socks5_connect(
     port: u16,
     deadline: Instant,
 ) -> Result<tokio::net::TcpStream, ErrorBody> {
-    let mut stream = match tokio::time::timeout_at(deadline.into(), tokio::net::TcpStream::connect(proxy)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            return Err(ErrorBody::new(ErrorCode::Io, format!("Could not connect to local probe port {proxy}: {e}")))
-        }
-        Err(_) => {
-            return Err(ErrorBody::new(
-                ErrorCode::Io,
-                format!("Connection to local probe port {proxy} timed out"),
-            ))
-        }
-    };
+    let mut stream =
+        match tokio::time::timeout_at(deadline.into(), tokio::net::TcpStream::connect(proxy)).await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                return Err(ErrorBody::new(
+                    ErrorCode::Io,
+                    format!("Could not connect to local probe port {proxy}: {e}"),
+                ))
+            }
+            Err(_) => {
+                return Err(ErrorBody::new(
+                    ErrorCode::Io,
+                    format!("Connection to local probe port {proxy} timed out"),
+                ))
+            }
+        };
     let _ = stream.set_nodelay(true);
 
     // 1) Offer only the no-authentication method.
-    write_before(deadline, &mut stream, &[0x05, 0x01, 0x00], "SOCKS5 negotiation").await?;
+    write_before(
+        deadline,
+        &mut stream,
+        &[0x05, 0x01, 0x00],
+        "SOCKS5 negotiation",
+    )
+    .await?;
     let mut greeting = [0u8; 2];
-    read_exact_before(deadline, &mut stream, &mut greeting, "SOCKS5 negotiation response").await?;
+    read_exact_before(
+        deadline,
+        &mut stream,
+        &mut greeting,
+        "SOCKS5 negotiation response",
+    )
+    .await?;
     if greeting[0] != 0x05 {
         return Err(ErrorBody::new(
             ErrorCode::Io,
@@ -252,7 +287,10 @@ async fn socks5_connect(
     if greeting[1] != 0x00 {
         return Err(ErrorBody::new(
             ErrorCode::Io,
-            format!("Proxy requires authentication method {}; probe supports no authentication", greeting[1]),
+            format!(
+                "Proxy requires authentication method {}; probe supports no authentication",
+                greeting[1]
+            ),
         ));
     }
 
@@ -266,7 +304,10 @@ async fn socks5_connect(
         req.extend_from_slice(&ip.octets());
     } else {
         // Let the core resolve names using its own DNS policy; early resolution would change the path.
-        let trimmed = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        let trimmed = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
         if trimmed.len() > 255 {
             return Err(bad_request("Probe destination hostname is too long"));
         }
@@ -315,7 +356,10 @@ async fn write_before(
     match tokio::time::timeout_at(deadline.into(), stream.write_all(bytes)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(ErrorBody::new(ErrorCode::Io, format!("{what} failed: {e}"))),
-        Err(_) => Err(ErrorBody::new(ErrorCode::Io, format!("{what} timed out (budget exhausted)"))),
+        Err(_) => Err(ErrorBody::new(
+            ErrorCode::Io,
+            format!("{what} timed out (budget exhausted)"),
+        )),
     }
 }
 
@@ -328,7 +372,10 @@ async fn read_before(
     match tokio::time::timeout_at(deadline.into(), stream.read(buf)).await {
         Ok(Ok(n)) => Ok(n),
         Ok(Err(e)) => Err(ErrorBody::new(ErrorCode::Io, format!("{what} failed: {e}"))),
-        Err(_) => Err(ErrorBody::new(ErrorCode::Io, format!("{what} timed out (budget exhausted)"))),
+        Err(_) => Err(ErrorBody::new(
+            ErrorCode::Io,
+            format!("{what} timed out (budget exhausted)"),
+        )),
     }
 }
 
@@ -341,7 +388,10 @@ async fn read_exact_before(
     match tokio::time::timeout_at(deadline.into(), stream.read_exact(buf)).await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => Err(ErrorBody::new(ErrorCode::Io, format!("{what} failed: {e}"))),
-        Err(_) => Err(ErrorBody::new(ErrorCode::Io, format!("{what} timed out (budget exhausted)"))),
+        Err(_) => Err(ErrorBody::new(
+            ErrorCode::Io,
+            format!("{what} timed out (budget exhausted)"),
+        )),
     }
 }
 
@@ -365,10 +415,12 @@ fn spawn_core(plan: &ProbePlan) -> Result<Child, ErrorBody> {
         // Ensure the temporary instance cannot become an orphan.
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| ErrorBody::new(
-            ErrorCode::DatapathUnavailable,
-            format!("Cannot execute {}: {e}", plan.xray_bin.display()),
-        ))
+        .map_err(|e| {
+            ErrorBody::new(
+                ErrorCode::DatapathUnavailable,
+                format!("Cannot execute {}: {e}", plan.xray_bin.display()),
+            )
+        })
 }
 
 /// Send the probe config to Xray on stdin and close the pipe. The batch is ready to start
@@ -384,7 +436,9 @@ async fn wait_until_ready(
     timeout: Duration,
 ) -> Result<(), ErrorBody> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut stdin = child.stdin.take()
+    let mut stdin = child
+        .stdin
+        .take()
         .ok_or_else(|| ErrorBody::new(ErrorCode::Internal, "Missing probe core stdin"))?;
     let listening = async {
         let write = stdin.write_all(plan.config_json.as_bytes()).await;
@@ -393,7 +447,10 @@ async fn wait_until_ready(
             if error.kind() == std::io::ErrorKind::BrokenPipe {
                 return None;
             }
-            return Some(Err(ErrorBody::new(ErrorCode::Io, format!("Failed to send probe configuration: {error}"))));
+            return Some(Err(ErrorBody::new(
+                ErrorCode::Io,
+                format!("Failed to send probe configuration: {error}"),
+            )));
         }
         let addr = plan.targets[0].socks_addr;
         if socks_is_connectable(addr).await || listener_ready_on_output(addr, ticks).await {
@@ -421,7 +478,10 @@ async fn wait_until_ready(
 }
 
 /// After the initial connection fails, each output line and the final EOF trigger a fresh attempt.
-async fn listener_ready_on_output(addr: SocketAddr, ticks: &mut mpsc::UnboundedReceiver<()>) -> bool {
+async fn listener_ready_on_output(
+    addr: SocketAddr,
+    ticks: &mut mpsc::UnboundedReceiver<()>,
+) -> bool {
     loop {
         let event = ticks.recv().await;
         if socks_is_connectable(addr).await {
@@ -477,10 +537,8 @@ async fn drain_recent(
     startup_deadline: tokio::time::Instant,
 ) -> Vec<String> {
     let deadline = startup_deadline.min(tokio::time::Instant::now() + Duration::from_millis(500));
-    let _ = tokio::time::timeout_at(deadline, async {
-        while ticks.recv().await.is_some() {}
-    })
-    .await;
+    let _ =
+        tokio::time::timeout_at(deadline, async { while ticks.recv().await.is_some() {} }).await;
     recent_snapshot(recent)
 }
 
@@ -496,14 +554,14 @@ async fn socks_is_connectable(addr: SocketAddr) -> bool {
 }
 
 fn early_exit_error(code: Option<i32>, recent: &[String]) -> ErrorBody {
-    let code_text = code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".to_string());
+    let code_text = code
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
     let message = format!("Temporary probe core exited before readiness (exit code {code_text})");
-    ErrorBody::new(ErrorCode::CoreExitedEarly, message).with_detail(
-        serde_json::json!({
-            "exit_code": code,
-            "recent_output": recent,
-        }),
-    )
+    ErrorBody::new(ErrorCode::CoreExitedEarly, message).with_detail(serde_json::json!({
+        "exit_code": code,
+        "recent_output": recent,
+    }))
 }
 
 fn now_ms() -> u64 {
@@ -540,7 +598,10 @@ mod tests {
         });
         // Exceed the pipe buffer so the early exit also interrupts the config write.
         plan.config_json = " ".repeat(1024 * 1024);
-        let results = Prober::new("http://127.0.0.1/").unwrap().run(&plan).await
+        let results = Prober::new("http://127.0.0.1/")
+            .unwrap()
+            .run(&plan)
+            .await
             .expect("launch the probe core");
         assert_eq!(results.len(), plan.targets.len());
         for (result, target) in results.iter().zip(&plan.targets) {
@@ -555,7 +616,11 @@ mod tests {
     #[tokio::test]
     async fn missing_probe_core_reports_datapath_unavailable() {
         let plan = probe_plan("/dev/null/missing-xray".into());
-        let error = Prober::new("http://127.0.0.1/").unwrap().run(&plan).await.unwrap_err();
+        let error = Prober::new("http://127.0.0.1/")
+            .unwrap()
+            .run(&plan)
+            .await
+            .unwrap_err();
         assert_eq!(error.code, ErrorCode::DatapathUnavailable);
     }
 
@@ -563,12 +628,23 @@ mod tests {
     #[tokio::test]
     async fn live_probe_core_times_out_as_unavailable() {
         let plan = probe_plan("/bin/sleep".into());
-        let mut child = Command::new(&plan.xray_bin).arg("60")
-            .stdin(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut child = Command::new(&plan.xray_bin)
+            .arg("60")
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
         let (_sender, mut ticks) = mpsc::unbounded_channel();
         let recent = Arc::new(Mutex::new(Vec::new()));
-        let error = wait_until_ready(&mut child, &plan, &mut ticks, &recent, Duration::from_millis(20))
-            .await.unwrap_err();
+        let error = wait_until_ready(
+            &mut child,
+            &plan,
+            &mut ticks,
+            &recent,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
         assert!(child.try_wait().unwrap().is_none());
         child.kill().await.unwrap();
         assert_eq!(error.code, ErrorCode::DatapathUnavailable);
@@ -591,8 +667,12 @@ mod tests {
     /// preserve the status we already collected.
     #[tokio::test]
     async fn diagnostic_drain_preserves_exit_status_at_the_deadline() {
-        let mut child = Command::new("/bin/sh").args(["-c", "exit 23"])
-            .stdin(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 23"])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
         // Keep the stdin handle for the startup routine while reaping the fixture deterministically.
         let stdin = child.stdin.take();
         assert_eq!(child.wait().await.unwrap().code(), Some(23));
@@ -601,8 +681,15 @@ mod tests {
         let (_open_pipe, mut ticks) = mpsc::unbounded_channel();
         let recent = Arc::new(Mutex::new(vec!["malformed config".to_owned()]));
         let plan = probe_plan("/bin/sh".into());
-        let error = wait_until_ready(&mut child, &plan, &mut ticks, &recent, Duration::from_millis(20))
-            .await.unwrap_err();
+        let error = wait_until_ready(
+            &mut child,
+            &plan,
+            &mut ticks,
+            &recent,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
         let detail = error.detail.expect("exit details");
         assert_eq!(detail["exit_code"], 23);
         assert_eq!(detail["recent_output"][0], "malformed config");
@@ -655,7 +742,9 @@ mod tests {
             let alen = head[4] as usize;
             let mut rest = vec![0u8; alen + 2];
             sock.read_exact(&mut rest).await.unwrap();
-            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
             // Return a single byte after receiving the request.
             let mut buf = [0u8; 256];
             let _ = sock.read(&mut buf).await;
@@ -664,7 +753,10 @@ mod tests {
 
         let prober = Prober::new("http://example.com/generate_204").unwrap();
         let ms = prober.measure(addr).await.unwrap();
-        assert!(ms < 3000, "loopback TTFB unexpectedly reached one second: {ms}");
+        assert!(
+            ms < 3000,
+            "loopback TTFB unexpectedly reached one second: {ms}"
+        );
     }
 
     /// When CONNECT is refused the failure should reflect the proxy response, rather than a timeout.
@@ -683,7 +775,9 @@ mod tests {
             let mut rest = vec![0u8; alen + 2];
             sock.read_exact(&mut rest).await.unwrap();
             // reply = 0x02 (connection not allowed)
-            sock.write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            sock.write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
         });
         let prober = Prober::new("http://example.com/").unwrap();
         let err = prober.measure(addr).await.unwrap_err();
@@ -696,7 +790,10 @@ mod tests {
         let prober = Prober::new("http://example.com/")
             .unwrap()
             .with_deadline(Duration::from_millis(300));
-        let err = prober.measure("127.0.0.1:1".parse().unwrap()).await.unwrap_err();
+        let err = prober
+            .measure("127.0.0.1:1".parse().unwrap())
+            .await
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::Io);
     }
 
@@ -711,7 +808,10 @@ mod tests {
             socks_addr: "127.0.0.1:1".parse().unwrap(),
         };
         let result = prober.probe_one(&target).await;
-        assert!(result.is_consistent(), "expected exactly one of measured or failed");
+        assert!(
+            result.is_consistent(),
+            "expected exactly one of measured or failed"
+        );
         assert!(result.ttfb_ms.is_none());
         assert!(result.error.is_some());
         assert_eq!(result.node_id, NodeId::new("n1"));

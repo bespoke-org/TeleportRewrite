@@ -195,7 +195,11 @@ fn build_args(action: &str, destination: &Cidr, via: &RouteVia) -> Result<Vec<St
 ///
 /// Propagate a failed lookup so setup and rollback only act on a known route table.
 pub(crate) fn existing_route(destination: &Cidr) -> Result<Option<RouteVia>, ErrorBody> {
-    let family = if destination.addr.is_ipv6() { "inet6" } else { "inet" };
+    let family = if destination.addr.is_ipv6() {
+        "inet6"
+    } else {
+        "inet"
+    };
     let table = run(tools::NETSTAT, &args(&["-rn", "-f", family]))?;
     Ok(existing_route_in_netstat(&table, destination))
 }
@@ -237,7 +241,9 @@ fn existing_route_in_netstat(table: &str, destination: &Cidr) -> Option<RouteVia
                     return Some(RouteVia::Gateway { addr });
                 }
             }
-            return Some(RouteVia::Interface { name: netif.to_string() });
+            return Some(RouteVia::Interface {
+                name: netif.to_string(),
+            });
         }
     }
     None
@@ -326,7 +332,11 @@ fn mask_v4(a: Ipv4Addr, prefix: u8) -> Option<Ipv4Addr> {
     if prefix > 32 {
         return None;
     }
-    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
     Some(Ipv4Addr::from(u32::from(a) & mask))
 }
 
@@ -335,7 +345,11 @@ fn mask_v6(a: Ipv6Addr, prefix: u8) -> Option<Ipv6Addr> {
     if prefix > 128 {
         return None;
     }
-    let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix)
+    };
     Some(Ipv6Addr::from(u128::from(a) & mask))
 }
 
@@ -377,7 +391,9 @@ destination: default
 
     #[test]
     fn default_route_without_interface_is_not_a_uplink() {
-        assert!(parse_physical_uplink("   route to: default\n    gateway: 192.168.1.1\n").is_none());
+        assert!(
+            parse_physical_uplink("   route to: default\n    gateway: 192.168.1.1\n").is_none()
+        );
     }
 
     #[test]
@@ -393,16 +409,34 @@ destination: default
 
     #[test]
     fn split_default_uses_net_flag_with_cidr() {
-        let argv = build_args("add", &cidr("0.0.0.0/1"), &RouteVia::Interface { name: "utun4".into() })
-            .unwrap();
-        assert_eq!(argv, vec!["-n", "add", "-net", "0.0.0.0/1", "-interface", "utun4"]);
+        let argv = build_args(
+            "add",
+            &cidr("0.0.0.0/1"),
+            &RouteVia::Interface {
+                name: "utun4".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            argv,
+            vec!["-n", "add", "-net", "0.0.0.0/1", "-interface", "utun4"]
+        );
     }
 
     #[test]
     fn other_half_of_default_keeps_its_network_number() {
-        let argv = build_args("add", &cidr("128.0.0.0/1"), &RouteVia::Interface { name: "utun4".into() })
-            .unwrap();
-        assert_eq!(argv, vec!["-n", "add", "-net", "128.0.0.0/1", "-interface", "utun4"]);
+        let argv = build_args(
+            "add",
+            &cidr("128.0.0.0/1"),
+            &RouteVia::Interface {
+                name: "utun4".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            argv,
+            vec!["-n", "add", "-net", "128.0.0.0/1", "-interface", "utun4"]
+        );
     }
 
     /// -host requires a bare IP. A /32 suffix can produce "bad address".
@@ -411,10 +445,15 @@ destination: default
         let argv = build_args(
             "add",
             &cidr("203.0.113.7/32"),
-            &RouteVia::Gateway { addr: "192.168.1.1".parse().unwrap() },
+            &RouteVia::Gateway {
+                addr: "192.168.1.1".parse().unwrap(),
+            },
         )
         .unwrap();
-        assert_eq!(argv, vec!["-n", "add", "-host", "203.0.113.7", "192.168.1.1"]);
+        assert_eq!(
+            argv,
+            vec!["-n", "add", "-host", "203.0.113.7", "192.168.1.1"]
+        );
         assert!(
             !argv.iter().any(|a| a.contains('/')),
             "-host argument contains a slash: {argv:?}"
@@ -423,26 +462,67 @@ destination: default
 
     #[test]
     fn ipv6_host_route_is_inet6_and_bare() {
-        let argv =
-            build_args("add", &cidr("2001:db8::1/128"), &RouteVia::Interface { name: "utun4".into() })
-                .unwrap();
-        assert_eq!(argv, vec!["-n", "add", "-inet6", "-host", "2001:db8::1", "-interface", "utun4"]);
+        let argv = build_args(
+            "add",
+            &cidr("2001:db8::1/128"),
+            &RouteVia::Interface {
+                name: "utun4".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                "-n",
+                "add",
+                "-inet6",
+                "-host",
+                "2001:db8::1",
+                "-interface",
+                "utun4"
+            ]
+        );
     }
 
     #[test]
     fn ipv6_network_route_carries_inet6_flag() {
-        let argv = build_args("add", &cidr("fe80::/10"), &RouteVia::Interface { name: "utun4".into() })
-            .unwrap();
-        assert_eq!(argv, vec!["-n", "add", "-inet6", "-net", "fe80::/10", "-interface", "utun4"]);
+        let argv = build_args(
+            "add",
+            &cidr("fe80::/10"),
+            &RouteVia::Interface {
+                name: "utun4".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                "-n",
+                "add",
+                "-inet6",
+                "-net",
+                "fe80::/10",
+                "-interface",
+                "utun4"
+            ]
+        );
     }
 
     /// Normalize destinations containing host bits: 10.1.2.3/8 becomes 10.0.0.0/8.
     #[test]
     fn destination_is_normalized_to_the_network_address() {
-        let argv =
-            build_args("delete", &cidr("10.1.2.3/8"), &RouteVia::Interface { name: "utun4".into() })
-                .unwrap();
-        assert_eq!(argv, vec!["-n", "delete", "-net", "10.0.0.0/8", "-interface", "utun4"]);
+        let argv = build_args(
+            "delete",
+            &cidr("10.1.2.3/8"),
+            &RouteVia::Interface {
+                name: "utun4".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            argv,
+            vec!["-n", "delete", "-net", "10.0.0.0/8", "-interface", "utun4"]
+        );
     }
 
     #[test]
@@ -450,10 +530,15 @@ destination: default
         let argv = build_args(
             "add",
             &cidr("192.168.0.0/16"),
-            &RouteVia::Gateway { addr: "192.168.0.1".parse().unwrap() },
+            &RouteVia::Gateway {
+                addr: "192.168.0.1".parse().unwrap(),
+            },
         )
         .unwrap();
-        assert_eq!(argv, vec!["-n", "add", "-net", "192.168.0.0/16", "192.168.0.1"]);
+        assert_eq!(
+            argv,
+            vec!["-n", "add", "-net", "192.168.0.0/16", "192.168.0.1"]
+        );
     }
 
     #[test]
@@ -461,13 +546,17 @@ destination: default
         assert!(build_args(
             "add",
             &cidr("0.0.0.0/1"),
-            &RouteVia::Gateway { addr: "fe80::1".parse().unwrap() }
+            &RouteVia::Gateway {
+                addr: "fe80::1".parse().unwrap()
+            }
         )
         .is_err());
         assert!(build_args(
             "add",
             &cidr("::/1"),
-            &RouteVia::Gateway { addr: "192.168.0.1".parse().unwrap() }
+            &RouteVia::Gateway {
+                addr: "192.168.0.1".parse().unwrap()
+            }
         )
         .is_err());
     }
@@ -476,8 +565,12 @@ destination: default
     fn rejects_interface_name_injection() {
         for bad in ["-rf", "utun0; rm", "utun0/../../x", ""] {
             assert!(
-                build_args("add", &cidr("0.0.0.0/1"), &RouteVia::Interface { name: bad.into() })
-                    .is_err(),
+                build_args(
+                    "add",
+                    &cidr("0.0.0.0/1"),
+                    &RouteVia::Interface { name: bad.into() }
+                )
+                .is_err(),
                 "invalid interface name {bad:?} must be rejected before constructing argv"
             );
         }
@@ -485,7 +578,9 @@ destination: default
 
     #[test]
     fn missing_route_messages_are_recognized() {
-        assert!(is_missing_route("route: writing to routing socket: not in table"));
+        assert!(is_missing_route(
+            "route: writing to routing socket: not in table"
+        ));
         assert!(is_missing_route("delete net 0.0.0.0: not in table"));
         assert!(is_missing_route("route: bad address: 255.255.255.255/32"));
         assert!(is_missing_route("route: No Such Process"));
@@ -496,9 +591,8 @@ destination: default
 
     #[test]
     fn stderr_is_read_from_the_error_detail() {
-        let e = ErrorBody::new(tp_contract::error::ErrorCode::Io, "route command failed").with_detail(
-            serde_json::json!({ "program": tools::ROUTE, "stderr": "not in table" }),
-        );
+        let e = ErrorBody::new(tp_contract::error::ErrorCode::Io, "route command failed")
+            .with_detail(serde_json::json!({ "program": tools::ROUTE, "stderr": "not in table" }));
         assert_eq!(stderr_of(&e), Some("not in table"));
         let e = ErrorBody::new(tp_contract::error::ErrorCode::Io, "no detail");
         assert_eq!(stderr_of(&e), None);
@@ -561,17 +655,23 @@ default            192.168.0.1        UGScg                 en0
 ";
         assert_eq!(
             existing_route_in_netstat(table, &cidr("0.0.0.0/1")),
-            Some(RouteVia::Interface { name: "utun6".into() }),
+            Some(RouteVia::Interface {
+                name: "utun6".into()
+            }),
             "0.0.0.0/1 must match 0/1 as an interface route",
         );
         assert_eq!(
             existing_route_in_netstat(table, &cidr("128.0.0.0/1")),
-            Some(RouteVia::Interface { name: "utun6".into() }),
+            Some(RouteVia::Interface {
+                name: "utun6".into()
+            }),
             "128.0.0.0/1 must match netstat's 128.0/1 spelling",
         );
         assert_eq!(
             existing_route_in_netstat(table, &cidr("0.0.0.0/0")),
-            Some(RouteVia::Gateway { addr: "192.168.0.1".parse().unwrap() }),
+            Some(RouteVia::Gateway {
+                addr: "192.168.0.1".parse().unwrap()
+            }),
             "only 0.0.0.0/0 matches default, which cannot be the previous route for 0.0.0.0/1",
         );
         // A different network must not match just because its prefix length is also /1.
@@ -596,7 +696,9 @@ default            192.168.0.1        UGScg                 en0
         );
         assert_eq!(
             existing_route_in_netstat(table, &cidr("34.135.247.136/32")),
-            Some(RouteVia::Gateway { addr: "192.168.0.1".parse().unwrap() }),
+            Some(RouteVia::Gateway {
+                addr: "192.168.0.1".parse().unwrap()
+            }),
             "host routes with an IP gateway must parse as Gateway",
         );
     }
@@ -608,7 +710,10 @@ default            192.168.0.1        UGScg                 en0
 Destination        Gateway            Flags        Netif Expire
 192.168.0.77       f8:ce:21:e5:36:2a  UHLWI                 en0   1194
 ";
-        assert_eq!(existing_route_in_netstat(table, &cidr("192.168.0.77/32")), None);
+        assert_eq!(
+            existing_route_in_netstat(table, &cidr("192.168.0.77/32")),
+            None
+        );
     }
 
     /// No matching prefix returns None so rollback deletes without creating a route.
@@ -619,9 +724,15 @@ Destination        Gateway            Flags        Netif Expire
 10                 192.168.0.1        UGSc                  en0
 127                127.0.0.1          UCS                   lo0
 ";
-        assert_eq!(existing_route_in_netstat(table, &cidr("192.168.0.0/16")), None);
+        assert_eq!(
+            existing_route_in_netstat(table, &cidr("192.168.0.0/16")),
+            None
+        );
         assert_eq!(existing_route_in_netstat("", &cidr("0.0.0.0/1")), None);
-        assert_eq!(existing_route_in_netstat("Routing tables\n\nInternet:\n", &cidr("0.0.0.0/1")), None);
+        assert_eq!(
+            existing_route_in_netstat("Routing tables\n\nInternet:\n", &cidr("0.0.0.0/1")),
+            None
+        );
     }
 
     /// IPv6 default must match ::/0.
@@ -640,7 +751,9 @@ fe80::%en0/64                           link#4                          UCS     
 ";
         assert_eq!(
             existing_route_in_netstat(table, &cidr("::/0")),
-            Some(RouteVia::Gateway { addr: "fe80::1".parse().unwrap() }),
+            Some(RouteVia::Gateway {
+                addr: "fe80::1".parse().unwrap()
+            }),
         );
         // The fe80::%en0/64 interface route must not be replaced by ::/0.
         assert_eq!(
@@ -659,7 +772,9 @@ Destination        Gateway            Flags        Netif Expire
 ";
         assert_eq!(
             existing_route_in_netstat(table, &cidr("198.18.0.0/15")),
-            Some(RouteVia::Interface { name: "utun6".into() }),
+            Some(RouteVia::Interface {
+                name: "utun6".into()
+            }),
         );
     }
 }

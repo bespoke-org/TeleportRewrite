@@ -32,5 +32,7 @@ pub fn restore_stale(_state_dir: &Path) -> Result<Option<String>, ErrorBody> {
 /// Uplink discovery belongs to the macOS implementation. Return Unsupported elsewhere; callers must
 /// propagate it instead of guessing an interface.
 pub fn discover_physical() -> Result<crate::model::PhysicalUplink, ErrorBody> {
-    Err(unsupported("Physical uplink discovery is available only on macOS"))
+    Err(unsupported(
+        "Physical uplink discovery is available only on macOS",
+    ))
 }

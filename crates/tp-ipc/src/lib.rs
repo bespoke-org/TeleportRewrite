@@ -31,7 +31,8 @@ const FIRST_REQUEST_ID: RequestId = 3;
 
 /// Encode length-prefixed JSON. Oversized payloads immediately produce invalid_request.
 pub fn encode(frame: &Frame) -> Result<Vec<u8>, ErrorBody> {
-    let body = serde_json::to_vec(frame).map_err(|e| bad_request(format!("Frame serialization failed: {e}")))?;
+    let body = serde_json::to_vec(frame)
+        .map_err(|e| bad_request(format!("Frame serialization failed: {e}")))?;
     let len = u32::try_from(body.len()).map_err(|_| frame_too_big(body.len()))?;
     check_len(len)?;
     let mut bytes = Vec::with_capacity(4 + body.len());
@@ -50,7 +51,9 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, ErrorBody> {
         )));
     }
     let (header, body) = bytes.split_at(4);
-    let len = check_len(u32::from_be_bytes([header[0], header[1], header[2], header[3]]))? as usize;
+    let len = check_len(u32::from_be_bytes([
+        header[0], header[1], header[2], header[3],
+    ]))? as usize;
     if body.len() != len {
         return Err(bad_request(format!(
             "Length prefix declares {len} bytes, actual payload {} bytes. Fragmentation or trailing bytes are not allowed.",
@@ -86,14 +89,21 @@ impl Server {
     pub async fn bind(path: &Path) -> Result<Server, ErrorBody> {
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_socket() => {
-                std::fs::remove_file(path)
-                    .map_err(|e| io_error(format!("Could not remove stale socket {}", path.display()), e))?;
+                std::fs::remove_file(path).map_err(|e| {
+                    io_error(
+                        format!("Could not remove stale socket {}", path.display()),
+                        e,
+                    )
+                })?;
                 tracing::info!(path = %path.display(), "Removed stale socket file");
             }
             Ok(_) => {
                 return Err(ErrorBody::new(
                     ErrorCode::Io,
-                    format!("{} already exists and is not a socket. Refusing to replace it.", path.display()),
+                    format!(
+                        "{} already exists and is not a socket. Refusing to replace it.",
+                        path.display()
+                    ),
                 ))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -115,7 +125,10 @@ impl Server {
                 );
             }
         }
-        Ok(Server { listener, path: path.to_path_buf() })
+        Ok(Server {
+            listener,
+            path: path.to_path_buf(),
+        })
     }
 
     /// Accept one independent frame stream. The daemon spawns a task for each connection.
@@ -143,7 +156,10 @@ pub struct Connection {
 impl Connection {
     fn from_stream(stream: UnixStream) -> Self {
         let (reader, writer) = stream.into_split();
-        Connection { reader: FrameReader::new(reader), writer }
+        Connection {
+            reader: FrameReader::new(reader),
+            writer,
+        }
     }
 
     /// Read the next frame, cancellation-safely, using FrameReader. EOF, including partial-frame
@@ -171,7 +187,10 @@ where
     R: AsyncRead + Unpin,
 {
     fn new(reader: R) -> Self {
-        FrameReader { reader, buffer: Vec::new() }
+        FrameReader {
+            reader,
+            buffer: Vec::new(),
+        }
     }
 
     async fn next_frame(&mut self) -> Result<Frame, ErrorBody> {
@@ -196,7 +215,9 @@ fn take_frame(buffer: &mut Vec<u8>) -> Result<Option<Frame>, ErrorBody> {
     if buffer.len() < 4 {
         return Ok(None);
     }
-    let len = check_len(u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]))? as usize;
+    let len = check_len(u32::from_be_bytes([
+        buffer[0], buffer[1], buffer[2], buffer[3],
+    ]))? as usize;
     let total = 4 + len;
     if buffer.len() < total {
         return Ok(None);
@@ -248,7 +269,11 @@ impl Client {
         .await?;
         let hello = match expect_response(&mut reader, HELLO_REQUEST_ID, "hello").await? {
             Response::Hello(hello) => hello,
-            other => return Err(internal(format!("hello expected Response::Hello, got {other:?}"))),
+            other => {
+                return Err(internal(format!(
+                    "hello expected Response::Hello, got {other:?}"
+                )))
+            }
         };
         if hello.protocol_version != tp_contract::PROTOCOL_VERSION {
             return Err(bad_request(format!(
@@ -263,13 +288,20 @@ impl Client {
         let topics = ALL_TOPICS.to_vec();
         write_frame(
             &mut writer,
-            &Frame::request(SUBSCRIBE_REQUEST_ID, Request::Subscribe { topics: topics.clone() }),
+            &Frame::request(
+                SUBSCRIBE_REQUEST_ID,
+                Request::Subscribe {
+                    topics: topics.clone(),
+                },
+            ),
         )
         .await?;
         match expect_response(&mut reader, SUBSCRIBE_REQUEST_ID, "subscribe").await? {
             Response::Subscribed { .. } => {}
             other => {
-                return Err(internal(format!("subscribe expected Response::Subscribed, got {other:?}")))
+                return Err(internal(format!(
+                    "subscribe expected Response::Subscribed, got {other:?}"
+                )))
             }
         }
 
@@ -370,8 +402,10 @@ impl ClientInner {
                 // An unmatched response ID invalidates the connection's request mapping. Fail all
                 // in-flight requests with Internal.
                 tracing::error!(id, "Received a response with no matching request. Failing in-flight requests with Internal.");
-                self.fail_pending(internal(format!("Response ID {id} matches no pending request")))
-                    .await;
+                self.fail_pending(internal(format!(
+                    "Response ID {id} matches no pending request"
+                )))
+                .await;
             }
         }
     }
@@ -382,7 +416,9 @@ impl ClientInner {
         }
         let gap = {
             let mut last = self.last_seq.lock().await;
-            let gap = last.map(|previous| previous + 1).filter(|expected| *expected != seq);
+            let gap = last
+                .map(|previous| previous + 1)
+                .filter(|expected| *expected != seq);
             *last = Some(seq);
             gap
         };
@@ -410,7 +446,10 @@ async fn reader_loop(mut reader: FrameReader<OwnedReadHalf>, inner: Arc<ClientIn
             Ok(Frame::Event { seq, event }) => inner.deliver_event(seq, event).await,
             Ok(Frame::Request { id, .. }) => {
                 // A Request on the client side is a protocol error. Record it in the log.
-                tracing::error!(id, "Received unexpected Request frame on client connection. Ignoring frame.");
+                tracing::error!(
+                    id,
+                    "Received unexpected Request frame on client connection. Ignoring frame."
+                );
             }
             Err(error) => {
                 inner.fail_pending(error).await;
@@ -447,8 +486,14 @@ where
     W: AsyncWrite + Unpin,
 {
     let bytes = encode(frame)?;
-    writer.write_all(&bytes).await.map_err(|e| io_error("Frame write failed", e))?;
-    writer.flush().await.map_err(|e| io_error("Frame flush failed", e))
+    writer
+        .write_all(&bytes)
+        .await
+        .map_err(|e| io_error("Frame write failed", e))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| io_error("Frame flush failed", e))
 }
 
 fn peer_closed(clean: bool) -> ErrorBody {

@@ -11,7 +11,9 @@ struct DestinationPicker: View {
     }
 
     private var isEnabled: Bool {
-        guard model.pendingChange == nil, case .loaded(let list) = model.catalog, !list.nodes.isEmpty else { return false }
+        guard model.pendingChange == nil, case .loaded(let list) = model.catalog,
+            !list.nodes.isEmpty
+        else { return false }
         return model.status.stage == .disconnected || model.status.isVPNConnected
     }
 
@@ -23,7 +25,8 @@ struct DestinationPicker: View {
         case .loaded(let list), .loading(let list?), .failed(let list?):
             guard !list.nodes.isEmpty else { return "No destinations" }
             guard let selectedID else { return "Destinations" }
-            return list.nodes.first(where: { $0.id == selectedID })?.name ?? "Destination unavailable"
+            return list.nodes.first(where: { $0.id == selectedID })?.name
+                ?? "Destination unavailable"
         }
     }
 
@@ -32,7 +35,9 @@ struct DestinationPicker: View {
             Text(verbatim: title)
                 .lineLimit(1)
             Spacer()
-            if model.pendingChange != nil || model.status.stage == .connecting || model.status.stage == .disconnecting {
+            if model.pendingChange != nil || model.status.stage == .connecting
+                || model.status.stage == .disconnecting
+            {
                 ProgressView().controlSize(.mini)
             } else if isEnabled {
                 Image(systemName: "chevron.down")
@@ -44,11 +49,15 @@ struct DestinationPicker: View {
         .frame(height: rowHeight)
         .accessibilityHidden(true)
         .overlay {
-            NativePicker(destinations: model.catalog.list?.nodes ?? [], selectedID: selectedID, title: title,
-                         choose: model.chooseDestination)
+            NativePicker(
+                destinations: model.catalog.list?.nodes ?? [], selectedID: selectedID, title: title,
+                choose: model.chooseDestination)
         }
-        .modifier(MenuRowHighlight(shape: .rect(cornerRadius: 6),
-                                   foreground: isEnabled ? .primary : .secondary))
+        .modifier(
+            MenuRowHighlight(
+                shape: .rect(cornerRadius: 6),
+                foreground: isEnabled ? .primary : .secondary)
+        )
         .disabled(!isEnabled)
         .help(title)
     }
@@ -84,7 +93,9 @@ struct DestinationPicker: View {
             return button
         }
 
-        func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context) -> CGSize? {
+        func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context)
+            -> CGSize?
+        {
             proposal.replacingUnspecifiedDimensions()
         }
 
@@ -105,7 +116,9 @@ struct DestinationPicker: View {
                 // A pull-down button reserves its first item for the closed button's title.
                 menu.addItem(NSMenuItem(title: "Destination", action: nil, keyEquivalent: ""))
                 for node in destinations {
-                    let item = NSMenuItem(title: node.name, action: #selector(Coordinator.selectDestination(_:)), keyEquivalent: "")
+                    let item = NSMenuItem(
+                        title: node.name, action: #selector(Coordinator.selectDestination(_:)),
+                        keyEquivalent: "")
                     item.representedObject = node.id
                     item.target = context.coordinator
                     menu.addItem(item)

@@ -25,15 +25,14 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use tp_contract::error::{bad_request, conflict, internal, not_found, ErrorBody};
-use tp_helperproto::{HELPER_PROTOCOL_VERSION, Request, Response, SessionRef, TunUpArgs};
+use tp_helperproto::{Request, Response, SessionRef, TunUpArgs, HELPER_PROTOCOL_VERSION};
 use tp_macosnet::{TunRequest, TunSession};
 
 /// Allowed path prefixes for RestoreStale.state_dir.
 /// The root helper uses the selected snapshot directory to restore system networking. Restrict it
 /// to /Library/Application Support in production and /tmp for development. Compare path components
 /// so sibling names with matching text cannot qualify.
-pub const ALLOWED_STATE_DIR_ROOTS: &[&str] =
-    &["/Library/Application Support", "/tmp"];
+pub const ALLOWED_STATE_DIR_ROOTS: &[&str] = &["/Library/Application Support", "/tmp"];
 
 /// The helper's record of the active session.
 #[derive(Debug)]
@@ -57,7 +56,9 @@ pub type SharedState = Arc<State>;
 
 impl State {
     pub fn new() -> Self {
-        State { active: Mutex::new(None) }
+        State {
+            active: Mutex::new(None),
+        }
     }
 
     /// Read the active session for Status. A poisoned lock yields None rather than panicking the
@@ -70,14 +71,23 @@ impl State {
     }
 
     fn set_active(&self, session: SessionRef) -> Result<(), ErrorBody> {
-        let mut guard = self.active.lock().map_err(|_| internal("Session lock is poisoned"))?;
-        *guard = Some(ActiveSession { session, tun_fd: None });
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| internal("Session lock is poisoned"))?;
+        *guard = Some(ActiveSession {
+            session,
+            tun_fd: None,
+        });
         Ok(())
     }
 
     /// Return NotFound for stale session IDs so a request cannot act on the wrong session.
     fn expect_active(&self, session: &SessionRef) -> Result<(), ErrorBody> {
-        let guard = self.active.lock().map_err(|_| internal("Session lock is poisoned"))?;
+        let guard = self
+            .active
+            .lock()
+            .map_err(|_| internal("Session lock is poisoned"))?;
         let active = guard
             .as_ref()
             .ok_or_else(|| not_found("No active TUN session"))?;
@@ -93,15 +103,24 @@ impl State {
     /// The daemon saves the session ID before taking the descriptor. Until then, the socket
     /// that created the session is responsible for cleaning it up.
     pub fn discard_unclaimed(&self, session: &SessionRef) -> Result<(), ErrorBody> {
-        let mut active = self.active.lock().map_err(|_| internal("Session lock is poisoned"))?;
-        if active.as_ref().is_some_and(|s| s.session == *session && s.tun_fd.is_none()) {
+        let mut active = self
+            .active
+            .lock()
+            .map_err(|_| internal("Session lock is poisoned"))?;
+        if active
+            .as_ref()
+            .is_some_and(|s| s.session == *session && s.tun_fd.is_none())
+        {
             Self::release(&mut active, session)?;
         }
         Ok(())
     }
 
     fn tun_down(&self, session: &SessionRef) -> Result<(), ErrorBody> {
-        let mut active = self.active.lock().map_err(|_| internal("Session lock is poisoned"))?;
+        let mut active = self
+            .active
+            .lock()
+            .map_err(|_| internal("Session lock is poisoned"))?;
         if active.as_ref().is_some_and(|s| s.session != *session) {
             return Err(not_found("TUN session ID mismatch"));
         }
@@ -201,7 +220,10 @@ fn tun_up(state: &State, args: TunUpArgs) -> Result<Outcome, ErrorBody> {
         dns_servers: args.dns_servers,
     };
     let session = tp_macosnet::tun_up(&request)?;
-    let session = SessionRef { id: session.id, interface: session.interface };
+    let session = SessionRef {
+        id: session.id,
+        interface: session.interface,
+    };
     state.set_active(session.clone())?;
     tracing::info!(
         id = %session.id,
@@ -213,8 +235,13 @@ fn tun_up(state: &State, args: TunUpArgs) -> Result<Outcome, ErrorBody> {
 
 /// Take the descriptor from tp-macosnet, retain it in helperd and expose it to the transport.
 fn take_tun_fd(state: &State, session: SessionRef) -> Result<Outcome, ErrorBody> {
-    let mut guard = state.active.lock().map_err(|_| internal("Session lock is poisoned"))?;
-    let active = guard.as_mut().filter(|s| s.session == session)
+    let mut guard = state
+        .active
+        .lock()
+        .map_err(|_| internal("Session lock is poisoned"))?;
+    let active = guard
+        .as_mut()
+        .filter(|s| s.session == session)
         .ok_or_else(|| not_found("No matching active TUN session"))?;
     let fd = tp_macosnet::take_fd(&to_macosnet(&session))?;
     // SAFETY: take_fd transfers ownership. The reply keeps the descriptor open through sendmsg,
@@ -222,7 +249,10 @@ fn take_tun_fd(state: &State, session: SessionRef) -> Result<Outcome, ErrorBody>
     let fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
     active.tun_fd = Some(Arc::clone(&fd));
     tracing::info!(id = %session.id, fd = fd.as_raw_fd(), "utun descriptor ready for handoff after the response frame");
-    Ok(Outcome { response: Response::TakeTunFd { session }, fd: Some(fd) })
+    Ok(Outcome {
+        response: Response::TakeTunFd { session },
+        fd: Some(fd),
+    })
 }
 
 /// Require an absolute RestoreStale state_dir under an allowed prefix with no parent components.
@@ -261,7 +291,10 @@ fn validate_state_dir_str(raw: &str) -> Result<PathBuf, ErrorBody> {
 
 /// Convert the wire SessionRef to an tp-macosnet TunSession.
 fn to_macosnet(session: &SessionRef) -> TunSession {
-    TunSession { id: session.id.clone(), interface: session.interface.clone() }
+    TunSession {
+        id: session.id.clone(),
+        interface: session.interface.clone(),
+    }
 }
 
 #[cfg(test)]

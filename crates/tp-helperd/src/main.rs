@@ -47,7 +47,10 @@ mod app {
     use clap::Parser;
 
     #[derive(Parser, Debug)]
-    #[command(name = "tp-helperd", about = "Teleport privileged helper daemon (root, macOS)")]
+    #[command(
+        name = "tp-helperd",
+        about = "Teleport privileged helper daemon (root, macOS)"
+    )]
     struct Cli {
         /// AF_UNIX socket path (root:admin, mode 0660).
         #[arg(long, default_value = "/var/run/teleport-helper.sock")]

@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Testing
+
 @testable import DaemonClient
 
 /// Each test owns one temporary Unix socket and controls the daemon's events and settings replies.
@@ -14,23 +15,29 @@ final class TestDaemon {
     private var server: Task<Void, Never>?
     private(set) var commands: [String] = []
 
-    func listen(_ respond: @escaping @Sendable (NetworkConnection<TCP>) async throws -> Void) async throws {
+    func listen(_ respond: @escaping @Sendable (NetworkConnection<TCP>) async throws -> Void)
+        async throws
+    {
         let (ready, signal) = AsyncThrowingStream<Void, Error>.makeStream()
-        let listener = try NetworkListener(using: .parameters { TCP() }.localEndpoint(.unix(path: path)))
-            .onStateUpdate { _, state in
-                if case .ready = state { signal.finish() }
-            }
+        let listener = try NetworkListener(
+            using: .parameters { TCP() }.localEndpoint(.unix(path: path))
+        )
+        .onStateUpdate { _, state in
+            if case .ready = state { signal.finish() }
+        }
         server = Task {
-            do { try await listener.run(respond) }
-            catch { signal.finish(throwing: error) }
+            do { try await listener.run(respond) } catch { signal.finish(throwing: error) }
         }
         for try await _ in ready {}
     }
 
-    func start(snapshot: String, reject: Bool = false, holdAcknowledgement: Bool = false) async throws {
+    func start(snapshot: String, reject: Bool = false, holdAcknowledgement: Bool = false)
+        async throws
+    {
         try await listen { [weak self, events, settings, acknowledgements] connection in
             func reply(_ id: Int, outcome: String) async throws {
-                try await connection.send(wireFrame(#"{"kind":"response","id":\#(id),"outcome":\#(outcome)}"#))
+                try await connection.send(
+                    wireFrame(#"{"kind":"response","id":\#(id),"outcome":\#(outcome)}"#))
             }
             while true {
                 let (id, op) = try await readTestRequest(connection)
@@ -39,7 +46,12 @@ final class TestDaemon {
                 case "hello": payload = #"{"result":"hello","protocol_version":1}"#
                 case "subscribe": payload = #"{"result":"subscribed","topics":["state","notice"]}"#
                 case "status": payload = #"{"result":"status",\#(snapshot)}"#
-                case "list_nodes": payload = #"{"result":"nodes","nodes":[{"id":"oslo","name":"Oslo"},{"id":"warsaw","name":"Warsaw"}]}"#
+                case "list_nodes":
+                    payload =
+                        #"""
+                        {"result":"nodes","nodes":[{"id":"oslo",\#
+                        "name":"Oslo"},{"id":"warsaw","name":"Warsaw"}]}
+                        """#
                 case "get_settings":
                     var iterator = settings.stream.makeAsyncIterator()
                     if let outcome = await iterator.next() { try await reply(id, outcome: outcome) }
@@ -48,7 +60,14 @@ final class TestDaemon {
                 case "disconnect", "connect", "switch_node":
                     await self?.record(op)
                     if reject {
-                        try await reply(id, outcome: #"{"status":"error","error":{"code":"conflict","message":"session_gate is busy"}}"#)
+                        try await reply(
+                            id,
+                            outcome:
+                                #"""
+                                {"status":"error","error":{"code":"conflict",\#
+                                "message":"session_gate is busy"}}
+                                """#
+                        )
                         return
                     }
                     if holdAcknowledgement {
@@ -66,7 +85,8 @@ final class TestDaemon {
                     var sequence = 0
                     for await event in events.stream {
                         sequence += 1
-                        try await connection.send(wireFrame(#"{"kind":"event","seq":\#(sequence),"event":\#(event)}"#))
+                        try await connection.send(
+                            wireFrame(#"{"kind":"event","seq":\#(sequence),"event":\#(event)}"#))
                     }
                     return
                 case "hello", "subscribe", "list_nodes": continue
@@ -80,7 +100,8 @@ final class TestDaemon {
     func acknowledge() { acknowledgements.continuation.yield(()) }
     func replyToSettings(_ outcome: String) { settings.continuation.yield(outcome) }
     func savedDestination(_ id: String) {
-        replyToSettings(#"{"status":"ok","response":{"result":"settings","selected_node":"\#(id)"}}"#)
+        replyToSettings(
+            #"{"status":"ok","response":{"result":"settings","selected_node":"\#(id)"}}"#)
     }
 
     private func record(_ command: String) { commands.append(command) }

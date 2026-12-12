@@ -28,8 +28,11 @@ fn snapshot_path(state_dir: &Path) -> PathBuf {
 
 /// Wrap I/O errors with ErrorCode::Io and the path that failed.
 fn io_error(action: &str, path: &Path, e: std::io::Error) -> ErrorBody {
-    ErrorBody::new(ErrorCode::Io, format!("Failed to {action} {}: {e}", path.display()))
-        .with_detail(serde_json::json!({ "path": path.display().to_string() }))
+    ErrorBody::new(
+        ErrorCode::Io,
+        format!("Failed to {action} {}: {e}", path.display()),
+    )
+    .with_detail(serde_json::json!({ "path": path.display().to_string() }))
 }
 
 /// Atomically replace the recovery record before changing system routes or DNS.
@@ -105,8 +108,8 @@ mod tests {
 
     /// Use a separate subdirectory per test so parallel tests cannot delete each other's files.
     fn temp_state_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("tp-macosnet-snapshot-{}-{tag}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("tp-macosnet-snapshot-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -119,16 +122,23 @@ mod tests {
             addresses: vec![Cidr::parse("198.18.0.1/15").unwrap()],
             installed_routes: vec![InstalledRoute {
                 destination: Cidr::parse("192.168.1.0/24").unwrap(),
-                via: RouteVia::Gateway { addr: "192.168.1.1".parse().unwrap() },
+                via: RouteVia::Gateway {
+                    addr: "192.168.1.1".parse().unwrap(),
+                },
                 replaced: None,
             }],
             pending_routes: vec![InstalledRoute {
                 destination: Cidr::parse("0.0.0.0/1").unwrap(),
-                via: RouteVia::Interface { name: "utun4".into() },
+                via: RouteVia::Interface {
+                    name: "utun4".into(),
+                },
                 replaced: None,
             }],
             dns_servers: vec!["1.1.1.1".into()],
-            physical: Some(PhysicalUplink { interface: "en0".into(), gateway: None }),
+            physical: Some(PhysicalUplink {
+                interface: "en0".into(),
+                gateway: None,
+            }),
             dns: Some(DnsBackup {
                 service: "Wi-Fi".into(),
                 servers: vec!["192.168.1.1".into()],
@@ -140,10 +150,16 @@ mod tests {
     #[test]
     fn occupied_route_reports_a_route_conflict() {
         let error = super::super::install_routes(
-            &mut sample(), &temp_state_dir("occupied-route"),
-            |_| Ok(Some(RouteVia::Interface { name: "utun5".into() })),
+            &mut sample(),
+            &temp_state_dir("occupied-route"),
+            |_| {
+                Ok(Some(RouteVia::Interface {
+                    name: "utun5".into(),
+                }))
+            },
             |_, _| panic!("the existing route must be left alone"),
-        ).unwrap_err();
+        )
+        .unwrap_err();
         assert_eq!(error.code, tp_contract::error::ErrorCode::Conflict);
         assert_eq!(error.detail.unwrap()["reason"], "route_conflict");
     }
@@ -152,11 +168,21 @@ mod tests {
     #[test]
     fn partial_route_installation_records_only_owned_routes() {
         let dir = temp_state_dir("partial-routes");
-        let via = RouteVia::Gateway { addr: "192.0.2.1".parse().unwrap() };
-        let routes = ["203.0.113.1/32", "203.0.113.2/32", "203.0.113.3/32"].map(|cidr| InstalledRoute {
-            destination: Cidr::parse(cidr).unwrap(), via: via.clone(), replaced: None,
-        });
-        let mut snap = Snapshot { installed_routes: vec![], pending_routes: routes.to_vec(), dns: None, ..sample() };
+        let via = RouteVia::Gateway {
+            addr: "192.0.2.1".parse().unwrap(),
+        };
+        let routes =
+            ["203.0.113.1/32", "203.0.113.2/32", "203.0.113.3/32"].map(|cidr| InstalledRoute {
+                destination: Cidr::parse(cidr).unwrap(),
+                via: via.clone(),
+                replaced: None,
+            });
+        let mut snap = Snapshot {
+            installed_routes: vec![],
+            pending_routes: routes.to_vec(),
+            dns: None,
+            ..sample()
+        };
         let existing = |dest: &Cidr| Ok((*dest == routes[0].destination).then(|| via.clone()));
         let mut attempted = Vec::new();
         let result = super::super::install_routes(&mut snap, &dir, existing, |dest, _| {
@@ -178,11 +204,17 @@ mod tests {
         use crate::TunSession;
         let dir = temp_state_dir("restart");
         let snap = Snapshot {
-            state: SessionState::Up, installed_routes: vec![], pending_routes: vec![], dns: None,
+            state: SessionState::Up,
+            installed_routes: vec![],
+            pending_routes: vec![],
+            dns: None,
             ..sample()
         };
         save(&snap, &dir).unwrap();
-        let mut session = TunSession { id: "another-session".into(), interface: snap.interface.clone() };
+        let mut session = TunSession {
+            id: "another-session".into(),
+            interface: snap.interface.clone(),
+        };
         super::super::tun_down_in(&session, &dir).unwrap();
         assert_eq!(load(&dir).unwrap(), Some(snap.clone()));
         session.id = snap.session_id;
@@ -199,10 +231,16 @@ mod tests {
         let snap = sample();
 
         save(&snap, &dir).expect("save should succeed");
-        let back = load(&dir).expect("load should succeed").expect("snapshot should exist");
+        let back = load(&dir)
+            .expect("load should succeed")
+            .expect("snapshot should exist");
         assert_eq!(back, snap, "snapshot must round-trip unchanged");
 
-        let mode = std::fs::metadata(snapshot_path(&dir)).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(snapshot_path(&dir))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600, "snapshot permissions must be owner-only");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -222,7 +260,11 @@ mod tests {
 
         let err = load(&dir).expect_err("a corrupt snapshot must not become None");
         assert_eq!(err.code, ErrorCode::Io);
-        assert!(err.message.contains("Corrupt snapshot"), "message must identify a corrupt snapshot: {}", err.message);
+        assert!(
+            err.message.contains("Corrupt snapshot"),
+            "message must identify a corrupt snapshot: {}",
+            err.message
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -146,11 +146,15 @@ pub fn begin_switch(state: &State, node_id: NodeId) -> Result<Transition, ErrorB
                 pid: None,
                 ready_at_ms: None,
             },
-            actions: vec![Action::StopCore, Action::PrepareConfig, Action::PublishState],
+            actions: vec![
+                Action::StopCore,
+                Action::PrepareConfig,
+                Action::PublishState,
+            ],
         }),
-        State::Disconnected { .. } => {
-            Err(conflict("Not connected; use connect to specify a node and mode"))
-        }
+        State::Disconnected { .. } => Err(conflict(
+            "Not connected; use connect to specify a node and mode",
+        )),
         other => Err(conflict(format!(
             "Cannot switch nodes during stage {}",
             stage_str(other.stage())
@@ -168,7 +172,13 @@ pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<Transition, E
     match (state, &signal) {
         // Connection progress: each edge has a single predecessor.
         (
-            State::Connecting { phase: PreparingConfig, mode, node_id, pid, ready_at_ms },
+            State::Connecting {
+                phase: PreparingConfig,
+                mode,
+                node_id,
+                pid,
+                ready_at_ms,
+            },
             Signal::ConfigReady,
         ) => Ok(Transition {
             state: State::Connecting {
@@ -181,7 +191,13 @@ pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<Transition, E
             actions: vec![SpawnCore, PublishState],
         }),
         (
-            State::Connecting { phase: StartingCore, mode, node_id, ready_at_ms, .. },
+            State::Connecting {
+                phase: StartingCore,
+                mode,
+                node_id,
+                ready_at_ms,
+                ..
+            },
             Signal::CoreStarted { pid },
         ) => Ok(Transition {
             state: State::Connecting {
@@ -194,7 +210,13 @@ pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<Transition, E
             actions: vec![AwaitCoreReady, PublishState],
         }),
         (
-            State::Connecting { phase: AwaitingReady, mode: RunMode::Proxy, node_id, pid, .. },
+            State::Connecting {
+                phase: AwaitingReady,
+                mode: RunMode::Proxy,
+                node_id,
+                pid,
+                ..
+            },
             Signal::CoreReady { at_ms },
         ) => {
             let pid = *pid;
@@ -210,7 +232,13 @@ pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<Transition, E
             })
         }
         (
-            State::Connecting { phase: AwaitingReady, mode: RunMode::Tun, node_id, pid, .. },
+            State::Connecting {
+                phase: AwaitingReady,
+                mode: RunMode::Tun,
+                node_id,
+                pid,
+                ..
+            },
             Signal::CoreReady { at_ms },
         ) => Ok(Transition {
             state: State::Connecting {
@@ -223,7 +251,13 @@ pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<Transition, E
             actions: vec![CommitRoutes, PublishState],
         }),
         (
-            State::Connecting { phase: CommittingRoutes, mode, node_id, pid, ready_at_ms },
+            State::Connecting {
+                phase: CommittingRoutes,
+                mode,
+                node_id,
+                pid,
+                ready_at_ms,
+            },
             Signal::RoutesCommitted,
         ) => {
             let pid = *pid;
@@ -241,37 +275,57 @@ pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<Transition, E
         }
 
         // Failures enter Disconnected with their actual cause.
-        (State::Connecting { phase: PreparingConfig, .. }, Signal::CoreExited { error }) => {
+        (
+            State::Connecting {
+                phase: PreparingConfig,
+                ..
+            },
+            Signal::CoreExited { error },
+        ) => {
             // The core never started, so there is nothing to stop.
             Ok(Transition {
-                state: State::Disconnected { last_error: Some(error.clone()) },
+                state: State::Disconnected {
+                    last_error: Some(error.clone()),
+                },
                 actions: vec![PublishState],
             })
         }
         (State::Connecting { .. }, Signal::CoreExited { error })
         | (State::Disconnecting { .. }, Signal::CoreExited { error })
         | (State::Connected { .. }, Signal::CoreExited { error }) => Ok(Transition {
-            state: State::Disconnected { last_error: Some(error.clone()) },
+            state: State::Disconnected {
+                last_error: Some(error.clone()),
+            },
             actions: vec![StopCore, PublishState],
         }),
 
         // Disconnect enters Disconnecting before Disconnected.
-        (State::Connected { mode, node_id, pid, .. }, Signal::Disconnected) => {
-            Ok(Transition {
-                state: State::Disconnecting {
-                    mode: *mode,
-                    node_id: node_id.clone(),
-                    pid: Some(*pid),
-                },
-                actions: vec![StopCore, PublishState],
-            })
-        }
-        (State::Connecting { mode, node_id, pid, .. }, Signal::Disconnected) => {
-            Ok(Transition {
-                state: State::Disconnecting { mode: *mode, node_id: node_id.clone(), pid: *pid },
-                actions: vec![StopCore, PublishState],
-            })
-        }
+        (
+            State::Connected {
+                mode, node_id, pid, ..
+            },
+            Signal::Disconnected,
+        ) => Ok(Transition {
+            state: State::Disconnecting {
+                mode: *mode,
+                node_id: node_id.clone(),
+                pid: Some(*pid),
+            },
+            actions: vec![StopCore, PublishState],
+        }),
+        (
+            State::Connecting {
+                mode, node_id, pid, ..
+            },
+            Signal::Disconnected,
+        ) => Ok(Transition {
+            state: State::Disconnecting {
+                mode: *mode,
+                node_id: node_id.clone(),
+                pid: *pid,
+            },
+            actions: vec![StopCore, PublishState],
+        }),
         (State::Disconnecting { .. }, Signal::Disconnected) => Ok(Transition {
             state: State::Disconnected { last_error: None },
             actions: vec![PublishState],
@@ -296,7 +350,9 @@ pub fn to_view(
     last_error: Option<ErrorBody>,
 ) -> ConnectionView {
     match state {
-        State::Disconnected { last_error: recorded } => ConnectionView {
+        State::Disconnected {
+            last_error: recorded,
+        } => ConnectionView {
             stage: Stage::Disconnected,
             phase: None,
             mode: None,
@@ -306,39 +362,57 @@ pub fn to_view(
             stats,
             last_error: last_error.or_else(|| recorded.clone()),
         },
-        State::Connecting { phase, mode, node_id, pid, ready_at_ms } => ConnectionView {
+        State::Connecting {
+            phase,
+            mode,
+            node_id,
+            pid,
+            ready_at_ms,
+        } => ConnectionView {
             stage: Stage::Connecting,
             phase: Some(*phase),
             mode: Some(*mode),
             node_id: Some(node_id.clone()),
             connected_since_ms: None,
-            datapath: DatapathView { pid: *pid, version: None, ready_at_ms: *ready_at_ms },
+            datapath: DatapathView {
+                pid: *pid,
+                version: None,
+                ready_at_ms: *ready_at_ms,
+            },
             stats,
             last_error,
         },
-        State::Connected { mode, node_id, pid, ready_at_ms, connected_since_ms } => {
-            ConnectionView {
-                stage: Stage::Connected,
-                phase: None,
-                mode: Some(*mode),
-                node_id: Some(node_id.clone()),
-                connected_since_ms: Some(*connected_since_ms),
-                datapath: DatapathView {
-                    pid: Some(*pid),
-                    version: None,
-                    ready_at_ms: Some(*ready_at_ms),
-                },
-                stats,
-                last_error,
-            }
-        }
+        State::Connected {
+            mode,
+            node_id,
+            pid,
+            ready_at_ms,
+            connected_since_ms,
+        } => ConnectionView {
+            stage: Stage::Connected,
+            phase: None,
+            mode: Some(*mode),
+            node_id: Some(node_id.clone()),
+            connected_since_ms: Some(*connected_since_ms),
+            datapath: DatapathView {
+                pid: Some(*pid),
+                version: None,
+                ready_at_ms: Some(*ready_at_ms),
+            },
+            stats,
+            last_error,
+        },
         State::Disconnecting { mode, node_id, pid } => ConnectionView {
             stage: Stage::Disconnecting,
             phase: None,
             mode: Some(*mode),
             node_id: Some(node_id.clone()),
             connected_since_ms: None,
-            datapath: DatapathView { pid: *pid, version: None, ready_at_ms: None },
+            datapath: DatapathView {
+                pid: *pid,
+                version: None,
+                ready_at_ms: None,
+            },
             stats,
             last_error,
         },

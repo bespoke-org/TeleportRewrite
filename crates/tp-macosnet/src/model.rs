@@ -29,7 +29,9 @@ impl Cidr {
             .map_err(|_| bad_request(format!("Invalid CIDR IP address: {addr}")))?;
         let max = if addr.is_ipv4() { 32 } else { 128 };
         if prefix > max {
-            return Err(bad_request(format!("CIDR prefix length {prefix} exceeds maximum {max}: {text}")));
+            return Err(bad_request(format!(
+                "CIDR prefix length {prefix} exceeds maximum {max}: {text}"
+            )));
         }
         Ok(Self { addr, prefix })
     }
@@ -42,11 +44,19 @@ impl Cidr {
     pub fn network(&self) -> IpAddr {
         match self.addr {
             IpAddr::V4(a) => {
-                let mask = if self.prefix == 0 { 0 } else { u32::MAX << (32 - self.prefix) };
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - self.prefix)
+                };
                 IpAddr::V4(Ipv4Addr::from(u32::from(a) & mask))
             }
             IpAddr::V6(a) => {
-                let mask = if self.prefix == 0 { 0 } else { u128::MAX << (128 - self.prefix) };
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - self.prefix)
+                };
                 IpAddr::V6(Ipv6Addr::from(u128::from(a) & mask))
             }
         }
@@ -56,7 +66,11 @@ impl Cidr {
     pub fn netmask_v4(&self) -> Result<Ipv4Addr, ErrorBody> {
         match self.addr {
             IpAddr::V4(_) => {
-                let mask = if self.prefix == 0 { 0 } else { u32::MAX << (32 - self.prefix) };
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - self.prefix)
+                };
                 Ok(Ipv4Addr::from(mask))
             }
             IpAddr::V6(_) => Err(bad_request(format!("Not an IPv4 CIDR: {self}"))),

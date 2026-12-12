@@ -77,19 +77,13 @@ pub enum CliCommand {
     /// Disconnect, reporting if already disconnected.
     Disconnect,
     /// Switch to another node. A failed switch stops with an error.
-    Switch {
-        node: String,
-    },
+    Switch { node: String },
     /// Measure time to first byte through the specified nodes.
-    Probe {
-        ids: Vec<String>,
-    },
+    Probe { ids: Vec<String> },
     /// Print events until Ctrl-C or daemon disconnect.
     Events,
     /// Read the last N log lines.
-    TailLogs {
-        lines: u32,
-    },
+    TailLogs { lines: u32 },
     /// Read settings.
     GetSettings,
     /// Update only the settings supplied.
@@ -146,7 +140,9 @@ fn report_error(error: &ErrorBody, json: bool) {
     if json {
         match serde_json::to_string_pretty(error) {
             Ok(text) => eprintln!("{text}"),
-            Err(err) => eprintln!("{{\"code\":\"internal\",\"message\":\"failed to serialize error: {err}\"}}"),
+            Err(err) => eprintln!(
+                "{{\"code\":\"internal\",\"message\":\"failed to serialize error: {err}\"}}"
+            ),
         }
     } else {
         eprintln!("error [{}] {}", error.code, error.message);
@@ -168,14 +164,19 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             if cli.json {
                 print_json(&subscriptions)?;
             } else if subscriptions.is_empty() {
-                println!("(no subscriptions; no local subscription file or fetched remote subscription)");
+                println!(
+                    "(no subscriptions; no local subscription file or fetched remote subscription)"
+                );
             } else {
                 for subscription in subscriptions {
                     // None means never fetched. Zero would look like a timestamp.
                     let fetched = subscription
                         .fetched_at_ms
                         .map_or_else(|| "never fetched".to_string(), |ms| ms.to_string());
-                    print!("{}\t{}\tnodes={}\tfetched_at_ms={}", subscription.id, subscription.url, subscription.node_count, fetched);
+                    print!(
+                        "{}\t{}\tnodes={}\tfetched_at_ms={}",
+                        subscription.id, subscription.url, subscription.node_count, fetched
+                    );
                     if let Some(error) = &subscription.last_error {
                         print!("\tlast_error=[{}] {}", error.code, error.message);
                     }
@@ -189,19 +190,28 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
         // only the host because URLs often contain tokens.
         CliCommand::AddSubscription { url } => {
             let client = connect(cli).await?;
-            let outcome = client.request(Request::AddSubscription { url: url.clone() }).await?;
+            let outcome = client
+                .request(Request::AddSubscription { url: url.clone() })
+                .await?;
             expect_ok(outcome)?;
-            println!("Added subscription {}. Use `tp-cli subscriptions` to see its node count.", redact_url(url));
+            println!(
+                "Added subscription {}. Use `tp-cli subscriptions` to see its node count.",
+                redact_url(url)
+            );
             client.close().await;
             Ok(0)
         }
         CliCommand::RefreshSubscription { id } => {
             let client = connect(cli).await?;
             let outcome = client
-                .request(Request::RefreshSubscription { id: SubscriptionId::new(id.clone()) })
+                .request(Request::RefreshSubscription {
+                    id: SubscriptionId::new(id.clone()),
+                })
                 .await?;
             expect_ok(outcome)?;
-            println!("Refreshed subscription {id}. Use `tp-cli subscriptions` to see its node count.");
+            println!(
+                "Refreshed subscription {id}. Use `tp-cli subscriptions` to see its node count."
+            );
             client.close().await;
             Ok(0)
         }
@@ -215,8 +225,10 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                 Response::Nodes { nodes } => nodes,
                 other => return Err(unexpected("nodes", &other)),
             };
-            let manual =
-                nodes.iter().filter(|node| matches!(node.source, NodeSource::Manual)).count();
+            let manual = nodes
+                .iter()
+                .filter(|node| matches!(node.source, NodeSource::Manual))
+                .count();
             println!("Imported nodes: {manual} manual, {} total", nodes.len());
             client.close().await;
             Ok(0)
@@ -231,7 +243,11 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                 println!("protocol_version: {}", hello.protocol_version);
                 println!("pid: {}", hello.pid);
                 println!("started_at_ms: {}", hello.started_at_ms);
-                let capabilities: Vec<&str> = hello.capabilities.iter().map(|c| capability_str(*c)).collect();
+                let capabilities: Vec<&str> = hello
+                    .capabilities
+                    .iter()
+                    .map(|c| capability_str(*c))
+                    .collect();
                 println!("capabilities: {}", capabilities.join(", "));
             }
             client.close().await;
@@ -259,7 +275,10 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                 println!("(empty catalog: no subscription file or manual nodes)");
             } else {
                 for node in nodes {
-                    println!("{}\t{}\t{}\t{}", node.id, node.protocol, node.endpoint, node.name);
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        node.id, node.protocol, node.endpoint, node.name
+                    );
                 }
             }
             client.close().await;
@@ -271,13 +290,22 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             // Subscribe before sending the intent so an immediate completion event cannot be missed.
             let events = client.events();
             match client
-                .request(Request::Connect { node_id: node_id.clone(), mode: CONNECT_MODE })
+                .request(Request::Connect {
+                    node_id: node_id.clone(),
+                    mode: CONNECT_MODE,
+                })
                 .await?
             {
                 Response::Accepted => {}
                 other => return Err(unexpected("connect", &other)),
             }
-            let view = wait_for_state(events, cli.timeout_ms, Terminal::Connected { node: &node_id }, "connect").await?;
+            let view = wait_for_state(
+                events,
+                cli.timeout_ms,
+                Terminal::Connected { node: &node_id },
+                "connect",
+            )
+            .await?;
             print_view(&view, cli.json)?;
             client.close().await;
             Ok(0)
@@ -299,7 +327,8 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                 Response::Accepted => {}
                 other => return Err(unexpected("disconnect", &other)),
             }
-            let view = wait_for_state(events, cli.timeout_ms, Terminal::Disconnected, "disconnect").await?;
+            let view = wait_for_state(events, cli.timeout_ms, Terminal::Disconnected, "disconnect")
+                .await?;
             print_view(&view, cli.json)?;
             client.close().await;
             Ok(0)
@@ -308,11 +337,22 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             let client = connect(cli).await?;
             let node_id = NodeId::new(node.clone());
             let events = client.events();
-            match client.request(Request::SwitchNode { node_id: node_id.clone() }).await? {
+            match client
+                .request(Request::SwitchNode {
+                    node_id: node_id.clone(),
+                })
+                .await?
+            {
                 Response::Accepted => {}
                 other => return Err(unexpected("switch", &other)),
             }
-            let view = wait_for_state(events, cli.timeout_ms, Terminal::Connected { node: &node_id }, "switch").await?;
+            let view = wait_for_state(
+                events,
+                cli.timeout_ms,
+                Terminal::Connected { node: &node_id },
+                "switch",
+            )
+            .await?;
             print_view(&view, cli.json)?;
             client.close().await;
             Ok(0)
@@ -324,7 +364,12 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             let client = connect(cli).await?;
             let node_ids: Vec<NodeId> = ids.iter().map(NodeId::new).collect();
             let events = client.events();
-            match client.request(Request::ProbeNodes { node_ids: node_ids.clone() }).await? {
+            match client
+                .request(Request::ProbeNodes {
+                    node_ids: node_ids.clone(),
+                })
+                .await?
+            {
                 Response::Accepted => {}
                 other => return Err(unexpected("probe", &other)),
             }
@@ -335,10 +380,16 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                 for result in &results {
                     match (&result.ttfb_ms, &result.error) {
                         (Some(ttfb), _) => println!("{}\t{} ms", result.node_id, ttfb),
-                        (None, Some(error)) => println!("{}\tfailed [{}] {}", result.node_id, error.code, error.message),
+                        (None, Some(error)) => println!(
+                            "{}\tfailed [{}] {}",
+                            result.node_id, error.code, error.message
+                        ),
                         // The contract requires exactly one field to be Some. Report a violation if both
                         // are missing.
-                        (None, None) => println!("{}\tno result (inconsistent probe response)", result.node_id),
+                        (None, None) => println!(
+                            "{}\tno result (inconsistent probe response)",
+                            result.node_id
+                        ),
                     }
                 }
             }
@@ -379,7 +430,13 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                 print_json(&logs)?;
             } else {
                 for line in logs {
-                    println!("{} [{}] {} {}", line.ts_ms, line.level.as_str(), line.target, line.message);
+                    println!(
+                        "{} [{}] {} {}",
+                        line.ts_ms,
+                        line.level.as_str(),
+                        line.target,
+                        line.message
+                    );
                 }
             }
             client.close().await;
@@ -395,9 +452,15 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             client.close().await;
             Ok(0)
         }
-        CliCommand::PatchSettings { socks_listen, selected_node, log_level } => {
+        CliCommand::PatchSettings {
+            socks_listen,
+            selected_node,
+            log_level,
+        } => {
             if socks_listen.is_none() && selected_node.is_none() && log_level.is_none() {
-                return Err(bad_request("patch-settings requires at least one field to change"));
+                return Err(bad_request(
+                    "patch-settings requires at least one field to change",
+                ));
             }
             let patch = SettingsPatch {
                 socks_listen: socks_listen.clone(),
@@ -421,7 +484,10 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
 }
 
 async fn connect(cli: &Cli) -> Result<Client, ErrorBody> {
-    let socket = cli.socket.as_ref().ok_or_else(|| bad_request("--socket <path> is required"))?;
+    let socket = cli
+        .socket
+        .as_ref()
+        .ok_or_else(|| bad_request("--socket <path> is required"))?;
     Client::connect(socket, CLIENT_VERSION).await
 }
 
@@ -446,10 +512,14 @@ async fn wait_for_state(
         loop {
             match events.recv().await {
                 Ok(Event::State { view }) => match (terminal, view.stage) {
-                    (Terminal::Connected { node }, Stage::Connected) if view.node_id.as_ref() == Some(node) => {
+                    (Terminal::Connected { node }, Stage::Connected)
+                        if view.node_id.as_ref() == Some(node) =>
+                    {
                         return Ok(view);
                     }
-                    (Terminal::Connected { .. }, Stage::Disconnected) if view.last_error.is_some() => {
+                    (Terminal::Connected { .. }, Stage::Disconnected)
+                        if view.last_error.is_some() =>
+                    {
                         return Err(view.last_error.clone().unwrap_or_else(|| {
                             internal("Disconnected with no last_error; protocol violation")
                         }));
@@ -465,7 +535,12 @@ async fn wait_for_state(
                 }
                 Ok(_) => continue,
                 Err(broadcast::error::RecvError::Closed) => {
-                    return Err(ErrorBody::new(ErrorCode::Io, format!("Event stream closed while waiting for {what}: daemon disconnected")));
+                    return Err(ErrorBody::new(
+                        ErrorCode::Io,
+                        format!(
+                            "Event stream closed while waiting for {what}: daemon disconnected"
+                        ),
+                    ));
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     return Err(internal(format!("Event stream skipped {skipped} events while waiting for {what}; final state unknown")));
@@ -499,11 +574,17 @@ async fn wait_for_probes(
                 Err(broadcast::error::RecvError::Closed) => {
                     return Err(ErrorBody::new(
                         ErrorCode::Io,
-                        format!("Event stream closed after {}/{} probe results", results.len(), expected),
+                        format!(
+                            "Event stream closed after {}/{} probe results",
+                            results.len(),
+                            expected
+                        ),
                     ));
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    return Err(internal(format!("Event stream lagged while waiting for probes; skipped {skipped} events")));
+                    return Err(internal(format!(
+                        "Event stream lagged while waiting for probes; skipped {skipped} events"
+                    )));
                 }
             }
         }
@@ -526,7 +607,9 @@ fn parse_log_level(text: &str) -> Result<LogLevel, ErrorBody> {
         "warn" | "warning" => Ok(LogLevel::Warn),
         "info" => Ok(LogLevel::Info),
         "debug" => Ok(LogLevel::Debug),
-        other => Err(bad_request(format!("Unknown log level: {other} (expected error/warn/info/debug)"))),
+        other => Err(bad_request(format!(
+            "Unknown log level: {other} (expected error/warn/info/debug)"
+        ))),
     }
 }
 
@@ -591,10 +674,18 @@ fn print_view(view: &ConnectionView, json: bool) -> Result<(), ErrorBody> {
     if let Some(since) = view.connected_since_ms {
         println!("connected_since_ms: {since}");
     }
-    println!("pid: {}", view.datapath.pid.map_or_else(|| "not running".into(), |p| p.to_string()));
+    println!(
+        "pid: {}",
+        view.datapath
+            .pid
+            .map_or_else(|| "not running".into(), |p| p.to_string())
+    );
     // A missing sample must remain distinguishable from zero traffic.
     match &view.stats {
-        Some(stats) => println!("stats: up={} down={} @{}", stats.uplink_bytes, stats.downlink_bytes, stats.sampled_at_ms),
+        Some(stats) => println!(
+            "stats: up={} down={} @{}",
+            stats.uplink_bytes, stats.downlink_bytes, stats.sampled_at_ms
+        ),
         None => println!("stats: not sampled"),
     }
     if let Some(error) = &view.last_error {
@@ -633,7 +724,10 @@ fn print_settings(settings: &SettingsView, json: bool) -> Result<(), ErrorBody> 
     println!("socks_listen: {}", settings.socks_listen);
     println!(
         "selected_node: {}",
-        settings.selected_node.as_ref().map_or_else(|| "(none selected)".into(), |id| id.to_string())
+        settings
+            .selected_node
+            .as_ref()
+            .map_or_else(|| "(none selected)".into(), |id| id.to_string())
     );
     println!("log_level: {}", settings.log_level.as_str());
     Ok(())
@@ -654,13 +748,27 @@ fn print_event(event: &Event, json: bool) -> Result<(), ErrorBody> {
             }
             println!();
         }
-        Event::Log { line } => println!("log [{}] {} {}", line.level.as_str(), line.target, line.message),
+        Event::Log { line } => println!(
+            "log [{}] {} {}",
+            line.level.as_str(),
+            line.target,
+            line.message
+        ),
         Event::Probe { result } => match (&result.ttfb_ms, &result.error) {
             (Some(ttfb), _) => println!("probe {} = {ttfb}ms", result.node_id),
-            (None, Some(error)) => println!("probe {} failed [{}] {}", result.node_id, error.code, error.message),
-            (None, None) => println!("probe {} has no result (inconsistent response)", result.node_id),
+            (None, Some(error)) => println!(
+                "probe {} failed [{}] {}",
+                result.node_id, error.code, error.message
+            ),
+            (None, None) => println!(
+                "probe {} has no result (inconsistent response)",
+                result.node_id
+            ),
         },
-        Event::Notice { notice } => println!("notice [{:?}] [{}] {}", notice.severity, notice.code, notice.message),
+        Event::Notice { notice } => println!(
+            "notice [{:?}] [{}] {}",
+            notice.severity, notice.code, notice.message
+        ),
     }
     Ok(())
 }
@@ -686,11 +794,36 @@ mod tests {
         parse(&["tp-cli", "--socket", "/tmp/x.sock", "events"]);
         parse(&["tp-cli", "--socket", "/tmp/x.sock", "tail-logs", "50"]);
         parse(&["tp-cli", "--socket", "/tmp/x.sock", "get-settings"]);
-        parse(&["tp-cli", "--socket", "/tmp/x.sock", "patch-settings", "--log-level", "debug"]);
+        parse(&[
+            "tp-cli",
+            "--socket",
+            "/tmp/x.sock",
+            "patch-settings",
+            "--log-level",
+            "debug",
+        ]);
         parse(&["tp-cli", "--socket", "/tmp/x.sock", "subscriptions"]);
-        parse(&["tp-cli", "--socket", "/tmp/x.sock", "add-subscription", "https://example.com/sub"]);
-        parse(&["tp-cli", "--socket", "/tmp/x.sock", "refresh-subscription", "sub-1"]);
-        parse(&["tp-cli", "--socket", "/tmp/x.sock", "import-nodes", "vless://a@b:443"]);
+        parse(&[
+            "tp-cli",
+            "--socket",
+            "/tmp/x.sock",
+            "add-subscription",
+            "https://example.com/sub",
+        ]);
+        parse(&[
+            "tp-cli",
+            "--socket",
+            "/tmp/x.sock",
+            "refresh-subscription",
+            "sub-1",
+        ]);
+        parse(&[
+            "tp-cli",
+            "--socket",
+            "/tmp/x.sock",
+            "import-nodes",
+            "vless://a@b:443",
+        ]);
         parse(&["tp-cli", "--socket", "/tmp/x.sock", "import-nodes", "-"]);
         let cli = parse(&["tp-cli", "--socket", "/tmp/x.sock", "--json", "status"]);
         assert!(cli.json);
@@ -722,11 +855,33 @@ mod tests {
         let socket = dir.join("nope.sock");
         let socket = socket.to_str().expect("path");
         for args in [
-            vec!["tp-cli", "--socket", socket, "add-subscription", "https://example.com/sub"],
-            vec!["tp-cli", "--socket", socket, "refresh-subscription", "sub-1"],
-            vec!["tp-cli", "--socket", socket, "import-nodes", "vless://a@b:443"],
+            vec![
+                "tp-cli",
+                "--socket",
+                socket,
+                "add-subscription",
+                "https://example.com/sub",
+            ],
+            vec![
+                "tp-cli",
+                "--socket",
+                socket,
+                "refresh-subscription",
+                "sub-1",
+            ],
+            vec![
+                "tp-cli",
+                "--socket",
+                socket,
+                "import-nodes",
+                "vless://a@b:443",
+            ],
         ] {
-            assert_eq!(run(parse(&args)).await, 1, "expected an I/O error: {args:?}");
+            assert_eq!(
+                run(parse(&args)).await,
+                1,
+                "expected an I/O error: {args:?}"
+            );
         }
     }
 
@@ -748,12 +903,18 @@ mod tests {
 
     #[test]
     fn read_payload_passes_literal_through_and_only_dash_means_stdin() {
-        assert_eq!(read_payload("vless://a@b:443").expect("direct input"), "vless://a@b:443");
+        assert_eq!(
+            read_payload("vless://a@b:443").expect("direct input"),
+            "vless://a@b:443"
+        );
     }
 
     #[test]
     fn redact_url_keeps_only_scheme_and_host() {
-        assert_eq!(redact_url("https://a.com/p?token=SECRET"), "https://a.com/…");
+        assert_eq!(
+            redact_url("https://a.com/p?token=SECRET"),
+            "https://a.com/…"
+        );
         assert!(!redact_url("https://a.com/p?token=SECRET").contains("SECRET"));
         assert_eq!(redact_url("not a URL"), "subscription URL");
     }
@@ -764,13 +925,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tp-cli-sub-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create directory");
-        let cli = parse(&["tp-cli", "--socket", dir.join("nope.sock").to_str().expect("path"), "subscriptions"]);
+        let cli = parse(&[
+            "tp-cli",
+            "--socket",
+            dir.join("nope.sock").to_str().expect("path"),
+            "subscriptions",
+        ]);
         assert_eq!(run(cli).await, 1);
     }
 
     #[test]
     fn capability_names_match_the_wire_spelling() {
-        assert_eq!(capability_str(Capability::SubscriptionFetch), "subscription_fetch");
+        assert_eq!(
+            capability_str(Capability::SubscriptionFetch),
+            "subscription_fetch"
+        );
         assert_eq!(capability_str(Capability::Subscriptions), "subscriptions");
         assert_eq!(capability_str(Capability::NodeImport), "node_import");
         assert_eq!(capability_str(Capability::ProxyMode), "proxy_mode");
@@ -782,7 +951,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tp-cli-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create directory");
-        let cli = parse(&["tp-cli", "--socket", dir.join("nope.sock").to_str().expect("path"), "status"]);
+        let cli = parse(&[
+            "tp-cli",
+            "--socket",
+            dir.join("nope.sock").to_str().expect("path"),
+            "status",
+        ]);
         let code = run(cli).await;
         assert_eq!(code, 1);
     }

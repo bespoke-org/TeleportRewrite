@@ -10,9 +10,8 @@ use crate::model::Cidr;
 /// Interface names allow only ASCII letters and digits, as in utun4 and en0. Reject separators, whitespace,
 /// shell metacharacters and option prefixes.
 pub fn validate_interface_name(name: &str) -> Result<(), ErrorBody> {
-    let ok = !name.is_empty()
-        && name.len() <= 32
-        && name.bytes().all(|b| b.is_ascii_alphanumeric());
+    let ok =
+        !name.is_empty() && name.len() <= 32 && name.bytes().all(|b| b.is_ascii_alphanumeric());
     if !ok {
         return Err(bad_request(format!("Invalid interface name: {name}")));
     }
@@ -68,11 +67,19 @@ mod tests {
     #[test]
     fn netmask_v4_matches_prefix() {
         assert_eq!(
-            Cidr::parse("198.18.0.1/15").unwrap().netmask_v4().unwrap().to_string(),
+            Cidr::parse("198.18.0.1/15")
+                .unwrap()
+                .netmask_v4()
+                .unwrap()
+                .to_string(),
             "255.254.0.0"
         );
         assert_eq!(
-            Cidr::parse("198.18.0.1/24").unwrap().netmask_v4().unwrap().to_string(),
+            Cidr::parse("198.18.0.1/24")
+                .unwrap()
+                .netmask_v4()
+                .unwrap()
+                .to_string(),
             "255.255.255.0"
         );
     }

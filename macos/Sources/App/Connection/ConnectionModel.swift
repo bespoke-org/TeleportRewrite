@@ -20,14 +20,17 @@ final class ConnectionModel {
     @ObservationIgnored private var panelIsOpen = false
 
     convenience init() {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"
+        let version =
+            Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            ?? "development"
         do {
             switch try DaemonEndpoint(environment: ProcessInfo.processInfo.environment) {
             case .external(let path):
                 self.init(client: DaemonClient(path: path, clientVersion: version))
             case .managed(let path):
-                self.init(client: DaemonClient(path: path, clientVersion: version),
-                          agent: BundledService(.userAgent), helper: BundledService(.networkHelper))
+                self.init(
+                    client: DaemonClient(path: path, clientVersion: version),
+                    agent: BundledService(.userAgent), helper: BundledService(.networkHelper))
             }
         } catch {
             self.init(client: nil, failure: .failure(error.localizedDescription))
@@ -35,8 +38,10 @@ final class ConnectionModel {
         }
     }
 
-    init(client: DaemonClient?, agent: (any UserAgent)? = nil, helper: (any DaemonService)? = nil,
-         confirmationTimeout: Duration = .seconds(45), failure: AgentState? = nil) {
+    init(
+        client: DaemonClient?, agent: (any UserAgent)? = nil, helper: (any DaemonService)? = nil,
+        confirmationTimeout: Duration = .seconds(45), failure: AgentState? = nil
+    ) {
         self.client = client
         services = BackgroundServices(agent: agent, helper: helper, failure: failure)
         self.confirmationTimeout = confirmationTimeout
@@ -45,7 +50,9 @@ final class ConnectionModel {
 
     func retryRegistration() { watchRegistration(.retry) }
 
-    var canRecoverAgent: Bool { services.agentState == .enabled && status == .unavailable && !services.isRestartingAgent }
+    var canRecoverAgent: Bool {
+        services.agentState == .enabled && status == .unavailable && !services.isRestartingAgent
+    }
 
     func retryStatus() {
         guard canRecoverAgent else { return }
@@ -80,9 +87,13 @@ final class ConnectionModel {
         receive(.checking)
         observation = Task { [weak self] in
             await client.observe(onErrorNotice: { @MainActor [weak self] failure in
-                guard !Task.isCancelled, let self, !self.preparingHelper, let change = self.pendingChange else { return }
+                guard !Task.isCancelled, let self, !self.preparingHelper,
+                    let change = self.pendingChange
+                else { return }
                 if case .save = change { return }
-                self.finishChange(error: .failure(for: change, failure, managedHelper: self.services.hasManagedHelper))
+                self.finishChange(
+                    error: .failure(
+                        for: change, failure, managedHelper: self.services.hasManagedHelper))
             }) { @MainActor [weak self] status in
                 guard !Task.isCancelled else { return }
                 self?.receive(status)
@@ -104,7 +115,9 @@ final class ConnectionModel {
         case .checking: break
         }
         let becameDisconnected = update.stage == .disconnected && previous.stage != .disconnected
-        if update == .unavailable || (panelIsOpen && (previous.isAvailable != update.isAvailable || becameDisconnected)) {
+        if update == .unavailable
+            || (panelIsOpen && (previous.isAvailable != update.isAvailable || becameDisconnected))
+        {
             refreshCatalog()
         }
     }
@@ -137,10 +150,14 @@ final class ConnectionModel {
             finishChange(error: .text("The connection changed before the destination was saved."))
         case .connect(let target), .switchTo(let target):
             if let failure {
-                finishChange(error: .failure(for: change, failure, managedHelper: services.hasManagedHelper))
+                finishChange(
+                    error: .failure(for: change, failure, managedHelper: services.hasManagedHelper))
             } else if snapshot.stage == .connected, !snapshot.isVPNConnected {
-                finishChange(error: .text("Disconnect this session and reconnect to start the VPN."))
-            } else if previousStage == .connecting, snapshot.stage == .connected, snapshot.nodeID != target {
+                finishChange(
+                    error: .text("Disconnect this session and reconnect to start the VPN."))
+            } else if previousStage == .connecting, snapshot.stage == .connected,
+                snapshot.nodeID != target
+            {
                 finishChange(error: .text("Connected to a different destination."))
             }
         default: break
@@ -150,7 +167,9 @@ final class ConnectionModel {
         confirm(change, startDeadline: cleanupFinished)
     }
 
-    var awaitingHelperApproval: Bool { preparingHelper && services.helperState == .requiresApproval }
+    var awaitingHelperApproval: Bool {
+        preparingHelper && services.helperState == .requiresApproval
+    }
 
     var awaitingBackgroundApproval: Bool {
         awaitingHelperApproval || services.agentState == .requiresApproval
@@ -158,7 +177,9 @@ final class ConnectionModel {
 
     var connectionMessage: ConnectionMessage? {
         if awaitingBackgroundApproval { return .backgroundApproval }
-        if case .failed = services.agentState, services.canRetryRegistration { return .retryAgentSetup }
+        if case .failed = services.agentState, services.canRetryRegistration {
+            return .retryAgentSetup
+        }
         guard lastMessage == .helperUnavailable else { return lastMessage }
         switch services.helperState {
         case .requiresApproval: return .backgroundApproval
@@ -171,7 +192,8 @@ final class ConnectionModel {
     var helperUpdateRequired: Bool {
         guard services.hasManagedHelper else { return false }
         if lastMessage == .updateHelper { return true }
-        return status.stage == .disconnected && status.snapshot?.lastError?.isHelperVersionMismatch == true
+        return status.stage == .disconnected
+            && status.snapshot?.lastError?.isHelperVersionMismatch == true
     }
 
     var powerAction: ConnectionChange? {
@@ -179,7 +201,9 @@ final class ConnectionModel {
         switch status.stage {
         case .connected: return .disconnect
         case .disconnected:
-            guard case .loaded(let list) = catalog, let id = list.validSavedNodeID else { return nil }
+            guard case .loaded(let list) = catalog, let id = list.validSavedNodeID else {
+                return nil
+            }
             return .connect(id)
         default: return nil
         }
@@ -187,7 +211,10 @@ final class ConnectionModel {
 
     var statusTitle: String {
         if awaitingBackgroundApproval { return "Permission needed" }
-        if case .failed = services.agentState { return services.canRetryRegistration ? "Setup incomplete" : "Couldn’t open the connection" }
+        if case .failed = services.agentState {
+            return services.canRetryRegistration
+                ? "Setup incomplete" : "Couldn’t open the connection"
+        }
         if services.isRestartingAgent { return "Resetting the connection…" }
         switch pendingChange {
         case .disconnect: return "Disconnecting…"
@@ -211,7 +238,8 @@ final class ConnectionModel {
     }
 
     func chooseDestination(_ id: String) {
-        guard case .loaded(let list) = catalog, let change = list.change(to: id, status: status) else { return }
+        guard case .loaded(let list) = catalog, let change = list.change(to: id, status: status)
+        else { return }
         submit(change)
     }
 
@@ -247,7 +275,8 @@ final class ConnectionModel {
             confirm(change, startDeadline: true)
             return
         }
-        let message = ConnectionMessage.failure(for: change, error as? DaemonFailure, managedHelper: services.hasManagedHelper)
+        let message = ConnectionMessage.failure(
+            for: change, error as? DaemonFailure, managedHelper: services.hasManagedHelper)
         finishChange(error: change.isConfirmed(by: status) ? nil : message)
         if panelIsOpen { refreshCatalog() }
     }
@@ -276,7 +305,8 @@ final class ConnectionModel {
             do { try await Task.sleep(for: confirmationTimeout) } catch { return }
             guard !Task.isCancelled, let self else { return }
             if status.stage == .disconnecting {
-                lastMessage = .text("This is taking longer than usual. Teleport is still disconnecting.")
+                lastMessage = .text(
+                    "This is taking longer than usual. Teleport is still disconnecting.")
             } else {
                 finishChange(error: .unconfirmed(change))
             }
@@ -344,7 +374,7 @@ extension ConnectionChange {
         switch self {
         case .connect(let id), .switchTo(let id): status.connectedVPNNodeID == id
         case .disconnect: status.stage == .disconnected
-        case .save: false // Confirmed by the settings reply.
+        case .save: false  // Confirmed by the settings reply.
         }
     }
 }

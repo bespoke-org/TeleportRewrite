@@ -19,7 +19,8 @@ nonisolated enum DaemonEndpoint: Equatable, Sendable {
         guard length > 1, length <= path.count else {
             throw EndpointError.missingTemporaryDirectory
         }
-        let directory = URL(fileURLWithFileSystemRepresentation: path, isDirectory: true, relativeTo: nil)
+        let directory = URL(
+            fileURLWithFileSystemRepresentation: path, isDirectory: true, relativeTo: nil)
         self = .managed(directory.appending(path: "dev.bespoke.teleport.sock").path)
     }
 
@@ -28,8 +29,10 @@ nonisolated enum DaemonEndpoint: Equatable, Sendable {
 
         var errorDescription: String? {
             switch self {
-            case .emptyOverride: "TP_SOCKET is empty. Set it to the daemon’s socket path and reopen Teleport."
-            case .missingTemporaryDirectory: "macOS could not locate your temporary directory. Reopen Teleport to try again."
+            case .emptyOverride:
+                "TP_SOCKET is empty. Set it to the daemon’s socket path and reopen Teleport."
+            case .missingTemporaryDirectory:
+                "macOS could not locate your temporary directory. Reopen Teleport to try again."
             }
         }
     }
@@ -62,23 +65,26 @@ actor BundledService: UserAgent {
     private var registration = AgentRegistration()
 
     init(_ role: Role) {
-        service = switch role {
-        case .userAgent: .agent(plistName: "dev.bespoke.teleport.daemon.plist")
-        case .networkHelper: .daemon(plistName: "dev.bespoke.teleport.helper.plist")
-        }
+        service =
+            switch role {
+            case .userAgent: .agent(plistName: "dev.bespoke.teleport.daemon.plist")
+            case .networkHelper: .daemon(plistName: "dev.bespoke.teleport.helper.plist")
+            }
     }
 
     /// Repair a stale launchd job after the app moves or its development signature changes.
     func restartUserAgent() async -> AgentState {
         if service.status == .enabled {
-            do { try await service.unregister() }
-            catch { return .failure(error.localizedDescription) }
+            do { try await service.unregister() } catch {
+                return .failure(error.localizedDescription)
+            }
         }
         return check(retry: true)
     }
 
     func check(retry: Bool = false) -> AgentState {
-        registration.check(retry: retry, status: { service.status }, register: { try service.register() })
+        registration.check(
+            retry: retry, status: { service.status }, register: { try service.register() })
     }
 
     func inspect() -> AgentState? {
@@ -106,7 +112,9 @@ nonisolated struct AgentRegistration {
         }
     }
 
-    mutating func check(retry: Bool, status: () -> SMAppService.Status, register: () throws -> Void) -> AgentState {
+    mutating func check(retry: Bool, status: () -> SMAppService.Status, register: () throws -> Void)
+        -> AgentState
+    {
         var current = status()
         // A bundled agent can report .notFound before its first successful registration.
         if current == .notRegistered || current == .notFound, !checked || retry {
@@ -115,7 +123,8 @@ nonisolated struct AgentRegistration {
                 try register()
             } catch {
                 let error = error as NSError
-                if error.domain == SMAppServiceErrorDomain, error.code == kSMErrorLaunchDeniedByUser {
+                if error.domain == SMAppServiceErrorDomain, error.code == kSMErrorLaunchDeniedByUser
+                {
                     registrationIssue = .requiresApproval
                 } else {
                     registrationIssue = .failure(error.localizedDescription)
@@ -127,7 +136,12 @@ nonisolated struct AgentRegistration {
 
         if let state = inspect(current) { return state }
         if current == .notFound {
-            return .failure("macOS could not find the bundled background service. Reinstall Teleport and try again.")
+            return .failure(
+                """
+                macOS could not find the bundled background service. \
+                Reinstall Teleport and try again.
+                """
+            )
         }
         return .failure("Teleport’s background service is not registered.")
     }

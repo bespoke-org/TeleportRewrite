@@ -24,31 +24,53 @@ pub type EventSeq = u64;
 pub enum Request {
     /// First request on a new connection. A version mismatch returns
     /// [`crate::error::ErrorCode::InvalidRequest`].
-    Hello { client_version: String, protocol_version: u32 },
+    Hello {
+        client_version: String,
+        protocol_version: u32,
+    },
     /// Subscribe this connection to the listed event topics.
-    Subscribe { topics: Vec<Topic> },
+    Subscribe {
+        topics: Vec<Topic>,
+    },
     Status,
     /// Accept a connection intent. The result arrives in `Event::State`.
-    Connect { node_id: NodeId, mode: RunMode },
+    Connect {
+        node_id: NodeId,
+        mode: RunMode,
+    },
     Disconnect,
     /// A switch is a new intent. Report a failed switch without silently choosing another node.
-    SwitchNode { node_id: NodeId },
+    SwitchNode {
+        node_id: NodeId,
+    },
     ListNodes,
     /// Start probes and deliver each result as `Event::Probe`.
-    ProbeNodes { node_ids: Vec<NodeId> },
+    ProbeNodes {
+        node_ids: Vec<NodeId>,
+    },
     GetSettings,
-    PatchSettings { patch: SettingsPatch },
+    PatchSettings {
+        patch: SettingsPatch,
+    },
     ListSubscriptions,
-    AddSubscription { url: String },
-    RefreshSubscription { id: SubscriptionId },
+    AddSubscription {
+        url: String,
+    },
+    RefreshSubscription {
+        id: SubscriptionId,
+    },
     /// Parse pasted subscriptions or share links and add the nodes to the local manual catalog.
     ///
     /// This local entry point lets users import provider text and share links using tp-subs' four-format
     /// detection. Fetching remote data uses the separate SubscriptionFetch capability.
     ///
     /// Empty payloads or input with no parseable nodes return InvalidRequest.
-    ImportNodes { payload: String },
-    TailLogs { lines: u32 },
+    ImportNodes {
+        payload: String,
+    },
+    TailLogs {
+        lines: u32,
+    },
 }
 
 /// Daemon reply to a client request.
@@ -61,12 +83,20 @@ pub enum Request {
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
     Hello(DaemonHello),
-    Subscribed { topics: Vec<Topic> },
+    Subscribed {
+        topics: Vec<Topic>,
+    },
     Status(ConnectionView),
-    Nodes { nodes: Vec<NodeView> },
+    Nodes {
+        nodes: Vec<NodeView>,
+    },
     Settings(SettingsView),
-    Subscriptions { subscriptions: Vec<SubscriptionView> },
-    Logs { logs: Vec<LogLine> },
+    Subscriptions {
+        subscriptions: Vec<SubscriptionView>,
+    },
+    Logs {
+        logs: Vec<LogLine>,
+    },
     /// Intent accepted. A later event reports success or failure.
     Accepted,
     /// Synchronous success. No later completion event is required.

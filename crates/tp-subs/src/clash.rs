@@ -29,7 +29,9 @@ pub(crate) fn parse(body: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
         .as_sequence()
         .ok_or_else(|| tp_contract::error::bad_request("Clash proxies must be an array"))?;
     if list.is_empty() {
-        return Err(tp_contract::error::bad_request("Clash subscription has an empty proxies array"));
+        return Err(tp_contract::error::bad_request(
+            "Clash subscription has an empty proxies array",
+        ));
     }
 
     let mut nodes = Vec::with_capacity(list.len());
@@ -37,13 +39,17 @@ pub(crate) fn parse(body: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
         // Use one-based entry numbers in user-facing diagnostics.
         let raw = serde_yaml::to_string(item).unwrap_or_else(|_| "<unavailable>".into());
         let raw = snippet(raw.trim(), 160);
-        nodes.push(convert(item).map_err(|reason| entry_error(Where::Index(index + 1, &raw), reason))?);
+        nodes.push(
+            convert(item).map_err(|reason| entry_error(Where::Index(index + 1, &raw), reason))?,
+        );
     }
     Ok(nodes)
 }
 
 fn convert(item: &Value) -> Result<ParsedNode, String> {
-    let kind = text(item, "type").ok_or("missing type")?.to_ascii_lowercase();
+    let kind = text(item, "type")
+        .ok_or("missing type")?
+        .to_ascii_lowercase();
     let address = text(item, "server").ok_or("missing server")?;
     let port = number(item, "port").ok_or("missing or nonnumeric port")?;
     let port = u16::try_from(port).map_err(|_| format!("port out of range: {port}"))?;
@@ -58,7 +64,9 @@ fn convert(item: &Value) -> Result<ParsedNode, String> {
         .or_else(|| text(item, "ws-headers"))
         .unwrap_or_default();
     s.service_name = nested(item, &["grpc-opts"], "grpc-service-name").unwrap_or_default();
-    s.sni = text(item, "servername").or_else(|| text(item, "sni")).unwrap_or_else(|| s.host.clone());
+    s.sni = text(item, "servername")
+        .or_else(|| text(item, "sni"))
+        .unwrap_or_else(|| s.host.clone());
     s.alpn = list(item, "alpn");
     s.fingerprint = text(item, "client-fingerprint").unwrap_or_default();
     s.allow_insecure = flag(item, "skip-cert-verify");
@@ -88,7 +96,11 @@ fn convert(item: &Value) -> Result<ParsedNode, String> {
         "vmess" => {
             let uuid = text(item, "uuid").ok_or("vmess is missing uuid")?;
             let alter_id = number(item, "alterId").unwrap_or(0);
-            let security = match text(item, "cipher").unwrap_or_default().to_ascii_lowercase().as_str() {
+            let security = match text(item, "cipher")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
                 "none" => "none",
                 "zero" => "zero",
                 "aes-128-gcm" => "aes-128-gcm",
@@ -151,7 +163,14 @@ fn convert(item: &Value) -> Result<ParsedNode, String> {
     };
     let stream_json = stream::render(&s, &format!("{}:{} in proxies", address, port))
         .map_err(|err| err.message)?;
-    Ok(assemble(protocol, &address, port, name, settings, stream_json))
+    Ok(assemble(
+        protocol,
+        &address,
+        port,
+        name,
+        settings,
+        stream_json,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -194,7 +213,9 @@ fn number(value: &Value, key: &str) -> Option<u32> {
 fn flag(value: &Value, key: &str) -> bool {
     match get(value, key) {
         Some(Value::Bool(flag)) => *flag,
-        Some(Value::String(text)) => matches!(text.to_ascii_lowercase().as_str(), "true" | "1" | "yes"),
+        Some(Value::String(text)) => {
+            matches!(text.to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+        }
         Some(Value::Number(number)) => number.as_u64().unwrap_or(0) != 0,
         _ => false,
     }
@@ -203,7 +224,11 @@ fn flag(value: &Value, key: &str) -> bool {
 fn list(value: &Value, key: &str) -> Vec<String> {
     match get(value, key) {
         Some(Value::Sequence(items)) => items.iter().filter_map(as_text).collect(),
-        Some(Value::String(text)) => text.split(',').map(|part| part.trim().to_string()).filter(|part| !part.is_empty()).collect(),
+        Some(Value::String(text)) => text
+            .split(',')
+            .map(|part| part.trim().to_string())
+            .filter(|part| !part.is_empty())
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -264,12 +289,30 @@ proxy-groups:
         let nodes = parse(SAMPLE).expect("parse");
         assert_eq!(nodes.len(), 4);
         assert_eq!(nodes[0].protocol, "shadowsocks");
-        assert_eq!(nodes[0].outbound["settings"]["servers"][0]["method"], json!("chacha20-ietf-poly1305"));
-        assert_eq!(nodes[1].outbound["streamSettings"]["wsSettings"]["path"], json!("/ray"));
-        assert_eq!(nodes[1].outbound["streamSettings"]["security"], json!("tls"));
-        assert_eq!(nodes[2].outbound["streamSettings"]["security"], json!("reality"));
-        assert_eq!(nodes[2].outbound["streamSettings"]["realitySettings"]["publicKey"], json!("PUBKEY"));
-        assert_eq!(nodes[3].outbound["settings"]["servers"][0]["password"], json!("pw"));
+        assert_eq!(
+            nodes[0].outbound["settings"]["servers"][0]["method"],
+            json!("chacha20-ietf-poly1305")
+        );
+        assert_eq!(
+            nodes[1].outbound["streamSettings"]["wsSettings"]["path"],
+            json!("/ray")
+        );
+        assert_eq!(
+            nodes[1].outbound["streamSettings"]["security"],
+            json!("tls")
+        );
+        assert_eq!(
+            nodes[2].outbound["streamSettings"]["security"],
+            json!("reality")
+        );
+        assert_eq!(
+            nodes[2].outbound["streamSettings"]["realitySettings"]["publicKey"],
+            json!("PUBKEY")
+        );
+        assert_eq!(
+            nodes[3].outbound["settings"]["servers"][0]["password"],
+            json!("pw")
+        );
     }
 
     /// Reject the whole subscription with an index and raw fragment instead of silently omitting a
@@ -280,7 +323,9 @@ proxy-groups:
         let err = parse(yaml).expect_err("expected an error");
         let detail = err.detail.as_ref().expect("error detail");
         assert_eq!(detail["index"], json!(2));
-        assert!(detail["raw"].as_str().is_some_and(|raw| raw.contains("hysteria2")));
+        assert!(detail["raw"]
+            .as_str()
+            .is_some_and(|raw| raw.contains("hysteria2")));
         assert!(err.message.contains("hysteria2"), "{err:?}");
     }
 
@@ -293,6 +338,9 @@ proxy-groups:
     fn vless_encryption_is_not_hardcoded() {
         let yaml = "proxies:\n  - {name: pq, type: vless, server: 1.2.3.4, port: 443, uuid: u, encryption: mlkem768x25519plus.native.0rtt.KEY}\n";
         let nodes = parse(yaml).expect("parse");
-        assert_eq!(nodes[0].outbound["settings"]["vnext"][0]["users"][0]["encryption"], json!("mlkem768x25519plus.native.0rtt.KEY"));
+        assert_eq!(
+            nodes[0].outbound["settings"]["vnext"][0]["users"][0]["encryption"],
+            json!("mlkem768x25519plus.native.0rtt.KEY")
+        );
     }
 }

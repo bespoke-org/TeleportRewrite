@@ -57,7 +57,8 @@ package struct DaemonFailure: Equatable, Decodable, LocalizedError, Sendable {
         guard code == .helperUnavailable else { return false }
         if let reason { return reason == "helper_version_mismatch" }
         // Older daemons only supplied the two versions in the handshake error.
-        return message.wholeMatch(of: /Helper protocol version mismatch: helper=[0-9]+, daemon=[0-9]+/) != nil
+        return message.wholeMatch(
+            of: /Helper protocol version mismatch: helper=[0-9]+, daemon=[0-9]+/) != nil
     }
 }
 

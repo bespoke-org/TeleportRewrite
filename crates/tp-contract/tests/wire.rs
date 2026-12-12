@@ -18,8 +18,12 @@ fn round_trip(wire: &str) {
         .unwrap_or_else(|e| panic!("Failed to deserialize: {e}\n  wire: {wire}"));
     let back = serde_json::to_value(&frame)
         .unwrap_or_else(|e| panic!("Failed to serialize: {e}\n  wire: {wire}"));
-    let original: serde_json::Value = serde_json::from_str(wire).expect("wire fixture must be valid JSON");
-    assert_eq!(back, original, "round trip changed the shape\n  original: {wire}");
+    let original: serde_json::Value =
+        serde_json::from_str(wire).expect("wire fixture must be valid JSON");
+    assert_eq!(
+        back, original,
+        "round trip changed the shape\n  original: {wire}"
+    );
 }
 
 #[test]
@@ -49,12 +53,18 @@ fn request_shapes() {
 #[test]
 fn collection_responses_use_named_keys() {
     for (wire, key) in [
-        (r#"{"kind":"response","id":7,"outcome":{"status":"ok","response":{"result":"nodes","nodes":[]}}}"#, "nodes"),
+        (
+            r#"{"kind":"response","id":7,"outcome":{"status":"ok","response":{"result":"nodes","nodes":[]}}}"#,
+            "nodes",
+        ),
         (
             r#"{"kind":"response","id":11,"outcome":{"status":"ok","response":{"result":"subscriptions","subscriptions":[]}}}"#,
             "subscriptions",
         ),
-        (r#"{"kind":"response","id":14,"outcome":{"status":"ok","response":{"result":"logs","logs":[]}}}"#, "logs"),
+        (
+            r#"{"kind":"response","id":14,"outcome":{"status":"ok","response":{"result":"logs","logs":[]}}}"#,
+            "logs",
+        ),
     ] {
         round_trip(wire);
         let frame: Frame = serde_json::from_str(wire).expect("deserializable");
@@ -87,10 +97,18 @@ fn response_shapes() {
 fn unknown_stats_is_not_zero() {
     let unsampled = r#"{"kind":"response","id":1,"outcome":{"status":"ok","response":{"result":"status","stage":"connected","datapath":{}}}}"#;
     let zero = r#"{"kind":"response","id":1,"outcome":{"status":"ok","response":{"result":"status","stage":"connected","datapath":{},"stats":{"uplink_bytes":0,"downlink_bytes":0,"sampled_at_ms":1}}}}"#;
-    let a: serde_json::Value = serde_json::to_value(serde_json::from_str::<Frame>(unsampled).unwrap()).unwrap();
-    let b: serde_json::Value = serde_json::to_value(serde_json::from_str::<Frame>(zero).unwrap()).unwrap();
-    assert_ne!(a, b, "the wire format must distinguish unsampled from zero bytes");
-    assert!(a["outcome"]["response"].get("stats").is_none(), "unsampled frames must omit the stats field");
+    let a: serde_json::Value =
+        serde_json::to_value(serde_json::from_str::<Frame>(unsampled).unwrap()).unwrap();
+    let b: serde_json::Value =
+        serde_json::to_value(serde_json::from_str::<Frame>(zero).unwrap()).unwrap();
+    assert_ne!(
+        a, b,
+        "the wire format must distinguish unsampled from zero bytes"
+    );
+    assert!(
+        a["outcome"]["response"].get("stats").is_none(),
+        "unsampled frames must omit the stats field"
+    );
 }
 
 #[test]
@@ -110,12 +128,19 @@ fn error_codes_are_closed_and_have_no_fallback() {
         "io",
         "internal",
     ] {
-        assert!(!forbidden.contains(&code), "error code `{code}` belongs to a disallowed recovery category");
+        assert!(
+            !forbidden.contains(&code),
+            "error code `{code}` belongs to a disallowed recovery category"
+        );
         let body = tp_contract::error::ErrorBody::new(
             serde_json::from_str(&format!("\"{code}\"")).expect("valid ErrorCode"),
             "x",
         );
-        assert_eq!(body.code.as_str(), code, "ErrorCode wire names must be stable");
+        assert_eq!(
+            body.code.as_str(),
+            code,
+            "ErrorCode wire names must be stable"
+        );
     }
 }
 
@@ -152,5 +177,8 @@ fn serde_rejects_sequence_newtype_under_internal_tag() {
 
 #[test]
 fn protocol_version_is_declared() {
-    assert_eq!(PROTOCOL_VERSION, 1, "update this test and the documentation when changing the protocol version");
+    assert_eq!(
+        PROTOCOL_VERSION, 1,
+        "update this test and the documentation when changing the protocol version"
+    );
 }

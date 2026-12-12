@@ -68,10 +68,16 @@ fn service_socket() -> std::io::Result<PathBuf> {
     let mut buffer = [0u8; libc::PATH_MAX as usize];
     // SAFETY: confstr writes at most buffer.len() bytes, including the terminating NUL.
     let len = unsafe {
-        libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, buffer.as_mut_ptr().cast(), buffer.len())
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
     };
     if len == 0 || len > buffer.len() {
-        return Err(std::io::Error::other("Could not resolve the macOS user temporary directory"));
+        return Err(std::io::Error::other(
+            "Could not resolve the macOS user temporary directory",
+        ));
     }
     Ok(PathBuf::from(OsStr::from_bytes(&buffer[..len - 1])).join("dev.bespoke.teleport.sock"))
 }
@@ -108,11 +114,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let mut interrupt = signal(SignalKind::interrupt())?;
 
     #[cfg(target_os = "macos")]
-    let socket_path = if cli.user_service { service_socket()? } else { cli.socket };
+    let socket_path = if cli.user_service {
+        service_socket()?
+    } else {
+        cli.socket
+    };
     #[cfg(not(target_os = "macos"))]
     let socket_path = cli.socket;
-    let subscription_file =
-        cli.subscription_file.unwrap_or_else(|| cli.state_dir.join("subscription.txt"));
+    let subscription_file = cli
+        .subscription_file
+        .unwrap_or_else(|| cli.state_dir.join("subscription.txt"));
     let xray_bin = cli
         .xray
         .or_else(|| std::env::var_os("TP_XRAY_BIN").map(PathBuf::from))
@@ -135,11 +146,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("tp-daemon: could not flush readiness signal: {error}");
     }
 
-    bound.serve(async {
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = interrupt.recv() => {}
-        }
-    }).await?;
+    bound
+        .serve(async {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        })
+        .await?;
     Ok(())
 }

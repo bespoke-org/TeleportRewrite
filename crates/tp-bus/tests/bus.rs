@@ -31,7 +31,9 @@ async fn subscribe_delivers_only_subscribed_topics() {
     let mut logs = bus.subscribe(&[Topic::Log]);
     let mut states = bus.subscribe(&[Topic::State]);
 
-    bus.publish(Event::State { view: connected_view(1) });
+    bus.publish(Event::State {
+        view: connected_view(1),
+    });
     bus.publish(log_event("hello"));
 
     match states.recv().await {
@@ -50,7 +52,10 @@ async fn empty_subscription_receives_nothing() {
     let mut nothing = bus.subscribe(&[]);
     bus.publish(log_event("ignored"));
     let got = tokio::time::timeout(Duration::from_millis(50), nothing.recv()).await;
-    assert!(got.is_err(), "a subscription with no topics must receive no events");
+    assert!(
+        got.is_err(),
+        "a subscription with no topics must receive no events"
+    );
 }
 
 #[tokio::test]
@@ -72,7 +77,9 @@ async fn every_subscriber_gets_its_own_copy() {
 async fn publish_without_subscribers_is_not_an_error() {
     let bus = Bus::new(4);
     bus.publish(log_event("nobody listening"));
-    bus.publish(Event::State { view: connected_view(3) });
+    bus.publish(Event::State {
+        view: connected_view(3),
+    });
 }
 
 #[tokio::test]
@@ -101,7 +108,10 @@ async fn dropping_bus_closes_streams() {
     let bus = Bus::new(4);
     let mut stream = bus.subscribe(&[Topic::Log]);
     drop(bus);
-    assert!(stream.recv().await.is_none(), "recv must return None after the bus closes");
+    assert!(
+        stream.recv().await.is_none(),
+        "recv must return None after the bus closes"
+    );
 }
 
 #[tokio::test]

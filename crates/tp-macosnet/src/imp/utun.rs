@@ -108,14 +108,25 @@ pub(crate) fn create() -> Result<(OwnedFd, String), ErrorBody> {
         set_cloexec(fd)?;
 
         // Copy the NUL-terminated control name into the zero-initialized fixed-size array.
-        let mut info = CtlInfo { ctl_id: 0, ctl_name: [0; 96] };
+        let mut info = CtlInfo {
+            ctl_id: 0,
+            ctl_name: [0; 96],
+        };
         for (slot, byte) in info.ctl_name.iter_mut().zip(UTUN_CONTROL_NAME) {
             *slot = *byte as libc::c_char;
         }
 
         // SAFETY: info points to a valid CtlInfo matching CTLIOCGINFO's argument type.
-        if libc::ioctl(fd, CTLIOCGINFO, &mut info as *mut CtlInfo as *mut libc::c_void) < 0 {
-            return Err(syscall_err("ioctl(CTLIOCGINFO)", io::Error::last_os_error()));
+        if libc::ioctl(
+            fd,
+            CTLIOCGINFO,
+            &mut info as *mut CtlInfo as *mut libc::c_void,
+        ) < 0
+        {
+            return Err(syscall_err(
+                "ioctl(CTLIOCGINFO)",
+                io::Error::last_os_error(),
+            ));
         }
 
         let addr = SockaddrCtl {
@@ -165,7 +176,10 @@ pub(crate) fn create() -> Result<(OwnedFd, String), ErrorBody> {
             &mut len,
         ) < 0
         {
-            return Err(syscall_err("getsockopt(UTUN_OPT_IFNAME)", io::Error::last_os_error()));
+            return Err(syscall_err(
+                "getsockopt(UTUN_OPT_IFNAME)",
+                io::Error::last_os_error(),
+            ));
         }
 
         let name = interface_name(&name_buf, len)?;
@@ -186,7 +200,8 @@ fn interface_name(buf: &[libc::c_char], len: libc::socklen_t) -> Result<String, 
     if name.is_empty() {
         return Err(ErrorBody::new(
             ErrorCode::Io,
-            "getsockopt(UTUN_OPT_IFNAME) succeeded but returned an empty interface name".to_string(),
+            "getsockopt(UTUN_OPT_IFNAME) succeeded but returned an empty interface name"
+                .to_string(),
         ));
     }
     Ok(name)
@@ -233,7 +248,11 @@ mod tests {
     #[test]
     fn ctl_info_layout_matches_darwin() {
         // 4 + MAX_KCTL_NAME (96) = 100, as required by the CTLIOCGINFO encoding.
-        assert_eq!(std::mem::size_of::<CtlInfo>(), 100, "struct ctl_info must occupy 4 + 96 bytes");
+        assert_eq!(
+            std::mem::size_of::<CtlInfo>(),
+            100,
+            "struct ctl_info must occupy 4 + 96 bytes"
+        );
     }
 
     #[test]
@@ -252,7 +271,10 @@ mod tests {
     #[test]
     fn control_name_is_nul_terminated() {
         assert_eq!(UTUN_CONTROL_NAME.last().copied(), Some(0));
-        assert!(UTUN_CONTROL_NAME.len() <= 96, "control name must fit in ctl_name[96]");
+        assert!(
+            UTUN_CONTROL_NAME.len() <= 96,
+            "control name must fit in ctl_name[96]"
+        );
     }
 
     /// An unprivileged caller should fail at connect(), since querying the control ID requires no
@@ -268,7 +290,11 @@ mod tests {
                     e.message.contains("connect(utun)"),
                     "expected non-root connect(utun) to fail; got {e}"
                 );
-                assert_eq!(e.code, ErrorCode::PermissionDenied, "EPERM must map to PermissionDenied");
+                assert_eq!(
+                    e.code,
+                    ErrorCode::PermissionDenied,
+                    "EPERM must map to PermissionDenied"
+                );
             }
         }
     }

@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Testing
+
 @testable import DaemonClient
 
 @MainActor
@@ -22,7 +23,9 @@ struct DaemonClientTests {
                     case .reported(let view):
                         #expect(view.stage == .connected)
                         if sawEOF { return }
-                        #expect(!sawConnection, "The snapshot’s matching state event should be coalesced")
+                        #expect(
+                            !sawConnection,
+                            "The snapshot’s matching state event should be coalesced")
                         sawConnection = true
                     case .unavailable where sawConnection:
                         sawEOF = true
@@ -49,13 +52,23 @@ struct DaemonClientTests {
         #expect(list.nodes.map(\.name) == ["🇵🇱 Польша", "🇵🇱 Польша"])
     }
 
-    private func replyAndClose(_ connection: NetworkConnection<TCP>, catalogOnly: Bool = false) async throws {
+    private func replyAndClose(_ connection: NetworkConnection<TCP>, catalogOnly: Bool = false)
+        async throws
+    {
         var replies = [(1, "hello", #"{"result":"hello","protocol_version":1}"#)]
         if catalogOnly {
-            replies.append((4, "list_nodes", #"{"result":"nodes","nodes":[{"id":"a","name":"🇵🇱 Польша","protocol":"vless"},{"id":"b","name":"🇵🇱 Польша"}]}"#))
+            replies.append(
+                (
+                    4, "list_nodes",
+                    #"""
+                    {"result":"nodes","nodes":[{"id":"a","name":"🇵🇱 Польша",\#
+                    "protocol":"vless"},{"id":"b","name":"🇵🇱 Польша"}]}
+                    """#
+                ))
             replies.append((5, "get_settings", #"{"result":"settings","selected_node":"b"}"#))
         } else {
-            replies.append((2, "subscribe", #"{"result":"subscribed","topics":["state","notice"]}"#))
+            replies.append(
+                (2, "subscribe", #"{"result":"subscribed","topics":["state","notice"]}"#))
             replies.append((3, "status", #"{"result":"status","stage":"connected","mode":"tun"}"#))
         }
         for (index, item) in replies.enumerated() {
@@ -63,10 +76,20 @@ struct DaemonClientTests {
             #expect(id == item.0)
             #expect(operation == item.1)
 
-            var response = wireFrame(#"{"kind":"response","id":\#(item.0),"outcome":{"status":"ok","response":\#(item.2)}}"#)
+            var response = wireFrame(
+                #"""
+                {"kind":"response","id":\#(item.0),\#
+                "outcome":{"status":"ok","response":\#(item.2)}}
+                """#
+            )
             let last = index == replies.count - 1
             if item.1 == "status" {
-                response += wireFrame(#"{"kind":"event","seq":1,"event":{"event":"state","view":{"stage":"connected","mode":"tun"}}}"#)
+                response += wireFrame(
+                    #"""
+                    {"kind":"event","seq":1,"event":{"event":"state",\#
+                    "view":{"stage":"connected","mode":"tun"}}}
+                    """#
+                )
             }
             try await connection.send(response.prefix(2))
             try await connection.send(response.dropFirst(2), endOfStream: last)

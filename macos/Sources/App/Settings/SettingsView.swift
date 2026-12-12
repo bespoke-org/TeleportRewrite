@@ -13,8 +13,13 @@ struct SettingsView: View {
                 Text("Connection").font(.headline)
                 connectionSettings
                 if model.helperUpdateRequired {
-                    Text("Teleport’s network helper is running a different version. Restart your Mac, then open Teleport and connect again.")
-                        .font(.callout)
+                    Text(
+                        """
+                        Teleport’s network helper is running a different version. \
+                        Restart your Mac, then open Teleport and connect again.
+                        """
+                    )
+                    .font(.callout)
                 }
             }
             if services.hasManagedHelper {
@@ -66,8 +71,11 @@ struct SettingsView: View {
                 .disabled(services.isSettingUpHelper)
         case nil:
             Text("Allow Teleport to manage your Mac’s network settings when you connect.")
-            Button(services.isSettingUpHelper ? "Setting Up…" : "Set Up Connection…", action: services.setUpHelper)
-                .disabled(services.isSettingUpHelper)
+            Button(
+                services.isSettingUpHelper ? "Setting Up…" : "Set Up Connection…",
+                action: services.setUpHelper
+            )
+            .disabled(services.isSettingUpHelper)
         }
     }
 

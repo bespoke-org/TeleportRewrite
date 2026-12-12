@@ -69,8 +69,16 @@ fn states() -> Vec<State> {
             ready_at_ms: 1000,
             connected_since_ms: 2000,
         },
-        State::Disconnecting { mode: RunMode::Proxy, node_id: node("n1"), pid: Some(7) },
-        State::Disconnecting { mode: RunMode::Tun, node_id: node("n1"), pid: None },
+        State::Disconnecting {
+            mode: RunMode::Proxy,
+            node_id: node("n1"),
+            pid: Some(7),
+        },
+        State::Disconnecting {
+            mode: RunMode::Tun,
+            node_id: node("n1"),
+            pid: None,
+        },
     ]
 }
 
@@ -88,19 +96,42 @@ fn signals() -> Vec<(&'static str, Signal)> {
 fn tag(state: &State) -> &'static str {
     match state {
         State::Disconnected { .. } => "disconnected",
-        State::Connecting { phase: ConnectPhase::PreparingConfig, .. } => "preparing_config",
-        State::Connecting { phase: ConnectPhase::StartingCore, .. } => "starting_core",
-        State::Connecting { phase: ConnectPhase::AwaitingReady, mode: RunMode::Proxy, .. } => {
-            "awaiting_ready_proxy"
-        }
-        State::Connecting { phase: ConnectPhase::AwaitingReady, mode: RunMode::Tun, .. } => {
-            "awaiting_ready_tun"
-        }
-        State::Connecting { phase: ConnectPhase::CommittingRoutes, .. } => "committing_routes",
-        State::Connected { mode: RunMode::Proxy, .. } => "connected_proxy",
-        State::Connected { mode: RunMode::Tun, .. } => "connected_tun",
-        State::Disconnecting { mode: RunMode::Proxy, .. } => "disconnecting_proxy",
-        State::Disconnecting { mode: RunMode::Tun, .. } => "disconnecting_tun",
+        State::Connecting {
+            phase: ConnectPhase::PreparingConfig,
+            ..
+        } => "preparing_config",
+        State::Connecting {
+            phase: ConnectPhase::StartingCore,
+            ..
+        } => "starting_core",
+        State::Connecting {
+            phase: ConnectPhase::AwaitingReady,
+            mode: RunMode::Proxy,
+            ..
+        } => "awaiting_ready_proxy",
+        State::Connecting {
+            phase: ConnectPhase::AwaitingReady,
+            mode: RunMode::Tun,
+            ..
+        } => "awaiting_ready_tun",
+        State::Connecting {
+            phase: ConnectPhase::CommittingRoutes,
+            ..
+        } => "committing_routes",
+        State::Connected {
+            mode: RunMode::Proxy,
+            ..
+        } => "connected_proxy",
+        State::Connected {
+            mode: RunMode::Tun, ..
+        } => "connected_tun",
+        State::Disconnecting {
+            mode: RunMode::Proxy,
+            ..
+        } => "disconnecting_proxy",
+        State::Disconnecting {
+            mode: RunMode::Tun, ..
+        } => "disconnecting_tun",
     }
 }
 
@@ -132,7 +163,9 @@ fn want(state_tag: &str, sig: &str) -> Result<(&'static str, &'static [Action]),
         | ("disconnecting_tun", "core_exited") => Ok(("disconnected", &[StopCore, PublishState])),
 
         // Disconnect intent
-        ("connected_proxy", "disconnected") => Ok(("disconnecting_proxy", &[StopCore, PublishState])),
+        ("connected_proxy", "disconnected") => {
+            Ok(("disconnecting_proxy", &[StopCore, PublishState]))
+        }
         ("connected_tun", "disconnected") => Ok(("disconnecting_tun", &[StopCore, PublishState])),
         ("preparing_config", "disconnected")
         | ("starting_core", "disconnected")
@@ -173,10 +206,14 @@ fn transition_matrix_is_exhaustive() {
                     // disconnect.
                     if sig_name == "core_exited" && want_tag == "disconnected" {
                         match &t.state {
-                            State::Disconnected { last_error: Some(e) } => {
+                            State::Disconnected {
+                                last_error: Some(e),
+                            } => {
                                 assert_eq!(e.code, ErrorCode::CoreExitedEarly, "{ctx}")
                             }
-                            other => panic!("{ctx}: expected last_error after failure, got {other:?}"),
+                            other => {
+                                panic!("{ctx}: expected last_error after failure, got {other:?}")
+                            }
                         }
                     }
                     if sig_name == "disconnected" && want_tag == "disconnected" {
@@ -188,7 +225,11 @@ fn transition_matrix_is_exhaustive() {
                     }
                 }
                 (Err(e), Err(())) => {
-                    assert_eq!(e.code, ErrorCode::Conflict, "{ctx}: invalid transition must be conflict");
+                    assert_eq!(
+                        e.code,
+                        ErrorCode::Conflict,
+                        "{ctx}: invalid transition must be conflict"
+                    );
                 }
                 (got, want) => {
                     let want_desc = want.map(|(t, a)| (t, a.to_vec()));
@@ -213,7 +254,10 @@ fn proxy_connect_only_reaches_connected_after_core_ready() {
             ready_at_ms: None,
         }
     );
-    assert_eq!(started.actions, vec![Action::PrepareConfig, Action::PublishState]);
+    assert_eq!(
+        started.actions,
+        vec![Action::PrepareConfig, Action::PublishState]
+    );
     assert_ne!(started.state.stage(), Stage::Connected);
 
     let spawned = apply(&started.state, Signal::ConfigReady, 5).unwrap();
@@ -222,7 +266,10 @@ fn proxy_connect_only_reaches_connected_after_core_ready() {
 
     let awaiting = apply(&spawned.state, Signal::CoreStarted { pid: 4242 }, 6).unwrap();
     assert_eq!(tag(&awaiting.state), "awaiting_ready_proxy");
-    assert_eq!(awaiting.actions, vec![Action::AwaitCoreReady, Action::PublishState]);
+    assert_eq!(
+        awaiting.actions,
+        vec![Action::AwaitCoreReady, Action::PublishState]
+    );
     // The UI cannot report Connected before CoreReady.
     assert_ne!(awaiting.state.stage(), Stage::Connected);
 
@@ -298,9 +345,18 @@ fn every_failure_path_lands_in_disconnected_with_error() {
             continue;
         }
         let error = boom();
-        let t = apply(&state, Signal::CoreExited { error: error.clone() }, 9).unwrap();
+        let t = apply(
+            &state,
+            Signal::CoreExited {
+                error: error.clone(),
+            },
+            9,
+        )
+        .unwrap();
         match &t.state {
-            State::Disconnected { last_error: Some(recorded) } => assert_eq!(recorded, &error),
+            State::Disconnected {
+                last_error: Some(recorded),
+            } => assert_eq!(recorded, &error),
             other => panic!("{other:?} is not Disconnected with last_error"),
         }
         // Show the recorded error even if the caller did not supply last_error.
@@ -335,7 +391,10 @@ fn connection_view_never_claims_connected_unless_connected() {
         let view = to_view(&state, None, None);
         assert_eq!(view.stage, state.stage());
         if view.stage == Stage::Connected {
-            assert!(matches!(state, State::Connected { .. }), "{state:?} incorrectly reported Connected");
+            assert!(
+                matches!(state, State::Connected { .. }),
+                "{state:?} incorrectly reported Connected"
+            );
             assert!(view.connected_since_ms.is_some());
             assert!(view.datapath.pid.is_some());
         } else {
@@ -346,15 +405,27 @@ fn connection_view_never_claims_connected_unless_connected() {
 
 #[test]
 fn stats_passthrough_and_error_precedence() {
-    let stats = StatsView { uplink_bytes: 10, downlink_bytes: 20, sampled_at_ms: 30 };
+    let stats = StatsView {
+        uplink_bytes: 10,
+        downlink_bytes: 20,
+        sampled_at_ms: 30,
+    };
     let view = to_view(&State::disconnected(), Some(stats), None);
     assert_eq!(view.stats, Some(stats));
 
     let recorded = boom();
     let newer = ErrorBody::new(ErrorCode::Io, "a later failure");
-    let disconnected = State::Disconnected { last_error: Some(recorded.clone()) };
-    assert_eq!(to_view(&disconnected, None, None).last_error, Some(recorded.clone()));
-    assert_eq!(to_view(&disconnected, None, Some(newer.clone())).last_error, Some(newer));
+    let disconnected = State::Disconnected {
+        last_error: Some(recorded.clone()),
+    };
+    assert_eq!(
+        to_view(&disconnected, None, None).last_error,
+        Some(recorded.clone())
+    );
+    assert_eq!(
+        to_view(&disconnected, None, Some(newer.clone())).last_error,
+        Some(newer)
+    );
 }
 
 #[test]
@@ -392,7 +463,11 @@ fn begin_switch_only_from_connected_and_stops_before_reconnecting() {
     // Stop the old core before preparing the new config. No action may restore the old node.
     assert_eq!(
         t.actions,
-        vec![Action::StopCore, Action::PrepareConfig, Action::PublishState]
+        vec![
+            Action::StopCore,
+            Action::PrepareConfig,
+            Action::PublishState
+        ]
     );
 
     // A failed switch stays Disconnected with last_error. Never restore the old node.
@@ -400,18 +475,32 @@ fn begin_switch_only_from_connected_and_stops_before_reconnecting() {
     let mut path = vec![t.state.clone()];
     let t1 = apply(&path[0], Signal::ConfigReady, 20).unwrap();
     path.push(t1.state.clone());
-    let t2 = apply(&t1.state, Signal::CoreExited { error: error.clone() }, 21).unwrap();
+    let t2 = apply(
+        &t1.state,
+        Signal::CoreExited {
+            error: error.clone(),
+        },
+        21,
+    )
+    .unwrap();
     path.push(t2.state.clone());
     for (i, state) in path.iter().enumerate() {
         match state {
-            State::Connected { node_id, .. } => panic!("step {i} returned to connected node {node_id}"),
+            State::Connected { node_id, .. } => {
+                panic!("step {i} returned to connected node {node_id}")
+            }
             State::Connecting { node_id, .. } if node_id == &node("old") => {
                 panic!("step {i} returned to the old node")
             }
             _ => {}
         }
     }
-    assert_eq!(t2.state, State::Disconnected { last_error: Some(error) });
+    assert_eq!(
+        t2.state,
+        State::Disconnected {
+            last_error: Some(error)
+        }
+    );
 
     // Other stages reject a switch intent.
     for state in states() {
@@ -434,7 +523,10 @@ fn transition_never_panics_on_any_pair() {
                 Ok(t) => {
                     assert!(matches!(
                         t.state.stage(),
-                        Stage::Disconnected | Stage::Connecting | Stage::Connected | Stage::Disconnecting
+                        Stage::Disconnected
+                            | Stage::Connecting
+                            | Stage::Connected
+                            | Stage::Disconnecting
                     ));
                 }
                 Err(e) => assert_eq!(e.code, ErrorCode::Conflict),

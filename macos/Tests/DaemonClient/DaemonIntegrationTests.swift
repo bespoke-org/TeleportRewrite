@@ -1,20 +1,28 @@
+import DaemonClient
 import Foundation
 import Testing
-import DaemonClient
 
 struct DaemonIntegrationTests {
-    // The Rust daemon reads only the fixture in this directory. No system service or TUN is involved.
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["TP_TEST_DAEMON"] != nil, "Run just test-integration"),
-          .timeLimit(.minutes(1)))
+    // The Rust daemon reads only the fixture in this directory. No system service or TUN is
+    // involved.
+    @Test(
+        .enabled(
+            if: ProcessInfo.processInfo.environment["TP_TEST_DAEMON"] != nil,
+            "Run just test-integration"),
+        .timeLimit(.minutes(1)))
     func savesDestinationThroughRustDaemon() async throws {
-        let directory = URL(filePath: "/tmp/tp-ipc-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let directory = URL(
+            filePath: "/tmp/tp-ipc-\(UUID().uuidString)", directoryHint: .isDirectory)
         let socket = directory.appending(path: "daemon.sock").path
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        let fixture = "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?encryption=none#Local"
-        try fixture.write(to: directory.appending(path: "subscription.txt"), atomically: true, encoding: .utf8)
+        let fixture =
+            "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?encryption=none#Local"
+        try fixture.write(
+            to: directory.appending(path: "subscription.txt"), atomically: true, encoding: .utf8)
 
         let daemon = Process()
         let binary = try #require(ProcessInfo.processInfo.environment["TP_TEST_DAEMON"])

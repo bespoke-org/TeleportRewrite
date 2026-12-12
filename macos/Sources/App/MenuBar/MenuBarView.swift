@@ -78,10 +78,13 @@ struct MenuBarView: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
             if !model.awaitingBackgroundApproval && message != .retryAgentSetup {
-                Button("Dismiss Message", systemImage: "xmark.circle.fill", action: model.dismissMessage)
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.plain)
-                    .help("Dismiss this message")
+                Button(
+                    "Dismiss Message", systemImage: "xmark.circle.fill",
+                    action: model.dismissMessage
+                )
+                .labelStyle(.iconOnly)
+                .buttonStyle(.plain)
+                .help("Dismiss this message")
             }
         }
         .padding(.horizontal, 8)
@@ -102,7 +105,9 @@ struct MenuBarView: View {
                     .multilineTextAlignment(.leading)
             }
             .buttonStyle(.link)
-            .help(destination == .loginItems ? "Open Login Items & Extensions" : "Open Teleport Settings")
+            .help(
+                destination == .loginItems
+                    ? "Open Login Items & Extensions" : "Open Teleport Settings")
         } else {
             Text(verbatim: message.text)
         }
@@ -120,15 +125,19 @@ struct MenuBarView: View {
             help = "Connect to the selected destination"
         default:
             label = model.statusTitle
-            help = status.stage == .disconnecting ? "Restoring your network settings" : model.statusTitle
+            help =
+                status.stage == .disconnecting
+                ? "Restoring your network settings" : model.statusTitle
         }
         return Button(label, systemImage: "power", action: model.toggleConnection)
             .labelStyle(.iconOnly)
             .font(.system(size: 17, weight: .medium))
-            .buttonStyle(MenuBarButtonStyle(
-                shape: .circle, width: 32, height: 32,
-                foreground: status.isVPNConnected ? .green : .secondary
-            ))
+            .buttonStyle(
+                MenuBarButtonStyle(
+                    shape: .circle, width: 32, height: 32,
+                    foreground: status.isVPNConnected ? .green : .secondary
+                )
+            )
             .help(help)
     }
 
@@ -138,7 +147,9 @@ struct MenuBarView: View {
         NSApp.activate()
     }
 
-    private func command(_ title: LocalizedStringKey, key: KeyEquivalent, action: @escaping () -> Void) -> some View {
+    private func command(
+        _ title: LocalizedStringKey, key: KeyEquivalent, action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             HStack {
                 Text(title)
@@ -163,6 +174,8 @@ private struct MenuBarButtonStyle<S: Shape>: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .frame(width: width, height: height)
-            .modifier(MenuRowHighlight(shape: shape, isPressed: configuration.isPressed, foreground: foreground))
+            .modifier(
+                MenuRowHighlight(
+                    shape: shape, isPressed: configuration.isPressed, foreground: foreground))
     }
 }

@@ -108,7 +108,10 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
     if !spec.config_path.is_file() {
         return Err(ErrorBody::new(
             ErrorCode::DatapathUnavailable,
-            format!("Configuration file does not exist: {}", spec.config_path.display()),
+            format!(
+                "Configuration file does not exist: {}",
+                spec.config_path.display()
+            ),
         ));
     }
 
@@ -123,9 +126,7 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
     }
 
     let mut cmd = Command::new(&spec.xray_bin);
-    cmd.arg("run")
-        .arg("-c")
-        .arg(&spec.config_path);
+    cmd.arg("run").arg("-c").arg(&spec.config_path);
     // Pass the helper's utun descriptor in XRAY_TUN_FD. The helper configures the interface and
     // routes. Proxy mode has no descriptor.
     if let Some(fd) = spec.tun_fd {
@@ -156,7 +157,10 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
     })?;
     let pid = child.id().ok_or_else(|| {
         // Treat a successful spawn without a PID as an internal error. Never invent a PID.
-        ErrorBody::new(ErrorCode::Internal, "Process spawned but its PID is unavailable")
+        ErrorBody::new(
+            ErrorCode::Internal,
+            "Process spawned but its PID is unavailable",
+        )
     })?;
 
     let (log_tx, _) = broadcast::channel(LOG_CHANNEL_CAPACITY);
@@ -204,20 +208,26 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
 /// Preflight before launching the regular process so an invalid configuration can be reported as
 /// [`ErrorCode::ConfigInvalid`] with the core's explanation.
 pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), ErrorBody> {
-    let output = tokio::time::timeout(CONFIG_TEST_DEADLINE, Command::new(xray_bin)
-        .arg("run")
-        .arg("-test")
-        .arg("-c")
-        .arg(config_path)
-        .stdin(Stdio::null())
-        .output())
+    let output = tokio::time::timeout(
+        CONFIG_TEST_DEADLINE,
+        Command::new(xray_bin)
+            .arg("run")
+            .arg("-test")
+            .arg("-c")
+            .arg(config_path)
+            .stdin(Stdio::null())
+            .output(),
+    )
     .await
     .map_err(|_| {
         // A hung preflight cannot establish configuration validity. Report a process timeout rather
         // than ConfigInvalid.
         ErrorBody::new(
             ErrorCode::DatapathUnavailable,
-            format!("{} run -test did not return within {CONFIG_TEST_DEADLINE:?}", xray_bin.display()),
+            format!(
+                "{} run -test did not return within {CONFIG_TEST_DEADLINE:?}",
+                xray_bin.display()
+            ),
         )
     })?
     .map_err(|e| {
@@ -234,12 +244,15 @@ pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), 
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let reason = if !stderr.is_empty() { stderr } else { stdout };
-    Err(ErrorBody::new(ErrorCode::ConfigInvalid, format!("Xray rejected the configuration: {reason}"))
-        .with_detail(serde_json::json!({
-            "exit_code": output.status.code(),
-            "stderr": String::from_utf8_lossy(&output.stderr).trim(),
-            "config_path": config_path.display().to_string(),
-        })))
+    Err(ErrorBody::new(
+        ErrorCode::ConfigInvalid,
+        format!("Xray rejected the configuration: {reason}"),
+    )
+    .with_detail(serde_json::json!({
+        "exit_code": output.status.code(),
+        "stderr": String::from_utf8_lossy(&output.stderr).trim(),
+        "config_path": config_path.display().to_string(),
+    })))
 }
 
 impl RunningDatapath {
@@ -399,7 +412,11 @@ impl RunningDatapath {
     }
 
     fn ready_info(&self, at: u64) -> ReadyInfo {
-        ReadyInfo { pid: self.pid, version: self.version.clone(), ready_at_ms: at }
+        ReadyInfo {
+            pid: self.pid,
+            version: self.version.clone(),
+            ready_at_ms: at,
+        }
     }
 
     fn recent_tail(&self) -> Vec<String> {
@@ -412,7 +429,9 @@ impl RunningDatapath {
     }
 
     fn exited_early_error(&self, code: Option<i32>) -> ErrorBody {
-        let code_text = code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".to_string());
+        let code_text = code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
         ErrorBody::new(
             ErrorCode::CoreExitedEarly,
             format!(
@@ -429,8 +448,11 @@ impl RunningDatapath {
     }
 
     fn not_ready_error(&self, deadline: Duration, pending: &[SocketAddr]) -> ErrorBody {
-        let pending_text =
-            pending.iter().map(|addr| addr.to_string()).collect::<Vec<_>>().join(", ");
+        let pending_text = pending
+            .iter()
+            .map(|addr| addr.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         ErrorBody::new(
             ErrorCode::DatapathUnavailable,
             format!(
@@ -488,7 +510,11 @@ async fn probe_all(pending: &mut Vec<SocketAddr>) -> bool {
 /// Attempt one local connection in response to core output or exit.
 async fn addr_is_connectable(addr: SocketAddr) -> bool {
     matches!(
-        tokio::time::timeout(CONNECT_ATTEMPT_DEADLINE, tokio::net::TcpStream::connect(addr)).await,
+        tokio::time::timeout(
+            CONNECT_ATTEMPT_DEADLINE,
+            tokio::net::TcpStream::connect(addr)
+        )
+        .await,
         Ok(Ok(_))
     )
 }
@@ -571,14 +597,19 @@ async fn read_version(xray_bin: &Path) -> Result<String, ErrorBody> {
         .arg("version")
         .stdin(Stdio::null())
         .output();
-    let output = tokio::time::timeout(VERSION_DEADLINE, probe).await.map_err(|_| {
-        // Bound the child lifetime in case the executable ignores the version subcommand or is not
-        // Xray.
-        ErrorBody::new(
-            ErrorCode::DatapathUnavailable,
-            format!("{} version did not return within {VERSION_DEADLINE:?}", xray_bin.display()),
-        )
-    })?;
+    let output = tokio::time::timeout(VERSION_DEADLINE, probe)
+        .await
+        .map_err(|_| {
+            // Bound the child lifetime in case the executable ignores the version subcommand or is not
+            // Xray.
+            ErrorBody::new(
+                ErrorCode::DatapathUnavailable,
+                format!(
+                    "{} version did not return within {VERSION_DEADLINE:?}",
+                    xray_bin.display()
+                ),
+            )
+        })?;
     let output = output.map_err(|e| {
         ErrorBody::new(
             ErrorCode::DatapathUnavailable,
@@ -588,11 +619,19 @@ async fn read_version(xray_bin: &Path) -> Result<String, ErrorBody> {
     if !output.status.success() {
         return Err(ErrorBody::new(
             ErrorCode::DatapathUnavailable,
-            format!("{} version returned exit code {:?}", xray_bin.display(), output.status.code()),
+            format!(
+                "{} version returned exit code {:?}",
+                xray_bin.display(),
+                output.status.code()
+            ),
         ));
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
     if first.is_empty() {
         return Err(ErrorBody::new(
             ErrorCode::DatapathUnavailable,
@@ -628,13 +667,19 @@ fn clear_cloexec(fd: i32) -> Result<(), ErrorBody> {
         if flags < 0 {
             return Err(ErrorBody::new(
                 ErrorCode::DatapathUnavailable,
-                format!("Could not read flags for descriptor {fd}: {}", std::io::Error::last_os_error()),
+                format!(
+                    "Could not read flags for descriptor {fd}: {}",
+                    std::io::Error::last_os_error()
+                ),
             ));
         }
         if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
             return Err(ErrorBody::new(
                 ErrorCode::DatapathUnavailable,
-                format!("Could not clear FD_CLOEXEC on descriptor {fd}: {}", std::io::Error::last_os_error()),
+                format!(
+                    "Could not clear FD_CLOEXEC on descriptor {fd}: {}",
+                    std::io::Error::last_os_error()
+                ),
             ));
         }
     }
@@ -731,7 +776,11 @@ mod tests {
         });
         // Port 1 has no listener, so the second address is still pending.
         let not_yet: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let (bin, _serial) = fake_core(&dir, "fake-xray-multi", "echo 'svc up'\nexec tail -f /dev/null");
+        let (bin, _serial) = fake_core(
+            &dir,
+            "fake-xray-multi",
+            "echo 'svc up'\nexec tail -f /dev/null",
+        );
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
 
@@ -746,11 +795,17 @@ mod tests {
         .await
         .unwrap();
 
-        let err = dp.wait_ready_within(Duration::from_millis(300)).await.unwrap_err();
+        let err = dp
+            .wait_ready_within(Duration::from_millis(300))
+            .await
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::DatapathUnavailable, "{err:?}");
         let detail = err.detail.expect("expected error detail");
         assert!(
-            detail["pending_addrs"].as_str().unwrap_or("").contains("127.0.0.1:1"),
+            detail["pending_addrs"]
+                .as_str()
+                .unwrap_or("")
+                .contains("127.0.0.1:1"),
             "unready address must appear in detail: {detail}"
         );
         dp.stop().await.unwrap();
@@ -774,7 +829,11 @@ mod tests {
                 }
             });
         }
-        let (bin, _serial) = fake_core(&dir, "fake-xray-multi-ok", "echo 'svc up'\nexec tail -f /dev/null");
+        let (bin, _serial) = fake_core(
+            &dir,
+            "fake-xray-multi-ok",
+            "echo 'svc up'\nexec tail -f /dev/null",
+        );
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
 
@@ -809,20 +868,35 @@ mod tests {
                 }
             }
         });
-        let (bin, _serial) = fake_core(&dir, "fake-xray", "echo 'fake core started'\nexec tail -f /dev/null");
+        let (bin, _serial) = fake_core(
+            &dir,
+            "fake-xray",
+            "echo 'fake core started'\nexec tail -f /dev/null",
+        );
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
 
         let mut dp = start(&spec(bin, cfg, addr)).await.unwrap();
         assert!(dp.pid().is_some());
-        assert_eq!(dp.ready_at_ms(), None, "readiness timestamp must be None before readiness");
+        assert_eq!(
+            dp.ready_at_ms(),
+            None,
+            "readiness timestamp must be None before readiness"
+        );
 
         let info = dp.wait_ready_within(Duration::from_secs(5)).await.unwrap();
-        assert!(info.ready_at_ms > 1_700_000_000_000, "readiness timestamp must come from the clock");
+        assert!(
+            info.ready_at_ms > 1_700_000_000_000,
+            "readiness timestamp must come from the clock"
+        );
         assert_eq!(dp.ready_at_ms(), Some(info.ready_at_ms));
         // The fixture returns a version string from its version subcommand just as a real Xray
         // binary does.
-        assert!(info.version.starts_with("fake-xray"), "actual: {}", info.version);
+        assert!(
+            info.version.starts_with("fake-xray"),
+            "actual: {}",
+            info.version
+        );
 
         dp.stop().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -841,7 +915,10 @@ mod tests {
 
         let mut dp = start(&spec(bin, cfg, addr)).await.unwrap();
         let started = std::time::Instant::now();
-        let err = dp.wait_ready_within(Duration::from_secs(10)).await.unwrap_err();
+        let err = dp
+            .wait_ready_within(Duration::from_secs(10))
+            .await
+            .unwrap_err();
         let spent = started.elapsed();
 
         assert_eq!(err.code, ErrorCode::CoreExitedEarly);
@@ -853,7 +930,9 @@ mod tests {
         assert_eq!(detail["exit_code"], 3, "exit code must match the process");
         let recent = detail["recent_output"].as_array().unwrap();
         assert!(
-            recent.iter().any(|l| l.as_str().unwrap_or("").contains("boom")),
+            recent
+                .iter()
+                .any(|l| l.as_str().unwrap_or("").contains("boom")),
             "must include the last lines of core output"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -868,14 +947,10 @@ mod tests {
         let dir = temp_dir("missing");
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
-        let err = start(&spec(
-            dir.join("nope"),
-            cfg,
-            "127.0.0.1:1".parse().unwrap(),
-        ))
-        .await
-        .err()
-        .expect("missing executable must fail to start");
+        let err = start(&spec(dir.join("nope"), cfg, "127.0.0.1:1".parse().unwrap()))
+            .await
+            .err()
+            .expect("missing executable must fail to start");
         assert_eq!(err.code, ErrorCode::DatapathUnavailable);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -890,7 +965,10 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
 
         let mut dp = start(&spec(bin, cfg, addr)).await.unwrap();
-        let err = dp.wait_ready_within(Duration::from_millis(300)).await.unwrap_err();
+        let err = dp
+            .wait_ready_within(Duration::from_millis(300))
+            .await
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::DatapathUnavailable, "actual: {err:?}");
         assert!(err.message.contains("did not become ready"));
         dp.stop().await.unwrap();
@@ -946,7 +1024,10 @@ mod tests {
             }
         })
         .await;
-        assert!(matches!(ignored, Ok(true)), "fixture must install the handler that ignores SIGTERM: {ignored:?}");
+        assert!(
+            matches!(ignored, Ok(true)),
+            "fixture must install the handler that ignores SIGTERM: {ignored:?}"
+        );
 
         let started = std::time::Instant::now();
         dp.stop().await.unwrap();
@@ -963,12 +1044,20 @@ mod tests {
     #[tokio::test]
     async fn validate_config_reports_config_invalid() {
         let dir = temp_dir("validate");
-        let (bin, _serial) = fake_core(&dir, "fake-xray-test", "echo 'invalid: missing inbounds' >&2\nexit 23");
+        let (bin, _serial) = fake_core(
+            &dir,
+            "fake-xray-test",
+            "echo 'invalid: missing inbounds' >&2\nexit 23",
+        );
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
         let err = validate_config(&bin, &cfg).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::ConfigInvalid);
-        assert!(err.message.contains("missing inbounds"), "actual: {}", err.message);
+        assert!(
+            err.message.contains("missing inbounds"),
+            "actual: {}",
+            err.message
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1010,13 +1099,20 @@ mod tests {
     fn clear_cloexec_makes_a_real_fd_inheritable() {
         let mut fds = [0i32; 2];
         // SAFETY: pipe(2) writes two descriptors into the supplied array.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "could not create pipe");
+        assert_eq!(
+            unsafe { libc::pipe(fds.as_mut_ptr()) },
+            0,
+            "could not create pipe"
+        );
 
         // Set CLOEXEC as the daemon does on receipt. SAFETY: only read and write flags on fds[0].
         unsafe {
             let flags = libc::fcntl(fds[0], libc::F_GETFD);
             assert!(flags >= 0);
-            assert_eq!(libc::fcntl(fds[0], libc::F_SETFD, flags | libc::FD_CLOEXEC), 0);
+            assert_eq!(
+                libc::fcntl(fds[0], libc::F_SETFD, flags | libc::FD_CLOEXEC),
+                0
+            );
         }
 
         clear_cloexec(fds[0]).expect("clear CLOEXEC");
@@ -1025,7 +1121,11 @@ mod tests {
         unsafe {
             let flags = libc::fcntl(fds[0], libc::F_GETFD);
             assert!(flags >= 0);
-            assert_eq!(flags & libc::FD_CLOEXEC, 0, "FD_CLOEXEC must be clear for inheritance");
+            assert_eq!(
+                flags & libc::FD_CLOEXEC,
+                0,
+                "FD_CLOEXEC must be clear for inheritance"
+            );
             libc::close(fds[0]);
             libc::close(fds[1]);
         }

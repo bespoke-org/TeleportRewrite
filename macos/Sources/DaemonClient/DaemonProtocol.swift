@@ -36,7 +36,8 @@ struct DaemonRequest: Encodable, Sendable {
 
     static func change(_ change: ConnectionChange) -> Self {
         switch change {
-        case .save(let id): Self(id: 6, request: Body(op: "patch_settings", patch: ["selected_node": id]))
+        case .save(let id):
+            Self(id: 6, request: Body(op: "patch_settings", patch: ["selected_node": id]))
         case .switchTo(let id): Self(id: 7, request: Body(op: "switch_node", nodeID: id))
         case .connect(let id): Self(id: 8, request: Body(op: "connect", nodeID: id, mode: .tun))
         case .disconnect: Self(id: 9, request: Body(op: "disconnect"))
@@ -45,7 +46,9 @@ struct DaemonRequest: Encodable, Sendable {
 
     func frame() throws -> Data {
         let body = try JSONEncoder().encode(self)
-        guard body.count <= DaemonProtocol.maximumLength else { throw DaemonProtocolError.invalidLength }
+        guard body.count <= DaemonProtocol.maximumLength else {
+            throw DaemonProtocolError.invalidLength
+        }
         var length = UInt32(body.count).bigEndian
         return withUnsafeBytes(of: &length) { Data($0) } + body
     }
@@ -79,8 +82,11 @@ struct IncomingFrame: Decodable {
     }
 
     enum Reply: Decodable {
-        case hello, subscribed, status(ConnectionSnapshot), nodes([Destination])
-        case settings(String?), ok, accepted
+        case hello, subscribed
+        case status(ConnectionSnapshot)
+        case nodes([Destination])
+        case settings(String?)
+        case ok, accepted
 
         private enum CodingKeys: String, CodingKey {
             case result, topics, nodes
@@ -93,7 +99,8 @@ struct IncomingFrame: Decodable {
             switch try values.decode(String.self, forKey: .result) {
             case "hello" where try values.decode(UInt32.self, forKey: .protocolVersion) == 1:
                 self = .hello
-            case "subscribed" where try values.decode([String].self, forKey: .topics).contains("state"):
+            case "subscribed"
+            where try values.decode([String].self, forKey: .topics).contains("state"):
                 self = .subscribed
             case "status":
                 self = .status(try ConnectionSnapshot(from: decoder))
@@ -110,7 +117,9 @@ struct IncomingFrame: Decodable {
     }
 
     enum Event: Decodable {
-        case state(ConnectionSnapshot), errorNotice(DaemonFailure), other
+        case state(ConnectionSnapshot)
+        case errorNotice(DaemonFailure)
+        case other
 
         private enum Keys: CodingKey { case event, view, notice, severity }
 
@@ -120,19 +129,24 @@ struct IncomingFrame: Decodable {
             case "state":
                 self = .state(try fields.decode(ConnectionSnapshot.self, forKey: .view))
             case "notice":
-                guard let failure = try fields.decodeIfPresent(DaemonFailure.self, forKey: .notice) else {
+                guard let failure = try fields.decodeIfPresent(DaemonFailure.self, forKey: .notice)
+                else {
                     self = .other
                     return
                 }
                 let notice = try fields.nestedContainer(keyedBy: Keys.self, forKey: .notice)
-                self = try notice.decode(String.self, forKey: .severity) == "error" ? .errorNotice(failure) : .other
+                self =
+                    try notice.decode(String.self, forKey: .severity) == "error"
+                    ? .errorNotice(failure) : .other
             default: self = .other
             }
         }
     }
 
     func reply(to request: DaemonRequest) throws -> Reply {
-        guard kind == .response, id == request.id, let outcome else { throw DaemonProtocolError.unexpectedFrame }
+        guard kind == .response, id == request.id, let outcome else {
+            throw DaemonProtocolError.unexpectedFrame
+        }
         switch outcome.status {
         case .ok:
             guard let reply = outcome.response else { throw DaemonProtocolError.unexpectedFrame }

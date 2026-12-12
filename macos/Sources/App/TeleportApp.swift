@@ -8,9 +8,12 @@ struct TeleportApp: App {
         MenuBarExtra {
             MenuBarView(model: model)
         } label: {
-            Image(nsImage: model.status.isVPNConnected ? MenuBarIcon.connected : MenuBarIcon.disconnected)
-                .accessibilityLabel("Teleport")
-                .accessibilityIdentifier("teleportStatusItem")
+            Image(
+                nsImage: model.status.isVPNConnected
+                    ? MenuBarIcon.connected : MenuBarIcon.disconnected
+            )
+            .accessibilityLabel("Teleport")
+            .accessibilityIdentifier("teleportStatusItem")
         }
         .menuBarExtraStyle(.window)
 

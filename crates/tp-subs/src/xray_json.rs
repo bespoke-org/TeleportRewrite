@@ -23,7 +23,9 @@ pub(crate) fn parse(body: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
         .and_then(Value::as_array)
         .ok_or_else(|| bad_request("Xray JSON subscription has no outbounds array"))?;
     if outbounds.is_empty() {
-        return Err(bad_request("Xray JSON subscription has an empty outbounds array"));
+        return Err(bad_request(
+            "Xray JSON subscription has an empty outbounds array",
+        ));
     }
 
     let mut nodes = Vec::new();
@@ -32,7 +34,10 @@ pub(crate) fn parse(body: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
             .get("protocol")
             .and_then(Value::as_str)
             .ok_or_else(|| {
-                crate::entry_error(Where::Index(index + 1, &snippet(&outbound.to_string(), 160)), "outbound is missing protocol")
+                crate::entry_error(
+                    Where::Index(index + 1, &snippet(&outbound.to_string(), 160)),
+                    "outbound is missing protocol",
+                )
             })?
             .to_ascii_lowercase();
 
@@ -40,12 +45,17 @@ pub(crate) fn parse(body: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
             continue;
         }
         nodes.push(convert(outbound, &protocol).map_err(|reason| {
-            crate::entry_error(Where::Index(index + 1, &snippet(&outbound.to_string(), 160)), reason)
+            crate::entry_error(
+                Where::Index(index + 1, &snippet(&outbound.to_string(), 160)),
+                reason,
+            )
         })?);
     }
 
     if nodes.is_empty() {
-        return Err(bad_request("Xray JSON subscription contains no node outbounds (only freedom/blackhole/dns)"));
+        return Err(bad_request(
+            "Xray JSON subscription contains no node outbounds (only freedom/blackhole/dns)",
+        ));
     }
     Ok(nodes)
 }
@@ -53,8 +63,16 @@ pub(crate) fn parse(body: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
 fn convert(outbound: &Value, protocol: &str) -> Result<ParsedNode, String> {
     let (address, port) = endpoint_from_settings(outbound, protocol)?;
     let port = u16::try_from(port).map_err(|_| format!("port out of range: {port}"))?;
-    let name = outbound.get("tag").and_then(Value::as_str).map(str::to_string).unwrap_or_default();
-    let name = if name.trim().is_empty() { format!("{address}:{port}") } else { name };
+    let name = outbound
+        .get("tag")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_default();
+    let name = if name.trim().is_empty() {
+        format!("{address}:{port}")
+    } else {
+        name
+    };
 
     // Keep the outbound object, including mux and proxySettings. Remove only tag.
     let mut content = outbound.clone();
@@ -74,7 +92,9 @@ fn convert(outbound: &Value, protocol: &str) -> Result<ParsedNode, String> {
 /// Read the first server's address and port from settings. VMess and VLESS use vnext; Trojan, Shadowsocks,
 /// SOCKS and HTTP use servers.
 fn endpoint_from_settings(outbound: &Value, protocol: &str) -> Result<(String, u32), String> {
-    let settings = outbound.get("settings").ok_or("outbound is missing settings")?;
+    let settings = outbound
+        .get("settings")
+        .ok_or("outbound is missing settings")?;
     let list_key = match protocol {
         "vmess" | "vless" => "vnext",
         "trojan" | "shadowsocks" | "ss" | "socks" | "http" => "servers",
@@ -137,7 +157,9 @@ mod tests {
         let err = parse(&body).expect_err("expected an error");
         let detail = err.detail.expect("error detail");
         assert_eq!(detail["index"], json!(2));
-        assert!(detail["raw"].as_str().is_some_and(|raw| raw.contains("wireguard")));
+        assert!(detail["raw"]
+            .as_str()
+            .is_some_and(|raw| raw.contains("wireguard")));
     }
 
     #[test]

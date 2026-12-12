@@ -13,6 +13,8 @@ let package = Package(
             path: "Sources/App",
             swiftSettings: [.defaultIsolation(MainActor.self)]
         ),
-        .testTarget(name: "TeleportMenuBarTests", dependencies: ["DaemonClient", "TeleportMenuBar"], path: "Tests")
+        .testTarget(
+            name: "TeleportMenuBarTests", dependencies: ["DaemonClient", "TeleportMenuBar"],
+            path: "Tests"),
     ]
 )
