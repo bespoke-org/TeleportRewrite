@@ -6,7 +6,7 @@
 
 - `just build` creates `macos/.build/Teleport.app`. `just run` opens that development bundle.
 - `just install` installs and opens `/Applications/TeleportRewrite.app`. It refuses to overwrite an existing app. This path keeps a separate `/Applications/Teleport.app` untouched.
-- `just reinstall` replaces the installed copy, restarts registered jobs and opens the updated menu. Disconnect Rewrite first. The installer checks the managed daemon's status and uses sudo to restart a running system helper. It preserves subscriptions and settings.
+- `just reinstall` replaces the installed copy, restarts registered jobs and opens the updated menu. Disconnect Rewrite first. The installer checks the connection again after any sudo prompt and after quitting the menu. If a service restart fails, it still attempts the other service and opens the menu before returning an error.
 - `just uninstall` quits the menu, unregisters the agent and helper, and moves Teleport Rewrite to the Trash. It removes stale sockets, the generated `xray.json`, app caches and the empty helper directory. Disconnect Rewrite first. Uninstall stops if tunnel recovery is pending. It can ask for sudo to clean up the system helper's files.
 - Pick one location for registration. If you have been running the installed copy, use `just reinstall` to test an update. Opening a second development bundle does not replace running services.
 
@@ -20,7 +20,7 @@ If an earlier reinstall left the menu on **Checking connection…** because macO
 
 `just install` reuses your settings, selected destination, imported nodes and subscriptions. Uninstall saves the signing team in the app preferences so the next install can verify the same team unless you override `CODE_SIGN_IDENTITY`. macOS may ask you to approve background activity again when the services register. The helper registers on demand.
 
-For older versions without an unregister command, `just uninstall` builds a matching signed copy and runs its command temporarily at the installed path. You can uninstall those versions directly.
+If the installed version predates `just uninstall`, run `just reinstall` once before uninstalling.
 
 ## Service ownership
 

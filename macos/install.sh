@@ -10,6 +10,9 @@ helper=system/dev.bespoke.teleport.helper
 helper_dir="/Library/Application Support/Teleport"
 helper_socket=/var/run/teleport-helper.sock
 socket="$(getconf DARWIN_USER_TEMP_DIR)dev.bespoke.teleport.sock"
+menu="$app/Contents/MacOS/TeleportMenuBar"
+data_home=$(launchctl getenv XDG_DATA_HOME 2>/dev/null || true)
+data_dir="${data_home:-$HOME/.local/share}/teleport"
 
 fail() { echo "$*" >&2; exit 1; }
 
@@ -22,19 +25,13 @@ failed_to_launch() {
        "$1" != *"pid = "* ]]
 }
 
-renew_service() {
-    local job=$1 option=$2 menu="$app/Contents/MacOS/TeleportMenuBar"
-    "$menu" "$option" && return 0
-    # macOS can remove the stale job but reject registration in the same process.
-    # Retry once in a fresh process only if there is still no job to interrupt.
-    sleep 1
-    if launchctl print "$job" >/dev/null 2>&1; then return 1; fi
-    echo "Retrying registration of $job…" >&2
-    "$menu" "$option"
-}
-
-read_services() {
+# Read one snapshot of the installed team and both launchd jobs.
+inspect_installation() {
     local job required
+    [[ -d "$app" && ! -L "$app" ]] || fail "No installed app. Use just install."
+    [[ $(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist") == "$bundle_id" ]] ||
+        fail "Unexpected app at $app"
+
     # A broken reinstall can leave an ad-hoc app on disk while launchd still requires
     # the original team. Check both jobs before selecting a development identity.
     team=$(signing_team "$app")
@@ -53,69 +50,72 @@ read_services() {
 }
 
 check_recovery() {
+    [[ "$data_dir" == /* ]] || fail "The daemon's data directory must be an absolute path."
     [[ ! -e "$data_dir/tun-session.json" && ! -e "$helper_dir/helper-session.json" ]] ||
         fail "Teleport has an outstanding tunnel cleanup. Resolve it before continuing."
 }
 
 check_disconnected() {
-    local status data_home
-    data_home=$(launchctl getenv XDG_DATA_HOME 2>/dev/null || true)
-    data_dir="${data_home:-$HOME/.local/share}/teleport"
-    [[ "$data_dir" == /* ]] || fail "The daemon's data directory must be an absolute path."
+    local status
     if [[ -n "$agent_job" ]] && ! failed_to_launch "$agent_job"; then
         status=$(cargo run --locked --quiet -p tp-cli -- --socket "$socket" --json status)
         [[ $(plutil -extract stage raw -o - -- - <<<"$status") == disconnected ]] ||
             fail "Disconnect Teleport Rewrite first."
     fi
-    # A failed launch cannot answer Status. Never remove the last means of recovery.
-    if [[ $action == uninstall ]] || failed_to_launch "$agent_job" || failed_to_launch "$helper_job"; then
-        check_recovery
+    check_recovery
+}
+
+# Refresh both jobs after a build and before changing the installed app.
+prepare_change() {
+    inspect_installation
+    check_disconnected
+    if [[ -n "$helper_job" ]] && ! failed_to_launch "$helper_job"; then
+        sudo -v
+        # The user could have connected while sudo was waiting for a password.
+        check_disconnected
     fi
+    osascript -e "if application id \"$bundle_id\" is running then tell application id \"$bundle_id\" to quit"
+    # macOS can also prompt before quitting the menu. Check again with the menu closed.
+    inspect_installation
+    check_disconnected
+}
+
+cleanup_stage() {
+    if [[ -d "$stage/previous.app" && ! -e "$app" ]]; then
+        mv "$stage/previous.app" "$app"
+    fi
+    trash "$stage"
 }
 
 stage_build() {
-    local component
-    if [[ -n "$team" ]]; then export CODE_SIGN_IDENTITY="${CODE_SIGN_IDENTITY:-Apple Development}"; fi
-    ./macos/build.sh
+    local team=$1 component identity=${CODE_SIGN_IDENTITY:-}
+    if [[ -n "$team" && -z "$identity" ]]; then identity="Apple Development"; fi
+    CODE_SIGN_IDENTITY="$identity" ./macos/build.sh
 
-    # Stage a complete, signed copy on the destination volume before touching the installed app.
     stage=$(mktemp -d /Applications/.TeleportRewrite.XXXXXXXX)
-    trap 'if [[ -d "$stage/previous.app" && ! -e "$app" ]]; then mv "$stage/previous.app" "$app"; fi; trash "$stage"' EXIT
+    trap cleanup_stage EXIT
     ditto macos/.build/Teleport.app "$stage/new.app"
     codesign --verify --deep --strict "$stage/new.app"
-
-    # A job that was failing before the build could now be serving an active connection.
-    if [[ $action != install ]]; then read_services; fi
-    if [[ -n "$team" ]]; then
-        for component in "" /Contents/Resources/tp-daemon /Contents/MacOS/tp-helperd; do
-            [[ $(signing_team "$stage/new.app$component") == "$team" ]] ||
-                fail "Set CODE_SIGN_IDENTITY to a signing identity for team $team."
-        done
-    fi
+    [[ -n "$team" ]] || return 0
+    for component in "" /Contents/Resources/tp-daemon /Contents/MacOS/tp-helperd; do
+        [[ $(signing_team "$stage/new.app$component") == "$team" ]] ||
+            fail "Set CODE_SIGN_IDENTITY to a signing identity for team $team."
+    done
 }
 
-unregister_services() (
-    # Older menus launch the UI for unknown options. Run the updated command at
-    # the registered path, restoring the original even if unregistering fails.
-    if [[ -n "$stage" ]]; then
-        mv "$app" "$stage/previous.app"
-        trap 'if [[ -d "$app" ]]; then mv "$app" "$stage/new.app"; fi; mv "$stage/previous.app" "$app"' EXIT
-        mv "$stage/new.app" "$app"
-    fi
-    "$app/Contents/MacOS/TeleportMenuBar" --unregister-services
-)
+renew_service() {
+    local job=$1 option=$2
+    "$menu" "$option" && return 0
+    # macOS can remove the stale job but reject registration in the same process.
+    # Retry once in a fresh process only if there is still no job to interrupt.
+    sleep 1
+    if launchctl print "$job" >/dev/null 2>&1; then return 1; fi
+    echo "Retrying registration of $job…" >&2
+    "$menu" "$option"
+}
 
-uninstall() {
-    local job dir sockets
-    # The user could have connected while sudo or macOS was waiting for approval.
-    read_services
-    check_disconnected
-    unregister_services
-    for job in "$agent" "$helper"; do
-        if launchctl print "$job" >/dev/null 2>&1; then fail "$job is still registered."; fi
-    done
-    check_recovery
-
+clean_runtime_files() {
+    local sockets dir
     # A standalone daemon may be using the same state directory or socket.
     sockets=$(netstat -an -f unix)
     [[ "$sockets" != *" $socket"* && "$sockets" != *" $helper_socket"* ]] ||
@@ -131,64 +131,69 @@ uninstall() {
     for dir in "$HOME/Library/Caches/$bundle_id" "$HOME/Library/Saved Application State/$bundle_id.savedState"; do
         if [[ -d "$dir" && ! -L "$dir" ]]; then trash -s "$dir"; fi
     done
-
-    # Keep the signing choice with the app preferences for the next just install.
-    defaults write "$bundle_id" InstallerSigningTeam -string "$team"
-    trash -s "$app"
-    echo "Removed Teleport Rewrite. Kept settings and destinations in $data_dir."
 }
 
-action=${1:-}
-stage=
-team=
-case "$action" in
-    install)
-        [[ ! -e "$app" && ! -L "$app" ]] || fail "Already installed. Use just reinstall."
-        if [[ -z "${CODE_SIGN_IDENTITY:-}" ]]; then
-            team=$(defaults read "$bundle_id" InstallerSigningTeam 2>/dev/null || true)
-        fi
-        stage_build
-        ;;
-    reinstall|uninstall)
-        if [[ "$action" == uninstall && ! -e "$app" && ! -L "$app" ]]; then
-            echo "Teleport Rewrite is already uninstalled."
-            exit 0
-        fi
-        [[ -d "$app" && ! -L "$app" ]] || fail "No installed app. Use just install."
-        [[ $(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist") == "$bundle_id" ]] ||
-            fail "Unexpected app at $app"
-        read_services
-        if [[ $action == reinstall ||
-              $(plutil -extract TeleportSupportsUninstall raw "$app/Contents/Info.plist" 2>/dev/null) != true ]]; then
-            stage_build
-        fi
-        check_disconnected
-        if [[ -n "$helper_job" ]] && ! failed_to_launch "$helper_job"; then sudo -v; fi
-        osascript -e "if application id \"$bundle_id\" is running then tell application id \"$bundle_id\" to quit"
-        if [[ $action == uninstall ]]; then
-            uninstall
-            exit 0
-        fi
-        mv "$app" "$stage/previous.app"
-        ;;
-    *) fail "Usage: $0 install|reinstall|uninstall" ;;
-esac
+install_app() {
+    local team=
+    [[ ! -e "$app" && ! -L "$app" ]] || fail "Already installed. Use just reinstall."
+    if [[ -z "${CODE_SIGN_IDENTITY:-}" ]]; then
+        team=$(defaults read "$bundle_id" InstallerSigningTeam 2>/dev/null || true)
+    fi
+    stage_build "$team"
+    mv "$stage/new.app" "$app"
+    open "$app"
+}
 
-mv "$stage/new.app" "$app"
-if [[ $action == reinstall ]]; then
-    # A failed job can refer to a deleted registration. Kickstart reuses that record.
+reinstall_app() {
+    local build_team result=0
+    inspect_installation
+    build_team=$team
+    stage_build "$build_team"
+
+    prepare_change
+    [[ "$team" == "$build_team" ]] || fail "Signing team changed during the build. Retry just reinstall."
+    mv "$app" "$stage/previous.app"
+    mv "$stage/new.app" "$app"
+
+    # A failed launch can refer to a stale registration that kickstart would reuse.
     if failed_to_launch "$helper_job"; then
-        # The helper can be set up on demand. Its approval must not block the menu or agent.
         renew_service "$helper" --repair-helper ||
             echo "Network helper setup is incomplete. Retry in Teleport Settings → Permissions." >&2
     elif [[ -n "$helper_job" ]]; then
-        sudo launchctl kickstart -k "$helper"
+        sudo launchctl kickstart -k "$helper" || result=1
     fi
     if failed_to_launch "$agent_job"; then
         renew_service "$agent" --repair-agent ||
             echo "The menu will retry agent registration. Check Teleport Settings → Connection." >&2
     elif [[ -n "$agent_job" ]]; then
-        launchctl kickstart -k "$agent"
+        launchctl kickstart -k "$agent" || result=1
     fi
-fi
-open "$app"
+    open "$app"
+    return "$result"
+}
+
+uninstall_app() {
+    local job
+    if [[ ! -e "$app" && ! -L "$app" ]]; then
+        echo "Teleport Rewrite is already uninstalled."
+        return
+    fi
+    prepare_change
+    "$menu" --unregister-services
+    for job in "$agent" "$helper"; do
+        if launchctl print "$job" >/dev/null 2>&1; then fail "$job is still registered."; fi
+    done
+    check_recovery
+
+    clean_runtime_files
+    defaults write "$bundle_id" InstallerSigningTeam -string "$team"
+    trash -s "$app"
+    echo "Removed Teleport Rewrite. Kept settings and destinations in $data_dir."
+}
+
+case "${1:-}" in
+    install) install_app ;;
+    reinstall) reinstall_app ;;
+    uninstall) uninstall_app ;;
+    *) fail "Usage: $0 install|reinstall|uninstall" ;;
+esac
