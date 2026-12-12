@@ -51,6 +51,7 @@ struct TeleportApp: App {
         Settings {
             SettingsView(model: model)
         }
+        .windowToolbarStyle(.unified(showsTitle: false))
         .windowResizability(.contentSize)
     }
 }

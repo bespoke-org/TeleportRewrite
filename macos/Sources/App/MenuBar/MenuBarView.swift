@@ -9,6 +9,7 @@ struct MenuBarView: View {
     private var status: DaemonStatus { model.status }
     @Environment(\.openSettings) private var openSettings
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("settingsPage") private var settingsPage = SettingsPage.general
 
     var body: some View {
         VStack(spacing: 0) {
@@ -95,7 +96,9 @@ struct MenuBarView: View {
         if let destination = message.destination {
             Button {
                 switch destination {
-                case .teleportSettings: showSettings()
+                case .teleportSettings:
+                    settingsPage = .general
+                    showSettings()
                 case .loginItems:
                     dismiss()
                     SMAppService.openSystemSettingsLoginItems()

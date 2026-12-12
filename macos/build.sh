@@ -24,6 +24,7 @@ mkdir -p "$contents/Resources" "$contents/MacOS" \
     "$contents/Library/LaunchAgents" "$contents/Library/LaunchDaemons"
 cp LaunchAgents/*.plist "$contents/Library/LaunchAgents/"
 cp LaunchDaemons/*.plist "$contents/Library/LaunchDaemons/"
+cp ../LICENSE "$contents/Resources/LICENSE"
 
 package_id=$(cargo pkgid --locked -p tp-daemon)
 version=${package_id##*#}
