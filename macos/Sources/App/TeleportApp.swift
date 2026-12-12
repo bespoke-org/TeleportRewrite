@@ -11,6 +11,7 @@ enum TeleportMain {
             do {
                 try await BundledService(.userAgent).unregister()
                 try await BundledService(.networkHelper).unregister()
+                try BackgroundServices.unregisterLoginItem()
             } catch {
                 print("Could not unregister Teleport services. \(error.localizedDescription)")
                 exit(EXIT_FAILURE)

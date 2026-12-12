@@ -1,9 +1,8 @@
 import DaemonClient
 
 enum ConnectionMessage: Equatable {
-    enum Destination { case loginItems, teleportSettings }
-
     case text(String)
+    case loginItemFailed
     case backgroundApproval
     case setUpHelper
     case retryHelperSetup
@@ -15,31 +14,25 @@ enum ConnectionMessage: Equatable {
     var text: String {
         switch self {
         case .text(let message): message
+        case .loginItemFailed:
+            "Couldn’t update Launch at login. Check Login Items…"
         case .backgroundApproval:
             """
             In System Settings › General › Login Items & Extensions, \
             turn on Teleport under Background App Activity.
             """
         case .setUpHelper:
-            "Open Teleport Settings and click Set Up Connection… under Permissions."
+            "Set Up Connection…"
         case .retryHelperSetup:
-            "Open Teleport Settings and click Try Again under Permissions."
+            "Network helper setup failed. Try again."
         case .retryAgentSetup:
-            "Open Teleport Settings and click Try Again under Connection."
+            "Retry background service setup"
         case .helperUnavailable:
             "Teleport couldn’t use its network helper. Try connecting again."
         case .updateHelper:
-            "Restart your Mac to finish the update. View details…"
+            "Restart your Mac to finish updating the network helper, then open Teleport and connect again."
         case .cancellationUnconfirmed:
             "Couldn’t confirm cancellation. Check your connection."
-        }
-    }
-
-    var destination: Destination? {
-        switch self {
-        case .backgroundApproval: .loginItems
-        case .setUpHelper, .retryHelperSetup, .retryAgentSetup, .updateHelper: .teleportSettings
-        case .text, .helperUnavailable, .cancellationUnconfirmed: nil
         }
     }
 
@@ -93,20 +86,15 @@ extension ConnectionModel {
         if case .failed = services.agentState, services.canRetryRegistration {
             return .retryAgentSetup
         }
-        guard lastMessage == .helperUnavailable else { return lastMessage }
-        switch services.helperState {
-        case .requiresApproval: return .backgroundApproval
-        case .failed: return .retryHelperSetup
-        case nil where services.hasInspectedHelper: return .setUpHelper
-        default: return .helperUnavailable
+        if lastMessage == .helperUnavailable || (canRecoverAgent && lastMessage == nil) {
+            switch services.helperState {
+            case .requiresApproval: return .backgroundApproval
+            case .failed: return .retryHelperSetup
+            case nil where services.hasInspectedHelper: return .setUpHelper
+            default: break
+            }
         }
-    }
-
-    var helperUpdateRequired: Bool {
-        guard services.hasManagedHelper else { return false }
-        if lastMessage == .updateHelper { return true }
-        return status.stage == .disconnected
-            && status.snapshot?.lastError?.isHelperVersionMismatch == true
+        return lastMessage ?? (services.loginItemChangeFailed ? .loginItemFailed : nil)
     }
 
     var statusTitle: String {
@@ -116,6 +104,7 @@ extension ConnectionModel {
                 ? "Setup incomplete" : "Couldn’t open the connection"
         }
         if services.isRestartingAgent { return "Resetting the connection…" }
+        if canRecoverAgent { return "Service unavailable" }
         guard let stage = status.stage else { return "Checking connection…" }
         if stage == .disconnecting, !canCancelConnection { return "Disconnecting…" }
         switch pendingChange {

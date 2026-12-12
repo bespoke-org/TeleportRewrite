@@ -21,17 +21,21 @@ final class ConnectionModel {
     }
 
     convenience init() {
+        let connectOnLaunch = UserDefaults.standard.bool(forKey: "connectOnLaunch")
         let version =
             Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
             ?? "development"
         do {
             switch try DaemonEndpoint(environment: ProcessInfo.processInfo.environment) {
             case .external(let path):
-                self.init(client: DaemonClient(path: path, clientVersion: version))
+                self.init(
+                    client: DaemonClient(path: path, clientVersion: version),
+                    connectOnLaunch: connectOnLaunch)
             case .managed(let path):
                 self.init(
                     client: DaemonClient(path: path, clientVersion: version),
-                    agent: BundledService(.userAgent), helper: BundledService(.networkHelper))
+                    agent: BundledService(.userAgent), helper: BundledService(.networkHelper),
+                    connectOnLaunch: connectOnLaunch)
             }
         } catch {
             self.init(client: nil, failure: .failure(error.localizedDescription))
@@ -41,14 +45,27 @@ final class ConnectionModel {
 
     init(
         client: DaemonClient?, agent: (any UserAgent)? = nil, helper: (any DaemonService)? = nil,
+        connectOnLaunch: Bool = false,
         confirmationTimeout: Duration = .seconds(30), failure: AgentState? = nil
     ) {
         self.client = client
         destinations = DestinationStore(client: client)
         services = BackgroundServices(agent: agent, helper: helper, failure: failure)
         self.confirmationTimeout = confirmationTimeout
+        if connectOnLaunch {
+            destinations.onInitialLoad = { [weak self] in
+                guard let self else { return }
+                if case .connect(let id) = powerAction {
+                    submit(.connect(id))
+                } else if case .failed = catalog {
+                    lastMessage = .text("Couldn’t connect on launch. Try connecting again.")
+                }
+            }
+        }
         if agent == nil { startObservation() } else { watchRegistration() }
     }
+
+    func cancelLaunchConnection() { destinations.onInitialLoad = nil }
 
     func retryRegistration() { watchRegistration(.retry) }
 
@@ -102,6 +119,8 @@ final class ConnectionModel {
         if update != previous { status = update }
         switch update {
         case .reported(let snapshot):
+            // An existing session takes precedence, even if it ends before the catalog arrives.
+            if snapshot.stage != .disconnected { cancelLaunchConnection() }
             // A refresh can repeat the previous attempt's failure. Only changes are new
             // events, but even an unchanged snapshot can answer a pending status check.
             if update != previous { handleStateChange(snapshot, previousStage: previous.stage) }
@@ -215,11 +234,24 @@ final class ConnectionModel {
         changeRequest = Task { [weak self, services] in
             do {
                 try Task.checkCancellation()
-                if self?.command.isPreparingHelper == true {
-                    let ready = try await services.prepareHelper()
+                if case .preparingHelper(let target) = self?.command {
+                    let preparation = try await services.prepareHelper()
                     try Task.checkCancellation()
+                    if preparation == .approvedAfterWait {
+                        // Approval can take minutes. Don't overwrite a newer selection.
+                        let list = try? await client.destinationList()
+                        try Task.checkCancellation()
+                        guard list?.validSavedNodeID == target else {
+                            self?.finishChange(
+                                error: .text("Check your destination and try connecting again."))
+                            self?.destinations.refresh()
+                            return
+                        }
+                    }
                     guard let self else { return }
-                    guard ready else { return finishChange(error: .helperUnavailable) }
+                    guard preparation != .unavailable else {
+                        return finishChange(error: .helperUnavailable)
+                    }
                     command = .submitting(change)
                 }
                 try await client.submit(change)
@@ -327,7 +359,13 @@ final class ConnectionModel {
         lastMessage = error
     }
 
-    func dismissMessage() { lastMessage = nil }
+    func dismissMessage() {
+        if connectionMessage == .loginItemFailed {
+            services.loginItemChangeFailed = false
+        } else {
+            lastMessage = nil
+        }
+    }
 
     func panelOpened() {
         watchRegistration()

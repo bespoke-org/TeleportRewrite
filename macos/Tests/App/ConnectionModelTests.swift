@@ -5,6 +5,92 @@ import Testing
 
 @MainActor
 struct ConnectionModelTests {
+    @Test(arguments: [false, true])
+    func launchConnectsOnceWithTheMenuClosed(openBriefly: Bool) async throws {
+        let daemon = TestDaemon()
+        let helper = TestService(.enabled)
+        let model = ConnectionModel(
+            client: daemon.client, helper: helper, connectOnLaunch: true)
+        try await waitUntil { model.status == .unavailable }
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        if openBriefly {
+            try await waitUntil { model.status.stage == .disconnected }
+            model.panelOpened()
+            model.panelClosed()
+        }
+        daemon.savedDestination("warsaw")
+
+        try await waitUntil { daemon.commands == ["connect"] }
+        #expect(model.pendingChange == .connect("warsaw"))
+        #expect(await helper.checks == [true])
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"connected","node_id":"warsaw","mode":"tun"}}"#)
+        try await waitUntil { model.status.isVPNConnected && model.pendingChange == nil }
+
+        daemon.emit(#"{"event":"state","view":{"stage":"disconnected"}}"#)
+        try await waitUntil { model.status.stage == .disconnected }
+        model.panelOpened()
+        daemon.savedDestination("warsaw")
+        try await waitUntil { model.powerAction == .connect("warsaw") }
+        #expect(daemon.commands == ["connect"])
+    }
+
+    @Test(arguments: [ConnectionStage.connected, .connecting, .disconnecting, .disconnected])
+    func launchLeavesExistingSessionAlone(stage: ConnectionStage) async throws {
+        let daemon = TestDaemon()
+        try await daemon.start(
+            snapshot: #""stage":"\#(stage.rawValue)","node_id":"oslo","mode":"tun""#)
+        let model = ConnectionModel(client: daemon.client, connectOnLaunch: true)
+        try await waitUntil { model.status.stage == stage }
+        if stage == .disconnected {
+            // A session started while the initial destination lookup was still in flight.
+            daemon.emit(
+                #"{"event":"state","view":{"stage":"connected","mode":"tun","node_id":"oslo"}}"#)
+            try await waitUntil { model.status.isVPNConnected }
+        }
+        daemon.emit(#"{"event":"state","view":{"stage":"disconnected"}}"#)
+        try await waitUntil { model.status.stage == .disconnected }
+        model.panelOpened()
+        daemon.savedDestination("warsaw")
+        try await waitUntil { model.powerAction == .connect("warsaw") }
+        #expect(daemon.commands.isEmpty)
+    }
+
+    @Test(arguments: ["oslo", "warsaw"])
+    func launchRechecksThePortalAfterHelperApproval(selection: String) async throws {
+        let daemon = TestDaemon()
+        let helper = TestService(.requiresApproval)
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let model = ConnectionModel(client: daemon.client, helper: helper, connectOnLaunch: true)
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.awaitingHelperApproval }
+        daemon.savedDestination(selection)
+        await helper.approve()
+        try await waitUntil { model.pendingChange == nil || !daemon.commands.isEmpty }
+        #expect(daemon.commands == (selection == "oslo" ? ["connect"] : []))
+    }
+
+    @Test func launchSkipsMissingDestinationAndNeverPicksAFallback() async throws {
+        let daemon = TestDaemon()
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let model = ConnectionModel(client: daemon.client, connectOnLaunch: true)
+        daemon.savedDestination("removed")
+        try await waitUntil { model.catalog.list?.savedNodeID == "removed" }
+        #expect(model.pendingChange == nil)
+        #expect(daemon.commands.isEmpty)
+    }
+
+    @Test func disablingConnectOnLaunchWhileLoadingCancelsTheAttempt() async throws {
+        let daemon = TestDaemon()
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let model = ConnectionModel(client: daemon.client, connectOnLaunch: true)
+        try await waitUntil { model.status.stage == .disconnected }
+        model.cancelLaunchConnection()
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.powerAction == .connect("oslo") }
+        #expect(daemon.commands.isEmpty)
+    }
+
     @Test func selectionUsesSavedOrReportedIDAndBlocksChangesDuringTransitions() {
         let nodes = [
             Destination(id: "a", name: "Same"),
@@ -65,7 +151,7 @@ struct ConnectionModelTests {
             client: daemon.client, agent: agent,
             confirmationTimeout: timeout)
         try await waitUntil { model.status == .unavailable }
-        #expect(model.statusTitle == "Checking connection…")
+        #expect(model.statusTitle == "Service unavailable")
         #expect(model.status.stage == nil)
         model.panelOpened()
         #expect(model.catalog == .unavailable)
@@ -544,19 +630,17 @@ struct ConnectionModelTests {
         let message = try #require(model.connectionMessage)
         switch state {
         case .enabled:
-            #expect(message.destination == nil)
+            #expect(message == .helperUnavailable)
             #expect(
                 message.text == "Teleport couldn’t use its network helper. Try connecting again.")
         case .requiresApproval:
-            #expect(message.destination == .loginItems)
+            #expect(message == .backgroundApproval)
             #expect(message.text.contains("General › Login Items & Extensions"))
             #expect(message.text.contains("turn on Teleport under Background App Activity"))
         case .failed:
-            #expect(message.destination == .teleportSettings)
-            #expect(message.text.contains("Try Again under Permissions"))
+            #expect(message == .retryHelperSetup)
         case nil:
-            #expect(message.destination == .teleportSettings)
-            #expect(message.text.contains("Set Up Connection… under Permissions"))
+            #expect(message == .setUpHelper)
         }
         guard state == .enabled else { return }
         // A permission error from a peer check can occur for an approved helper.
@@ -632,7 +716,7 @@ struct ConnectionModelTests {
         try await waitUntil { model.pendingChange == nil && model.statusTitle == "Disconnected" }
     }
 
-    @Test func mismatchSnapshotAfterNoticeExplainsTheUpdateUntilRecovery() async throws {
+    @Test func mismatchSnapshotAfterNoticeShowsRestartInstructionsInTheMenu() async throws {
         let daemon = TestDaemon()
         let model = try await openPanel(
             daemon, snapshot: #""stage":"connected","node_id":"oslo","mode":"tun""#,
@@ -660,16 +744,12 @@ struct ConnectionModelTests {
             "detail":{"reason":"helper_version_mismatch"}}
             """#
         daemon.emit(#"{"event":"state","view":{"stage":"disconnected","last_error":\#(mismatch)}}"#)
-        try await waitUntil { model.helperUpdateRequired }
-        let message = try #require(model.connectionMessage)
-        #expect(message.destination == .teleportSettings)
-        #expect(message.text == "Restart your Mac to finish the update. View details…")
+        try await waitUntil { model.connectionMessage == .updateHelper }
+        #expect(model.connectionMessage?.text.contains("Restart your Mac") == true)
+        daemon.dropObservation()
+        try await waitUntil { model.canRecoverAgent }
+        #expect(model.connectionMessage == .updateHelper)
         model.dismissMessage()
-        #expect(model.connectionMessage == nil)
-        #expect(model.helperUpdateRequired)
-
-        daemon.emit(#"{"event":"state","view":{"stage":"disconnected"}}"#)
-        try await waitUntil { !model.helperUpdateRequired }
         #expect(model.connectionMessage == nil)
     }
 
@@ -695,7 +775,7 @@ struct ConnectionModelTests {
         #expect(model.connectionMessage == .text("Your connection may still be on."))
     }
 
-    @Test func settingsCanApproveHelperBeforeDaemonSocketExists() async throws {
+    @Test func menuCanApproveHelperBeforeDaemonSocketExists() async throws {
         let daemon = TestDaemon()
         let helper = TestService(nil)
         let model = ConnectionModel(
@@ -703,6 +783,7 @@ struct ConnectionModelTests {
         try await waitUntil { model.status == .unavailable }
         await model.services.refreshHelperStatus()
         #expect(model.services.helperState == nil)
+        #expect(model.connectionMessage == .setUpHelper)
         #expect(await helper.checks.isEmpty)
 
         model.services.setUpHelper()
@@ -710,9 +791,11 @@ struct ConnectionModelTests {
         try await waitUntil {
             await helper.checks.contains(true) && model.services.helperState == .requiresApproval
         }
+        #expect(model.connectionMessage == .backgroundApproval)
         await helper.approve()
         await model.services.refreshHelperStatus()
         try await waitUntil { model.services.helperState == .enabled }
+        #expect(model.connectionMessage == nil)
         #expect(await helper.checks.filter { $0 }.count == 1)
         #expect(model.pendingChange == nil)
     }

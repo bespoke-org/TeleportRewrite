@@ -14,7 +14,7 @@ The short version comes from `workspace.package.version` in [Cargo.toml](../Carg
 
 New builds default to ad-hoc signing. For local Apple Development signing use `CODE_SIGN_IDENTITY="Apple Development" just install`. When the installed app or its registered services specify a signing team, `just reinstall` defaults to Apple Development and verifies that the app, daemon and helper match that team before replacing anything. Set `CODE_SIGN_IDENTITY` explicitly to select a particular certificate. For distribution, use a Developer ID Application identity and notarize and staple separately.
 
-If an earlier reinstall left the menu on **Checking connection…** because macOS rejected the services at launch, run `just reinstall` again. For a job that failed to spawn with exit 78 and has no process, the installer checks for outstanding tunnel cleanup and asks the newly installed app to renew that registration. If macOS removes the old job but rejects the replacement, the installer retries once. The menu can still open while the helper needs approval. In **System Settings → General → Login Items**, enable **TeleportRewrite.app** under Background Activity. If helper setup is still incomplete, open **Teleport Settings → Permissions** to retry it.
+If an earlier reinstall left the menu on **Checking connection…** because macOS rejected the services at launch, run `just reinstall` again. For a job that failed to spawn with exit 78 and has no process, the installer checks for outstanding tunnel cleanup and asks the newly installed app to renew that registration. If macOS removes the old job but rejects the replacement, the installer retries once. The menu can still open while the helper needs approval. In **System Settings → General → Login Items**, enable **TeleportRewrite.app** under Background Activity. If helper setup is still incomplete, open the Teleport menu and try connecting again.
 
 ### Installing again after uninstall
 
@@ -22,13 +22,19 @@ If an earlier reinstall left the menu on **Checking connection…** because macO
 
 If the installed version predates `just uninstall`, run `just reinstall` once before uninstalling.
 
+## Startup
+
+In **Settings → General → Startup**, **Launch at login** opens the menu bar app when you sign in. The switch reflects the macOS login item and is independent of permission to run the background services.
+
+**Connect on launch** takes effect the next time the menu bar app starts. It attempts one VPN connection using the selected portal if the daemon is disconnected and the portal is still available. It leaves an existing session alone. Disconnecting later keeps the VPN off until you connect again or relaunch the app.
+
 ## Service ownership
 
 The app registers the [LaunchAgent](../macos/LaunchAgents/dev.bespoke.teleport.daemon.plist) using SMAppService. The agent runs as the logged-in user. Its PATH includes /opt/homebrew/bin and /usr/local/bin for an externally installed Xray. Use `TP_XRAY_BIN` or `--xray` when launching the daemon manually.
 
-On first Connect, the app registers the [LaunchDaemon](../macos/LaunchDaemons/dev.bespoke.teleport.helper.plist). You can also register it in Teleport Settings under Permissions if startup recovery needs the helper. Click the permission message to open **System Settings → General → Login Items & Extensions**. Enable Teleport under **Background App Activity**. The app checks for approval while permission is pending. The helper runs as root and restricts its socket to root and the admin group.
+On first Connect, the app registers the [LaunchDaemon](../macos/LaunchDaemons/dev.bespoke.teleport.helper.plist). If startup recovery needs the helper before the daemon is available, click **Set Up Connection…** in the Teleport menu. Click the permission message to open **System Settings → General → Login Items & Extensions**. Enable Teleport under **Background App Activity**. The app checks for approval while permission is pending. The helper runs as root and restricts its socket to root and the admin group.
 
-If the daemon becomes unavailable, **Check Again** reopens the status connection. **Reset Connection** re-registers the user agent and can interrupt a running tunnel. Quitting the menu leaves the agent and any active connection running.
+If the daemon becomes unavailable, **Check Again** in the Teleport menu reopens the status connection. **Reset Connection** re-registers the user agent and can interrupt a running tunnel. Quitting the menu leaves the agent and any active connection running.
 
 ## Tunnel setup and recovery
 

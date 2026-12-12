@@ -1,4 +1,3 @@
-import ServiceManagement
 import SwiftUI
 
 enum SettingsPage: String, CaseIterable {
@@ -17,7 +16,6 @@ enum SettingsPage: String, CaseIterable {
 struct SettingsView: View {
     let model: ConnectionModel
     @AppStorage("settingsPage") private var page = SettingsPage.general
-    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var contentHeight: CGFloat = 0
 
@@ -44,7 +42,7 @@ struct SettingsView: View {
             ToolbarSpacer(.flexible)
         }
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-        .frame(width: 600)
+        .frame(width: 520)
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGFloat.self) {
             $0.size.height.rounded(.up)
@@ -58,7 +56,6 @@ struct SettingsView: View {
         .containerBackground(.ultraThickMaterial, for: .window)
         .windowResizeAnchor(.top)
         .windowFullScreenBehavior(.disabled)
-        .task(id: scenePhase) { await model.services.refreshHelperStatus() }
     }
 }
 
@@ -106,6 +103,18 @@ private struct SettingsPicker: NSViewRepresentable {
             selection?.wrappedValue = pages[selectedSegment]
         }
 
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            guard window?.isKeyWindow == true,
+                event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
+                // Some layouts put the number on the shifted layer of the same key.
+                let number = event.charactersIgnoringModifiers?.first?.wholeNumberValue
+                    ?? event.characters(byApplyingModifiers: .shift)?.first?.wholeNumberValue,
+                (1...pages.count).contains(number)
+            else { return super.performKeyEquivalent(with: event) }
+            selection?.wrappedValue = pages[number - 1]
+            return true
+        }
+
         // AppKit also checks the stationary pointer when rebuilding hover areas
         // during window resizing. That draws a second pill ahead of the sliding one.
         override func addTrackingArea(_ area: NSTrackingArea) {
@@ -141,45 +150,26 @@ private struct AnimatedWindowHeight: ViewModifier, Animatable {
 private struct GeneralSettings: View {
     let model: ConnectionModel
     private var services: BackgroundServices { model.services }
-    @State private var confirmingReset = false
-    @State private var formHeight: CGFloat = 216
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("connectOnLaunch") private var connectOnLaunch = false
+    @State private var formHeight: CGFloat = 140
 
     var body: some View {
         Form {
-            Section("Connection") {
-                if services.agentState == .requiresApproval {
-                    approveBackgroundActivity
-                } else if case .failed = services.agentState, services.canRetryRegistration {
-                    LabeledContent("Background service") {
-                        Button("Try Again", action: model.retryRegistration)
+            Section("Startup") {
+                Toggle(
+                    "Launch at login",
+                    isOn: Binding(get: { services.launchAtLogin }, set: services.setLaunchAtLogin)
+                )
+                Toggle("Connect on launch", isOn: $connectOnLaunch)
+                    .onChange(of: connectOnLaunch) {
+                        if !connectOnLaunch { model.cancelLaunchConnection() }
                     }
-                } else if model.canRecoverAgent {
-                    LabeledContent("Service unavailable") {
-                        Button("Check Again", action: model.retryStatus)
-                        Button("Reset Connection…") { confirmingReset = true }
-                    }
-                } else {
-                    LabeledContent(
-                        "Background service",
-                        value: model.status.isAvailable ? "Running" : model.statusTitle)
-                }
-                if model.helperUpdateRequired {
-                    Text(
-                        "Restart your Mac to finish updating the network helper, then open Teleport and connect again."
-                    )
-                } else if let message = model.connectionMessage, message.destination == nil {
-                    Text(message.text).foregroundStyle(.secondary)
-                }
-            }
-            if services.hasManagedHelper {
-                Section("Permissions") {
-                    permissionSettings
-                }
             }
         }
         .formStyle(.grouped)
+        .toggleStyle(.switch)
         .scrollContentBackground(.hidden)
-        .buttonStyle(.glass)
         .onScrollGeometryChange(for: CGFloat.self) {
             $0.contentSize.height
         } action: { _, height in
@@ -187,48 +177,6 @@ private struct GeneralSettings: View {
         }
         .frame(height: formHeight)
         .scrollBounceBehavior(.basedOnSize)
-        .alert("Reset the connection?", isPresented: $confirmingReset) {
-            Button("Reset Connection", role: .destructive, action: model.restartAgent)
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("If Teleport is connected, resetting can disconnect it.")
-        }
-    }
-
-    @ViewBuilder private var permissionSettings: some View {
-        switch services.helperState {
-        case .enabled:
-            LabeledContent("Network helper") {
-                Label("Allowed", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(Color.secondary, Color.green)
-            }
-            LabeledContent("Background activity") {
-                Button("Login Items…", action: SMAppService.openSystemSettingsLoginItems)
-            }
-        case .requiresApproval:
-            if services.agentState != .requiresApproval { approveBackgroundActivity }
-            Text("macOS may ask for an administrator’s password.")
-        case .failed:
-            LabeledContent("Network helper setup failed") {
-                Button("Try Again", action: services.setUpHelper)
-                    .disabled(services.isSettingUpHelper)
-            }
-        case nil:
-            LabeledContent("Allow Teleport to manage network settings") {
-                Button(
-                    services.isSettingUpHelper ? "Setting Up…" : "Set Up Connection…",
-                    action: services.setUpHelper
-                )
-                .disabled(services.isSettingUpHelper)
-            }
-        }
-    }
-
-    private var approveBackgroundActivity: some View {
-        Button(action: SMAppService.openSystemSettingsLoginItems) {
-            Text(verbatim: ConnectionMessage.backgroundApproval.text)
-                .multilineTextAlignment(.leading)
-        }
-        .buttonStyle(.link)
+        .onChange(of: scenePhase, initial: true) { services.refreshLoginItem() }
     }
 }

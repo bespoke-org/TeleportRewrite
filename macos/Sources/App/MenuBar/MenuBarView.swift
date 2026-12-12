@@ -9,7 +9,7 @@ struct MenuBarView: View {
     private var status: DaemonStatus { model.status }
     @Environment(\.openSettings) private var openSettings
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("settingsPage") private var settingsPage = SettingsPage.general
+    @State private var confirmingReset = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -18,8 +18,18 @@ struct MenuBarView: View {
             Divider()
                 .padding(.horizontal, 12)
 
-            DestinationPicker(model: model, rowHeight: Self.rowHeight)
-                .padding(.vertical, 4)
+            if model.canRecoverAgent {
+                HStack {
+                    Button("Check Again", action: model.retryStatus)
+                    Button("Reset Connection…") { confirmingReset = true }
+                }
+                .controlSize(.small)
+                .buttonStyle(.glass)
+                .padding(.vertical, 6)
+            } else {
+                DestinationPicker(model: model, rowHeight: Self.rowHeight)
+                    .padding(.vertical, 4)
+            }
 
             if let message = model.connectionMessage {
                 messageRow(message)
@@ -45,6 +55,12 @@ struct MenuBarView: View {
         .onAppear(perform: model.panelOpened)
         .task { await model.services.refreshHelperStatus() }
         .onDisappear(perform: model.panelClosed)
+        .alert("Reset the connection?", isPresented: $confirmingReset) {
+            Button("Reset Connection", role: .destructive, action: model.restartAgent)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("If Teleport is connected, resetting can disconnect it.")
+        }
     }
 
     private var header: some View {
@@ -75,10 +91,11 @@ struct MenuBarView: View {
     private func messageRow(_ message: ConnectionMessage) -> some View {
         HStack(alignment: .top) {
             messageView(message)
+                .buttonStyle(.link)
                 .font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
-            if !model.awaitingBackgroundApproval && message != .retryAgentSetup {
+            if message == model.lastMessage || message == .loginItemFailed {
                 Button(
                     "Dismiss Message", systemImage: "xmark.circle.fill",
                     action: model.dismissMessage
@@ -93,25 +110,22 @@ struct MenuBarView: View {
     }
 
     @ViewBuilder private func messageView(_ message: ConnectionMessage) -> some View {
-        if let destination = message.destination {
+        switch message {
+        case .backgroundApproval, .loginItemFailed:
             Button {
-                switch destination {
-                case .teleportSettings:
-                    settingsPage = .general
-                    showSettings()
-                case .loginItems:
-                    dismiss()
-                    SMAppService.openSystemSettingsLoginItems()
-                }
+                if message == .loginItemFailed { model.dismissMessage() }
+                dismiss()
+                SMAppService.openSystemSettingsLoginItems()
             } label: {
-                Text(verbatim: message.text)
-                    .multilineTextAlignment(.leading)
+                Text(verbatim: message.text).multilineTextAlignment(.leading)
             }
-            .buttonStyle(.link)
-            .help(
-                destination == .loginItems
-                    ? "Open Login Items & Extensions" : "Open Teleport Settings")
-        } else {
+            .help("Open Login Items & Extensions")
+        case .retryAgentSetup:
+            Button(message.text, action: model.retryRegistration)
+        case .setUpHelper, .retryHelperSetup:
+            Button(message.text, action: model.services.setUpHelper)
+                .disabled(model.services.isSettingUpHelper)
+        default:
             Text(verbatim: message.text)
         }
     }

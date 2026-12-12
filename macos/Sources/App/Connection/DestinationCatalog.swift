@@ -8,6 +8,7 @@ final class DestinationStore {
     private let client: DaemonClient?
     @ObservationIgnored private var request: Task<Void, Never>?
     @ObservationIgnored private var isOpen = false
+    @ObservationIgnored var onInitialLoad: (() -> Void)?
 
     init(client: DaemonClient?) {
         self.client = client
@@ -20,6 +21,7 @@ final class DestinationStore {
 
     func close() {
         isOpen = false
+        guard onInitialLoad == nil else { return }
         request?.cancel()
         request = nil
         if catalog != .unavailable { catalog = .loading(catalog.list) }
@@ -44,7 +46,7 @@ final class DestinationStore {
     }
 
     func refresh() {
-        guard isOpen, let client else { return }
+        guard isOpen || onInitialLoad != nil, let client else { return }
         request?.cancel()
         catalog = .loading(catalog.list)
         request = Task { [weak self] in
@@ -54,9 +56,12 @@ final class DestinationStore {
             } catch {
                 result = .failed(self?.catalog.list)
             }
-            guard !Task.isCancelled else { return }
-            self?.catalog = result
-            self?.request = nil
+            guard !Task.isCancelled, let self else { return }
+            catalog = result
+            request = nil
+            let completion = onInitialLoad
+            onInitialLoad = nil
+            completion?()
         }
     }
 

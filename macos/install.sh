@@ -158,13 +158,13 @@ reinstall_app() {
     # A failed launch can refer to a stale registration that kickstart would reuse.
     if failed_to_launch "$helper_job"; then
         renew_service "$helper" --repair-helper ||
-            echo "Network helper setup is incomplete. Retry in Teleport Settings → Permissions." >&2
+            echo "Network helper setup is incomplete. Open the Teleport menu and try connecting again." >&2
     elif [[ -n "$helper_job" ]]; then
         sudo launchctl kickstart -k "$helper" || result=1
     fi
     if failed_to_launch "$agent_job"; then
         renew_service "$agent" --repair-agent ||
-            echo "The menu will retry agent registration. Check Teleport Settings → Connection." >&2
+            echo "Open the Teleport menu to retry background service setup." >&2
     elif [[ -n "$agent_job" ]]; then
         launchctl kickstart -k "$agent" || result=1
     fi

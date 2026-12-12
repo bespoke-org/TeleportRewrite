@@ -104,7 +104,7 @@ nonisolated struct AgentRegistration {
     private var checked = false
     private var registrationIssue: AgentState?
 
-    // Settings can show the current decision before the user asks to register the helper.
+    // Inspecting the helper must not register it.
     mutating func inspect(_ status: SMAppService.Status) -> AgentState? {
         switch status {
         case .enabled:

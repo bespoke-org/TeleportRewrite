@@ -1,9 +1,13 @@
 import Observation
+import ServiceManagement
 
 @Observable
 final class BackgroundServices {
     enum RegistrationAction { case check, retry, restart }
+    enum HelperPreparation { case ready, approvedAfterWait, unavailable }
 
+    private(set) var launchAtLogin = false
+    var loginItemChangeFailed = false
     private let agent: (any UserAgent)?
     private let helper: (any DaemonService)?
     private(set) var agentState: AgentState?
@@ -22,6 +26,33 @@ final class BackgroundServices {
     var canRetryRegistration: Bool { agent != nil }
     var hasManagedHelper: Bool { helper != nil }
     var isSettingUpHelper: Bool { helperSetup != nil }
+
+    func refreshLoginItem() {
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try Self.unregisterLoginItem()
+            }
+            loginItemChangeFailed = false
+        } catch {
+            loginItemChangeFailed = true
+        }
+        refreshLoginItem()
+        if enabled && SMAppService.mainApp.status == .requiresApproval {
+            loginItemChangeFailed = false
+            SMAppService.openSystemSettingsLoginItems()
+        }
+    }
+
+    static func unregisterLoginItem() throws {
+        let item = SMAppService.mainApp
+        if [.enabled, .requiresApproval].contains(item.status) { try item.unregister() }
+    }
 
     func watchRegistration(_ action: RegistrationAction, onChange: @escaping (AgentState) -> Void) {
         guard let agent, !isRestartingAgent else { return }
@@ -69,17 +100,18 @@ final class BackgroundServices {
         return task
     }
 
-    // The command owns this wait. Cancelling it must not cancel setup started in Settings.
-    func prepareHelper() async throws -> Bool {
-        guard let helper else { return true }
+    // The command owns this wait. Cancelling it must not cancel setup started from the menu.
+    func prepareHelper() async throws -> HelperPreparation {
+        guard let helper else { return .ready }
         var state = await register(helper).value
-        while state == .requiresApproval {
+        guard state == .requiresApproval else { return state == .enabled ? .ready : .unavailable }
+        repeat {
             try await Task.sleep(for: .seconds(1))
             state = await helper.check(retry: false)
             try Task.checkCancellation()
             helperState = state
-        }
-        return state == .enabled
+        } while state == .requiresApproval
+        return state == .enabled ? .approvedAfterWait : .unavailable
     }
 
     isolated deinit {
