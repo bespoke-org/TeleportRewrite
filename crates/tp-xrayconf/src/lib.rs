@@ -74,6 +74,8 @@ pub struct TunConfigInputs {
     /// Loopback address for the API inbound used by StatsService.
     pub api_listen: SocketAddr,
     pub selected: OutboundSpec,
+    /// Session-local DNS answer for the proxy hostname. Literal IP endpoints need no lookup.
+    pub proxy_dns: Option<(String, Vec<IpAddr>)>,
     pub log_level: LogLevel,
     /// TUN addresses such as ["198.18.0.1/15"], written to Xray's gateway field.
     pub addresses: Vec<String>,
@@ -276,6 +278,24 @@ pub fn generate_tun(input: &TunConfigInputs) -> Result<String, ErrorBody> {
     );
 
     let mut root = Map::new();
+    let mut proxy = outbound_with_tag(&input.selected)?;
+    if let Some((host, ips)) = &input.proxy_dns {
+        // Keep the original name for TLS, REALITY and HTTP transports. Make only the
+        // proxy dialer use the addresses resolved before system DNS moved into the TUN.
+        let stream = &mut proxy["streamSettings"];
+        if !stream.is_null() && !stream.is_object() {
+            return Err(bad_request("Expected a streamSettings object"));
+        }
+        let sockopt = &mut stream["sockopt"];
+        if !sockopt.is_null() && !sockopt.is_object() {
+            return Err(bad_request("Expected a sockopt object"));
+        }
+        sockopt["domainStrategy"] = json!("ForceIP");
+        root.insert(
+            "dns".into(),
+            json!({ "hosts": { (format!("full:{host}")): ips } }),
+        );
+    }
     root.insert("log".into(), log_section(input.log_level));
     root.insert("api".into(), api_section());
     root.insert("stats".into(), json!({}));
@@ -305,7 +325,7 @@ pub fn generate_tun(input: &TunConfigInputs) -> Result<String, ErrorBody> {
     root.insert(
         "outbounds".into(),
         json!([
-            outbound_with_tag(&input.selected)?,
+            proxy,
             {
                 "tag": DIRECT_TAG,
                 "protocol": "freedom",
@@ -680,6 +700,7 @@ mod tests {
         TunConfigInputs {
             api_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1081),
             selected,
+            proxy_dns: None,
             log_level: LogLevel::Info,
             addresses: vec!["198.18.0.1/15".to_string()],
             gateway: "198.18.0.1".to_string(),
@@ -738,12 +759,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tun_uses_resolved_ips_without_changing_transport_identity() {
+        let mut input = tun_inputs(spec("node", "vless"));
+        input.selected.outbound["streamSettings"] = json!({
+            "security": "reality",
+            "realitySettings": {"serverName": "cover.example.com"},
+            "sockopt": {"tcpFastOpen": false}
+        });
+        input.proxy_dns = Some((
+            "a.example.com".into(),
+            vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()],
+        ));
+        let config = tun_config(&input);
+        assert_eq!(
+            config["dns"]["hosts"],
+            json!({"full:a.example.com": ["192.0.2.1", "2001:db8::1"]})
+        );
+        let mut expected = outbound_with_tag(&input.selected).unwrap();
+        expected["streamSettings"]["sockopt"]["domainStrategy"] = json!("ForceIP");
+        assert_eq!(config["outbounds"][0], expected);
+
+        input.selected.outbound["streamSettings"]["sockopt"] = json!("invalid");
+        assert!(generate_tun(&input).is_err());
+    }
+
     /// Route TUN to the node and API to its own tag. Bind direct to the physical interface to avoid a loop.
     #[test]
     fn tun_routes_to_the_selected_node_and_binds_direct_to_the_physical_interface() {
         let node = spec("bm9kZS0x", "vless");
         let config = tun_config(&tun_inputs(node.clone()));
         let node_tag_value = node_tag(&node.node_id);
+        assert!(config.get("dns").is_none());
 
         let outbounds = config["outbounds"].as_array().expect("outbounds");
         assert_eq!(outbounds.len(), 2);

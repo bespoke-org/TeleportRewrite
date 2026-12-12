@@ -34,12 +34,16 @@ struct Fixture {
 
 impl Fixture {
     async fn start(tag: &str) -> Self {
+        Self::start_at(tag, "127.0.0.1").await
+    }
+
+    async fn start_at(tag: &str, host: &str) -> Self {
         let mut config = daemon_config(tag);
         let socket = config.state_dir.join("h");
         config.xray_bin = config.state_dir.join("fake-xray");
         std::fs::write(
             &config.subscription_file,
-            "trojan://test@127.0.0.1:443#first\ntrojan://test@127.0.0.1:444#second",
+            format!("trojan://test@{host}:443#first\ntrojan://test@127.0.0.1:444#second"),
         )
         .unwrap();
         std::fs::write(
@@ -217,6 +221,40 @@ fn failed_dns() -> Reply {
     Reply::Error {
         error: ErrorBody::new(ErrorCode::Io, "DNS restore failed"),
     }
+}
+
+#[tokio::test]
+async fn tun_resolves_the_server_before_committing_dns() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start_at("server-dns", "localhost").await;
+        let owned = session("first");
+        let (mut stream, _child) = f.prepare(&owned).await;
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(f.config.active_config_path()).unwrap()).unwrap();
+        write_response_frame(&mut stream, &Reply::Ok).await;
+        f.wait_for(Stage::Connected).await;
+        f.client.request(Request::Disconnect).await.unwrap();
+        write_response_frame(&mut f.down(&owned, false).await, &Reply::Ok).await;
+        f.wait_for(Stage::Disconnected).await;
+        f.finish().await;
+
+        let server = &config["outbounds"][0];
+        assert_eq!(server["settings"]["servers"][0]["address"], "localhost");
+        assert_eq!(
+            server["streamSettings"]["sockopt"]["domainStrategy"],
+            "ForceIP"
+        );
+        let ips = config["dns"]["hosts"]["full:localhost"].as_array().unwrap();
+        assert!(!ips.is_empty());
+        assert!(ips.iter().all(|ip| ip
+            .as_str()
+            .unwrap()
+            .parse::<std::net::IpAddr>()
+            .unwrap()
+            .is_loopback()));
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

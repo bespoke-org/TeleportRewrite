@@ -2,7 +2,7 @@
 
 use super::{Core, Session};
 use crate::{helper::HelperClient, logs, now_ms};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,26 +29,48 @@ const TUN_DNS_SERVER: &str = "1.1.1.1";
 // TODO: Decide whether to tunnel or block IPv6. These routes leave IPv6 on the uplink.
 const TUN_DEFAULT_ROUTES: &[&str] = &["0.0.0.0/1", "128.0.0.0/1"];
 
-/// Keep the outer proxy connection on the uplink when the two IPv4 half-default routes move to utun.
-/// Resolve before changing DNS or routes. IPv6 traffic is outside those routes already.
-async fn proxy_host_routes(endpoint: &str) -> Result<Vec<String>, ErrorBody> {
+struct ProxyRoutes {
+    bypass: Vec<String>,
+    dns: Option<(String, Vec<IpAddr>)>,
+}
+
+/// Resolve once on the physical uplink. After route commit, even resolving the server name
+/// through system DNS would require a working connection to that same server.
+async fn proxy_routes(endpoint: &str) -> Result<ProxyRoutes, ErrorBody> {
     let addresses = tokio::net::lookup_host(endpoint).await.map_err(|error| {
         ErrorBody::new(
             ErrorCode::DatapathUnavailable,
             format!("Could not resolve the proxy endpoint: {error}"),
         )
     })?;
-    let mut routes = Vec::new();
-    for address in addresses {
-        if let std::net::IpAddr::V4(ip) = address.ip() {
+    let mut ips: Vec<_> = addresses.map(|a| a.ip()).collect();
+    ips.sort_unstable();
+    ips.dedup();
+    if ips.is_empty() {
+        return Err(ErrorBody::new(
+            ErrorCode::DatapathUnavailable,
+            "The proxy hostname resolved to no addresses",
+        ));
+    }
+
+    // IPv6 traffic is already outside the two IPv4 half-default routes.
+    let mut bypass = Vec::new();
+    for address in &ips {
+        if let IpAddr::V4(ip) = address {
             if !ip.is_loopback() && !ip.is_link_local() {
-                routes.push(format!("{ip}/32"));
+                bypass.push(format!("{ip}/32"));
             }
         }
     }
-    routes.sort_unstable();
-    routes.dedup();
-    Ok(routes)
+    let dns = if endpoint.parse::<SocketAddr>().is_ok() {
+        None
+    } else {
+        let (host, _) = endpoint
+            .rsplit_once(':')
+            .ok_or_else(|| bad_request("Missing proxy port"))?;
+        Some((host.to_owned(), ips))
+    };
+    Ok(ProxyRoutes { bypass, dns })
 }
 
 struct Tunnel {
@@ -189,7 +211,7 @@ impl Session {
         api_addr: SocketAddr,
         log_level: LogLevel,
     ) -> Result<(Tunnel, OwnedFd), ErrorBody> {
-        let bypass_routes = proxy_host_routes(endpoint).await?;
+        let proxy = proxy_routes(endpoint).await?;
         let mut helper = HelperClient::connect_for_tun(&self.tun.socket).await?;
         let (physical_interface, gateway) = helper.discover_physical().await?;
         let uplink = match gateway {
@@ -203,6 +225,7 @@ impl Session {
         let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
             api_listen: api_addr,
             selected,
+            proxy_dns: proxy.dns,
             log_level,
             addresses: vec![TUN_ADDRESS.to_string()],
             gateway: TUN_GATEWAY.to_string(),
@@ -218,7 +241,7 @@ impl Session {
             .tun_up(TunUpArgs {
                 addresses: vec![TUN_ADDRESS.to_string()],
                 mtu: TUN_MTU,
-                bypass_routes,
+                bypass_routes: proxy.bypass,
                 default_routes: TUN_DEFAULT_ROUTES.iter().map(|s| s.to_string()).collect(),
                 dns_servers: vec![TUN_DNS_SERVER.to_string()],
             })
