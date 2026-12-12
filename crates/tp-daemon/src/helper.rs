@@ -67,7 +67,7 @@ impl TunCleanup {
     }
 
     pub(super) fn remember(&self, session: &SessionRef) -> Result<(), ErrorBody> {
-        crate::write_json(&self.record, session)
+        crate::storage::write_json(&self.record, session)
     }
 
     /// Keep the record until the helper confirms cleanup. Each attempt uses a new connection.
@@ -75,10 +75,10 @@ impl TunCleanup {
         let contents = match std::fs::read(&self.record) {
             Ok(contents) => contents,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(crate::file_error(&self.record, e)),
+            Err(e) => return Err(crate::storage::file_error(&self.record, e)),
         };
-        let owned: SessionRef =
-            serde_json::from_slice(&contents).map_err(|e| crate::file_error(&self.record, e))?;
+        let owned: SessionRef = serde_json::from_slice(&contents)
+            .map_err(|e| crate::storage::file_error(&self.record, e))?;
         let cleanup = async {
             let (mut helper, active) = HelperClient::connect(&self.socket).await?;
             // A newer session belongs to another connection. An empty helper may still have our snapshot.
@@ -95,7 +95,7 @@ impl TunCleanup {
                     "Timed out waiting for TUN cleanup",
                 )
             })??;
-        std::fs::remove_file(&self.record).map_err(|e| crate::file_error(&self.record, e))
+        std::fs::remove_file(&self.record).map_err(|e| crate::storage::file_error(&self.record, e))
     }
 }
 
@@ -418,11 +418,11 @@ fn unexpected_response(expected: &str, actual: &Response) -> ErrorBody {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Send fd to socket via SCM_RIGHTS for tests of [`recv_fd_once`].
-    fn send_fd(socket: RawFd, fd: RawFd) -> std::io::Result<()> {
+    pub(crate) fn send_fd(socket: RawFd, fd: RawFd) -> std::io::Result<()> {
         let byte = [0_u8; 1];
         let mut iov = [libc::iovec {
             iov_base: byte.as_ptr() as *mut libc::c_void,
@@ -514,7 +514,7 @@ mod tests {
     }
 
     /// Read a request on the helper side of a test connection.
-    async fn read_request_frame(stream: &mut UnixStream) -> Request {
+    pub(crate) async fn read_request_frame(stream: &mut UnixStream) -> Request {
         let mut header = [0_u8; 4];
         stream.read_exact(&mut header).await.unwrap();
         let len = u32::from_be_bytes(header) as usize;
@@ -524,7 +524,7 @@ mod tests {
         tp_helperproto::decode_request(&frame).unwrap()
     }
 
-    async fn write_response_frame(stream: &mut UnixStream, response: &Response) {
+    pub(crate) async fn write_response_frame(stream: &mut UnixStream, response: &Response) {
         let frame = tp_helperproto::encode_response(response).unwrap();
         stream.write_all(&frame).await.unwrap();
         stream.flush().await.unwrap();
@@ -575,7 +575,7 @@ mod tests {
         helper.await.unwrap();
     }
 
-    fn daemon_config(tag: &str) -> crate::DaemonConfig {
+    pub(crate) fn daemon_config(tag: &str) -> crate::DaemonConfig {
         let dir = std::env::temp_dir().join(format!("tp-tun-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         crate::DaemonConfig {
@@ -588,7 +588,7 @@ mod tests {
         }
     }
 
-    async fn accept_status(
+    pub(crate) async fn accept_status(
         listener: &tokio::net::UnixListener,
         active: Option<&SessionRef>,
     ) -> UnixStream {
@@ -621,384 +621,6 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(error.code, ErrorCode::HelperUnavailable);
         assert_eq!(error.detail.unwrap()["reason"], "helper_version_mismatch");
-        std::fs::remove_dir_all(config.state_dir).unwrap();
-    }
-
-    /// A queued switch keeps the mode of the session active when the switch runs.
-    #[tokio::test]
-    async fn queued_switch_uses_the_current_session() {
-        use tp_contract::model::{NodeId, RunMode, Stage, Topic};
-        use tp_contract::protocol::{Event, Outcome, Response};
-        let mut config = daemon_config("queued-switch");
-        config.xray_bin = config.state_dir.join("missing-xray");
-        std::fs::write(
-            &config.subscription_file,
-            "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?encryption=none#Test",
-        )
-        .unwrap();
-        let daemon =
-            crate::Daemon::bootstrap_with_helper(config.clone(), &config.state_dir.join("h"))
-                .await
-                .unwrap();
-        let shared = &daemon.shared;
-        let target = shared.list_nodes().await[0].id.clone();
-        let connected = |mode| tp_state::State::Connected {
-            mode,
-            node_id: NodeId::new("original"),
-            pid: 1,
-            ready_at_ms: 1,
-            connected_since_ms: 1,
-        };
-        let gate = shared.session_gate.acquire().await.unwrap();
-        *shared.state.lock().await = connected(RunMode::Tun);
-        let mut states = shared.bus.subscribe(&[Topic::State]);
-        let reply = shared
-            .begin_connect_intent(target.clone(), crate::flow::Intent::Switch)
-            .await;
-        assert!(matches!(
-            reply,
-            Outcome::Ok {
-                response: Response::Accepted
-            }
-        ));
-        *shared.state.lock().await = connected(RunMode::Proxy);
-        drop(gate);
-
-        let event = tokio::time::timeout(std::time::Duration::from_secs(3), states.recv())
-            .await
-            .unwrap();
-        assert!(
-            matches!(event, Some(Event::State { view }) if view.stage == Stage::Connecting
-            && view.mode == Some(RunMode::Proxy) && view.node_id == Some(target))
-        );
-        let _finished = shared.session_gate.acquire().await.unwrap();
-        std::fs::remove_dir_all(config.state_dir).unwrap();
-    }
-
-    /// Shutdown interrupts disconnect retries. If its final cleanup fails, the next launch finishes it.
-    #[tokio::test]
-    async fn restart_finishes_failed_shutdown() {
-        let config = daemon_config("shutdown");
-        let socket = config.state_dir.join("h");
-        let daemon = crate::Daemon::bootstrap_with_helper(config.clone(), &socket)
-            .await
-            .unwrap();
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let owned = SessionRef {
-            id: "session".into(),
-            interface: "utun-test".into(),
-        };
-        daemon.shared.tun.remember(&owned).unwrap();
-
-        let (shutdown, stopping) = tokio::sync::oneshot::channel();
-        let service = async {
-            daemon.shared.begin_disconnect_intent();
-            let error = daemon
-                .bind()
-                .await
-                .unwrap()
-                .serve(stopping)
-                .await
-                .unwrap_err();
-            assert_eq!(error.message, "DNS restore failed");
-            let restarted = crate::Daemon::bootstrap_with_helper(config.clone(), &socket)
-                .await
-                .unwrap();
-            assert!(!restarted.shared.tun.record.exists());
-        };
-        let helper = async {
-            let down = Request::TunDown {
-                session: owned.clone(),
-            };
-            let mut interrupted = accept_status(&listener, Some(&owned)).await;
-            assert_eq!(read_request_frame(&mut interrupted).await, down);
-            drop(interrupted);
-            shutdown.send(()).unwrap();
-
-            let mut first = accept_status(&listener, Some(&owned)).await;
-            assert_eq!(read_request_frame(&mut first).await, down);
-            assert!(
-                matches!(crate::Daemon::bootstrap_with_helper(config.clone(), &socket).await,
-                Err(error) if error.code == ErrorCode::Conflict)
-            );
-            let error = ErrorBody::new(ErrorCode::Io, "DNS restore failed");
-            write_response_frame(&mut first, &Response::Error { error }).await;
-            let mut next = accept_status(&listener, Some(&owned)).await;
-            assert_eq!(read_request_frame(&mut next).await, down);
-            write_response_frame(&mut next, &Response::Ok).await;
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            tokio::join!(service, helper)
-        })
-        .await
-        .expect("startup should complete after rollback");
-        std::fs::remove_dir_all(config.state_dir).unwrap();
-    }
-
-    /// Lose the route commit reply, then fail the first teardown attempt. The daemon must
-    /// keep the session record and report the original startup error only after recovery.
-    #[tokio::test]
-    async fn failed_commit_waits_for_confirmed_teardown() {
-        use std::os::unix::fs::PermissionsExt;
-        use tp_contract::model::{RunMode, Stage};
-
-        let mut config = daemon_config("commit");
-        let socket = config.state_dir.join("h");
-        config.xray_bin = config.state_dir.join("fake-xray");
-        std::fs::write(
-            &config.subscription_file,
-            "trojan://test@127.0.0.1:443#test",
-        )
-        .unwrap();
-        std::fs::write(
-            &config.xray_bin,
-            r#"#!/bin/sh
-if [ "$1" = version ]; then echo fake-xray; exit 0; fi
-exec python3 -c '
-import json, signal, socket, sys
-api = next(i for i in json.load(open(sys.argv[1]))["inbounds"] if i["tag"] == "api")
-s = socket.socket()
-s.bind((api["listen"], api["port"]))
-s.listen()
-signal.pause()
-' "$3"
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&config.xray_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let daemon = crate::Daemon::bootstrap_with_helper(config.clone(), &socket)
-            .await
-            .unwrap();
-        let shared = &daemon.shared;
-        shared.settings.lock().await.socks_listen = format!("127.0.0.1:{}", port - 1);
-        let target = shared.list_nodes().await[0].id.clone();
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let helper = async {
-            let session = SessionRef {
-                id: "session".into(),
-                interface: "utun-test".into(),
-            };
-            let mut stream = accept_status(&listener, None).await;
-            assert_eq!(
-                read_request_frame(&mut stream).await,
-                Request::DiscoverPhysical
-            );
-            write_response_frame(
-                &mut stream,
-                &Response::PhysicalUplink {
-                    interface: "en0".into(),
-                    gateway: Some("192.0.2.1".parse().unwrap()),
-                },
-            )
-            .await;
-            assert!(matches!(
-                read_request_frame(&mut stream).await,
-                Request::TunUp { .. }
-            ));
-            write_response_frame(
-                &mut stream,
-                &Response::TunUp {
-                    session: session.clone(),
-                },
-            )
-            .await;
-            assert_eq!(
-                read_request_frame(&mut stream).await,
-                Request::TakeTunFd {
-                    session: session.clone()
-                }
-            );
-            write_response_frame(
-                &mut stream,
-                &Response::TakeTunFd {
-                    session: session.clone(),
-                },
-            )
-            .await;
-            let fd = std::fs::File::open("/dev/null").unwrap();
-            send_fd(stream.as_raw_fd(), fd.as_raw_fd()).unwrap();
-            assert_eq!(
-                read_request_frame(&mut stream).await,
-                Request::CommitRoutes {
-                    session: session.clone()
-                }
-            );
-            drop(stream);
-
-            for reply in [
-                Response::Error {
-                    error: ErrorBody::new(ErrorCode::Io, "DNS restore failed"),
-                },
-                Response::Ok,
-            ] {
-                let mut cleanup = accept_status(&listener, Some(&session)).await;
-                assert_eq!(
-                    read_request_frame(&mut cleanup).await,
-                    Request::TunDown {
-                        session: session.clone()
-                    }
-                );
-                assert_eq!(shared.snapshot_state().await.stage(), Stage::Disconnecting);
-                assert!(shared.tun.record.exists());
-                write_response_frame(&mut cleanup, &reply).await;
-            }
-        };
-        let connect = shared.connect_flow(target, crate::flow::Intent::Connect(RunMode::Tun));
-        tokio::time::timeout(std::time::Duration::from_secs(8), async {
-            tokio::join!(connect, helper)
-        })
-        .await
-        .expect("startup failure should finish after teardown");
-        assert!(!shared.tun.record.exists());
-        let tp_state::State::Disconnected {
-            last_error: Some(error),
-        } = shared.snapshot_state().await
-        else {
-            panic!("expected the original commit error")
-        };
-        assert_eq!(error.code, ErrorCode::Io);
-        assert!(error.message.contains("peer closed"), "{error}");
-        std::fs::remove_dir_all(config.state_dir).unwrap();
-    }
-
-    /// A crash stays Disconnecting until the helper restores the tunnel's network settings.
-    #[tokio::test]
-    async fn core_exit_waits_for_tunnel_cleanup() {
-        use tp_contract::model::{NodeId, RunMode, Stage};
-        let config = daemon_config("core-exit");
-        let socket = config.state_dir.join("h");
-        let daemon = crate::Daemon::bootstrap_with_helper(config.clone(), &socket)
-            .await
-            .unwrap();
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let owned = SessionRef {
-            id: "session".into(),
-            interface: "utun-test".into(),
-        };
-        daemon.shared.tun.remember(&owned).unwrap();
-        *daemon.shared.state.lock().await = tp_state::State::Connected {
-            mode: RunMode::Tun,
-            node_id: NodeId::new("test"),
-            pid: 123,
-            ready_at_ms: 1,
-            connected_since_ms: 1,
-        };
-
-        let helper = async {
-            let down = Request::TunDown {
-                session: owned.clone(),
-            };
-            let mut first = accept_status(&listener, Some(&owned)).await;
-            assert_eq!(read_request_frame(&mut first).await, down);
-            assert_eq!(
-                daemon.shared.snapshot_state().await.stage(),
-                Stage::Disconnecting
-            );
-            let error = ErrorBody::new(ErrorCode::Io, "DNS restore failed");
-            write_response_frame(&mut first, &Response::Error { error }).await;
-
-            let mut second = accept_status(&listener, Some(&owned)).await;
-            assert_eq!(read_request_frame(&mut second).await, down);
-            assert_eq!(
-                daemon.shared.snapshot_state().await.stage(),
-                Stage::Disconnecting
-            );
-            assert!(daemon.shared.tun.record.exists());
-            write_response_frame(&mut second, &Response::Ok).await;
-        };
-        let crash = async {
-            let (old_sender, old_core) = tokio::sync::mpsc::channel(1);
-            drop(old_sender); // A switch already stopped this core and installed the replacement.
-            daemon.shared.on_core_died(Some(1), &old_core).await;
-            assert_eq!(
-                daemon.shared.snapshot_state().await.stage(),
-                Stage::Connected
-            );
-            assert!(daemon.shared.tun.record.exists());
-
-            let (_sender, current_core) = tokio::sync::mpsc::channel(1);
-            daemon.shared.on_core_died(Some(1), &current_core).await;
-            assert!(
-                !daemon.shared.tun.record.exists(),
-                "Xray exited but the tunnel is still active"
-            );
-            let tp_state::State::Disconnected {
-                last_error: Some(error),
-            } = daemon.shared.snapshot_state().await
-            else {
-                panic!("expected the crash to be reported after cleanup")
-            };
-            assert_eq!(error.code, ErrorCode::CoreExitedEarly);
-            let detail = error.detail.unwrap();
-            assert_eq!(detail["exit_code"], 1);
-            assert_eq!(detail["reason"], "connection_interrupted");
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            tokio::join!(crash, helper)
-        })
-        .await
-        .expect("cleanup should finish after Xray exits");
-        std::fs::remove_dir_all(config.state_dir).unwrap();
-    }
-
-    /// A single Disconnect recovers even if the helper restarts before it acknowledges teardown.
-    #[tokio::test]
-    async fn disconnect_after_helper_restart() {
-        use tp_contract::model::{NodeId, RunMode, Stage};
-        let config = daemon_config("disconnect");
-        let socket = config.state_dir.join("h");
-        let daemon = crate::Daemon::bootstrap_with_helper(config.clone(), &socket)
-            .await
-            .unwrap();
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let owned = SessionRef {
-            id: "session".into(),
-            interface: "utun-test".into(),
-        };
-        daemon.shared.tun.remember(&owned).unwrap();
-        *daemon.shared.state.lock().await = tp_state::State::Connected {
-            mode: RunMode::Tun,
-            node_id: NodeId::new("test"),
-            pid: 123,
-            ready_at_ms: 1,
-            connected_since_ms: 1,
-        };
-
-        let disconnect = async {
-            daemon.shared.disconnect_flow().await;
-            assert_eq!(
-                daemon.shared.snapshot_state().await.stage(),
-                Stage::Disconnected
-            );
-            assert!(!daemon.shared.tun.record.exists());
-        };
-        let helper = async {
-            let down = Request::TunDown {
-                session: owned.clone(),
-            };
-            let mut first = accept_status(&listener, Some(&owned)).await;
-            assert_eq!(read_request_frame(&mut first).await, down);
-            drop(first);
-            assert_eq!(
-                daemon.shared.snapshot_state().await.stage(),
-                Stage::Disconnecting
-            );
-            // The new helper has lost its in-memory handle. Ask it to check the saved snapshot.
-            let mut next = accept_status(&listener, None).await;
-            assert_eq!(read_request_frame(&mut next).await, down);
-            write_response_frame(&mut next, &Response::Ok).await;
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            tokio::join!(disconnect, helper)
-        })
-        .await
-        .expect("disconnect should complete over the new helper connection");
-        drop(daemon);
         std::fs::remove_dir_all(config.state_dir).unwrap();
     }
 

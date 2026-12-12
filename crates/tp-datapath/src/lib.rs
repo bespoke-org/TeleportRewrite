@@ -7,10 +7,11 @@
 //!
 //! Send SIGTERM first so Xray can close its listeners and connections. The kernel can stall when
 //! closing a long-lived connection. If Xray is still running at the deadline, escalate to SIGKILL
-//! and reap the child. A process that exits earlier needs no additional wait.
+//! and bound the wait for exit confirmation so the daemon can still restore networking.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,9 @@ pub const READY_DEADLINE: Duration = Duration::from_secs(15);
 
 /// Maximum wait after SIGTERM before escalating to SIGKILL.
 pub const STOP_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Keep the previous eight-second shutdown budget, including the SIGTERM grace period.
+const REAP_DEADLINE: Duration = Duration::from_secs(3);
 
 /// Bound xray version in case the binary ignores the subcommand and stays running.
 const VERSION_DEADLINE: Duration = Duration::from_secs(10);
@@ -47,7 +51,7 @@ const LOG_CHANNEL_CAPACITY: usize = 512;
 
 /// Inputs needed to launch a datapath instance.
 #[derive(Debug, Clone)]
-pub struct DatapathSpec {
+pub struct DatapathSpec<'fd> {
     /// Absolute path to the Xray executable.
     pub xray_bin: PathBuf,
     pub config_path: PathBuf,
@@ -62,7 +66,7 @@ pub struct DatapathSpec {
     pub log_level: LogLevel,
     /// Optional utun descriptor passed to Xray via XRAY_TUN_FD. In TUN mode the helper owns network
     /// configuration. Proxy mode uses None.
-    pub tun_fd: Option<std::os::fd::RawFd>,
+    pub tun_fd: Option<BorrowedFd<'fd>>,
 }
 
 /// Readiness observations: PID from spawn, version from xray version, timestamp from the clock.
@@ -91,7 +95,7 @@ pub struct RunningDatapath {
 }
 
 /// Return immediately after spawn. Call [`RunningDatapath::wait_ready`] to confirm readiness.
-pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
+pub async fn start(spec: &DatapathSpec<'_>) -> Result<RunningDatapath, ErrorBody> {
     if !spec.config_path.is_file() {
         return Err(ErrorBody::new(
             ErrorCode::DatapathUnavailable,
@@ -124,14 +128,15 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
 
     let mut cmd = Command::new(&spec.xray_bin);
     cmd.arg("run").arg("-c").arg(&spec.config_path);
-    // Pass the helper's utun descriptor in XRAY_TUN_FD. The helper configures the interface and
-    // routes. Proxy mode has no descriptor.
-    if let Some(fd) = spec.tun_fd {
-        // Clear FD_CLOEXEC before spawn. The daemon sets it when receiving the descriptor to avoid
-        // accidental inheritance, but Xray must inherit this descriptor across exec. An invalid
-        // inherited number produces a misleading missing-device error. See docs/macos.md.
-        clear_cloexec(fd)?;
+    if let Some(tunnel) = spec.tun_fd {
+        let fd = tunnel.as_raw_fd();
         cmd.env("XRAY_TUN_FD", fd.to_string());
+        // Keep CLOEXEC in the daemon. A concurrent probe or fetch must never inherit this fd.
+        // SAFETY: The borrow keeps fd valid through spawn. The child only calls fcntl and
+        // reads errno between fork and exec. Neither operation allocates or takes a lock.
+        unsafe {
+            cmd.pre_exec(move || clear_cloexec(fd));
+        }
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -208,6 +213,7 @@ pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), 
             .arg("-c")
             .arg(config_path)
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -296,7 +302,7 @@ impl RunningDatapath {
     ) -> Result<T, ErrorBody> {
         let result = tokio::select! {
             biased;
-            code = self.wait_exit() => return Err(self.startup_error(code).await),
+            code = self.wait_exit() => return Err(self.startup_error(code?).await),
             result = operation => result,
         };
         self.ensure_running().await?;
@@ -328,40 +334,65 @@ impl RunningDatapath {
         self.exited_early_error(code)
     }
 
-    /// Wait for natural or signaled exit and return the observed status.
-    pub async fn wait_exit(&mut self) -> Option<i32> {
+    /// Only a successful wait proves that the child has exited and was reaped.
+    pub async fn wait_exit(&mut self) -> Result<Option<i32>, ErrorBody> {
         if let Some(code) = self.exited {
-            return code;
+            return Ok(code);
         }
-        let code = self.child.wait().await.ok().and_then(|s| s.code());
-        self.exited = Some(code);
-        code
+        let status = self.child.wait().await.map_err(|error| {
+            ErrorBody::new(
+                ErrorCode::Io,
+                format!("Cannot wait for Xray (PID {}): {error}", self.pid),
+            )
+        })?;
+        self.exited = Some(status.code());
+        Ok(status.code())
     }
 
-    /// Stop and reap the process, from SIGTERM to SIGKILL at the deadline.
+    /// Stop the process and release the readers even if the OS cannot confirm exit.
     pub async fn stop(mut self) -> Result<(), ErrorBody> {
-        if self.exited.is_none() {
-            send_sigterm(self.pid);
-            match tokio::time::timeout(STOP_DEADLINE, self.child.wait()).await {
-                Ok(status) => {
-                    self.exited = Some(status.ok().and_then(|s| s.code()));
-                }
-                Err(_) => {
-                    // A stalled core must still terminate before the UI can confirm disconnect.
-                    tracing::warn!(
-                        pid = self.pid,
-                        deadline_ms = STOP_DEADLINE.as_millis() as u64,
-                        "Core did not exit after SIGTERM. Sending SIGKILL."
-                    );
-                    let _ = self.child.start_kill();
-                    let status = self.child.wait().await;
-                    self.exited = Some(status.ok().and_then(|s| s.code()));
-                }
-            }
-        }
+        let result = self.terminate().await;
         for reader in self.readers.drain(..) {
             reader.abort();
         }
+        result
+    }
+
+    async fn terminate(&mut self) -> Result<(), ErrorBody> {
+        if self.exited.is_some() {
+            return Ok(());
+        }
+        send_sigterm(self.pid);
+        if let Ok(result) = tokio::time::timeout(STOP_DEADLINE, self.wait_exit()).await {
+            return result.map(|_| ());
+        }
+
+        tracing::warn!(
+            pid = self.pid,
+            deadline_ms = STOP_DEADLINE.as_millis() as u64,
+            "Core did not exit after SIGTERM. Sending SIGKILL."
+        );
+        self.child.start_kill().map_err(|error| {
+            ErrorBody::new(
+                ErrorCode::Io,
+                format!("Cannot kill Xray (PID {}): {error}", self.pid),
+            )
+        })?;
+        self.confirm_exit(REAP_DEADLINE).await
+    }
+
+    async fn confirm_exit(&mut self, deadline: Duration) -> Result<(), ErrorBody> {
+        tokio::time::timeout(deadline, self.wait_exit())
+            .await
+            .map_err(|_| {
+                ErrorBody::new(
+                    ErrorCode::Io,
+                    format!(
+                        "Could not confirm Xray exit after SIGKILL (PID {}) within {deadline:?}",
+                        self.pid
+                    ),
+                )
+            })??;
         Ok(())
     }
 
@@ -543,6 +574,7 @@ async fn read_version(xray_bin: &Path) -> Result<String, ErrorBody> {
     let probe = Command::new(xray_bin)
         .arg("version")
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output();
     let output = tokio::time::timeout(VERSION_DEADLINE, probe)
         .await
@@ -596,38 +628,13 @@ fn now_ms() -> u64 {
         .max(1)
 }
 
-/// Clear FD_CLOEXEC so exec preserves the descriptor number in the child.
-/// Fail before spawn if the flag cannot be cleared. A later TUN device error would obscure the
-/// actual cause. This function changes flags only; the caller retains ownership and controls the
-/// descriptor lifetime.
-fn clear_cloexec(fd: i32) -> Result<(), ErrorBody> {
-    if fd < 0 {
-        return Err(ErrorBody::new(
-            ErrorCode::DatapathUnavailable,
-            format!("Invalid utun descriptor: {fd}"),
-        ));
-    }
-    // SAFETY: F_GETFD and F_SETFD operate on flags and use no pointers. The caller owns the
-    // descriptor and keeps it valid across spawn.
+/// Runs after fork in the child. Leave error formatting to the parent when spawn returns.
+fn clear_cloexec(fd: RawFd) -> std::io::Result<()> {
+    // SAFETY: F_GETFD and F_SETFD operate on flags and use no pointers.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
-        if flags < 0 {
-            return Err(ErrorBody::new(
-                ErrorCode::DatapathUnavailable,
-                format!(
-                    "Could not read flags for descriptor {fd}: {}",
-                    std::io::Error::last_os_error()
-                ),
-            ));
-        }
-        if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-            return Err(ErrorBody::new(
-                ErrorCode::DatapathUnavailable,
-                format!(
-                    "Could not clear FD_CLOEXEC on descriptor {fd}: {}",
-                    std::io::Error::last_os_error()
-                ),
-            ));
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+            return Err(std::io::Error::last_os_error());
         }
     }
     Ok(())
@@ -694,7 +701,7 @@ mod tests {
         dir
     }
 
-    fn spec(bin: PathBuf, config: PathBuf, socks: SocketAddr) -> DatapathSpec {
+    fn spec<'fd>(bin: PathBuf, config: PathBuf, socks: SocketAddr) -> DatapathSpec<'fd> {
         DatapathSpec {
             xray_bin: bin,
             config_path: config,
@@ -903,6 +910,29 @@ signal.pause()
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn unconfirmed_exit_times_out_without_marking_the_child_reaped() {
+        let dir = temp_dir("reap");
+        let (bin, _serial) = fake_core(&dir, "fake-xray-live", "exec tail -f /dev/null");
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        let mut core = start(&spec(bin, cfg, free_addr())).await.unwrap();
+
+        // A live child stands in for a process whose exit the kernel has not confirmed.
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            core.confirm_exit(Duration::from_millis(20)),
+        )
+        .await
+        .expect("exit confirmation must be bounded")
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Io);
+        assert!(error.message.contains("SIGKILL"));
+        assert!(core.exited.is_none());
+        core.stop().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A child ignoring SIGTERM must be killed at the deadline and reaped before disconnect
     /// completes.
     #[tokio::test]
@@ -1003,42 +1033,37 @@ signal.pause()
         assert_eq!(detect_level("2025/01/01 started"), LogLevel::Info);
     }
 
-    /// Use a real pipe and fcntl to verify FD_CLOEXEC is cleared so the descriptor can reach the
-    /// core.
-    #[test]
-    fn clear_cloexec_makes_a_real_fd_inheritable() {
-        let mut fds = [0i32; 2];
-        // SAFETY: pipe(2) writes two descriptors into the supplied array.
-        assert_eq!(
-            unsafe { libc::pipe(fds.as_mut_ptr()) },
-            0,
-            "could not create pipe"
+    #[tokio::test]
+    async fn only_the_core_inherits_the_tunnel_descriptor() {
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+
+        let dir = temp_dir("tun");
+        let (bin, _serial) = fake_core(
+            &dir,
+            "fake-xray-tun",
+            r#"exec python3 -c 'import os; os.write(int(os.environ["XRAY_TUN_FD"]), b"x")'"#,
         );
-
-        // Set CLOEXEC as the daemon does on receipt. SAFETY: only read and write flags on fds[0].
-        unsafe {
-            let flags = libc::fcntl(fds[0], libc::F_GETFD);
-            assert!(flags >= 0);
-            assert_eq!(
-                libc::fcntl(fds[0], libc::F_SETFD, flags | libc::FD_CLOEXEC),
-                0
-            );
-        }
-
-        clear_cloexec(fds[0]).expect("clear CLOEXEC");
-
-        // SAFETY: read flags on fds[0], then close both owned descriptors.
-        unsafe {
-            let flags = libc::fcntl(fds[0], libc::F_GETFD);
-            assert!(flags >= 0);
-            assert_eq!(
-                flags & libc::FD_CLOEXEC,
-                0,
-                "FD_CLOEXEC must be clear for inheritance"
-            );
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        let (tunnel, mut peer) = UnixStream::pair().unwrap();
+        let mut spec = spec(bin, cfg, free_addr());
+        spec.tun_fd = Some(tunnel.as_fd());
+        let mut core = start(&spec).await.unwrap();
+        assert_eq!(core.wait_exit().await.unwrap(), Some(0));
+        // SAFETY: F_GETFD only reads descriptor flags. The parent still owns the socket.
+        let flags = unsafe { libc::fcntl(tunnel.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_ne!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "another child could inherit the tunnel"
+        );
+        drop(tunnel);
+        let mut received = [0];
+        std::io::Read::read_exact(&mut peer, &mut received).unwrap();
+        assert_eq!(&received, b"x");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

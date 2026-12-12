@@ -5,7 +5,7 @@
 
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::{ConnectPhase, NodeId, RunMode, Stage, StatsView};
-use tp_state::{apply, begin_connect, begin_switch, to_view, Action, Signal, State, Transition};
+use tp_state::{apply, begin_connect, begin_switch, to_view, Signal, State};
 
 fn node(id: &str) -> NodeId {
     NodeId::new(id)
@@ -137,48 +137,39 @@ fn tag(state: &State) -> &'static str {
 
 /// Handwritten contract: Err(()) requires Conflict. Any combination omitted here must fail, making an
 /// unspecified transition visible to the test.
-fn want(state_tag: &str, sig: &str) -> Result<(&'static str, &'static [Action]), ()> {
-    use Action::*;
+fn want(state_tag: &str, sig: &str) -> Result<&'static str, ()> {
     match (state_tag, sig) {
         // Connection progress
-        ("preparing_config", "config_ready") => Ok(("starting_core", &[SpawnCore, PublishState])),
-        ("starting_core", "core_started") => {
-            Ok(("awaiting_ready_proxy", &[AwaitCoreReady, PublishState]))
-        }
-        ("awaiting_ready_proxy", "core_ready") => Ok(("connected_proxy", &[PublishState])),
-        ("awaiting_ready_tun", "core_ready") => {
-            Ok(("committing_routes", &[CommitRoutes, PublishState]))
-        }
-        ("committing_routes", "routes_committed") => Ok(("connected_tun", &[PublishState])),
+        ("preparing_config", "config_ready") => Ok("starting_core"),
+        ("starting_core", "core_started") => Ok("awaiting_ready_proxy"),
+        ("awaiting_ready_proxy", "core_ready") => Ok("connected_proxy"),
+        ("awaiting_ready_tun", "core_ready") => Ok("committing_routes"),
+        ("committing_routes", "routes_committed") => Ok("connected_tun"),
 
         // Failures enter Disconnected
-        ("preparing_config", "core_exited") => Ok(("disconnected", &[PublishState])),
-        ("starting_core", "core_exited")
+        ("preparing_config", "core_exited")
+        | ("starting_core", "core_exited")
         | ("awaiting_ready_proxy", "core_exited")
         | ("awaiting_ready_tun", "core_exited")
         | ("committing_routes", "core_exited")
         | ("connected_proxy", "core_exited")
         | ("connected_tun", "core_exited")
         | ("disconnecting_proxy", "core_exited")
-        | ("disconnecting_tun", "core_exited") => Ok(("disconnected", &[StopCore, PublishState])),
+        | ("disconnecting_tun", "core_exited") => Ok("disconnected"),
 
         // Disconnect intent
-        ("connected_proxy", "disconnected") => {
-            Ok(("disconnecting_proxy", &[StopCore, PublishState]))
-        }
-        ("connected_tun", "disconnected") => Ok(("disconnecting_tun", &[StopCore, PublishState])),
+        ("connected_proxy", "disconnected") => Ok("disconnecting_proxy"),
+        ("connected_tun", "disconnected") => Ok("disconnecting_tun"),
         ("preparing_config", "disconnected")
         | ("starting_core", "disconnected")
-        | ("awaiting_ready_proxy", "disconnected") => {
-            Ok(("disconnecting_proxy", &[StopCore, PublishState]))
-        }
+        | ("awaiting_ready_proxy", "disconnected") => Ok("disconnecting_proxy"),
         ("awaiting_ready_tun", "disconnected") | ("committing_routes", "disconnected") => {
-            Ok(("disconnecting_tun", &[StopCore, PublishState]))
+            Ok("disconnecting_tun")
         }
 
         // Teardown complete; a normal stop has no failure
         ("disconnecting_proxy", "disconnected") | ("disconnecting_tun", "disconnected") => {
-            Ok(("disconnected", &[PublishState]))
+            Ok("disconnected")
         }
 
         _ => Err(()),
@@ -195,17 +186,12 @@ fn transition_matrix_is_exhaustive() {
             let want = want(tag(&state), sig_name);
             let ctx = format!("{} + {}", tag(&state), sig_name);
             match (got, want) {
-                (Ok(t), Ok((want_tag, want_actions))) => {
-                    assert_eq!(tag(&t.state), want_tag, "{ctx}: unexpected resulting state");
-                    assert_eq!(t.actions, want_actions, "{ctx}: unexpected actions");
-                    assert!(
-                        t.actions.contains(&Action::PublishState),
-                        "{ctx}: every successful transition must publish state"
-                    );
+                (Ok(t), Ok(want_tag)) => {
+                    assert_eq!(tag(&t), want_tag, "{ctx}: unexpected resulting state");
                     // Carry the real error into Disconnected on failure, and no error after a normal
                     // disconnect.
                     if sig_name == "core_exited" && want_tag == "disconnected" {
-                        match &t.state {
+                        match &t {
                             State::Disconnected {
                                 last_error: Some(e),
                             } => {
@@ -218,7 +204,7 @@ fn transition_matrix_is_exhaustive() {
                     }
                     if sig_name == "disconnected" && want_tag == "disconnected" {
                         assert_eq!(
-                            t.state,
+                            t,
                             State::Disconnected { last_error: None },
                             "{ctx}: normal disconnect must have no failure"
                         );
@@ -232,8 +218,7 @@ fn transition_matrix_is_exhaustive() {
                     );
                 }
                 (got, want) => {
-                    let want_desc = want.map(|(t, a)| (t, a.to_vec()));
-                    panic!("{ctx}: contract mismatch, got {got:?}, expected {want_desc:?}");
+                    panic!("{ctx}: contract mismatch, got {got:?}, expected {want:?}");
                 }
             }
         }
@@ -245,7 +230,7 @@ fn transition_matrix_is_exhaustive() {
 fn proxy_connect_only_reaches_connected_after_core_ready() {
     let started = begin_connect(&State::disconnected(), RunMode::Proxy, node("n1")).unwrap();
     assert_eq!(
-        started.state,
+        started,
         State::Connecting {
             phase: ConnectPhase::PreparingConfig,
             mode: RunMode::Proxy,
@@ -254,29 +239,21 @@ fn proxy_connect_only_reaches_connected_after_core_ready() {
             ready_at_ms: None,
         }
     );
-    assert_eq!(
-        started.actions,
-        vec![Action::PrepareConfig, Action::PublishState]
-    );
-    assert_ne!(started.state.stage(), Stage::Connected);
+    assert_ne!(started.stage(), Stage::Connected);
 
-    let spawned = apply(&started.state, Signal::ConfigReady, 5).unwrap();
-    assert_eq!(tag(&spawned.state), "starting_core");
-    assert_ne!(spawned.state.stage(), Stage::Connected);
+    let spawned = apply(&started, Signal::ConfigReady, 5).unwrap();
+    assert_eq!(tag(&spawned), "starting_core");
+    assert_ne!(spawned.stage(), Stage::Connected);
 
-    let awaiting = apply(&spawned.state, Signal::CoreStarted { pid: 4242 }, 6).unwrap();
-    assert_eq!(tag(&awaiting.state), "awaiting_ready_proxy");
-    assert_eq!(
-        awaiting.actions,
-        vec![Action::AwaitCoreReady, Action::PublishState]
-    );
+    let awaiting = apply(&spawned, Signal::CoreStarted { pid: 4242 }, 6).unwrap();
+    assert_eq!(tag(&awaiting), "awaiting_ready_proxy");
     // The UI cannot report Connected before CoreReady.
-    assert_ne!(awaiting.state.stage(), Stage::Connected);
+    assert_ne!(awaiting.stage(), Stage::Connected);
 
     // Use a different now_ms from at_ms to check that connected_since_ms reflects the observation time.
-    let connected = apply(&awaiting.state, Signal::CoreReady { at_ms: 1111 }, 9999).unwrap();
+    let connected = apply(&awaiting, Signal::CoreReady { at_ms: 1111 }, 9999).unwrap();
     assert_eq!(
-        connected.state,
+        connected,
         State::Connected {
             mode: RunMode::Proxy,
             node_id: node("n1"),
@@ -286,7 +263,7 @@ fn proxy_connect_only_reaches_connected_after_core_ready() {
         }
     );
 
-    let view = to_view(&connected.state, None, None);
+    let view = to_view(&connected, None, None);
     assert_eq!(view.stage, Stage::Connected);
     assert_eq!(view.connected_since_ms, Some(1111));
     assert_eq!(view.datapath.pid, Some(4242));
@@ -300,16 +277,15 @@ fn proxy_connect_only_reaches_connected_after_core_ready() {
 #[test]
 fn tun_connect_requires_routes_before_connected() {
     let t = begin_connect(&State::disconnected(), RunMode::Tun, node("n2")).unwrap();
-    let t = apply(&t.state, Signal::ConfigReady, 1).unwrap();
-    let t = apply(&t.state, Signal::CoreStarted { pid: 11 }, 2).unwrap();
-    let t = apply(&t.state, Signal::CoreReady { at_ms: 111 }, 3).unwrap();
-    assert_eq!(tag(&t.state), "committing_routes");
-    assert_ne!(t.state.stage(), Stage::Connected);
-    assert_eq!(t.actions, vec![Action::CommitRoutes, Action::PublishState]);
+    let t = apply(&t, Signal::ConfigReady, 1).unwrap();
+    let t = apply(&t, Signal::CoreStarted { pid: 11 }, 2).unwrap();
+    let t = apply(&t, Signal::CoreReady { at_ms: 111 }, 3).unwrap();
+    assert_eq!(tag(&t), "committing_routes");
+    assert_ne!(t.stage(), Stage::Connected);
 
-    let t = apply(&t.state, Signal::RoutesCommitted, 777).unwrap();
+    let t = apply(&t, Signal::RoutesCommitted, 777).unwrap();
     assert_eq!(
-        t.state,
+        t,
         State::Connected {
             mode: RunMode::Tun,
             node_id: node("n2"),
@@ -318,7 +294,7 @@ fn tun_connect_requires_routes_before_connected() {
             connected_since_ms: 777,
         }
     );
-    let view = to_view(&t.state, None, None);
+    let view = to_view(&t, None, None);
     assert_eq!(view.stage, Stage::Connected);
     // In TUN mode the core-ready time precedes the committed-routes connection time. Both reflect actual
     // observations.
@@ -353,17 +329,16 @@ fn every_failure_path_lands_in_disconnected_with_error() {
             9,
         )
         .unwrap();
-        match &t.state {
+        match &t {
             State::Disconnected {
                 last_error: Some(recorded),
             } => assert_eq!(recorded, &error),
             other => panic!("{other:?} is not Disconnected with last_error"),
         }
         // Show the recorded error even if the caller did not supply last_error.
-        let view = to_view(&t.state, None, None);
+        let view = to_view(&t, None, None);
         assert_eq!(view.stage, Stage::Disconnected);
         assert_eq!(view.last_error, Some(error));
-        assert!(t.actions.contains(&Action::PublishState));
     }
 }
 
@@ -377,12 +352,11 @@ fn disconnect_flow_reports_no_failure() {
         connected_since_ms: 10,
     };
     let t = apply(&connected, Signal::Disconnected, 11).unwrap();
-    assert_eq!(t.actions, vec![Action::StopCore, Action::PublishState]);
-    assert_eq!(tag(&t.state), "disconnecting_proxy");
+    assert_eq!(tag(&t), "disconnecting_proxy");
 
-    let t2 = apply(&t.state, Signal::Disconnected, 12).unwrap();
-    assert_eq!(t2.state, State::Disconnected { last_error: None });
-    assert_eq!(to_view(&t2.state, None, None).last_error, None);
+    let t2 = apply(&t, Signal::Disconnected, 12).unwrap();
+    assert_eq!(t2, State::Disconnected { last_error: None });
+    assert_eq!(to_view(&t2, None, None).last_error, None);
 }
 
 #[test]
@@ -441,7 +415,7 @@ fn begin_connect_rejects_non_idle_states() {
 }
 
 #[test]
-fn begin_switch_only_from_connected_and_stops_before_reconnecting() {
+fn begin_switch_only_from_connected_and_preserves_mode() {
     let connected = State::Connected {
         mode: RunMode::Tun,
         node_id: node("old"),
@@ -451,7 +425,7 @@ fn begin_switch_only_from_connected_and_stops_before_reconnecting() {
     };
     let t = begin_switch(&connected, node("new")).unwrap();
     assert_eq!(
-        t.state,
+        t,
         State::Connecting {
             phase: ConnectPhase::PreparingConfig,
             mode: RunMode::Tun,
@@ -460,30 +434,21 @@ fn begin_switch_only_from_connected_and_stops_before_reconnecting() {
             ready_at_ms: None,
         }
     );
-    // Stop the old core before preparing the new config. No action may restore the old node.
-    assert_eq!(
-        t.actions,
-        vec![
-            Action::StopCore,
-            Action::PrepareConfig,
-            Action::PublishState
-        ]
-    );
 
     // A failed switch stays Disconnected with last_error. Never restore the old node.
     let error = boom();
-    let mut path = vec![t.state.clone()];
+    let mut path = vec![t.clone()];
     let t1 = apply(&path[0], Signal::ConfigReady, 20).unwrap();
-    path.push(t1.state.clone());
+    path.push(t1.clone());
     let t2 = apply(
-        &t1.state,
+        &t1,
         Signal::CoreExited {
             error: error.clone(),
         },
         21,
     )
     .unwrap();
-    path.push(t2.state.clone());
+    path.push(t2.clone());
     for (i, state) in path.iter().enumerate() {
         match state {
             State::Connected { node_id, .. } => {
@@ -496,7 +461,7 @@ fn begin_switch_only_from_connected_and_stops_before_reconnecting() {
         }
     }
     assert_eq!(
-        t2.state,
+        t2,
         State::Disconnected {
             last_error: Some(error)
         }
@@ -522,7 +487,7 @@ fn transition_never_panics_on_any_pair() {
             match apply(&state, signal, 0) {
                 Ok(t) => {
                     assert!(matches!(
-                        t.state.stage(),
+                        t.stage(),
                         Stage::Disconnected
                             | Stage::Connecting
                             | Stage::Connected
@@ -533,5 +498,5 @@ fn transition_never_panics_on_any_pair() {
             }
         }
     }
-    let _: fn(&State, Signal, u64) -> Result<Transition, ErrorBody> = apply;
+    let _: fn(&State, Signal, u64) -> Result<State, ErrorBody> = apply;
 }

@@ -1,6 +1,6 @@
 //! tp-state: pure connection lifecycle state machine without I/O or tokio.
 //!
-//! Only State::to_view produces a ConnectionView. The UI should show Connected only when the state machine
+//! Only [`to_view`] produces a ConnectionView. The UI should show Connected only when the state machine
 //! has evidence, including when an early exit prevents readiness.
 //!
 //! Test the whole transition matrix without real processes, sockets or clocks.
@@ -83,46 +83,18 @@ pub enum Signal {
     Disconnected,
 }
 
-/// Actions the caller must execute after the transition. The state machine does not perform side effects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
-    PrepareConfig,
-    SpawnCore,
-    AwaitCoreReady,
-    /// Commit default routes in TUN mode.
-    CommitRoutes,
-    /// Stop the data path. This must be idempotent because the process may already have exited.
-    StopCore,
-    /// Publish the new state after each successful transition so the UI can update.
-    PublishState,
-}
-
-/// New state and required actions for a transition.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Transition {
-    pub state: State,
-    pub actions: Vec<Action>,
-}
-
 /// Entry point for a connect intent.
 ///
 /// Signals omit mode and node_id. Allowing ConfigReady alone to start a connection from Disconnected would
 /// leave the target unknown. Bind the user's intent once, then advance via observed signals.
-pub fn begin_connect(
-    state: &State,
-    mode: RunMode,
-    node_id: NodeId,
-) -> Result<Transition, ErrorBody> {
+pub fn begin_connect(state: &State, mode: RunMode, node_id: NodeId) -> Result<State, ErrorBody> {
     match state {
-        State::Disconnected { .. } => Ok(Transition {
-            state: State::Connecting {
-                phase: ConnectPhase::PreparingConfig,
-                mode,
-                node_id,
-                pid: None,
-                ready_at_ms: None,
-            },
-            actions: vec![Action::PrepareConfig, Action::PublishState],
+        State::Disconnected { .. } => Ok(State::Connecting {
+            phase: ConnectPhase::PreparingConfig,
+            mode,
+            node_id,
+            pid: None,
+            ready_at_ms: None,
         }),
         other => Err(conflict(format!(
             "Cannot connect during stage {}; disconnect first",
@@ -135,22 +107,15 @@ pub fn begin_connect(
 ///
 /// Avoid retaining the previous connection as an alternate path. If switching fails, finish Disconnected
 /// with last_error instead of returning to the previous node.
-pub fn begin_switch(state: &State, node_id: NodeId) -> Result<Transition, ErrorBody> {
+pub fn begin_switch(state: &State, node_id: NodeId) -> Result<State, ErrorBody> {
     match state {
-        State::Connected { mode, .. } => Ok(Transition {
-            state: State::Connecting {
-                phase: ConnectPhase::PreparingConfig,
-                mode: *mode,
-                node_id,
-                // The old core is stopping and the new core has not started. Its PID is unknown.
-                pid: None,
-                ready_at_ms: None,
-            },
-            actions: vec![
-                Action::StopCore,
-                Action::PrepareConfig,
-                Action::PublishState,
-            ],
+        State::Connected { mode, .. } => Ok(State::Connecting {
+            phase: ConnectPhase::PreparingConfig,
+            mode: *mode,
+            node_id,
+            // The old core is stopping and the new core has not started. Its PID is unknown.
+            pid: None,
+            ready_at_ms: None,
         }),
         State::Disconnected { .. } => Err(conflict(
             "Not connected; use connect to specify a node and mode",
@@ -164,8 +129,7 @@ pub fn begin_switch(state: &State, node_id: NodeId) -> Result<Transition, ErrorB
 
 /// An invalid transition returns Conflict without changing the caller's state. Such a transition indicates
 /// a caller error.
-pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<Transition, ErrorBody> {
-    use Action::{AwaitCoreReady, CommitRoutes, PublishState, SpawnCore, StopCore};
+pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<State, ErrorBody> {
     use ConnectPhase::{AwaitingReady, CommittingRoutes, PreparingConfig, StartingCore};
 
     // Borrow the signal so the error branch can include it.
@@ -180,15 +144,12 @@ pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<Transition, E
                 ready_at_ms,
             },
             Signal::ConfigReady,
-        ) => Ok(Transition {
-            state: State::Connecting {
-                phase: StartingCore,
-                mode: *mode,
-                node_id: node_id.clone(),
-                pid: *pid,
-                ready_at_ms: *ready_at_ms,
-            },
-            actions: vec![SpawnCore, PublishState],
+        ) => Ok(State::Connecting {
+            phase: StartingCore,
+            mode: *mode,
+            node_id: node_id.clone(),
+            pid: *pid,
+            ready_at_ms: *ready_at_ms,
         }),
         (
             State::Connecting {
@@ -199,15 +160,12 @@ pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<Transition, E
                 ..
             },
             Signal::CoreStarted { pid },
-        ) => Ok(Transition {
-            state: State::Connecting {
-                phase: AwaitingReady,
-                mode: *mode,
-                node_id: node_id.clone(),
-                pid: Some(*pid),
-                ready_at_ms: *ready_at_ms,
-            },
-            actions: vec![AwaitCoreReady, PublishState],
+        ) => Ok(State::Connecting {
+            phase: AwaitingReady,
+            mode: *mode,
+            node_id: node_id.clone(),
+            pid: Some(*pid),
+            ready_at_ms: *ready_at_ms,
         }),
         (
             State::Connecting {
@@ -220,15 +178,12 @@ pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<Transition, E
             Signal::CoreReady { at_ms },
         ) => {
             let pid = *pid;
-            Ok(Transition {
-                state: State::Connected {
-                    mode: RunMode::Proxy,
-                    node_id: node_id.clone(),
-                    pid: pid.ok_or_else(pid_missing)?,
-                    ready_at_ms: *at_ms,
-                    connected_since_ms: *at_ms,
-                },
-                actions: vec![PublishState],
+            Ok(State::Connected {
+                mode: RunMode::Proxy,
+                node_id: node_id.clone(),
+                pid: pid.ok_or_else(pid_missing)?,
+                ready_at_ms: *at_ms,
+                connected_since_ms: *at_ms,
             })
         }
         (
@@ -240,15 +195,12 @@ pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<Transition, E
                 ..
             },
             Signal::CoreReady { at_ms },
-        ) => Ok(Transition {
-            state: State::Connecting {
-                phase: CommittingRoutes,
-                mode: RunMode::Tun,
-                node_id: node_id.clone(),
-                pid: *pid,
-                ready_at_ms: Some(*at_ms),
-            },
-            actions: vec![CommitRoutes, PublishState],
+        ) => Ok(State::Connecting {
+            phase: CommittingRoutes,
+            mode: RunMode::Tun,
+            node_id: node_id.clone(),
+            pid: *pid,
+            ready_at_ms: Some(*at_ms),
         }),
         (
             State::Connecting {
@@ -262,41 +214,20 @@ pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<Transition, E
         ) => {
             let pid = *pid;
             let ready_at_ms = *ready_at_ms;
-            Ok(Transition {
-                state: State::Connected {
-                    mode: *mode,
-                    node_id: node_id.clone(),
-                    pid: pid.ok_or_else(pid_missing)?,
-                    ready_at_ms: ready_at_ms.ok_or_else(ready_missing)?,
-                    connected_since_ms: now_ms,
-                },
-                actions: vec![PublishState],
+            Ok(State::Connected {
+                mode: *mode,
+                node_id: node_id.clone(),
+                pid: pid.ok_or_else(pid_missing)?,
+                ready_at_ms: ready_at_ms.ok_or_else(ready_missing)?,
+                connected_since_ms: now_ms,
             })
         }
 
         // Failures enter Disconnected with their actual cause.
-        (
-            State::Connecting {
-                phase: PreparingConfig,
-                ..
-            },
-            Signal::CoreExited { error },
-        ) => {
-            // The core never started, so there is nothing to stop.
-            Ok(Transition {
-                state: State::Disconnected {
-                    last_error: Some(error.clone()),
-                },
-                actions: vec![PublishState],
-            })
-        }
         (State::Connecting { .. }, Signal::CoreExited { error })
         | (State::Disconnecting { .. }, Signal::CoreExited { error })
-        | (State::Connected { .. }, Signal::CoreExited { error }) => Ok(Transition {
-            state: State::Disconnected {
-                last_error: Some(error.clone()),
-            },
-            actions: vec![StopCore, PublishState],
+        | (State::Connected { .. }, Signal::CoreExited { error }) => Ok(State::Disconnected {
+            last_error: Some(error.clone()),
         }),
 
         // Disconnect enters Disconnecting before Disconnected.
@@ -305,31 +236,24 @@ pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<Transition, E
                 mode, node_id, pid, ..
             },
             Signal::Disconnected,
-        ) => Ok(Transition {
-            state: State::Disconnecting {
-                mode: *mode,
-                node_id: node_id.clone(),
-                pid: Some(*pid),
-            },
-            actions: vec![StopCore, PublishState],
+        ) => Ok(State::Disconnecting {
+            mode: *mode,
+            node_id: node_id.clone(),
+            pid: Some(*pid),
         }),
         (
             State::Connecting {
                 mode, node_id, pid, ..
             },
             Signal::Disconnected,
-        ) => Ok(Transition {
-            state: State::Disconnecting {
-                mode: *mode,
-                node_id: node_id.clone(),
-                pid: *pid,
-            },
-            actions: vec![StopCore, PublishState],
+        ) => Ok(State::Disconnecting {
+            mode: *mode,
+            node_id: node_id.clone(),
+            pid: *pid,
         }),
-        (State::Disconnecting { .. }, Signal::Disconnected) => Ok(Transition {
-            state: State::Disconnected { last_error: None },
-            actions: vec![PublishState],
-        }),
+        (State::Disconnecting { .. }, Signal::Disconnected) => {
+            Ok(State::Disconnected { last_error: None })
+        }
 
         // Every remaining state/signal pair is invalid.
         _ => Err(conflict(format!(

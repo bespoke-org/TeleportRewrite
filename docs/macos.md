@@ -26,7 +26,9 @@ If the daemon becomes unavailable, **Check Again** reopens the status connection
 1. The helper restores outstanding network changes before serving requests. Once it binds `/var/run/teleport-helper.sock` and sets permissions, it posts a [Darwin notification](../crates/tp-helperproto/src/ready.rs). When opening a new tunnel the daemon can wait up to ten seconds for this signal. It repeats only the socket open. The helper still [verifies the peer](../crates/tp-helperd/src/trust.rs) using its audit token and the embedded signing requirement.
 2. The daemon checks the independent [helper protocol](../crates/tp-helperproto/src/lib.rs) with Status and discovers the physical uplink. TunUp creates the interface. TakeTunFd transfers the descriptor with SCM_RIGHTS. Closing the socket discards an unclaimed session.
 3. [tp-datapath](../crates/tp-datapath/src/lib.rs) makes the descriptor inheritable by Xray. Xray validates the TUN configuration during startup. Only after readiness does the daemon request CommitRoutes. The helper installs bypass routes before the default routes and records the previous DNS configuration. The current resolver is 1.1.1.1 through the selected node.
-4. During disconnect the daemon stops Xray and asks the helper to undo that session's changes. It stays in Disconnecting until cleanup succeeds. If interrupted, the daemon finishes cleanup on its next launch before accepting requests. See [session flow](../crates/tp-daemon/src/flow.rs) and [rollback](../crates/tp-macosnet/src/imp/mod.rs).
+4. During disconnect the daemon stops Xray and asks the helper to undo that session's changes. It stays in Disconnecting until cleanup succeeds. If interrupted, the daemon finishes cleanup on its next launch before accepting requests. See [session cleanup](../crates/tp-daemon/src/session/cleanup.rs) and [rollback](../crates/tp-macosnet/src/imp/mod.rs).
+
+The daemon gives Xray five seconds to exit after SIGTERM and another three after SIGKILL. If it cannot confirm exit, it attempts network rollback and exits with an error. It keeps the session record if the helper cannot confirm cleanup.
 
 ## Local files
 

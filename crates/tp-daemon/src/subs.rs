@@ -31,7 +31,7 @@ use std::path::Path;
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
 use tp_contract::model::{SubscriptionId, SubscriptionView};
 
-use crate::StoredNode;
+use crate::storage::StoredNode;
 
 /// Use an absolute path because GUI launches can have a different PATH.
 const CURL_BIN: &str = "/usr/bin/curl";
@@ -382,13 +382,8 @@ mod tests {
     #[test]
     fn view_reports_the_real_node_count() {
         let mut one = record("sub-1", "https://a.com");
-        one.nodes.push(StoredNode {
-            id: "n1".into(),
-            name: "n1".into(),
-            protocol: "vless".into(),
-            endpoint: "a.example.com:443".into(),
-            outbound: serde_json::json!({ "protocol": "vless" }),
-        });
+        let nodes = tp_subs::parse_links("trojan://test@a.example.com:443#n1").unwrap();
+        one.nodes.push(StoredNode::from(&nodes[0]));
         let view = view(&one);
         assert_eq!(view.node_count, 1);
         assert_eq!(view.id.as_str(), "sub-1");
@@ -406,11 +401,11 @@ mod tests {
 
         let records = vec![record("sub-1", "https://example.com/sub?token=SECRET")];
         // Daemon startup owns directory creation.
-        let error = crate::write_json(&path, &records).unwrap_err();
+        let error = crate::storage::write_json(&path, &records).unwrap_err();
         assert_eq!(error.code, ErrorCode::Io);
         assert!(!dir.exists());
         std::fs::create_dir(&dir).expect("create test state directory");
-        crate::write_json(&path, &records).expect("persist records");
+        crate::storage::write_json(&path, &records).expect("persist records");
 
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
         assert_eq!(

@@ -1,0 +1,441 @@
+//! Exercise the real client, owner and child process with an isolated helper socket.
+//! A socket pair stands in for utun. Closing the test end makes the child exit.
+
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream as Tunnel;
+use std::time::Duration;
+
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{oneshot, watch};
+use tokio::time::timeout;
+use tp_contract::error::{ErrorBody, ErrorCode};
+use tp_contract::model::{ConnectPhase, ConnectionView, NodeId, RunMode, Stage};
+use tp_contract::protocol::{Request, Response};
+use tp_helperproto::{Request as Call, Response as Reply, SessionRef};
+use tp_ipc::Client;
+
+use crate::helper::tests::{
+    accept_status, daemon_config, read_request_frame, send_fd, write_response_frame,
+};
+use crate::{Daemon, DaemonConfig};
+
+const DEADLINE: Duration = Duration::from_secs(8);
+
+struct Fixture {
+    config: DaemonConfig,
+    listener: UnixListener,
+    client: Client,
+    nodes: Vec<NodeId>,
+    view: watch::Receiver<ConnectionView>,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), ErrorBody>>,
+}
+
+impl Fixture {
+    async fn start(tag: &str) -> Self {
+        let mut config = daemon_config(tag);
+        let socket = config.state_dir.join("h");
+        config.xray_bin = config.state_dir.join("fake-xray");
+        std::fs::write(
+            &config.subscription_file,
+            "trojan://test@127.0.0.1:443#first\ntrojan://test@127.0.0.1:444#second",
+        )
+        .unwrap();
+        std::fs::write(
+            &config.xray_bin,
+            r#"#!/bin/sh
+if [ "$1" = version ]; then echo fake-xray; exit 0; fi
+exec python3 -c '
+import json, os, socket, sys
+api = next(i for i in json.load(open(sys.argv[1]))["inbounds"] if i["tag"] == "api")
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((api["listen"], api["port"]))
+s.listen()
+os.read(int(os.environ["XRAY_TUN_FD"]), 1)
+sys.exit(1)
+' "$3"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&config.xray_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        tp_settings::save(
+            &config.settings_path(),
+            &tp_settings::Settings {
+                socks_listen: format!("127.0.0.1:{}", port - 1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let daemon = Daemon::bootstrap_with_helper(config.clone(), &socket)
+            .await
+            .unwrap();
+        let view = daemon.shared.bus.watch_connection();
+        let nodes = daemon
+            .shared
+            .list_nodes()
+            .await
+            .into_iter()
+            .map(|n| n.id)
+            .collect::<Vec<_>>();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let bound = daemon.bind().await.unwrap();
+        let (stop, stopping) = oneshot::channel();
+        let task = tokio::spawn(bound.serve(stopping));
+        let client = Client::connect(&config.socket_path, "test").await.unwrap();
+        let request = Request::Connect {
+            node_id: nodes[0].clone(),
+            mode: RunMode::Tun,
+        };
+        assert_eq!(client.request(request).await.unwrap(), Response::Accepted);
+        Self {
+            config,
+            listener,
+            client,
+            nodes,
+            view,
+            stop,
+            task,
+        }
+    }
+
+    fn recorded(&self) -> bool {
+        self.config.state_dir.join("tun-session.json").exists()
+    }
+
+    async fn status(&self) -> ConnectionView {
+        let Response::Status(view) = self.client.request(Request::Status).await.unwrap() else {
+            panic!("expected status")
+        };
+        view
+    }
+
+    async fn wait_for(&mut self, stage: Stage) -> ConnectionView {
+        self.view
+            .wait_for(|v| v.stage == stage)
+            .await
+            .unwrap()
+            .clone()
+    }
+
+    async fn prepare(&self, session: &SessionRef) -> (UnixStream, Tunnel) {
+        let mut stream = accept_status(&self.listener, None).await;
+        assert_eq!(
+            read_request_frame(&mut stream).await,
+            Call::DiscoverPhysical
+        );
+        write_response_frame(
+            &mut stream,
+            &Reply::PhysicalUplink {
+                interface: "en0".into(),
+                gateway: Some("192.0.2.1".parse().unwrap()),
+            },
+        )
+        .await;
+        assert!(matches!(
+            read_request_frame(&mut stream).await,
+            Call::TunUp { .. }
+        ));
+        write_response_frame(
+            &mut stream,
+            &Reply::TunUp {
+                session: session.clone(),
+            },
+        )
+        .await;
+        assert_eq!(
+            read_request_frame(&mut stream).await,
+            Call::TakeTunFd {
+                session: session.clone()
+            }
+        );
+        write_response_frame(
+            &mut stream,
+            &Reply::TakeTunFd {
+                session: session.clone(),
+            },
+        )
+        .await;
+        let (control, fd) = Tunnel::pair().unwrap();
+        send_fd(stream.as_raw_fd(), fd.as_raw_fd()).unwrap();
+        assert_eq!(
+            read_request_frame(&mut stream).await,
+            Call::CommitRoutes {
+                session: session.clone()
+            }
+        );
+        assert_eq!(
+            self.status().await.phase,
+            Some(ConnectPhase::CommittingRoutes)
+        );
+        (stream, control)
+    }
+
+    async fn connect(&mut self, session: &SessionRef) -> Tunnel {
+        let (mut stream, control) = self.prepare(session).await;
+        write_response_frame(&mut stream, &Reply::Ok).await;
+        let view = self.wait_for(Stage::Connected).await;
+        assert_eq!(view.mode, Some(RunMode::Tun));
+        control
+    }
+
+    async fn down(&self, session: &SessionRef, restarted: bool) -> UnixStream {
+        let active = (!restarted).then_some(session);
+        let mut stream = accept_status(&self.listener, active).await;
+        assert_eq!(
+            read_request_frame(&mut stream).await,
+            Call::TunDown {
+                session: session.clone()
+            }
+        );
+        assert!(self.recorded());
+        stream
+    }
+
+    async fn finish(self) {
+        assert!(!self.recorded());
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+        std::fs::remove_dir_all(self.config.state_dir).unwrap();
+    }
+}
+
+fn session(id: &str) -> SessionRef {
+    SessionRef {
+        id: id.into(),
+        interface: "utun-test".into(),
+    }
+}
+
+fn failed_dns() -> Reply {
+    Reply::Error {
+        error: ErrorBody::new(ErrorCode::Io, "DNS restore failed"),
+    }
+}
+
+#[tokio::test]
+async fn failed_commit_waits_for_confirmed_teardown() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("commit").await;
+        let owned = session("first");
+        let (stream, _child) = f.prepare(&owned).await;
+        drop(stream); // The helper may have applied routes before losing the reply.
+        for reply in [failed_dns(), Reply::Ok] {
+            let mut cleanup = f.down(&owned, false).await;
+            assert_eq!(f.status().await.stage, Stage::Disconnecting);
+            write_response_frame(&mut cleanup, &reply).await;
+        }
+        let error = f.wait_for(Stage::Disconnected).await.last_error.unwrap();
+        assert_eq!(error.code, ErrorCode::Io);
+        assert!(error.message.contains("peer closed"), "{error}");
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn core_exit_waits_for_tunnel_cleanup() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("crash").await;
+        let owned = session("first");
+        drop(f.connect(&owned).await);
+        let mut first = f.down(&owned, false).await;
+        assert_eq!(f.status().await.stage, Stage::Disconnecting);
+        write_response_frame(&mut first, &failed_dns()).await;
+        let mut next = f.down(&owned, false).await;
+        assert_eq!(f.status().await.stage, Stage::Disconnecting);
+        write_response_frame(&mut next, &Reply::Ok).await;
+        let error = f.wait_for(Stage::Disconnected).await.last_error.unwrap();
+        assert_eq!(error.code, ErrorCode::CoreExitedEarly);
+        let detail = error.detail.unwrap();
+        assert_eq!(detail["exit_code"], 1);
+        assert_eq!(detail["reason"], "connection_interrupted");
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_after_helper_restart() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("disconnect").await;
+        let owned = session("first");
+        let _child = f.connect(&owned).await;
+        assert_eq!(
+            f.client.request(Request::Disconnect).await.unwrap(),
+            Response::Accepted
+        );
+        drop(f.down(&owned, false).await);
+        let mut next = f.down(&owned, true).await;
+        assert_eq!(f.status().await.stage, Stage::Disconnecting);
+        write_response_frame(&mut next, &Reply::Ok).await;
+        assert!(f.wait_for(Stage::Disconnected).await.last_error.is_none());
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn switch_waits_for_teardown_and_preserves_mode() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("switch").await;
+        let first = session("first");
+        let second = session("second");
+        let _old = f.connect(&first).await;
+        let target = f.nodes[1].clone();
+        let switch = Request::SwitchNode {
+            node_id: target.clone(),
+        };
+        assert_eq!(f.client.request(switch).await.unwrap(), Response::Accepted);
+        let mut down = f.down(&first, false).await;
+        assert_eq!(f.status().await.stage, Stage::Disconnecting);
+        write_response_frame(&mut down, &Reply::Ok).await;
+        let _new = f.connect(&second).await;
+        assert_eq!(f.status().await.node_id, Some(target));
+        f.client.request(Request::Disconnect).await.unwrap();
+        write_response_frame(&mut f.down(&second, false).await, &Reply::Ok).await;
+        f.wait_for(Stage::Disconnected).await;
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_during_switch_teardown_cancels_the_replacement() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("cancel").await;
+        let owned = session("first");
+        let _old = f.connect(&owned).await;
+        let switch = Request::SwitchNode {
+            node_id: f.nodes[1].clone(),
+        };
+        assert_eq!(f.client.request(switch).await.unwrap(), Response::Accepted);
+        let mut down = f.down(&owned, false).await;
+        assert_eq!(
+            f.client.request(Request::Disconnect).await.unwrap(),
+            Response::Accepted
+        );
+        assert_eq!(f.status().await.stage, Stage::Disconnecting);
+        write_response_frame(&mut down, &Reply::Ok).await;
+
+        // A second helper connection would mean it started setting up the replacement.
+        tokio::select! {
+            biased;
+            _ = f.listener.accept() => panic!("started a replacement after disconnect"),
+            view = f.view.wait_for(|v| v.stage == Stage::Disconnected) => {
+                assert!(view.unwrap().last_error.is_none());
+            }
+        }
+        assert_eq!(f.status().await.stage, Stage::Disconnected);
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_interrupts_route_commit_and_rejected_connect_preserves_selection() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("busy").await;
+        let owned = session("first");
+        let (_unanswered, _child) = f.prepare(&owned).await;
+        let other = Request::Connect {
+            node_id: f.nodes[1].clone(),
+            mode: RunMode::Tun,
+        };
+        assert_eq!(
+            f.client.request(other).await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        let Response::Settings(settings) = f.client.request(Request::GetSettings).await.unwrap()
+        else {
+            panic!("expected settings")
+        };
+        assert_eq!(settings.selected_node.as_ref(), Some(&f.nodes[0]));
+        assert_eq!(
+            f.client.request(Request::Disconnect).await.unwrap(),
+            Response::Accepted
+        );
+        // No commit reply arrives. The owner must still close the core and restore networking.
+        write_response_frame(&mut f.down(&owned, false).await, &Reply::Ok).await;
+        f.wait_for(Stage::Disconnected).await;
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_during_route_commit_reaps_core_before_cleanup() {
+    timeout(DEADLINE, async {
+        let f = Fixture::start("pending").await;
+        let owned = session("first");
+        let (_unanswered, mut control) = f.prepare(&owned).await;
+        f.stop.send(()).unwrap();
+
+        let mut cleanup = accept_status(&f.listener, Some(&owned)).await;
+        assert_eq!(
+            read_request_frame(&mut cleanup).await,
+            Call::TunDown { session: owned }
+        );
+        control.set_nonblocking(true).unwrap();
+        assert_eq!(std::io::Read::read(&mut control, &mut [0]).unwrap(), 0);
+        write_response_frame(&mut cleanup, &Reply::Ok).await;
+        f.task.await.unwrap().unwrap();
+        assert!(!f.config.state_dir.join("tun-session.json").exists());
+        std::fs::remove_dir_all(f.config.state_dir).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn restart_finishes_failed_shutdown() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("shutdown").await;
+        let owned = session("first");
+        let _child = f.connect(&owned).await;
+        f.client.request(Request::Disconnect).await.unwrap();
+        let interrupted = f.down(&owned, false).await;
+        f.stop.send(()).unwrap();
+        drop(interrupted);
+        let socket = f.config.state_dir.join("h");
+        let mut last = accept_status(&f.listener, Some(&owned)).await;
+        let down = Call::TunDown {
+            session: owned.clone(),
+        };
+        assert_eq!(read_request_frame(&mut last).await, down);
+        assert!(
+            matches!(Daemon::bootstrap_with_helper(f.config.clone(), &socket).await,
+            Err(error) if error.code == ErrorCode::Conflict)
+        );
+        write_response_frame(&mut last, &failed_dns()).await;
+        let error = f.task.await.unwrap().unwrap_err();
+        assert_eq!(error.message, "DNS restore failed");
+        let recovery = async {
+            let mut next = accept_status(&f.listener, Some(&owned)).await;
+            assert_eq!(read_request_frame(&mut next).await, down);
+            write_response_frame(&mut next, &Reply::Ok).await;
+        };
+        let (result, ()) = tokio::join!(
+            Daemon::bootstrap_with_helper(f.config.clone(), &socket),
+            recovery
+        );
+        let restarted = result.unwrap();
+        assert_eq!(restarted.shared.bus.connection().stage, Stage::Disconnected);
+        assert!(!f.config.state_dir.join("tun-session.json").exists());
+        std::fs::remove_dir_all(f.config.state_dir).unwrap();
+    })
+    .await
+    .unwrap();
+}
