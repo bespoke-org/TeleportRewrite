@@ -49,7 +49,20 @@ test-xray:
     cargo test --locked -p tp-xrayconf --test xray_accepts_generated_config -- --ignored
     cargo test --locked -p tp-daemon --test e2e_real_xray -- --ignored
 
-# Treat warnings in both languages as errors.
+# Format the Rust workspace and the macOS package.
+fmt: fmt-rust fmt-swift
+
+# Format all Rust crates.
+fmt-rust:
+    cargo fmt --all
+
+# Format Swift sources, tests and the package manifest.
+fmt-swift:
+    xcrun swift-format format --in-place --recursive macos/Package.swift macos/Sources macos/Tests
+
+# Check formatting and treat warnings in both languages as errors.
 lint:
+    cargo fmt --all --check
+    xcrun swift-format lint --strict --recursive macos/Package.swift macos/Sources macos/Tests
     cargo clippy --locked --workspace --all-targets -- -D warnings
     swift build --package-path macos --build-tests -Xswiftc -warnings-as-errors

@@ -11,16 +11,23 @@ struct DaemonRequest: Encodable, Sendable {
 
     private struct Body: Encodable, Sendable {
         let op: String
-        var client_version: String?
-        var protocol_version: UInt32?
+        var clientVersion: String?
+        var protocolVersion: UInt32?
         var topics: [String]?
         var patch: [String: String]?
-        var node_id: String?
+        var nodeID: String?
         var mode: RunMode?
+
+        private enum CodingKeys: String, CodingKey {
+            case op, topics, patch, mode
+            case clientVersion = "client_version"
+            case protocolVersion = "protocol_version"
+            case nodeID = "node_id"
+        }
     }
 
     static func hello(_ version: String) -> Self {
-        Self(id: 1, request: Body(op: "hello", client_version: version, protocol_version: 1))
+        Self(id: 1, request: Body(op: "hello", clientVersion: version, protocolVersion: 1))
     }
     static let subscribe = Self(id: 2, request: Body(op: "subscribe", topics: ["state", "notice"]))
     static let status = Self(id: 3, request: Body(op: "status"))
@@ -30,8 +37,8 @@ struct DaemonRequest: Encodable, Sendable {
     static func change(_ change: ConnectionChange) -> Self {
         switch change {
         case .save(let id): Self(id: 6, request: Body(op: "patch_settings", patch: ["selected_node": id]))
-        case .switchTo(let id): Self(id: 7, request: Body(op: "switch_node", node_id: id))
-        case .connect(let id): Self(id: 8, request: Body(op: "connect", node_id: id, mode: .tun))
+        case .switchTo(let id): Self(id: 7, request: Body(op: "switch_node", nodeID: id))
+        case .connect(let id): Self(id: 8, request: Body(op: "connect", nodeID: id, mode: .tun))
         case .disconnect: Self(id: 9, request: Body(op: "disconnect"))
         }
     }
@@ -76,13 +83,15 @@ struct IncomingFrame: Decodable {
         case settings(String?), ok, accepted
 
         private enum CodingKeys: String, CodingKey {
-            case result, protocol_version, topics, nodes, selected_node
+            case result, topics, nodes
+            case protocolVersion = "protocol_version"
+            case selectedNode = "selected_node"
         }
 
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             switch try values.decode(String.self, forKey: .result) {
-            case "hello" where try values.decode(UInt32.self, forKey: .protocol_version) == 1:
+            case "hello" where try values.decode(UInt32.self, forKey: .protocolVersion) == 1:
                 self = .hello
             case "subscribed" where try values.decode([String].self, forKey: .topics).contains("state"):
                 self = .subscribed
@@ -91,7 +100,7 @@ struct IncomingFrame: Decodable {
             case "nodes":
                 self = .nodes(try values.decode([Destination].self, forKey: .nodes))
             case "settings":
-                self = .settings(try values.decodeIfPresent(String.self, forKey: .selected_node))
+                self = .settings(try values.decodeIfPresent(String.self, forKey: .selectedNode))
             case "ok": self = .ok
             case "accepted": self = .accepted
             default:

@@ -37,7 +37,10 @@ Run `just` to list the commands. Run them from the checkout or any subdirectory.
 | `just test-rust` / `just test-swift` | Run either language's tests independently. The Rust suite also runs on Linux. |
 | `just test-integration` | Launch a temporary Rust daemon, read its state from Swift and save a destination. |
 | `just test-xray` | Validate generated configs, probe diagnostics and a loopback data transfer with real Xray. Set `TP_XRAY_BIN` or put `xray` on PATH. |
-| `just lint` | Run Clippy and compile the Swift app and tests with warnings treated as errors. |
+| `just fmt` | Format both languages. Use `just fmt-rust` or `just fmt-swift` for one language. |
+| `just lint` | Check formatting, run Clippy and compile the Swift app and tests with warnings treated as errors. |
+
+Swift uses Xcode’s `swift-format` with [100 columns and four-space indentation](macos/.swift-format). Rust uses the default workspace settings for `rustfmt`.
 
 The tests use temporary state and local sockets. They do not establish a system VPN. For manual daemon development see [standalone mode](docs/ipc.md#standalone-mode).
 
