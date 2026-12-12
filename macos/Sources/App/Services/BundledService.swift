@@ -55,7 +55,7 @@ nonisolated protocol DaemonService: Sendable {
 }
 
 nonisolated protocol UserAgent: DaemonService {
-    func restartUserAgent() async -> AgentState
+    func reregister() async -> AgentState
 }
 
 actor BundledService: UserAgent {
@@ -72,8 +72,15 @@ actor BundledService: UserAgent {
             }
     }
 
+    func unregister() async throws {
+        // macOS can return EPERM when unregistering a helper that was never set up.
+        let status = service.status
+        if status == .notRegistered || status == .notFound { return }
+        try await service.unregister()
+    }
+
     /// Repair a stale launchd job after the app moves or its development signature changes.
-    func restartUserAgent() async -> AgentState {
+    func reregister() async -> AgentState {
         if service.status == .enabled {
             do { try await service.unregister() } catch {
                 return .failure(error.localizedDescription)

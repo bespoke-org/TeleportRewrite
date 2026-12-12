@@ -12,12 +12,16 @@ run: build
     open macos/.build/Teleport.app
 
 # Install a new copy in /Applications/TeleportRewrite.app.
-install: build
+install:
     ./macos/install.sh install
 
 # Replace an existing installation and restart its registered services.
-reinstall: build
+reinstall:
     ./macos/install.sh reinstall
+
+# Remove Teleport Rewrite and its services, keeping settings and destinations.
+uninstall:
+    ./macos/install.sh uninstall
 
 # Run a CLI command against the per-user daemon or TP_SOCKET.
 cli +args:

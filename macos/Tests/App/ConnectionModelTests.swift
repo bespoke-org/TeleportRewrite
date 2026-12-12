@@ -782,7 +782,7 @@ private actor TestService: UserAgent {
         state = result
         return result
     }
-    func restartUserAgent() -> AgentState {
+    func reregister() -> AgentState {
         restarts += 1
         return .enabled
     }

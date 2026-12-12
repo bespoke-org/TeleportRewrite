@@ -1,6 +1,37 @@
 import SwiftUI
 
 @main
+enum TeleportMain {
+    static func main() async {
+        // Manage SMAppService registrations from their owning bundle.
+        // Do this before constructing the menu, which starts observing the agent.
+        let role: BundledService.Role
+        switch CommandLine.arguments.dropFirst().first {
+        case "--unregister-services":
+            do {
+                try await BundledService(.userAgent).unregister()
+                try await BundledService(.networkHelper).unregister()
+            } catch {
+                print("Could not unregister Teleport services. \(error.localizedDescription)")
+                exit(EXIT_FAILURE)
+            }
+            return
+        case "--repair-agent": role = .userAgent
+        case "--repair-helper": role = .networkHelper
+        default: return TeleportApp.main()
+        }
+
+        switch await BundledService(role).reregister() {
+        case .enabled: break
+        case .requiresApproval:
+            print("Allow Teleport in System Settings → Login Items & Extensions.")
+        case .failed:
+            print("Could not renew the Teleport service registration for \(role).")
+            exit(EXIT_FAILURE)
+        }
+    }
+}
+
 struct TeleportApp: App {
     @State private var model = ConnectionModel()
 

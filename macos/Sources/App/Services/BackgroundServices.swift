@@ -31,7 +31,7 @@ final class BackgroundServices {
             guard !Task.isCancelled else { return }
             var state =
                 action == .restart
-                ? await agent.restartUserAgent() : await agent.check(retry: action == .retry)
+                ? await agent.reregister() : await agent.check(retry: action == .retry)
             while !Task.isCancelled {
                 self?.isRestartingAgent = false
                 self?.agentState = state

@@ -6,12 +6,21 @@
 
 - `just build` creates `macos/.build/Teleport.app`. `just run` opens that development bundle.
 - `just install` installs and opens `/Applications/TeleportRewrite.app`. It refuses to overwrite an existing app. This path keeps a separate `/Applications/Teleport.app` untouched.
-- `just reinstall` replaces the installed copy, restarts registered jobs and opens the updated menu. Disconnect Rewrite first. The installer checks the managed daemon's status and asks for sudo if the system helper is registered. It preserves subscriptions, settings and service registrations.
+- `just reinstall` replaces the installed copy, restarts registered jobs and opens the updated menu. Disconnect Rewrite first. The installer checks the managed daemon's status and uses sudo to restart a running system helper. It preserves subscriptions and settings.
+- `just uninstall` quits the menu, unregisters the agent and helper, and moves Teleport Rewrite to the Trash. It removes stale sockets, the generated `xray.json`, app caches and the empty helper directory. Disconnect Rewrite first. Uninstall stops if tunnel recovery is pending. It can ask for sudo to clean up the system helper's files.
 - Pick one location for registration. If you have been running the installed copy, use `just reinstall` to test an update. Opening a second development bundle does not replace running services.
 
 The short version comes from `workspace.package.version` in [Cargo.toml](../Cargo.toml). Regenerate Cargo.lock after a version bump. The build number defaults to the current Git commit count, or 1 outside Git. Set `BUILD_NUMBER` to supply a specific number, especially with shallow history.
 
-The default signature is ad hoc. For local Apple Development signing use `CODE_SIGN_IDENTITY="Apple Development" just build`. For distribution, use a Developer ID Application identity and notarize and staple separately. The script verifies signatures and stops before distribution.
+New builds default to ad-hoc signing. For local Apple Development signing use `CODE_SIGN_IDENTITY="Apple Development" just install`. When the installed app or its registered services specify a signing team, `just reinstall` defaults to Apple Development and verifies that the app, daemon and helper match that team before replacing anything. Set `CODE_SIGN_IDENTITY` explicitly to select a particular certificate. For distribution, use a Developer ID Application identity and notarize and staple separately.
+
+If an earlier reinstall left the menu on **Checking connection…** because macOS rejected the services at launch, run `just reinstall` again. For a job that failed to spawn with exit 78 and has no process, the installer checks for outstanding tunnel cleanup and asks the newly installed app to renew that registration. If macOS removes the old job but rejects the replacement, the installer retries once. The menu can still open while the helper needs approval. In **System Settings → General → Login Items**, enable **TeleportRewrite.app** under Background Activity. If helper setup is still incomplete, open **Teleport Settings → Permissions** to retry it.
+
+### Installing again after uninstall
+
+`just install` reuses your settings, selected destination, imported nodes and subscriptions. Uninstall saves the signing team in the app preferences so the next install can verify the same team unless you override `CODE_SIGN_IDENTITY`. macOS may ask you to approve background activity again when the services register. The helper registers on demand.
+
+For older versions without an unregister command, `just uninstall` builds a matching signed copy and runs its command temporarily at the installed path. You can uninstall those versions directly.
 
 ## Service ownership
 

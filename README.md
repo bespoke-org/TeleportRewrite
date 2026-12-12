@@ -33,6 +33,7 @@ Run `just` to list the commands. Run them from the checkout or any subdirectory.
 | --- | --- |
 | `just build` / `just run` | Build the signed development bundle at `macos/.build/Teleport.app`, optionally opening it. |
 | `just install` / `just reinstall` | Install or replace `/Applications/TeleportRewrite.app`. See [service lifecycle](docs/macos.md). |
+| `just uninstall` | Unregister both services and remove Teleport Rewrite. Keep settings, subscriptions and destinations for the next install. |
 | `just test` | Run the Rust workspace, Swift tests and a Swift-to-Rust integration test without Xray. |
 | `just test-rust` / `just test-swift` | Run either language's tests independently. The Rust suite also runs on Linux. |
 | `just test-integration` | Launch a temporary Rust daemon, read its state from Swift and save a destination. |
