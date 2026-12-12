@@ -7,7 +7,6 @@ Teleport is a native macOS menu bar app for connecting to a VPN through Xray. A 
 Use macOS 26+, Swift 6.2+, Rust 1.88+ with Cargo, and [just](https://just.systems/). The workspace uses the stable Rust toolchain. Install Xray separately before connecting. The background daemon searches Homebrew and system directories.
 
 ```sh
-just build
 just run
 ```
 
@@ -34,14 +33,16 @@ Run `just` to list the commands. Run them from the checkout or any subdirectory.
 | `just build` / `just run` | Build the signed development bundle at `macos/.build/Teleport.app`, optionally opening it. |
 | `just install` / `just reinstall` | Install or replace `/Applications/TeleportRewrite.app`. See [service lifecycle](docs/macos.md). |
 | `just uninstall` | Unregister both services and remove Teleport Rewrite. Keep settings, subscriptions and destinations for the next install. |
+| `just cli <command>` | Run a command against the user daemon. See [IPC](docs/ipc.md) for socket options. |
+| `just logs [lines]` | Show the most recent daemon logs. Defaults to 100 lines. |
 | `just test` | Run the Rust workspace, Swift tests and a Swift-to-Rust integration test without Xray. |
-| `just test-rust` / `just test-swift` | Run either language's tests independently. The Rust suite also runs on Linux. |
-| `just test-integration` | Launch a temporary Rust daemon, read its state from Swift and save a destination. |
 | `just test-xray` | Validate generated configs, probe diagnostics and a loopback data transfer with real Xray. Set `TP_XRAY_BIN` or put `xray` on PATH. |
-| `just fmt` | Format both languages. Use `just fmt-rust` or `just fmt-swift` for one language. |
+| `just fmt` | Format both the Rust workspace and the macOS package. |
 | `just lint` | Check formatting, run Clippy and compile the Swift app and tests with warnings treated as errors. |
 
 Swift uses Xcode’s `swift-format` with [100 columns and four-space indentation](macos/.swift-format). Rust uses the default workspace settings for `rustfmt`.
+
+To run one suite, use `just test-rust`, `just test-swift` or `just test-integration`. These commands are omitted from the default list. The Rust suite also runs on Linux.
 
 The tests use temporary state and local sockets. They do not establish a system VPN. For manual daemon development see [standalone mode](docs/ipc.md#standalone-mode).
 

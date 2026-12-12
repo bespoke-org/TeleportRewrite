@@ -1,72 +1,81 @@
 set positional-arguments
 
+[private]
 default:
-    @just --list
+    @just --list --unsorted
 
 # Build and sign the app, daemon and helper.
+[group('Development')]
 build:
     ./macos/build.sh
 
-# Launch the development bundle.
+# Build and launch the development bundle.
+[group('Development')]
 run: build
     open macos/.build/Teleport.app
 
 # Install a new copy in /Applications/TeleportRewrite.app.
+[group('Installation')]
 install:
     ./macos/install.sh install
 
 # Replace an existing installation and restart its registered services.
+[group('Installation')]
 reinstall:
     ./macos/install.sh reinstall
 
-# Remove Teleport Rewrite and its services, keeping settings and destinations.
+# Remove Rewrite and its services. Keep settings and destinations.
+[group('Installation')]
 uninstall:
     ./macos/install.sh uninstall
 
 # Run a CLI command against the per-user daemon or TP_SOCKET.
+[group('Diagnostics')]
 cli +args:
     @cargo run --locked --quiet -p tp-cli -- --socket "${TP_SOCKET:-$(getconf DARWIN_USER_TEMP_DIR)dev.bespoke.teleport.sock}" "$@"
 
 # Read recent daemon log lines.
+[group('Diagnostics')]
 logs lines="100":
     @just cli tail-logs "$1"
 
-# Run all checks that do not require Xray.
+# Run Rust, Swift and integration tests without Xray.
+[group('Quality')]
 test: test-rust test-swift test-integration
 
-# Rust workspace, including offline integration tests.
-test-rust:
-    cargo test --workspace --locked
-
-# Swift tests with the in-process test daemon.
-test-swift:
-    swift test --package-path macos --skip DaemonIntegrationTests
-
-# Exercise Swift against a real daemon with isolated state.
-test-integration:
-    cargo build --locked -p tp-daemon
-    @target=$(cargo metadata --locked --no-deps --format-version 1 | plutil -extract target_directory raw -o - -- -); \
-        TP_TEST_DAEMON="$target/debug/tp-daemon" swift test --package-path macos --filter DaemonIntegrationTests
-
-# Validate generated configurations and transfer loopback traffic with real Xray.
+# Test generated configs and loopback traffic with Xray.
+[group('Quality')]
 test-xray:
     cargo test --locked -p tp-xrayconf --test xray_accepts_generated_config -- --ignored
     cargo test --locked -p tp-daemon --test e2e_real_xray -- --ignored
 
 # Format the Rust workspace and the macOS package.
-fmt: fmt-rust fmt-swift
-
-# Format all Rust crates.
-fmt-rust:
+[group('Quality')]
+fmt:
     cargo fmt --all
-
-# Format Swift sources, tests and the package manifest.
-fmt-swift:
     xcrun swift-format format --in-place --recursive macos/Package.swift macos/Sources macos/Tests
 
 # Check formatting and treat warnings in both languages as errors.
+[group('Quality')]
 lint:
     cargo fmt --all --check
     xcrun swift-format lint --strict --recursive macos/Package.swift macos/Sources macos/Tests
     cargo clippy --locked --workspace --all-targets -- -D warnings
     swift build --package-path macos --build-tests -Xswiftc -warnings-as-errors
+
+# Rust workspace, including offline integration tests.
+[private]
+test-rust:
+    cargo test --workspace --locked
+
+# Swift tests with the in-process test daemon.
+[private]
+test-swift:
+    swift test --package-path macos --skip DaemonIntegrationTests
+
+# Exercise Swift against a real daemon with isolated state.
+[private]
+test-integration:
+    cargo build --locked -p tp-daemon
+    @target=$(cargo metadata --locked --no-deps --format-version 1 | plutil -extract target_directory raw -o - -- -); \
+        TP_TEST_DAEMON="$target/debug/tp-daemon" swift test --package-path macos --filter DaemonIntegrationTests
