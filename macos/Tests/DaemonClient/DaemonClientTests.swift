@@ -1,0 +1,75 @@
+import Foundation
+import Network
+import Testing
+@testable import DaemonClient
+
+@MainActor
+struct DaemonClientTests {
+    @Test func reconnectsAfterEOF() async throws {
+        let daemon = TestDaemon()
+        try await daemon.listen { try await replyAndClose($0) }
+        let client = daemon.client
+        let (updates, publisher) = AsyncStream<DaemonStatus>.makeStream()
+        defer { publisher.finish() }
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { await client.observe { status in publisher.yield(status) } }
+            group.addTask {
+                var sawConnection = false
+                var sawEOF = false
+                for await status in updates {
+                    switch status {
+                    case .reported(let view):
+                        #expect(view.stage == .connected)
+                        if sawEOF { return }
+                        #expect(!sawConnection, "The snapshot’s matching state event should be coalesced")
+                        sawConnection = true
+                    case .unavailable where sawConnection:
+                        sawEOF = true
+                    default:
+                        break
+                    }
+                }
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(8))
+                throw DaemonProtocolError.handshakeTimeout
+            }
+            defer { group.cancelAll() }
+            _ = try await group.next()
+        }
+    }
+
+    @Test func listDestinationsUsesASeparateReadOnlyHandshake() async throws {
+        let daemon = TestDaemon()
+        try await daemon.listen { try await replyAndClose($0, catalogOnly: true) }
+        let list = try await daemon.client.destinationList()
+        #expect(list.savedNodeID == "b")
+        #expect(list.nodes.map(\.id) == ["a", "b"])
+        #expect(list.nodes.map(\.name) == ["🇵🇱 Польша", "🇵🇱 Польша"])
+    }
+
+    private func replyAndClose(_ connection: NetworkConnection<TCP>, catalogOnly: Bool = false) async throws {
+        var replies = [(1, "hello", #"{"result":"hello","protocol_version":1}"#)]
+        if catalogOnly {
+            replies.append((4, "list_nodes", #"{"result":"nodes","nodes":[{"id":"a","name":"🇵🇱 Польша","protocol":"vless"},{"id":"b","name":"🇵🇱 Польша"}]}"#))
+            replies.append((5, "get_settings", #"{"result":"settings","selected_node":"b"}"#))
+        } else {
+            replies.append((2, "subscribe", #"{"result":"subscribed","topics":["state","notice"]}"#))
+            replies.append((3, "status", #"{"result":"status","stage":"connected","mode":"tun"}"#))
+        }
+        for (index, item) in replies.enumerated() {
+            let (id, operation) = try await readTestRequest(connection)
+            #expect(id == item.0)
+            #expect(operation == item.1)
+
+            var response = wireFrame(#"{"kind":"response","id":\#(item.0),"outcome":{"status":"ok","response":\#(item.2)}}"#)
+            let last = index == replies.count - 1
+            if item.1 == "status" {
+                response += wireFrame(#"{"kind":"event","seq":1,"event":{"event":"state","view":{"stage":"connected","mode":"tun"}}}"#)
+            }
+            try await connection.send(response.prefix(2))
+            try await connection.send(response.dropFirst(2), endOfStream: last)
+        }
+    }
+}

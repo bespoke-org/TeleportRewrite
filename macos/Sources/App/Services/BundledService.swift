@@ -1,0 +1,134 @@
+import Darwin
+import Foundation
+import OSLog
+import ServiceManagement
+
+nonisolated enum DaemonEndpoint: Equatable, Sendable {
+    case external(String)
+    case managed(String)
+
+    init(environment: [String: String]) throws {
+        if let socket = environment["TP_SOCKET"] {
+            guard !socket.isEmpty else { throw EndpointError.emptyOverride }
+            self = .external(socket)
+            return
+        }
+
+        var path = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let length = confstr(_CS_DARWIN_USER_TEMP_DIR, &path, path.count)
+        guard length > 1, length <= path.count else {
+            throw EndpointError.missingTemporaryDirectory
+        }
+        let directory = URL(fileURLWithFileSystemRepresentation: path, isDirectory: true, relativeTo: nil)
+        self = .managed(directory.appending(path: "dev.bespoke.teleport.sock").path)
+    }
+
+    private enum EndpointError: LocalizedError {
+        case emptyOverride, missingTemporaryDirectory
+
+        var errorDescription: String? {
+            switch self {
+            case .emptyOverride: "TP_SOCKET is empty. Set it to the daemon’s socket path and reopen Teleport."
+            case .missingTemporaryDirectory: "macOS could not locate your temporary directory. Reopen Teleport to try again."
+            }
+        }
+    }
+}
+
+nonisolated enum AgentState: Equatable, Sendable {
+    case enabled
+    case requiresApproval
+    case failed
+
+    static func failure(_ message: String) -> Self {
+        Logger(subsystem: "dev.bespoke.teleport", category: "services").error("\(message)")
+        return .failed
+    }
+}
+
+nonisolated protocol DaemonService: Sendable {
+    func inspect() async -> AgentState?
+    func check(retry: Bool) async -> AgentState
+}
+
+nonisolated protocol UserAgent: DaemonService {
+    func restartUserAgent() async -> AgentState
+}
+
+actor BundledService: UserAgent {
+    enum Role: Sendable { case userAgent, networkHelper }
+
+    private let service: SMAppService
+    private var registration = AgentRegistration()
+
+    init(_ role: Role) {
+        service = switch role {
+        case .userAgent: .agent(plistName: "dev.bespoke.teleport.daemon.plist")
+        case .networkHelper: .daemon(plistName: "dev.bespoke.teleport.helper.plist")
+        }
+    }
+
+    /// Repair a stale launchd job after the app moves or its development signature changes.
+    func restartUserAgent() async -> AgentState {
+        if service.status == .enabled {
+            do { try await service.unregister() }
+            catch { return .failure(error.localizedDescription) }
+        }
+        return check(retry: true)
+    }
+
+    func check(retry: Bool = false) -> AgentState {
+        registration.check(retry: retry, status: { service.status }, register: { try service.register() })
+    }
+
+    func inspect() -> AgentState? {
+        registration.inspect(service.status)
+    }
+}
+
+// Read the OS decision on every check. Register only on the initial check or an explicit retry.
+nonisolated struct AgentRegistration {
+    private var checked = false
+    private var registrationIssue: AgentState?
+
+    // Settings can show the current decision before the user asks to register the helper.
+    mutating func inspect(_ status: SMAppService.Status) -> AgentState? {
+        switch status {
+        case .enabled:
+            registrationIssue = nil
+            return .enabled
+        case .requiresApproval:
+            return .requiresApproval
+        case .notRegistered, .notFound:
+            return registrationIssue
+        @unknown default:
+            return .failure("macOS reported an unknown background service status.")
+        }
+    }
+
+    mutating func check(retry: Bool, status: () -> SMAppService.Status, register: () throws -> Void) -> AgentState {
+        var current = status()
+        // A bundled agent can report .notFound before its first successful registration.
+        if current == .notRegistered || current == .notFound, !checked || retry {
+            registrationIssue = nil
+            do {
+                try register()
+            } catch {
+                let error = error as NSError
+                if error.domain == SMAppServiceErrorDomain, error.code == kSMErrorLaunchDeniedByUser {
+                    registrationIssue = .requiresApproval
+                } else {
+                    registrationIssue = .failure(error.localizedDescription)
+                }
+            }
+            current = status()
+        }
+        checked = true
+
+        if let state = inspect(current) { return state }
+        if current == .notFound {
+            return .failure("macOS could not find the bundled background service. Reinstall Teleport and try again.")
+        }
+        return .failure("Teleport’s background service is not registered.")
+    }
+}

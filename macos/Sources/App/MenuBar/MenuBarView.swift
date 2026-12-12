@@ -1,0 +1,168 @@
+import DaemonClient
+import ServiceManagement
+import SwiftUI
+
+struct MenuBarView: View {
+    private static let rowHeight: CGFloat = 24
+
+    let model: ConnectionModel
+    private var status: DaemonStatus { model.status }
+    @Environment(\.openSettings) private var openSettings
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+
+            Divider()
+                .padding(.horizontal, 8)
+
+            DestinationPicker(model: model, rowHeight: Self.rowHeight)
+                .padding(.vertical, 4)
+
+            if let message = model.connectionMessage {
+                messageRow(message)
+            }
+
+            Divider()
+                .padding(.horizontal, 8)
+
+            VStack(spacing: 0) {
+                if model.awaitingHelperApproval {
+                    Button("Cancel Connection", action: model.cancelHelperApproval)
+                        .buttonStyle(.link)
+                }
+                command("Settings…", key: ",", action: showSettings)
+                command("Quit Teleport", key: "q") { NSApp.terminate(nil) }
+            }
+            .padding(.top, 6)
+            .padding(.bottom, 8)
+        }
+        .padding(.horizontal, 8)
+        .font(.system(size: 13))
+        .frame(width: 280)
+        .onAppear(perform: model.panelOpened)
+        .task { await model.services.refreshHelperStatus() }
+        .onDisappear(perform: model.panelClosed)
+    }
+
+    private var header: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Teleport")
+                    .font(.system(size: 14, weight: .semibold))
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(status.isVPNConnected ? .green : .secondary)
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                    Text(model.statusTitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+            powerButton
+                .accessibilityIdentifier("connectionPower")
+                .disabled(model.powerAction == nil)
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 2)
+        .frame(height: 58)
+    }
+
+    private func messageRow(_ message: ConnectionMessage) -> some View {
+        HStack(alignment: .top) {
+            messageView(message)
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if !model.awaitingBackgroundApproval && message != .retryAgentSetup {
+                Button("Dismiss Message", systemImage: "xmark.circle.fill", action: model.dismissMessage)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .help("Dismiss this message")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.bottom, 6)
+    }
+
+    @ViewBuilder private func messageView(_ message: ConnectionMessage) -> some View {
+        if let destination = message.destination {
+            Button {
+                switch destination {
+                case .teleportSettings: showSettings()
+                case .loginItems:
+                    dismiss()
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+            } label: {
+                Text(verbatim: message.text)
+                    .multilineTextAlignment(.leading)
+            }
+            .buttonStyle(.link)
+            .help(destination == .loginItems ? "Open Login Items & Extensions" : "Open Teleport Settings")
+        } else {
+            Text(verbatim: message.text)
+        }
+    }
+
+    private var powerButton: some View {
+        let label: String
+        let help: String
+        switch model.powerAction {
+        case .disconnect:
+            label = "Disconnect"
+            help = "Disconnect from this destination"
+        case .connect:
+            label = "Connect"
+            help = "Connect to the selected destination"
+        default:
+            label = model.statusTitle
+            help = status.stage == .disconnecting ? "Restoring your network settings" : model.statusTitle
+        }
+        return Button(label, systemImage: "power", action: model.toggleConnection)
+            .labelStyle(.iconOnly)
+            .font(.system(size: 17, weight: .medium))
+            .buttonStyle(MenuBarButtonStyle(
+                shape: .circle, width: 32, height: 32,
+                foreground: status.isVPNConnected ? .green : .secondary
+            ))
+            .help(help)
+    }
+
+    private func showSettings() {
+        dismiss()
+        openSettings()
+        NSApp.activate()
+    }
+
+    private func command(_ title: LocalizedStringKey, key: KeyEquivalent, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(verbatim: "⌘ \(key.character.uppercased())")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 8)
+        }
+        .buttonStyle(MenuBarButtonStyle(shape: .rect(cornerRadius: 6), height: Self.rowHeight))
+        .keyboardShortcut(key, modifiers: .command)
+    }
+}
+
+private struct MenuBarButtonStyle<S: Shape>: ButtonStyle {
+    let shape: S
+    var width: CGFloat?
+    let height: CGFloat
+    var foreground: Color = .primary
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .frame(width: width, height: height)
+            .modifier(MenuRowHighlight(shape: shape, isPressed: configuration.isPressed, foreground: foreground))
+    }
+}

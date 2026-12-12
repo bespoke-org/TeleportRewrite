@@ -1,7 +1,7 @@
 import Foundation
 import Network
 
-package struct DaemonStatusClient: Sendable {
+package struct DaemonClient: Sendable {
     private let path: String
     private let clientVersion: String
 
@@ -11,7 +11,8 @@ package struct DaemonStatusClient: Sendable {
     }
 
     @concurrent
-    package func observe(_ publish: @Sendable (DaemonStatus) async -> Void) async {
+    package func observe(onErrorNotice: @Sendable (DaemonFailure) async -> Void = { _ in },
+                         _ publish: @Sendable (DaemonStatus) async -> Void) async {
         let initialDelay = Duration.milliseconds(250)
         var retryDelay = initialDelay
         while !Task.isCancelled {
@@ -22,9 +23,12 @@ package struct DaemonStatusClient: Sendable {
                 var latest = snapshot
                 while !Task.isCancelled {
                     let frame = try await readFrame(connection)
-                    if let update = try frame.stateEvent(), update != latest {
+                    switch try frame.subscriptionEvent() {
+                    case .errorNotice(let failure): await onErrorNotice(failure)
+                    case .state(let update) where update != latest:
                         latest = update
                         await publish(.reported(update))
+                    default: break
                     }
                 }
             } catch {
@@ -37,14 +41,27 @@ package struct DaemonStatusClient: Sendable {
     }
 
     @concurrent
-    package func listDestinations() async throws -> [Destination] {
-        let (_, nodes) = try await open { connection in
-            guard case .nodes(let nodes) = try await request(.listNodes, on: connection) else {
-                throw StatusProtocolError.unexpectedFrame
+    package func destinationList() async throws -> DestinationList {
+        let (_, list) = try await open { connection in
+            guard case .nodes(let nodes) = try await request(.listNodes, on: connection),
+                  case .settings(let savedID) = try await request(.getSettings, on: connection) else {
+                throw DaemonProtocolError.unexpectedFrame
             }
-            return nodes
+            return DestinationList(nodes: nodes, savedNodeID: savedID)
         }
-        return nodes
+        return list
+    }
+
+    @concurrent
+    package func submit(_ change: ConnectionChange) async throws {
+        _ = try await open { connection in
+            try Task.checkCancellation()
+            let reply = try await request(.change(change), on: connection)
+            switch (change, reply) {
+            case (.save, .ok), (.switchTo, .accepted), (.connect, .accepted), (.disconnect, .accepted): break
+            default: throw DaemonProtocolError.unexpectedFrame
+            }
+        }
     }
 
     private func open<Value: Sendable>(
@@ -59,8 +76,8 @@ package struct DaemonStatusClient: Sendable {
         defer { signal.finish() }
         let result = try await withThrowingTaskGroup(of: Value.self) { group in
             group.addTask {
-                guard case .hello = try await request(.hello, on: connection) else {
-                    throw StatusProtocolError.unexpectedFrame
+                guard case .hello = try await request(.hello(clientVersion), on: connection) else {
+                    throw DaemonProtocolError.unexpectedFrame
                 }
                 return try await read(connection)
             }
@@ -70,7 +87,7 @@ package struct DaemonStatusClient: Sendable {
             }
             group.addTask {
                 try await Task.sleep(for: .seconds(5))
-                throw StatusProtocolError.handshakeTimeout
+                throw DaemonProtocolError.handshakeTimeout
             }
             defer { group.cancelAll() }
             return try await group.next()!
@@ -81,18 +98,18 @@ package struct DaemonStatusClient: Sendable {
     private func subscribeAndReadStatus(_ connection: NetworkConnection<TCP>) async throws -> ConnectionSnapshot {
         guard case .subscribed = try await request(.subscribe, on: connection),
               case .status(let snapshot) = try await request(.status, on: connection) else {
-            throw StatusProtocolError.unexpectedFrame
+            throw DaemonProtocolError.unexpectedFrame
         }
         return snapshot
     }
 
-    private func request(_ request: StatusRequest, on connection: NetworkConnection<TCP>) async throws -> IncomingFrame.Reply {
-        try await connection.send(request.frame(clientVersion: clientVersion))
+    private func request(_ request: DaemonRequest, on connection: NetworkConnection<TCP>) async throws -> IncomingFrame.Reply {
+        try await connection.send(request.frame())
         while true {
             let frame = try await readFrame(connection)
-            if frame.kind == "event", request == .status {
+            if frame.kind == .event, request.id == DaemonRequest.status.id {
                 // Events already delivered before the snapshot are superseded by that snapshot.
-                _ = try frame.stateEvent()
+                _ = try frame.subscriptionEvent()
                 continue
             }
             return try frame.reply(to: request)
@@ -101,9 +118,9 @@ package struct DaemonStatusClient: Sendable {
 
     private func readFrame(_ connection: NetworkConnection<TCP>) async throws -> IncomingFrame {
         let prefix = try await connection.receive(exactly: 4).content
-        let length = try StatusProtocol.payloadLength(prefix)
+        let length = try DaemonProtocol.payloadLength(prefix)
         let body = try await connection.receive(exactly: length).content
-        guard body.count == length else { throw StatusProtocolError.invalidLength }
+        guard body.count == length else { throw DaemonProtocolError.invalidLength }
         return try JSONDecoder().decode(IncomingFrame.self, from: body)
     }
 }

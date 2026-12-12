@@ -1,0 +1,141 @@
+import Foundation
+
+enum DaemonProtocolError: Error {
+    case invalidLength, unexpectedFrame, handshakeTimeout
+}
+
+struct DaemonRequest: Encodable, Sendable {
+    let kind = "request"
+    let id: UInt64
+    private let request: Body
+
+    private struct Body: Encodable, Sendable {
+        let op: String
+        var client_version: String?
+        var protocol_version: UInt32?
+        var topics: [String]?
+        var patch: [String: String]?
+        var node_id: String?
+        var mode: RunMode?
+    }
+
+    static func hello(_ version: String) -> Self {
+        Self(id: 1, request: Body(op: "hello", client_version: version, protocol_version: 1))
+    }
+    static let subscribe = Self(id: 2, request: Body(op: "subscribe", topics: ["state", "notice"]))
+    static let status = Self(id: 3, request: Body(op: "status"))
+    static let listNodes = Self(id: 4, request: Body(op: "list_nodes"))
+    static let getSettings = Self(id: 5, request: Body(op: "get_settings"))
+
+    static func change(_ change: ConnectionChange) -> Self {
+        switch change {
+        case .save(let id): Self(id: 6, request: Body(op: "patch_settings", patch: ["selected_node": id]))
+        case .switchTo(let id): Self(id: 7, request: Body(op: "switch_node", node_id: id))
+        case .connect(let id): Self(id: 8, request: Body(op: "connect", node_id: id, mode: .tun))
+        case .disconnect: Self(id: 9, request: Body(op: "disconnect"))
+        }
+    }
+
+    func frame() throws -> Data {
+        let body = try JSONEncoder().encode(self)
+        guard body.count <= DaemonProtocol.maximumLength else { throw DaemonProtocolError.invalidLength }
+        var length = UInt32(body.count).bigEndian
+        return withUnsafeBytes(of: &length) { Data($0) } + body
+    }
+}
+
+enum DaemonProtocol {
+    static let maximumLength = 1_024 * 1_024
+
+    static func payloadLength(_ prefix: Data) throws -> Int {
+        guard prefix.count == 4 else { throw DaemonProtocolError.invalidLength }
+        let length = prefix.reduce(0) { ($0 << 8) | Int($1) }
+        guard (1...maximumLength).contains(length) else { throw DaemonProtocolError.invalidLength }
+        return length
+    }
+}
+
+struct IncomingFrame: Decodable {
+    enum Kind: String, Decodable { case response, event }
+
+    let kind: Kind
+    let id: UInt64?
+    let outcome: Outcome?
+    let event: Event?
+
+    struct Outcome: Decodable {
+        enum Status: String, Decodable { case ok, error }
+
+        let status: Status
+        let response: Reply?
+        let error: DaemonFailure?
+    }
+
+    enum Reply: Decodable {
+        case hello, subscribed, status(ConnectionSnapshot), nodes([Destination])
+        case settings(String?), ok, accepted
+
+        private enum CodingKeys: String, CodingKey {
+            case result, protocol_version, topics, nodes, selected_node
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            switch try values.decode(String.self, forKey: .result) {
+            case "hello" where try values.decode(UInt32.self, forKey: .protocol_version) == 1:
+                self = .hello
+            case "subscribed" where try values.decode([String].self, forKey: .topics).contains("state"):
+                self = .subscribed
+            case "status":
+                self = .status(try ConnectionSnapshot(from: decoder))
+            case "nodes":
+                self = .nodes(try values.decode([Destination].self, forKey: .nodes))
+            case "settings":
+                self = .settings(try values.decodeIfPresent(String.self, forKey: .selected_node))
+            case "ok": self = .ok
+            case "accepted": self = .accepted
+            default:
+                throw DaemonProtocolError.unexpectedFrame
+            }
+        }
+    }
+
+    enum Event: Decodable {
+        case state(ConnectionSnapshot), errorNotice(DaemonFailure), other
+
+        private enum Keys: CodingKey { case event, view, notice, severity }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            switch try fields.decode(String.self, forKey: .event) {
+            case "state":
+                self = .state(try fields.decode(ConnectionSnapshot.self, forKey: .view))
+            case "notice":
+                guard let failure = try fields.decodeIfPresent(DaemonFailure.self, forKey: .notice) else {
+                    self = .other
+                    return
+                }
+                let notice = try fields.nestedContainer(keyedBy: Keys.self, forKey: .notice)
+                self = try notice.decode(String.self, forKey: .severity) == "error" ? .errorNotice(failure) : .other
+            default: self = .other
+            }
+        }
+    }
+
+    func reply(to request: DaemonRequest) throws -> Reply {
+        guard kind == .response, id == request.id, let outcome else { throw DaemonProtocolError.unexpectedFrame }
+        switch outcome.status {
+        case .ok:
+            guard let reply = outcome.response else { throw DaemonProtocolError.unexpectedFrame }
+            return reply
+        case .error:
+            guard let error = outcome.error else { throw DaemonProtocolError.unexpectedFrame }
+            throw error
+        }
+    }
+
+    func subscriptionEvent() throws -> Event {
+        guard kind == .event, let event else { throw DaemonProtocolError.unexpectedFrame }
+        return event
+    }
+}

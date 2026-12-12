@@ -2,20 +2,20 @@ import SwiftUI
 
 @main
 struct TeleportApp: App {
-    @StateObject private var monitor = ConnectionMonitor()
+    @State private var model = ConnectionModel()
 
     var body: some Scene {
         MenuBarExtra {
-            PopoverView(monitor: monitor)
+            MenuBarView(model: model)
         } label: {
-            Image(nsImage: monitor.status.isConnected ? MenuBarGlyph.connected : MenuBarGlyph.disconnected)
+            Image(nsImage: model.status.isVPNConnected ? MenuBarIcon.connected : MenuBarIcon.disconnected)
                 .accessibilityLabel("Teleport")
                 .accessibilityIdentifier("teleportStatusItem")
         }
         .menuBarExtraStyle(.window)
 
         Settings {
-            SettingsView()
+            SettingsView(model: model)
         }
         .windowResizability(.contentSize)
     }

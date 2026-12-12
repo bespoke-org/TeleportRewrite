@@ -1,0 +1,76 @@
+import Darwin
+import Foundation
+import ServiceManagement
+import Testing
+@testable import TeleportMenuBar
+
+struct BundledServiceTests {
+    @Test func explicitSocketBypassesManagedEndpoint() throws {
+        #expect(try DaemonEndpoint(environment: ["TP_SOCKET": "/tmp/teleport.sock"]) == .external("/tmp/teleport.sock"))
+        #expect(throws: (any Error).self) { try DaemonEndpoint(environment: ["TP_SOCKET": ""]) }
+    }
+
+    @Test func managedSocketUsesDarwinUserTemporaryDirectory() throws {
+        var path = [CChar](repeating: 0, count: Int(PATH_MAX))
+        #expect(confstr(_CS_DARWIN_USER_TEMP_DIR, &path, path.count) > 1)
+        let directory = URL(fileURLWithFileSystemRepresentation: path, isDirectory: true, relativeTo: nil)
+        let expected = directory.appending(path: "dev.bespoke.teleport.sock").path
+        #expect(try DaemonEndpoint(environment: ["TMPDIR": "/tmp/another-directory"]) == .managed(expected))
+    }
+
+    @Test(arguments: [SMAppService.Status.notRegistered, .notFound])
+    func registersOnceAndRecognizesApprovalAndRevocation(initialStatus: SMAppService.Status) {
+        var registration = AgentRegistration()
+        var status = initialStatus
+        let expected: AgentState = initialStatus == .notFound ? .enabled : .requiresApproval
+        var attempts = 0
+        func check(retry: Bool = false) -> AgentState {
+            registration.check(retry: retry, status: { status }, register: {
+                attempts += 1
+                status = initialStatus == .notFound ? .enabled : .requiresApproval
+            })
+        }
+        #expect(check() == expected)
+        #expect(check(retry: true) == expected)
+        status = .enabled
+        #expect(check() == .enabled)
+        status = .requiresApproval
+        #expect(check() == .requiresApproval)
+        status = .notRegistered
+        guard case .failed = check() else {
+            Issue.record("An externally unregistered service should stay unregistered")
+            return
+        }
+        #expect(attempts == 1)
+    }
+
+    @Test(arguments: [SMAppService.Status.notRegistered, .notFound])
+    func failedRegistrationWaitsForExplicitRetry(initialStatus: SMAppService.Status) {
+        var registration = AgentRegistration()
+        var status = initialStatus
+        var attempts = 0
+        func check(retry: Bool = false) -> AgentState {
+            registration.check(retry: retry, status: { status }, register: {
+                attempts += 1
+                if attempts == 1 {
+                    throw NSError(domain: SMAppServiceErrorDomain, code: Int(kSMErrorInvalidSignature),
+                                  userInfo: [NSLocalizedDescriptionKey: "Invalid signature"])
+                }
+                status = .enabled
+            })
+        }
+        #expect(check() == .failed)
+        #expect(check() == .failed)
+        #expect(attempts == 1)
+        #expect(check(retry: true) == .enabled)
+        #expect(attempts == 2)
+    }
+
+    @Test func userDenialShowsApprovalAction() {
+        var registration = AgentRegistration()
+        let result = registration.check(retry: false, status: { .notRegistered }, register: {
+            throw NSError(domain: SMAppServiceErrorDomain, code: Int(kSMErrorLaunchDeniedByUser))
+        })
+        #expect(result == .requiresApproval)
+    }
+}

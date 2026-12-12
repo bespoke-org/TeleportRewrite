@@ -1,6 +1,6 @@
 import AppKit
 
-enum MenuBarGlyph {
+enum MenuBarIcon {
     static let connected = image(connected: true)
     static let disconnected = image(connected: false)
 
