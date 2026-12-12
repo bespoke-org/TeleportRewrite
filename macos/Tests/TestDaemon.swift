@@ -9,11 +9,14 @@ import Testing
 final class TestDaemon {
     private let path = "/tmp/tp-test-\(UUID().uuidString).sock"
     var client: DaemonClient { .init(path: path, clientVersion: "test") }
-    private let events = AsyncStream<String>.makeStream()
+    private var events: AsyncStream<String>.Continuation?
+    private var statusPayload = ""
+    private(set) var statusReads = 0
     private let settings = AsyncStream<String>.makeStream()
     private let acknowledgements = AsyncStream<Void>.makeStream()
     private var server: Task<Void, Never>?
     private(set) var commands: [String] = []
+    var dropNextHello = false
 
     func listen(_ respond: @escaping @Sendable (NetworkConnection<TCP>) async throws -> Void)
         async throws
@@ -34,7 +37,8 @@ final class TestDaemon {
     func start(snapshot: String, reject: Bool = false, holdAcknowledgement: Bool = false)
         async throws
     {
-        try await listen { [weak self, events, settings, acknowledgements] connection in
+        setSnapshot(snapshot)
+        try await listen { [weak self, settings, acknowledgements] connection in
             func reply(_ id: Int, outcome: String) async throws {
                 try await connection.send(
                     wireFrame(#"{"kind":"response","id":\#(id),"outcome":\#(outcome)}"#))
@@ -43,9 +47,20 @@ final class TestDaemon {
                 let (id, op) = try await readTestRequest(connection)
                 let payload: String
                 switch op {
-                case "hello": payload = #"{"result":"hello","protocol_version":1}"#
+                case "hello":
+                    if await self?.shouldDropHello() == true { return }
+                    payload = #"{"result":"hello","protocol_version":1}"#
                 case "subscribe": payload = #"{"result":"subscribed","topics":["state","notice"]}"#
-                case "status": payload = #"{"result":"status",\#(snapshot)}"#
+                case "status":
+                    guard let (status, stream) = await self?.beginObservation() else { return }
+                    try await reply(id, outcome: #"{"status":"ok","response":\#(status)}"#)
+                    var sequence = 0
+                    for await event in stream {
+                        sequence += 1
+                        try await connection.send(
+                            wireFrame(#"{"kind":"event","seq":\#(sequence),"event":\#(event)}"#))
+                    }
+                    return
                 case "list_nodes":
                     payload =
                         #"""
@@ -81,14 +96,6 @@ final class TestDaemon {
                 }
                 try await reply(id, outcome: #"{"status":"ok","response":\#(payload)}"#)
                 switch op {
-                case "status":
-                    var sequence = 0
-                    for await event in events.stream {
-                        sequence += 1
-                        try await connection.send(
-                            wireFrame(#"{"kind":"event","seq":\#(sequence),"event":\#(event)}"#))
-                    }
-                    return
                 case "hello", "subscribe", "list_nodes": continue
                 default: return
                 }
@@ -96,8 +103,41 @@ final class TestDaemon {
         }
     }
 
-    func emit(_ event: String) { events.continuation.yield(event) }
+    private func shouldDropHello() -> Bool {
+        defer { dropNextHello = false }
+        return dropNextHello
+    }
+
+    private func beginObservation() -> (String, AsyncStream<String>) {
+        events?.finish()
+        let (stream, continuation) = AsyncStream<String>.makeStream()
+        events = continuation
+        statusReads += 1
+        return (statusPayload, stream)
+    }
+
+    // Update the authoritative snapshot without delivering an event to the current subscriber.
+    func setSnapshot(_ snapshot: String) {
+        statusPayload = #"{"result":"status",\#(snapshot)}"#
+    }
+
+    func emit(_ event: String) {
+        if let frame = try? JSONSerialization.jsonObject(with: Data(event.utf8)) as? [String: Any],
+            var view = frame["view"] as? [String: Any]
+        {
+            view["result"] = "status"
+            do {
+                statusPayload = String(
+                    decoding: try JSONSerialization.data(withJSONObject: view), as: UTF8.self)
+            } catch {
+                Issue.record(error)
+            }
+        }
+        events?.yield(event)
+    }
     func acknowledge() { acknowledgements.continuation.yield(()) }
+    func dropAcknowledgement() { acknowledgements.continuation.finish() }
+    func dropObservation() { events?.finish() }
     func replyToSettings(_ outcome: String) { settings.continuation.yield(outcome) }
     func savedDestination(_ id: String) {
         replyToSettings(
@@ -107,7 +147,7 @@ final class TestDaemon {
     private func record(_ command: String) { commands.append(command) }
 
     isolated deinit {
-        events.continuation.finish()
+        events?.finish()
         settings.continuation.finish()
         acknowledgements.continuation.finish()
         server?.cancel()

@@ -17,6 +17,7 @@ tp-cli ──────────┘                       │
 | --- | --- |
 | Menu, destination picker and settings | [MenuBar](../macos/Sources/App/MenuBar/), [Settings](../macos/Sources/App/Settings/) |
 | User actions, selection, progress and error messages | [Connection](../macos/Sources/App/Connection/) |
+| Pending commands and destination loading | [ConnectionCommand](../macos/Sources/App/Connection/ConnectionCommand.swift), [DestinationStore](../macos/Sources/App/Connection/DestinationCatalog.swift) |
 | macOS service registration and approval | [Services](../macos/Sources/App/Services/) |
 | Daemon requests, replies and events | [DaemonClient](../macos/Sources/DaemonClient/), [tp-cli](../crates/tp-cli/), tp-contract, tp-ipc, tp-bus |
 | Session ownership and transitions | [Session task](../crates/tp-daemon/src/session/mod.rs), [tp-state](../crates/tp-state/src/lib.rs) |
@@ -39,6 +40,9 @@ Swift owns presentation and registration. The daemon starts Xray as the user. On
 - The app and CLI request TUN. The internal SOCKS mode supports loopback tests. A failed TUN connection must never silently start a proxy or select a different node.
 - The menu shows Connected only for an established TUN. Switching requires an active session and stops the previous connection first. The picker keeps the chosen destination visible during the intermediate disconnected state.
 - Disconnect during a switch cancels the replacement. The daemon finishes any teardown already in progress. If startup has begun, the daemon interrupts it and releases any resources it acquired.
+- The menu tracks the pending command separately from the daemon's reported state. During startup the power button becomes Cancel Connection. Cancelling while waiting for helper approval only stops the local request. Cancelling a startup or switch in progress sends Disconnect to the daemon.
+- Opening the panel refreshes the subscription and status snapshot. If a command is still unconfirmed after 30 seconds, the menu does the same check without replaying the command. It continues checking while the daemon reports work in progress. After a switch finishes tearing down the old tunnel, the replacement gets its own 30-second interval.
+- A lost reply or status subscription leaves the command pending until the menu can check a fresh snapshot. Error notices can belong to an earlier attempt, so the client uses them only to refresh the snapshot. If Cancel fails while a switch is stopping the old tunnel, the menu warns the user and offers Cancel again while the switch is still in progress.
 - A command acknowledgement alone cannot prove that a tunnel is ready. The daemon must receive confirmation that routes were installed. See the [transition tests](../crates/tp-state/tests/transitions.rs) and [Swift tests](../macos/Tests/App/ConnectionModelTests.swift).
 - If Xray exits unexpectedly, the daemon restores the recorded network settings before reporting the failure. Reattaching a client to the daemon and completing interrupted cleanup never initiate a new VPN connection.
 

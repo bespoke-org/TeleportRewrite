@@ -1,4 +1,73 @@
 import DaemonClient
+import Observation
+
+/// The panel keeps the previous names while it waits for a current snapshot and catalog.
+@Observable
+final class DestinationStore {
+    private(set) var catalog = DestinationCatalog.loading(nil)
+    private let client: DaemonClient?
+    @ObservationIgnored private var request: Task<Void, Never>?
+    @ObservationIgnored private var isOpen = false
+
+    init(client: DaemonClient?) {
+        self.client = client
+    }
+
+    func open(status: DaemonStatus) {
+        isOpen = true
+        catalog = status == .unavailable ? .unavailable : .loading(catalog.list)
+    }
+
+    func close() {
+        isOpen = false
+        request?.cancel()
+        request = nil
+        if catalog != .unavailable { catalog = .loading(catalog.list) }
+    }
+
+    func receive(_ status: DaemonStatus, previous: DaemonStatus, change: ConnectionChange?) {
+        guard status.isAvailable else {
+            request?.cancel()
+            request = nil
+            catalog = status == .checking ? .loading(nil) : .unavailable
+            return
+        }
+        // Reopening during a save must not replace the acknowledgement with older settings.
+        if case .save = change { return }
+        if !previous.isAvailable
+            || (status.stage == .disconnected && previous.stage != .disconnected)
+        {
+            refresh()
+        } else if case .loading = catalog, request == nil {
+            refresh()
+        }
+    }
+
+    func refresh() {
+        guard isOpen, let client else { return }
+        request?.cancel()
+        catalog = .loading(catalog.list)
+        request = Task { [weak self] in
+            let result: DestinationCatalog
+            do {
+                result = .loaded(try await client.destinationList())
+            } catch {
+                result = .failed(self?.catalog.list)
+            }
+            guard !Task.isCancelled else { return }
+            self?.catalog = result
+            self?.request = nil
+        }
+    }
+
+    func saved(_ target: String) {
+        guard var list = catalog.list else { return }
+        list.savedNodeID = target
+        catalog = .loaded(list)
+    }
+
+    isolated deinit { request?.cancel() }
+}
 
 enum DestinationCatalog: Equatable {
     case loading(DestinationList?)

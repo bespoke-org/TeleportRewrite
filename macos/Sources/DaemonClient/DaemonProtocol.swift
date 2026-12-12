@@ -118,7 +118,7 @@ struct IncomingFrame: Decodable {
 
     enum Event: Decodable {
         case state(ConnectionSnapshot)
-        case errorNotice(DaemonFailure)
+        case errorNotice
         case other
 
         private enum Keys: CodingKey { case event, view, notice, severity }
@@ -129,15 +129,10 @@ struct IncomingFrame: Decodable {
             case "state":
                 self = .state(try fields.decode(ConnectionSnapshot.self, forKey: .view))
             case "notice":
-                guard let failure = try fields.decodeIfPresent(DaemonFailure.self, forKey: .notice)
-                else {
-                    self = .other
-                    return
-                }
                 let notice = try fields.nestedContainer(keyedBy: Keys.self, forKey: .notice)
                 self =
                     try notice.decode(String.self, forKey: .severity) == "error"
-                    ? .errorNotice(failure) : .other
+                    ? .errorNotice : .other
             default: self = .other
             }
         }

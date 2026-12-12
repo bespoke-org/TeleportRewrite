@@ -116,10 +116,11 @@ struct MenuBarView: View {
     private var powerButton: some View {
         let label: String
         let help: String
+        let cancelling = model.canCancelConnection
         switch model.powerAction {
         case .disconnect:
-            label = "Disconnect"
-            help = "Disconnect from this destination"
+            label = cancelling ? "Cancel Connection" : "Disconnect"
+            help = cancelling ? "Cancel the connection attempt" : "Disconnect from this destination"
         case .connect:
             label = "Connect"
             help = "Connect to the selected destination"
@@ -129,16 +130,18 @@ struct MenuBarView: View {
                 status.stage == .disconnecting
                 ? "Restoring your network settings" : model.statusTitle
         }
-        return Button(label, systemImage: "power", action: model.toggleConnection)
-            .labelStyle(.iconOnly)
-            .font(.system(size: 17, weight: .medium))
-            .buttonStyle(
-                MenuBarButtonStyle(
-                    shape: .circle, width: 32, height: 32,
-                    foreground: status.isVPNConnected ? .green : .secondary
-                )
+        return Button(
+            label, systemImage: cancelling ? "xmark" : "power", action: model.toggleConnection
+        )
+        .labelStyle(.iconOnly)
+        .font(.system(size: 17, weight: .medium))
+        .buttonStyle(
+            MenuBarButtonStyle(
+                shape: .circle, width: 32, height: 32,
+                foreground: status.isVPNConnected ? .green : .secondary
             )
-            .help(help)
+        )
+        .help(help)
     }
 
     private func showSettings() {

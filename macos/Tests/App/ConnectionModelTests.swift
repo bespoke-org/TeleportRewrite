@@ -135,9 +135,10 @@ struct ConnectionModelTests {
 
     private func openPanel(
         _ daemon: TestDaemon, snapshot: String = #""stage":"disconnected""#,
-        helper: TestService? = nil, timeout: Duration = .seconds(45)
+        helper: TestService? = nil, timeout: Duration = .seconds(30),
+        holdAcknowledgement: Bool = false
     ) async throws -> ConnectionModel {
-        try await daemon.start(snapshot: snapshot)
+        try await daemon.start(snapshot: snapshot, holdAcknowledgement: holdAcknowledgement)
         let model = ConnectionModel(
             client: daemon.client, agent: TestService(.enabled),
             helper: helper, confirmationTimeout: timeout)
@@ -175,6 +176,30 @@ struct ConnectionModelTests {
         #expect(daemon.commands.isEmpty)
     }
 
+    @Test func delayedFailureNoticeCannotEndARetry() async throws {
+        let daemon = TestDaemon()
+        let failure = #""code":"core_exited_early","message":"previous startup failed""#
+        let model = try await openPanel(
+            daemon, snapshot: #""stage":"disconnected","last_error":{\#(failure)}"#,
+            holdAcknowledgement: true)
+        let reads = daemon.statusReads
+        model.toggleConnection()
+        try await waitUntil { daemon.commands == ["connect"] }
+
+        // The previous attempt's notice arrives while the retry is waiting for its reply.
+        daemon.emit(#"{"event":"notice","notice":{"severity":"error",\#(failure)}}"#)
+        try await waitUntil { daemon.statusReads > reads }
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"connected","mode":"tun","node_id":"oslo"}}"#)
+        try await waitUntil { model.status.isVPNConnected }
+        #expect(model.pendingChange == .connect("oslo"))
+        #expect(model.powerAction == nil)
+        daemon.acknowledge()
+        try await waitUntil { model.powerAction == .disconnect }
+        #expect(model.connectionMessage == nil)
+        #expect(daemon.commands == ["connect"])
+    }
+
     @Test func slowSwitchWaitsForCleanupThenBoundsTheNewConnection() async throws {
         let daemon = TestDaemon()
         let model = try await openPanel(
@@ -191,6 +216,259 @@ struct ConnectionModelTests {
         try await waitUntil { model.pendingChange == nil }
         #expect(model.connectionMessage == .unconfirmed(.switchTo("warsaw")))
         #expect(model.powerAction == .connect("oslo"))
+    }
+
+    @Test func reopeningPanelRecoversAMissedStateWithoutReplayingACommand() async throws {
+        let daemon = TestDaemon()
+        let model = try await openPanel(
+            daemon, snapshot: #""stage":"connected","mode":"tun","node_id":"oslo""#)
+        model.panelClosed()
+        daemon.setSnapshot(#""stage":"disconnected""#)
+        daemon.savedDestination("warsaw")
+        model.panelOpened()
+        try await waitUntil { model.powerAction == .connect("warsaw") }
+        #expect(!model.status.isVPNConnected)
+        #expect(daemon.commands.isEmpty)
+
+        // The replacement subscription must continue delivering live events.
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"connected","mode":"tun","node_id":"warsaw"}}"#)
+        try await waitUntil { model.status.connectedVPNNodeID == "warsaw" }
+    }
+
+    @Test(arguments: [true, false])
+    func timeoutRecoversAMissedDisconnect(sawTeardown: Bool) async throws {
+        let daemon = TestDaemon()
+        let model = try await openPanel(
+            daemon, snapshot: #""stage":"connected","mode":"tun","node_id":"oslo""#,
+            timeout: .milliseconds(250))
+        model.toggleConnection()
+        try await waitUntil { daemon.commands == ["disconnect"] }
+        if sawTeardown {
+            daemon.emit(
+                #"{"event":"state","view":{"stage":"disconnecting","mode":"tun","node_id":"oslo"}}"#
+            )
+            try await waitUntil { model.status.stage == .disconnecting }
+        }
+        daemon.setSnapshot(#""stage":"disconnected""#)
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.powerAction == .connect("oslo") }
+        #expect(model.connectionMessage == nil)
+        #expect(daemon.commands == ["disconnect"])
+    }
+
+    @Test(arguments: [true, false])
+    func slowStartupCanFinishOrBeCancelledOnce(cancel: Bool) async throws {
+        let daemon = TestDaemon()
+        let model = try await openPanel(daemon, timeout: .milliseconds(200))
+        model.toggleConnection()
+        try await waitUntil { daemon.commands == ["connect"] }
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"connecting","mode":"tun","node_id":"oslo"}}"#)
+        try await waitUntil { model.status.stage == .connecting }
+        #expect(model.powerAction == .disconnect)
+        try await waitUntil { model.connectionMessage != nil }
+        #expect(daemon.statusReads >= 2)
+        #expect(model.pendingChange == .connect("oslo"))
+        #expect(model.powerAction == .disconnect)
+        if cancel {
+            model.toggleConnection()
+            model.toggleConnection()
+            try await waitUntil { daemon.commands == ["connect", "disconnect"] }
+            #expect(model.powerAction == nil)
+            daemon.emit(#"{"event":"state","view":{"stage":"disconnected"}}"#)
+            daemon.savedDestination("oslo")
+            try await waitUntil { model.powerAction == .connect("oslo") }
+        } else {
+            daemon.emit(
+                #"{"event":"state","view":{"stage":"connected","mode":"tun","node_id":"oslo"}}"#)
+            try await waitUntil { model.status.isVPNConnected && model.pendingChange == nil }
+            #expect(daemon.commands == ["connect"])
+        }
+        #expect(model.connectionMessage == nil)
+    }
+
+    @Test func cancelSwitchDuringTeardownStopsTheReplacement() async throws {
+        let daemon = TestDaemon()
+        let model = try await openPanel(
+            daemon, snapshot: #""stage":"connected","mode":"tun","node_id":"oslo""#)
+        model.chooseDestination("warsaw")
+        try await waitUntil { daemon.commands == ["switch_node"] }
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"disconnecting","mode":"tun","node_id":"oslo"}}"#)
+        try await waitUntil { model.status.stage == .disconnecting }
+        model.toggleConnection()
+        try await waitUntil { daemon.commands == ["switch_node", "disconnect"] }
+        daemon.emit(#"{"event":"state","view":{"stage":"disconnected"}}"#)
+        daemon.savedDestination("warsaw")
+        try await waitUntil { model.powerAction == .connect("warsaw") }
+        #expect(model.connectionMessage == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func failedCancelDuringSwitchKeepsTheUserInControl(retry: Bool) async throws {
+        let daemon = TestDaemon()
+        let model = try await openPanel(
+            daemon, snapshot: #""stage":"connected","mode":"tun","node_id":"oslo""#)
+        model.chooseDestination("warsaw")
+        try await waitUntil { daemon.commands == ["switch_node"] }
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"disconnecting","mode":"tun","node_id":"oslo"}}"#)
+        try await waitUntil { model.canCancelConnection }
+
+        daemon.dropNextHello = true
+        model.toggleConnection()
+        #expect(model.powerAction == nil)
+        try await waitUntil { model.connectionMessage != nil }
+        #expect(daemon.commands == ["switch_node"])
+        #expect(model.pendingChange == .switchTo("warsaw"))
+        #expect(model.canCancelConnection)
+        let warning = try #require(model.connectionMessage)
+        #expect(warning.text.contains("cancel"))
+
+        if retry {
+            model.toggleConnection()
+            try await waitUntil { daemon.commands == ["switch_node", "disconnect"] }
+        }
+        daemon.emit(#"{"event":"state","view":{"stage":"disconnected"}}"#)
+        daemon.savedDestination("warsaw")
+        if retry {
+            try await waitUntil { model.powerAction == .connect("warsaw") }
+            #expect(model.connectionMessage == nil)
+        } else {
+            try await waitUntil { model.status.stage == .disconnected }
+            #expect(model.pendingChange == .switchTo("warsaw"))
+            daemon.emit(
+                #"{"event":"state","view":{"stage":"connecting","mode":"tun","node_id":"warsaw"}}"#)
+            try await waitUntil { model.canCancelConnection }
+            #expect(model.connectionMessage == warning)
+            daemon.emit(
+                #"{"event":"state","view":{"stage":"connected","mode":"tun","node_id":"warsaw"}}"#)
+            try await waitUntil { model.powerAction == .disconnect && model.status.isVPNConnected }
+            #expect(model.connectionMessage != nil)
+            #expect(daemon.commands == ["switch_node"])
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func switchSurvivesSocketLossDuringTeardown(loseReply: Bool) async throws {
+        let daemon = TestDaemon()
+        let model = try await openPanel(
+            daemon, snapshot: #""stage":"connected","mode":"tun","node_id":"oslo""#,
+            timeout: .milliseconds(350), holdAcknowledgement: loseReply)
+        model.chooseDestination("warsaw")
+        try await waitUntil { daemon.commands == ["switch_node"] }
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"disconnecting","mode":"tun","node_id":"oslo"}}"#)
+        try await waitUntil { model.canCancelConnection }
+        if loseReply {
+            daemon.dropAcknowledgement()
+        } else {
+            daemon.dropObservation()
+            daemon.savedDestination("warsaw")
+        }
+        try await waitUntil { daemon.statusReads >= 2 && model.status.stage == .disconnecting }
+        #expect(model.pendingChange == .switchTo("warsaw"))
+        #expect(model.canCancelConnection)
+        daemon.setSnapshot(#""stage":"connected","mode":"tun","node_id":"warsaw""#)
+        try await waitUntil { model.status.connectedVPNNodeID == "warsaw" }
+        #expect(model.pendingChange == nil)
+        #expect(model.connectionMessage == nil)
+        #expect(daemon.commands == ["switch_node"])
+    }
+
+    @Test func errorNoticeRecoversMissedFailureAfterSlowStartup() async throws {
+        let daemon = TestDaemon()
+        let model = try await openPanel(daemon, timeout: .milliseconds(300))
+        model.toggleConnection()
+        try await waitUntil { daemon.commands == ["connect"] }
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"connecting","mode":"tun","node_id":"oslo"}}"#)
+        try await waitUntil { model.connectionMessage?.text.contains("cancel") == true }
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"disconnecting","mode":"tun","node_id":"oslo"}}"#)
+        try await waitUntil { model.status.stage == .disconnecting }
+        #expect(model.canCancelConnection == false)
+        #expect(model.connectionMessage?.text.contains("cancel") != true)
+
+        let failure = #""code":"not_found","message":"missing node""#
+        daemon.setSnapshot(#""stage":"disconnected","last_error":{\#(failure)}"#)
+        daemon.savedDestination("oslo")
+        daemon.emit(#"{"event":"notice","notice":{"severity":"error",\#(failure)}}"#)
+        try await waitUntil { model.powerAction == .connect("oslo") }
+        #expect(model.status.snapshot?.lastError?.code == .notFound)
+        #expect(
+            model.connectionMessage == .text("That destination is unavailable. Choose another."))
+        #expect(daemon.commands == ["connect"])
+    }
+
+    @Test func cancellationSupersedesALateConnectAcknowledgement() async throws {
+        let daemon = TestDaemon()
+        try await daemon.start(snapshot: #""stage":"disconnected""#, holdAcknowledgement: true)
+        let model = ConnectionModel(client: daemon.client)
+        model.panelOpened()
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.powerAction == .connect("oslo") }
+        model.toggleConnection()
+        try await waitUntil { daemon.commands == ["connect"] }
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"connecting","mode":"tun","node_id":"oslo"}}"#)
+        try await waitUntil { model.canCancelConnection }
+        model.toggleConnection()
+        try await waitUntil { daemon.commands == ["connect", "disconnect"] }
+        daemon.acknowledge()
+        daemon.acknowledge()
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"disconnecting","mode":"tun","node_id":"oslo"}}"#)
+        try await waitUntil { model.status.stage == .disconnecting }
+        #expect(model.pendingChange == .disconnect)
+        daemon.emit(#"{"event":"state","view":{"stage":"disconnected"}}"#)
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.powerAction == .connect("oslo") }
+        #expect(model.connectionMessage == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func lostCancelReplyDuringStartupFollowsActualTeardown(stateFirst: Bool) async throws {
+        let daemon = TestDaemon()
+        let model = try await openPanel(daemon, holdAcknowledgement: true)
+        model.toggleConnection()
+        try await waitUntil { daemon.commands == ["connect"] }
+        daemon.acknowledge()
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"connecting","mode":"tun","node_id":"oslo"}}"#)
+        try await waitUntil { model.canCancelConnection }
+        model.toggleConnection()
+        try await waitUntil { daemon.commands == ["connect", "disconnect"] }
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"disconnecting","mode":"tun","node_id":"oslo"}}"#)
+        try await waitUntil { model.status.stage == .disconnecting }
+        if stateFirst {
+            daemon.emit(#"{"event":"state","view":{"stage":"disconnected"}}"#)
+            try await waitUntil { model.status.stage == .disconnected }
+        }
+        daemon.dropAcknowledgement()
+        try await waitUntil { daemon.statusReads >= 2 }
+        if !stateFirst {
+            daemon.emit(#"{"event":"state","view":{"stage":"disconnected"}}"#)
+        }
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.powerAction == .connect("oslo") }
+        #expect(model.connectionMessage == nil)
+        #expect(daemon.commands == ["connect", "disconnect"])
+    }
+
+    @Test func slowStartupRechecksUntilItFindsTheMissedCompletion() async throws {
+        let daemon = TestDaemon()
+        let model = try await openPanel(daemon, timeout: .milliseconds(200))
+        model.toggleConnection()
+        try await waitUntil { daemon.commands == ["connect"] }
+        daemon.setSnapshot(#""stage":"connecting","mode":"tun","node_id":"oslo""#)
+        try await waitUntil { model.canCancelConnection && model.connectionMessage != nil }
+        daemon.setSnapshot(#""stage":"connected","mode":"tun","node_id":"oslo""#)
+        try await waitUntil { model.status.isVPNConnected && model.pendingChange == nil }
+        #expect(model.connectionMessage == nil)
+        #expect(daemon.commands == ["connect"])
     }
 
     @Test func cancellingHelperApprovalLeavesTheDestinationReady() async throws {
@@ -361,6 +639,12 @@ struct ConnectionModelTests {
             helper: TestService(.enabled))
         model.chooseDestination("warsaw")
         try await waitUntil { daemon.commands.count == 1 }
+        // The daemon has already published its failure when it broadcasts the notice.
+        daemon.setSnapshot(
+            #"""
+            "stage":"disconnected","last_error":{"code":"helper_unavailable",\#
+            "message":"helper service error"}
+            """#)
         daemon.emit(
             #"""
             {"event":"notice","notice":{"severity":"error",\#
@@ -395,7 +679,7 @@ struct ConnectionModelTests {
         let snapshot =
             #""stage":"connected","node_id":"warsaw","mode":"tun","datapath":{"pid":1032}"#
         try await daemon.start(snapshot: snapshot, reject: rejected)
-        let model = ConnectionModel(client: daemon.client)
+        let model = ConnectionModel(client: daemon.client, confirmationTimeout: .milliseconds(250))
         try await waitUntil { model.status.stage == .connected }
         model.toggleConnection()
         try await waitUntil { daemon.commands.count == 1 }

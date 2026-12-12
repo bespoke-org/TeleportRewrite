@@ -5,19 +5,20 @@ import Observation
 @Observable
 final class ConnectionModel {
     private(set) var status = DaemonStatus.checking
-    private(set) var catalog = DestinationCatalog.loading(nil)
-
-    private(set) var pendingChange: ConnectionChange?
-    private var lastMessage: ConnectionMessage?
+    private var command = ConnectionCommand.idle
+    private(set) var lastMessage: ConnectionMessage?
     let services: BackgroundServices
-    private var preparingHelper = false
+    private let destinations: DestinationStore
     private let client: DaemonClient?
     private let confirmationTimeout: Duration
     @ObservationIgnored private var observation: Task<Void, Never>?
-    @ObservationIgnored private var catalogRequest: Task<Void, Never>?
     @ObservationIgnored private var changeRequest: Task<Void, Never>?
-    @ObservationIgnored private var commandAccepted = false
-    @ObservationIgnored private var panelIsOpen = false
+
+    var catalog: DestinationCatalog { destinations.catalog }
+    var pendingChange: ConnectionChange? { command.change }
+    var canCancelConnection: Bool {
+        pendingChange?.canCancel(in: status) ?? (status.stage == .connecting)
+    }
 
     convenience init() {
         let version =
@@ -40,9 +41,10 @@ final class ConnectionModel {
 
     init(
         client: DaemonClient?, agent: (any UserAgent)? = nil, helper: (any DaemonService)? = nil,
-        confirmationTimeout: Duration = .seconds(45), failure: AgentState? = nil
+        confirmationTimeout: Duration = .seconds(30), failure: AgentState? = nil
     ) {
         self.client = client
+        destinations = DestinationStore(client: client)
         services = BackgroundServices(agent: agent, helper: helper, failure: failure)
         self.confirmationTimeout = confirmationTimeout
         if agent == nil { startObservation() } else { watchRegistration() }
@@ -56,8 +58,7 @@ final class ConnectionModel {
 
     func retryStatus() {
         guard canRecoverAgent else { return }
-        stopObservation()
-        startObservation()
+        startObservation(refresh: true)
     }
 
     func restartAgent() {
@@ -82,19 +83,14 @@ final class ConnectionModel {
         }
     }
 
-    private func startObservation() {
+    // Replace the subscription and its initial snapshot together. Retain the displayed
+    // state during refresh and ignore any callbacks from the cancelled connection.
+    private func startObservation(refresh: Bool = false) {
+        if refresh { stopObservation() }
         guard observation == nil, let client else { return }
-        receive(.checking)
+        if !status.isAvailable { receive(.checking) }
         observation = Task { [weak self] in
-            await client.observe(onErrorNotice: { @MainActor [weak self] failure in
-                guard !Task.isCancelled, let self, !self.preparingHelper,
-                    let change = self.pendingChange
-                else { return }
-                if case .save = change { return }
-                self.finishChange(
-                    error: .failure(
-                        for: change, failure, managedHelper: self.services.hasManagedHelper))
-            }) { @MainActor [weak self] status in
+            await client.observe { @MainActor [weak self] status in
                 guard !Task.isCancelled else { return }
                 self?.receive(status)
             }
@@ -102,29 +98,35 @@ final class ConnectionModel {
     }
 
     private func receive(_ update: DaemonStatus) {
-        guard update != status else { return }
         let previous = status
-        status = update
+        if update != previous { status = update }
         switch update {
         case .reported(let snapshot):
-            receive(snapshot, previousStage: previous.stage)
-        case .unavailable:
-            if let pendingChange { finishChange(error: .unconfirmed(pendingChange)) }
+            // A refresh can repeat the previous attempt's failure. Only changes are new
+            // events, but even an unchanged snapshot can answer a pending status check.
+            if update != previous { handleStateChange(snapshot, previousStage: previous.stage) }
+            reconcile(from: previous.stage, to: snapshot.stage)
+        case .unavailable where update != previous:
+            // The observation socket reconnects independently of command delivery.
+            switch command {
+            case .preparingHelper, .submitting(.save):
+                if let pendingChange { finishChange(error: .unconfirmed(pendingChange)) }
+            default:
+                if pendingChange != nil, lastMessage != .cancellationUnconfirmed {
+                    lastMessage = nil
+                }
+            }
             // Revoking consent can close the daemon socket before the next registration check.
             if services.agentState == .enabled { watchRegistration() }
-        case .checking: break
+        default: break
         }
-        let becameDisconnected = update.stage == .disconnected && previous.stage != .disconnected
-        if update == .unavailable
-            || (panelIsOpen && (previous.isAvailable != update.isAvailable || becameDisconnected))
-        {
-            refreshCatalog()
-        }
+        destinations.receive(update, previous: previous, change: pendingChange)
     }
 
-    private func receive(_ snapshot: ConnectionSnapshot, previousStage: ConnectionStage?) {
+    private func handleStateChange(_ snapshot: ConnectionSnapshot, previousStage: ConnectionStage?)
+    {
         // Until Connect is sent, a failure in a disconnected snapshot belongs to another intent.
-        if preparingHelper {
+        if command.isPreparingHelper {
             if snapshot.stage != .disconnected {
                 finishChange(error: .text("The connection changed while waiting for permission."))
             }
@@ -136,7 +138,6 @@ final class ConnectionModel {
             return
         }
         guard let change = pendingChange else {
-            // The snapshot can carry more detail than an earlier error notice.
             if let failure {
                 lastMessage = .failure(for: nil, failure, managedHelper: services.hasManagedHelper)
             } else if previousStage != snapshot.stage || snapshot.stage == .disconnected {
@@ -162,41 +163,18 @@ final class ConnectionModel {
             }
         default: break
         }
-        guard commandAccepted else { return }
-        let cleanupFinished = previousStage == .disconnecting && snapshot.stage != .disconnecting
-        confirm(change, startDeadline: cleanupFinished)
     }
 
     var awaitingHelperApproval: Bool {
-        preparingHelper && services.helperState == .requiresApproval
+        command.isPreparingHelper && services.helperState == .requiresApproval
     }
 
     var awaitingBackgroundApproval: Bool {
         awaitingHelperApproval || services.agentState == .requiresApproval
     }
 
-    var connectionMessage: ConnectionMessage? {
-        if awaitingBackgroundApproval { return .backgroundApproval }
-        if case .failed = services.agentState, services.canRetryRegistration {
-            return .retryAgentSetup
-        }
-        guard lastMessage == .helperUnavailable else { return lastMessage }
-        switch services.helperState {
-        case .requiresApproval: return .backgroundApproval
-        case .failed: return .retryHelperSetup
-        case nil where services.hasInspectedHelper: return .setUpHelper
-        default: return .helperUnavailable
-        }
-    }
-
-    var helperUpdateRequired: Bool {
-        guard services.hasManagedHelper else { return false }
-        if lastMessage == .updateHelper { return true }
-        return status.stage == .disconnected
-            && status.snapshot?.lastError?.isHelperVersionMismatch == true
-    }
-
     var powerAction: ConnectionChange? {
+        if canCancelConnection { return .disconnect }
         guard pendingChange == nil else { return nil }
         switch status.stage {
         case .connected: return .disconnect
@@ -209,32 +187,9 @@ final class ConnectionModel {
         }
     }
 
-    var statusTitle: String {
-        if awaitingBackgroundApproval { return "Permission needed" }
-        if case .failed = services.agentState {
-            return services.canRetryRegistration
-                ? "Setup incomplete" : "Couldn’t open the connection"
-        }
-        if services.isRestartingAgent { return "Resetting the connection…" }
-        switch pendingChange {
-        case .disconnect: return "Disconnecting…"
-        case .connect: return "Connecting…"
-        case .switchTo: return "Switching destination…"
-        case .save, nil: break
-        }
-        switch status.stage {
-        case nil: return "Checking connection…"
-        case .disconnected: return "Disconnected"
-        case .connecting: return "Connecting…"
-        case .disconnecting: return "Disconnecting…"
-        case .connected:
-            if status.isVPNConnected { return "Connected" }
-            return status.snapshot?.mode == .proxy ? "Proxy only" : "Unknown connection mode"
-        }
-    }
-
     func toggleConnection() {
-        if let powerAction { submit(powerAction) }
+        guard let action = powerAction else { return }
+        submit(action)
     }
 
     func chooseDestination(_ id: String) {
@@ -244,73 +199,121 @@ final class ConnectionModel {
     }
 
     private func submit(_ change: ConnectionChange) {
-        guard pendingChange == nil, let client else { return }
-        if case .save = change { catalogRequest?.cancel() }
+        guard let client else { return }
+        let stage = status.stage
+        let original = pendingChange
+        if original != nil {
+            guard change == .disconnect, canCancelConnection else { return }
+            changeRequest?.cancel()
+        }
         lastMessage = nil
-        pendingChange = change
-        if case .connect = change { preparingHelper = services.hasManagedHelper }
+        if case .connect(let target) = change, services.hasManagedHelper {
+            command = .preparingHelper(target)
+        } else {
+            command = .submitting(change)
+        }
         changeRequest = Task { [weak self, services] in
             do {
                 try Task.checkCancellation()
-                if self?.preparingHelper == true {
+                if self?.command.isPreparingHelper == true {
                     let ready = try await services.prepareHelper()
                     try Task.checkCancellation()
                     guard let self else { return }
-                    preparingHelper = false
                     guard ready else { return finishChange(error: .helperUnavailable) }
+                    command = .submitting(change)
                 }
                 try await client.submit(change)
                 guard !Task.isCancelled else { return }
                 self?.accepted(change)
             } catch {
                 guard !Task.isCancelled else { return }
-                self?.submissionFailed(change, error)
+                if let original {
+                    self?.recheck(.failedCancel(original, during: stage))
+                } else {
+                    self?.submissionFailed(change, error)
+                }
             }
         }
     }
 
     private func submissionFailed(_ change: ConnectionChange, _ error: Error) {
-        // A lost acknowledgement can arrive after cleanup has started.
-        if change == .disconnect, status.stage == .disconnecting {
-            confirm(change, startDeadline: true)
+        if let failure = error as? DaemonFailure {
+            let message = ConnectionMessage.failure(
+                for: change, failure, managedHelper: services.hasManagedHelper)
+            finishChange(error: change.isConfirmed(by: status) ? nil : message)
+        } else if case .save = change {
+            // Only settings can confirm a save.
+            finishChange(error: .unconfirmed(change))
+        } else {
+            recheck(.lostReply(change))
             return
         }
-        let message = ConnectionMessage.failure(
-            for: change, error as? DaemonFailure, managedHelper: services.hasManagedHelper)
-        finishChange(error: change.isConfirmed(by: status) ? nil : message)
-        if panelIsOpen { refreshCatalog() }
+        destinations.refresh()
     }
 
     private func accepted(_ change: ConnectionChange) {
         if case .save(let target) = change {
-            if var list = catalog.list {
-                list.savedNodeID = target
-                catalog = .loaded(list)
-            }
+            destinations.saved(target)
+            finishChange()
+        } else if change.isConfirmed(by: status) {
             finishChange()
         } else {
-            confirm(change, startDeadline: true)
+            waitForConfirmation(change)
         }
     }
 
-    // The acknowledgement and the matching snapshot can arrive in either order.
-    // A switch gets a fresh deadline when the old tunnel finishes disconnecting.
-    private func confirm(_ change: ConnectionChange, startDeadline: Bool) {
-        if change.isConfirmed(by: status) { return finishChange() }
-        guard startDeadline else { return }
-        commandAccepted = true
-        lastMessage = nil
+    private func waitForConfirmation(_ change: ConnectionChange, message: ConnectionMessage? = nil)
+    {
+        command = .confirming(change)
+        if lastMessage != .cancellationUnconfirmed { lastMessage = message }
         changeRequest?.cancel()
         changeRequest = Task { [weak self, confirmationTimeout] in
-            do { try await Task.sleep(for: confirmationTimeout) } catch { return }
-            guard !Task.isCancelled, let self else { return }
-            if status.stage == .disconnecting {
-                lastMessage = .text(
-                    "This is taking longer than usual. Teleport is still disconnecting.")
-            } else {
-                finishChange(error: .unconfirmed(change))
+            do {
+                try await Task.sleep(for: confirmationTimeout, tolerance: .zero)
+            } catch {
+                return
             }
+            guard !Task.isCancelled, let self else { return }
+            recheck(.timedOut(change))
         }
+    }
+
+    private func recheck(_ pending: ConnectionCommand) {
+        command = pending
+        if status.isAvailable { startObservation(refresh: true) }
+    }
+
+    private func reconcile(from previous: ConnectionStage?, to stage: ConnectionStage) {
+        guard let change = pendingChange, !command.isPreparingHelper else { return }
+        // A live state event can arrive before the reply on the command socket.
+        if case .submitting = command { return }
+        if case .failedCancel(let original, let initialStage) = command {
+            // A switch tears down the old node even if Disconnect never reaches the daemon.
+            // Its intermediate Disconnected state cannot confirm a failed cancellation.
+            if original.canCancel(in: status)
+                || initialStage == .disconnecting && stage == .disconnected
+            {
+                return waitForConfirmation(original, message: .cancellationUnconfirmed)
+            }
+            if stage == .connected { return finishChange(error: .cancellationUnconfirmed) }
+        }
+        if change.isConfirmed(by: status) {
+            // Success of the original command can mean the user's Cancel did not take effect.
+            return finishChange(error: lastMessage == .cancellationUnconfirmed ? lastMessage : nil)
+        }
+        if change.startsNewInterval(from: previous, to: stage) {
+            return waitForConfirmation(change)
+        }
+        if case .confirming = command { return }
+        if stage == .disconnecting || stage == .connecting && change != .disconnect {
+            guard case .timedOut = command else { return waitForConfirmation(change) }
+            let message =
+                stage == .disconnecting
+                ? "This is taking longer than usual. Teleport is still disconnecting."
+                : "Connecting is taking longer than usual. You can wait or cancel."
+            return waitForConfirmation(change, message: .text(message))
+        }
+        finishChange(error: .unconfirmed(change))
     }
 
     func cancelHelperApproval() {
@@ -320,61 +323,22 @@ final class ConnectionModel {
     private func finishChange(error: ConnectionMessage? = nil) {
         changeRequest?.cancel()
         changeRequest = nil
-        preparingHelper = false
-        commandAccepted = false
-        pendingChange = nil
+        command = .idle
         lastMessage = error
     }
 
     func dismissMessage() { lastMessage = nil }
 
     func panelOpened() {
-        panelIsOpen = true
         watchRegistration()
-        refreshCatalog()
+        destinations.open(status: status)
+        if status.isAvailable { startObservation(refresh: true) }
     }
 
-    func panelClosed() {
-        panelIsOpen = false
-        catalogRequest?.cancel()
-        catalogRequest = nil
-        if status.isAvailable { catalog = .loading(catalog.list) }
-    }
-
-    private func refreshCatalog() {
-        catalogRequest?.cancel()
-        guard status.isAvailable, let client else {
-            catalog = status == .checking ? .loading(nil) : .unavailable
-            return
-        }
-        // Reopening the panel during a save must not overwrite the reply with older settings.
-        if case .save = pendingChange { return }
-        catalog = .loading(catalog.list)
-        catalogRequest = Task { [weak self, client] in
-            let result: DestinationCatalog
-            do {
-                result = .loaded(try await client.destinationList())
-            } catch {
-                result = .failed(self?.catalog.list)
-            }
-            guard !Task.isCancelled else { return }
-            self?.catalog = result
-        }
-    }
+    func panelClosed() { destinations.close() }
 
     isolated deinit {
         changeRequest?.cancel()
         observation?.cancel()
-        catalogRequest?.cancel()
-    }
-}
-
-extension ConnectionChange {
-    func isConfirmed(by status: DaemonStatus) -> Bool {
-        switch self {
-        case .connect(let id), .switchTo(let id): status.connectedVPNNodeID == id
-        case .disconnect: status.stage == .disconnected
-        case .save: false  // Confirmed by the settings reply.
-        }
     }
 }

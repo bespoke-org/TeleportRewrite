@@ -10,6 +10,7 @@ enum ConnectionMessage: Equatable {
     case retryAgentSetup
     case helperUnavailable
     case updateHelper
+    case cancellationUnconfirmed
 
     var text: String {
         switch self {
@@ -29,6 +30,8 @@ enum ConnectionMessage: Equatable {
             "Teleport couldn’t use its network helper. Try connecting again."
         case .updateHelper:
             "Restart your Mac to finish the update. View details…"
+        case .cancellationUnconfirmed:
+            "Couldn’t confirm cancellation. Check your connection."
         }
     }
 
@@ -36,7 +39,7 @@ enum ConnectionMessage: Equatable {
         switch self {
         case .backgroundApproval: .loginItems
         case .setUpHelper, .retryHelperSetup, .retryAgentSetup, .updateHelper: .teleportSettings
-        case .text, .helperUnavailable: nil
+        case .text, .helperUnavailable, .cancellationUnconfirmed: nil
         }
     }
 
@@ -80,6 +83,54 @@ enum ConnectionMessage: Equatable {
         case .switchTo: return .text("Couldn’t switch destinations.")
         case .save: return .text("Couldn’t save the destination. Try choosing it again.")
         case nil: return .text("Try connecting again or choose another destination.")
+        }
+    }
+}
+
+extension ConnectionModel {
+    var connectionMessage: ConnectionMessage? {
+        if awaitingBackgroundApproval { return .backgroundApproval }
+        if case .failed = services.agentState, services.canRetryRegistration {
+            return .retryAgentSetup
+        }
+        guard lastMessage == .helperUnavailable else { return lastMessage }
+        switch services.helperState {
+        case .requiresApproval: return .backgroundApproval
+        case .failed: return .retryHelperSetup
+        case nil where services.hasInspectedHelper: return .setUpHelper
+        default: return .helperUnavailable
+        }
+    }
+
+    var helperUpdateRequired: Bool {
+        guard services.hasManagedHelper else { return false }
+        if lastMessage == .updateHelper { return true }
+        return status.stage == .disconnected
+            && status.snapshot?.lastError?.isHelperVersionMismatch == true
+    }
+
+    var statusTitle: String {
+        if awaitingBackgroundApproval { return "Permission needed" }
+        if case .failed = services.agentState {
+            return services.canRetryRegistration
+                ? "Setup incomplete" : "Couldn’t open the connection"
+        }
+        if services.isRestartingAgent { return "Resetting the connection…" }
+        guard let stage = status.stage else { return "Checking connection…" }
+        if stage == .disconnecting, !canCancelConnection { return "Disconnecting…" }
+        switch pendingChange {
+        case .disconnect: return "Disconnecting…"
+        case .connect: return "Connecting…"
+        case .switchTo: return "Switching destination…"
+        case .save, nil: break
+        }
+        switch stage {
+        case .disconnected: return "Disconnected"
+        case .connecting: return "Connecting…"
+        case .disconnecting: return "Disconnecting…"
+        case .connected:
+            if status.isVPNConnected { return "Connected" }
+            return status.snapshot?.mode == .proxy ? "Proxy only" : "Unknown connection mode"
         }
     }
 }

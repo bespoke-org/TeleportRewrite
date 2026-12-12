@@ -11,13 +11,10 @@ package struct DaemonClient: Sendable {
     }
 
     @concurrent
-    package func observe(
-        onErrorNotice: @Sendable (DaemonFailure) async -> Void = { _ in },
-        _ publish: @Sendable (DaemonStatus) async -> Void
-    ) async {
+    package func observe(_ publish: @Sendable (DaemonStatus) async -> Void) async {
         let initialDelay = Duration.milliseconds(250)
         var retryDelay = initialDelay
-        while !Task.isCancelled {
+        subscribe: while !Task.isCancelled {
             do {
                 let (connection, snapshot) = try await open(subscribeAndReadStatus)
                 retryDelay = initialDelay
@@ -26,7 +23,10 @@ package struct DaemonClient: Sendable {
                 while !Task.isCancelled {
                     let frame = try await readFrame(connection)
                     switch try frame.subscriptionEvent() {
-                    case .errorNotice(let failure): await onErrorNotice(failure)
+                    case .errorNotice:
+                        // Notices have no request ID. Refresh the snapshot in case the
+                        // final state was missed, leaving any pending command alone.
+                        continue subscribe
                     case .state(let update) where update != latest:
                         latest = update
                         await publish(.reported(update))
