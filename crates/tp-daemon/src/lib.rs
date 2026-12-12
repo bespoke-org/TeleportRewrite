@@ -16,8 +16,7 @@
 //!
 //! * State machine signals advance a connection when the configuration reaches disk, the process
 //!   starts, the SOCKS listener accepts a connection, or the process exits.
-//! * `tokio::time::timeout` bounds readiness, shutdown and individual samples. There is no polling
-//!   interval.
+//! * Listener retries run only during startup. Shutdown and individual samples have deadlines.
 //! * A `Status` request triggers sampling. Requests within 100 ms reuse the last sample, so idle
 //!   clients need no timer.
 
@@ -94,6 +93,7 @@ impl DaemonConfig {
     pub fn active_config_path(&self) -> PathBuf {
         self.state_dir.join("xray.json")
     }
+    // TODO: Write xray.json and imported-nodes.json atomically with mode 0600 in a private state directory.
     async fn write_xray_config(&self, json: &str) -> Result<PathBuf, ErrorBody> {
         let path = self.active_config_path();
         tokio::fs::create_dir_all(&self.state_dir)
@@ -409,6 +409,7 @@ impl Shared {
             Ok(subscription) => subscription,
             Err(error) => return Outcome::error(error),
         };
+        // TODO: Serialize concurrent imports through read, merge, save and catalog replacement.
         let path = self.config.imported_nodes_path();
         let (merged, added) = merge_imported(read_imported_nodes(&path).await, parsed.nodes);
         if let Err(error) = save_imported_nodes(&path, &merged).await {

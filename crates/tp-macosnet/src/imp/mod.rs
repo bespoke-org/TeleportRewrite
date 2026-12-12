@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use tp_contract::error::{bad_request, conflict, internal, not_found, ErrorBody, ErrorCode};
 
 use crate::model::{
-    Cidr, InstalledRoute, RouteVia, SessionState, Snapshot, TunRequest, TunSession,
+    Cidr, DnsBackup, InstalledRoute, RouteVia, SessionState, Snapshot, TunRequest, TunSession,
 };
 use crate::validate;
 
@@ -254,8 +254,7 @@ fn tun_down_in(session: &TunSession, dir: &Path) -> Result<(), ErrorBody> {
     // After helper restart there is no in-memory handle. The matching snapshot still owns rollback.
     match snapshot::load(dir)? {
         Some(snap) if snap.session_id == session.id && snap.interface == session.interface => {
-            rollback(&snap)?;
-            snapshot::clear(dir)?;
+            rollback(snap, dir)?;
         }
         _ if active.is_some() => return Err(not_found("no matching snapshot for the active TUN")),
         _ => return Ok(()), // Already removed, or the snapshot belongs to another session.
@@ -273,25 +272,56 @@ pub(crate) fn restore_stale(state_dir: &Path) -> Result<Option<String>, ErrorBod
         return Ok(None);
     }
     let interface = snap.interface.clone();
-    rollback(&snap)?;
-    snapshot::clear(state_dir)?;
+    rollback(snap, state_dir)?;
     Ok(Some(interface))
 }
 
-/// Undo snapshot changes in reverse: DNS, routes, then interface (the caller closes its fd).
-fn rollback(snap: &Snapshot) -> Result<(), ErrorBody> {
+fn rollback(snap: Snapshot, dir: &Path) -> Result<(), ErrorBody> {
+    rollback_with(snap, dir, dns::restore, undo_route)
+}
+
+/// DNS and individual routes can fail independently. Attempt all of them before returning
+/// the first error, and save only unfinished work so retries leave restored settings alone.
+fn rollback_with(
+    mut snap: Snapshot,
+    dir: &Path,
+    restore_dns: impl FnOnce(&DnsBackup) -> Result<(), ErrorBody>,
+    mut restore_route: impl FnMut(&InstalledRoute) -> Result<(), ErrorBody>,
+) -> Result<(), ErrorBody> {
+    let mut failure = None;
     if let Some(backup) = &snap.dns {
-        dns::restore(backup)?;
+        match restore_dns(backup) {
+            Ok(()) => snap.dns = None,
+            Err(error) => failure = Some(error),
+        }
     }
-    for r in snap.installed_routes.iter().rev() {
-        match route::existing_route(&r.destination)? {
-            Some(via) if via == r.via => route::delete(&r.destination, &r.via)?,
-            Some(_) => continue, // Another route now owns this prefix.
-            None => {} // Setup never reached this route, or a previous cleanup removed it.
+    for index in (0..snap.installed_routes.len()).rev() {
+        match restore_route(&snap.installed_routes[index]) {
+            Ok(()) => {
+                snap.installed_routes.remove(index);
+            }
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
         }
-        if let Some(replaced) = &r.replaced {
-            route::add(&r.destination, replaced)?;
-        }
+    }
+
+    if let Some(error) = failure {
+        snap.state = SessionState::TearingDown;
+        snapshot::save(&snap, dir)?;
+        return Err(error);
+    }
+    snapshot::clear(dir)
+}
+
+fn undo_route(route: &InstalledRoute) -> Result<(), ErrorBody> {
+    match route::existing_route(&route.destination)? {
+        Some(via) if via == route.via => route::delete(&route.destination, &route.via)?,
+        Some(_) => return Ok(()), // Another route now owns this prefix.
+        None => {} // Setup never reached this route, or a previous cleanup removed it.
+    }
+    if let Some(replaced) = &route.replaced {
+        route::add(&route.destination, replaced)?;
     }
     Ok(())
 }

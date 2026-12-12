@@ -560,7 +560,6 @@ async fn real_xray_end_to_end() {
         serde_json::to_vec_pretty(&server_config).unwrap(),
     )
     .expect("write server configuration");
-    // Use tp-datapath's event-driven readiness check for the VLESS listener.
     let mut server = tp_datapath::start(&DatapathSpec {
         xray_bin: which::which(&xray).expect("locate the test Xray server executable"),
         config_path: server_config_path,
@@ -871,6 +870,17 @@ async fn real_xray_end_to_end() {
     // 12. Run three connect/disconnect cycles with a measured sample in each.
     // Regression test for independent API and SOCKS listener readiness. Waiting only for SOCKS
     // allowed a refused stats connection to leave an entire session without measurements.
+    // Exercise quiet startup separately from the earlier log forwarding assertion.
+    let reply = client
+        .request(Request::PatchSettings {
+            patch: tp_contract::model::SettingsPatch {
+                log_level: Some(LogLevel::Error),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("set error-only logging");
+    assert_eq!(reply, Response::Ok);
     let mut previous_pid = pid2;
     for round in 1..=3u32 {
         let node = if round % 2 == 1 {

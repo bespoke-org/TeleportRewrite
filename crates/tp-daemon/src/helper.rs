@@ -735,6 +735,137 @@ mod tests {
         std::fs::remove_dir_all(config.state_dir).unwrap();
     }
 
+    /// Lose the route commit reply, then fail the first teardown attempt. The daemon must
+    /// keep the session record and report the original startup error only after recovery.
+    #[tokio::test]
+    async fn failed_commit_waits_for_confirmed_teardown() {
+        use std::os::unix::fs::PermissionsExt;
+        use tp_contract::model::{RunMode, Stage};
+
+        let mut config = daemon_config("commit");
+        let socket = config.state_dir.join("h");
+        config.xray_bin = config.state_dir.join("fake-xray");
+        std::fs::write(
+            &config.subscription_file,
+            "trojan://test@127.0.0.1:443#test",
+        )
+        .unwrap();
+        std::fs::write(
+            &config.xray_bin,
+            r#"#!/bin/sh
+if [ "$1" = version ]; then echo fake-xray; exit 0; fi
+exec python3 -c '
+import json, signal, socket, sys
+api = next(i for i in json.load(open(sys.argv[1]))["inbounds"] if i["tag"] == "api")
+s = socket.socket()
+s.bind((api["listen"], api["port"]))
+s.listen()
+signal.pause()
+' "$3"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&config.xray_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let daemon = crate::Daemon::bootstrap_with_helper(config.clone(), &socket)
+            .await
+            .unwrap();
+        let shared = &daemon.shared;
+        shared.settings.lock().await.socks_listen = format!("127.0.0.1:{}", port - 1);
+        let target = shared.list_nodes().await[0].id.clone();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let helper = async {
+            let session = SessionRef {
+                id: "session".into(),
+                interface: "utun-test".into(),
+            };
+            let mut stream = accept_status(&listener, None).await;
+            assert_eq!(
+                read_request_frame(&mut stream).await,
+                Request::DiscoverPhysical
+            );
+            write_response_frame(
+                &mut stream,
+                &Response::PhysicalUplink {
+                    interface: "en0".into(),
+                    gateway: Some("192.0.2.1".parse().unwrap()),
+                },
+            )
+            .await;
+            assert!(matches!(
+                read_request_frame(&mut stream).await,
+                Request::TunUp { .. }
+            ));
+            write_response_frame(
+                &mut stream,
+                &Response::TunUp {
+                    session: session.clone(),
+                },
+            )
+            .await;
+            assert_eq!(
+                read_request_frame(&mut stream).await,
+                Request::TakeTunFd {
+                    session: session.clone()
+                }
+            );
+            write_response_frame(
+                &mut stream,
+                &Response::TakeTunFd {
+                    session: session.clone(),
+                },
+            )
+            .await;
+            let fd = std::fs::File::open("/dev/null").unwrap();
+            send_fd(stream.as_raw_fd(), fd.as_raw_fd()).unwrap();
+            assert_eq!(
+                read_request_frame(&mut stream).await,
+                Request::CommitRoutes {
+                    session: session.clone()
+                }
+            );
+            drop(stream);
+
+            for reply in [
+                Response::Error {
+                    error: ErrorBody::new(ErrorCode::Io, "DNS restore failed"),
+                },
+                Response::Ok,
+            ] {
+                let mut cleanup = accept_status(&listener, Some(&session)).await;
+                assert_eq!(
+                    read_request_frame(&mut cleanup).await,
+                    Request::TunDown {
+                        session: session.clone()
+                    }
+                );
+                assert_eq!(shared.snapshot_state().await.stage(), Stage::Disconnecting);
+                assert!(shared.tun.record.exists());
+                write_response_frame(&mut cleanup, &reply).await;
+            }
+        };
+        let connect = shared.connect_flow(target, crate::flow::Intent::Connect(RunMode::Tun));
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(connect, helper)
+        })
+        .await
+        .expect("startup failure should finish after teardown");
+        assert!(!shared.tun.record.exists());
+        let tp_state::State::Disconnected {
+            last_error: Some(error),
+        } = shared.snapshot_state().await
+        else {
+            panic!("expected the original commit error")
+        };
+        assert_eq!(error.code, ErrorCode::Io);
+        assert!(error.message.contains("peer closed"), "{error}");
+        std::fs::remove_dir_all(config.state_dir).unwrap();
+    }
+
     /// A crash stays Disconnecting until the helper restores the tunnel's network settings.
     #[tokio::test]
     async fn core_exit_waits_for_tunnel_cleanup() {

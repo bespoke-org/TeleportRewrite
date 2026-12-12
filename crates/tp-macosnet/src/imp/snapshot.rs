@@ -198,6 +198,57 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn rollback_attempts_every_route_and_retries_only_failed_steps() {
+        use super::super::rollback_with;
+        let dir = temp_state_dir("rollback");
+        let mut snap = sample();
+        snap.state = SessionState::Up;
+        snap.installed_routes.append(&mut snap.pending_routes);
+        let routes = snap.installed_routes.clone();
+        save(&snap, &dir).unwrap();
+
+        let mut attempted = Vec::new();
+        let dns_error = tp_contract::error::internal("DNS restore failed");
+        let result = rollback_with(
+            snap,
+            &dir,
+            |_| Err(dns_error.clone()),
+            |route| {
+                attempted.push(route.destination);
+                if route == &routes[1] {
+                    return Err(tp_contract::error::internal("route delete failed"));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(dns_error));
+        assert_eq!(attempted, [routes[1].destination, routes[0].destination]);
+        let remaining = load(&dir).unwrap().unwrap();
+        assert_eq!(remaining.state, SessionState::TearingDown);
+        assert!(remaining.dns.is_some());
+        assert_eq!(remaining.installed_routes, routes[1..]);
+
+        rollback_with(
+            remaining,
+            &dir,
+            |_| Ok(()),
+            |_| Err(tp_contract::error::internal("still busy")),
+        )
+        .unwrap_err();
+        let remaining = load(&dir).unwrap().unwrap();
+        assert!(remaining.dns.is_none());
+        rollback_with(
+            remaining,
+            &dir,
+            |_| panic!("DNS already restored"),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(load(&dir).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A restarted helper can roll back a committed session using only its saved identity.
     #[test]
     fn teardown_only_removes_the_matching_snapshot() {

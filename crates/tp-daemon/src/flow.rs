@@ -73,6 +73,7 @@ const TUN_MTU: u16 = 1420;
 // DNS packets follow the TUN route to the selected node. The destination must be a real resolver.
 // TODO: Support split DNS by routing tunnel DNS queries to Xray so it can select a resolver per domain.
 const TUN_DNS_SERVER: &str = "1.1.1.1";
+// TODO: Decide whether to tunnel or block IPv6. These routes leave IPv6 on the uplink.
 const TUN_DEFAULT_ROUTES: &[&str] = &["0.0.0.0/1", "128.0.0.0/1"];
 struct PreparedConfig {
     socks_addr: SocketAddr,
@@ -204,7 +205,7 @@ impl Shared {
             return self.report_core_failure(error).await;
         }
 
-        // AwaitingReady: each output line triggers a SOCKS connection check.
+        // Wait for both the SOCKS and API listeners.
         let ready = match datapath.wait_ready().await {
             Ok(info) => info,
             Err(error) => {
@@ -215,52 +216,31 @@ impl Shared {
             }
         };
 
-        // Install the stats client before publishing Connected.
-        // Clients can request Status as soon as Connected arrives. Verify the service returned a
-        // real counter sample. An h2 handshake only shows the API listener accepted a connection.
-        // Wait for the next core log line before each subsequent check. The check itself produces
-        // output. At the deadline, publish a notice and leave statistics unavailable.
-        let mut ticks = datapath.logs();
-        let warmup_deadline = tokio::time::Instant::now() + STATS_WARMUP_DEADLINE;
-        let mut stats_ready = false;
-        loop {
-            match StatsClient::connect(prepared.api_addr).await {
-                Ok(client) => match client.sample().await {
-                    Ok(_) => {
-                        // Do not cache the pre-traffic warm-up sample. Its zero counters could mask
-                        // the first Status sample after Connected.
-                        self.set_stats_client(Some(Arc::new(client))).await;
-                        stats_ready = true;
+        // Verify StatsService with a real sample. A TCP or h2 handshake alone is insufficient.
+        let warmup = async {
+            loop {
+                if let Ok(client) = StatsClient::connect(prepared.api_addr).await {
+                    if client.sample().await.is_ok() {
+                        return client;
                     }
-                    Err(error) => {
-                        tracing::debug!(error = %error, "StatsService has not responded yet. Waiting for the next core log entry.");
-                    }
-                },
-                Err(error) => {
-                    tracing::debug!(error = %error, "API listener has not established an h2 session. Waiting for the next core log entry.");
                 }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            if stats_ready || tokio::time::Instant::now() >= warmup_deadline {
-                break;
+        };
+        let warmup = tokio::time::timeout(STATS_WARMUP_DEADLINE, warmup);
+        match datapath.during_startup(warmup).await {
+            Err(error) => {
+                let _ = datapath.stop().await;
+                return self.report_core_failure(error).await;
             }
-            // Wake on actual core output. The deadline bounds a silent core as in tp-datapath's
-            // wait_ready.
-            match tokio::time::timeout_at(warmup_deadline, ticks.recv()).await {
-                Ok(Ok(_)) => {}
-                // Missing intermediate log lines is harmless. Wait for the next line.
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
-                // End the wait on closed output streams or timeout.
-                Ok(Err(_)) | Err(_) => break,
-            }
-        }
-        if !stats_ready {
-            self.emit_notice(
+            Ok(Ok(client)) => self.set_stats_client(Some(Arc::new(client))).await,
+            Ok(Err(_)) => self.emit_notice(
                 NoticeSeverity::Warning,
                 ErrorCode::DatapathUnavailable,
                 "Statistics service timed out during startup. Traffic statistics are unavailable."
                     .to_string(),
             )
-            .await;
+            .await,
         }
 
         if let Err(error) = self
@@ -354,10 +334,6 @@ impl Shared {
         .await;
         self.commit(transition).await;
 
-        // A previous core may have exited without releasing its TUN. Finish its cleanup first.
-        if let Err(error) = self.stop_session().await {
-            return self.report_core_failure(error).await;
-        }
         match self.start_tun(&node_id).await {
             Ok((datapath, ready)) => {
                 self.supervise_core(datapath).await;
@@ -371,17 +347,14 @@ impl Shared {
                 )
                 .await;
             }
-            Err(error) => {
-                if let Err(cleanup) = self.tun.release().await {
-                    self.log_daemon(LogLevel::Error, format!("TUN cleanup pending: {cleanup}"))
-                        .await;
-                }
-                self.report_core_failure(error).await;
-            }
+            // A failed commit may already have changed routes or DNS.
+            Err(error) => self.disconnect_after_failure(error).await,
         }
     }
 
     async fn start_tun(&self, node: &NodeId) -> Result<(RunningDatapath, ReadyInfo), ErrorBody> {
+        // Finish any previous cleanup before opening a new session.
+        self.stop_session().await?;
         let settings = self.settings_view().await;
         let api_addr = api_addr_for(parse_loopback_addr(&settings.socks_listen, "API address")?)?;
         let xray_bin = self.config.resolve_xray_bin()?;
@@ -477,7 +450,15 @@ impl Shared {
             at_ms: ready.ready_at_ms,
         })
         .await?;
-        helper.commit_routes(session).await?;
+        // A lost reply leaves the outcome unknown. Drop this connection and use a fresh
+        // one for teardown, even if the helper installed every route.
+        let commit = tokio::time::timeout(Duration::from_secs(20), helper.commit_routes(session));
+        datapath.during_startup(commit).await?.map_err(|_| {
+            ErrorBody::new(
+                ErrorCode::HelperUnavailable,
+                "Timed out committing TUN routes",
+            )
+        })??;
         self.advance(Signal::RoutesCommitted).await?;
         Ok(ready)
     }
@@ -574,6 +555,11 @@ impl Shared {
             format!("Datapath process exited unexpectedly (exit code {code_text})"),
         )
         .with_detail(serde_json::json!({ "exit_code": code, "reason": "connection_interrupted" }));
+        self.disconnect_after_failure(error).await;
+    }
+
+    /// Keep the original failure until the helper confirms teardown or shutdown takes over.
+    async fn disconnect_after_failure(&self, error: ErrorBody) {
         if let Err(error) = self.disconnect(Some(error)).await {
             self.log_daemon(LogLevel::Error, format!("TUN cleanup pending: {error}"))
                 .await;

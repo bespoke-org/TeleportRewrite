@@ -1,18 +1,7 @@
-//! Xray subprocess startup, event-driven readiness detection and shutdown.
+//! Xray subprocess startup, listener readiness and shutdown.
 //!
-//! # Readiness
-//!
-//! A successful connection to the required port is the only signal independent of Xray's log
-//! format. When we attempt that connection affects both startup latency and error reporting.
-//!
-//! * Polling every 50 ms adds an average of half an interval. A process exit may go undetected
-//!   until the next attempt or deadline, leaving the user to investigate a misleading readiness
-//!   timeout.
-//! * Try a connection each time Xray emits an output line, including its startup message. EOF on
-//!   both stdout and stderr signals that there can be no further output. If Xray exits before it
-//!   becomes ready, report [`ErrorCode::CoreExitedEarly`] with the exit code and last output lines.
-//!
-//! The `select!` deadline bounds failure time. Readiness checks have no polling interval.
+//! Probe the required listeners during startup, racing the probes against process exit and
+//! a single deadline. Xray can open a listener without writing another log line.
 //!
 //! # Shutdown
 //!
@@ -29,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::{LogLevel, LogLine};
 
@@ -51,6 +40,8 @@ const RECENT_LINES: usize = 20;
 
 /// Defensive timeout for a single local connection attempt.
 const CONNECT_ATTEMPT_DEADLINE: Duration = Duration::from_millis(250);
+
+const READY_RETRY: Duration = Duration::from_millis(25);
 
 const LOG_CHANNEL_CAPACITY: usize = 512;
 
@@ -96,10 +87,6 @@ pub struct RunningDatapath {
     ready_addrs: Vec<SocketAddr>,
     log_tx: broadcast::Sender<LogLine>,
     recent: Arc<Mutex<VecDeque<String>>>,
-    /// Each output line sends one tick. recv() returns None once both reader tasks have finished.
-    ticks: mpsc::UnboundedReceiver<()>,
-    /// Whether all output has already been drained, to avoid waiting twice on error paths.
-    drained: bool,
     readers: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -123,6 +110,16 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
         if !ready_addrs.contains(addr) {
             ready_addrs.push(*addr);
         }
+    }
+
+    // A pre-existing listener would satisfy the first probe before Xray can report a bind error.
+    for addr in &ready_addrs {
+        std::net::TcpListener::bind(addr).map_err(|error| {
+            ErrorBody::new(
+                ErrorCode::DatapathUnavailable,
+                format!("Cannot bind Xray listener {addr}: {error}"),
+            )
+        })?;
     }
 
     let mut cmd = Command::new(&spec.xray_bin);
@@ -164,7 +161,6 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
     })?;
 
     let (log_tx, _) = broadcast::channel(LOG_CHANNEL_CAPACITY);
-    let (tick_tx, ticks) = mpsc::unbounded_channel();
     let recent = Arc::new(Mutex::new(VecDeque::with_capacity(RECENT_LINES)));
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
@@ -172,7 +168,6 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
             out,
             "stdout",
             log_tx.clone(),
-            tick_tx.clone(),
             recent.clone(),
             spec.log_level,
         ));
@@ -182,7 +177,6 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
             err,
             "stderr",
             log_tx.clone(),
-            tick_tx,
             recent.clone(),
             spec.log_level,
         ));
@@ -198,8 +192,6 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
         ready_addrs,
         log_tx,
         recent,
-        ticks,
-        drained: false,
         readers,
     })
 }
@@ -275,9 +267,7 @@ impl RunningDatapath {
         self.log_tx.subscribe()
     }
 
-    /// Wait for all required listeners using output events.
-    /// All SOCKS and required_addrs listeners must accept a connection. Each core output line
-    /// triggers a check of only the remaining addresses, so the last listener determines readiness.
+    /// Wait for all required listeners, even when the child is silent.
     pub async fn wait_ready(&mut self) -> Result<ReadyInfo, ErrorBody> {
         self.wait_ready_within(READY_DEADLINE).await
     }
@@ -285,98 +275,67 @@ impl RunningDatapath {
     /// Like [`Self::wait_ready`], with a caller-supplied deadline.
     pub async fn wait_ready_within(&mut self, deadline: Duration) -> Result<ReadyInfo, ErrorBody> {
         if let Some(at) = self.ready_at_ms {
+            self.ensure_running().await?;
             return Ok(self.ready_info(at));
         }
-        if let Some(code) = self.exited {
-            return Err(self.exited_early_error(code));
-        }
-        // Remove each address as soon as it accepts a connection.
         let mut pending = self.ready_addrs.clone();
-        // Check every address once up front: a listener may have opened between spawn and this
-        // wait.
-        if probe_all(&mut pending).await {
-            return Ok(self.mark_ready(now_ms()));
-        }
-
-        let outcome = {
-            let child = &mut self.child;
-            let ticks = &mut self.ticks;
-            let deadline_at = tokio::time::Instant::now() + deadline;
-            loop {
-                tokio::select! {
-                    biased;
-                    // Return the actual exit status immediately when the child exits.
-                    status = child.wait() => {
-                        break WaitOutcome::Exited(status.ok().and_then(|s| s.code()));
-                    }
-                    // A new output line triggers one check of each pending address.
-                    event = ticks.recv() => {
-                        if probe_all(&mut pending).await {
-                            break WaitOutcome::Ready(now_ms());
-                        }
-                        if event.is_none() {
-                            // Both output streams reached EOF. Check for the exit status once more.
-                            let code = child.wait().await.ok().and_then(|s| s.code());
-                            break WaitOutcome::Exited(code);
-                        }
-                    }
-                    // At the deadline, distinguish an unready listener on a live process from an
-                    // early process exit.
-                    _ = tokio::time::sleep_until(deadline_at) => break WaitOutcome::NotReady,
-                }
-            }
-        };
-
-        match outcome {
-            WaitOutcome::Ready(at) => Ok(self.mark_ready(at)),
-            WaitOutcome::Exited(code) => {
-                // A child can exit before its readers finish appending the final output. Wait up to
-                // 500 ms to include those diagnostics.
-                self.drain_output().await;
-                self.exited = Some(code);
-                Err(self.exited_early_error(code))
-            }
-            WaitOutcome::NotReady => Err(self.not_ready_error(deadline, &pending)),
-        }
+        self.during_startup(tokio::time::timeout(
+            deadline,
+            wait_for_listeners(&mut pending),
+        ))
+        .await?
+        .map_err(|_| self.not_ready_error(deadline, &pending))?;
+        Ok(self.mark_ready(now_ms()))
     }
 
-    /// Wait for the readers to drain their pipes. Exit closes both pipes.
-    async fn drain_output(&mut self) {
-        if self.drained {
-            return;
+    /// Stop waiting if Xray dies during a startup operation. The operation must tolerate
+    /// cancellation. Check again before accepting its result in case both finished together.
+    pub async fn during_startup<T>(
+        &mut self,
+        operation: impl std::future::Future<Output = T>,
+    ) -> Result<T, ErrorBody> {
+        let result = tokio::select! {
+            biased;
+            code = self.wait_exit() => return Err(self.startup_error(code).await),
+            result = operation => result,
+        };
+        self.ensure_running().await?;
+        Ok(result)
+    }
+
+    async fn ensure_running(&mut self) -> Result<(), ErrorBody> {
+        if self.exited.is_none() {
+            let status = self.child.try_wait().map_err(|error| {
+                ErrorBody::new(ErrorCode::Io, format!("Cannot check Xray process: {error}"))
+            })?;
+            self.exited = status.map(|s| s.code());
         }
-        self.drained = true;
+        if let Some(code) = self.exited {
+            return Err(self.startup_error(code).await);
+        }
+        Ok(())
+    }
+
+    async fn startup_error(&mut self, code: Option<i32>) -> ErrorBody {
+        // Let readers capture the final diagnostics, even if the process exited first.
         let _ = tokio::time::timeout(Duration::from_millis(500), async {
-            while self.ticks.recv().await.is_some() {}
+            while let Some(reader) = self.readers.last_mut() {
+                let _ = reader.await;
+                self.readers.pop();
+            }
         })
         .await;
+        self.exited_early_error(code)
     }
 
     /// Wait for natural or signaled exit and return the observed status.
-    /// Observe process exit or EOF on both output streams without periodic checks. The supervisor
-    /// can then publish an unexpected exit immediately.
     pub async fn wait_exit(&mut self) -> Option<i32> {
         if let Some(code) = self.exited {
             return code;
         }
-        loop {
-            tokio::select! {
-                biased;
-                status = self.child.wait() => {
-                    let code = status.ok().and_then(|s| s.code());
-                    self.exited = Some(code);
-                    return code;
-                }
-                event = self.ticks.recv() => {
-                    if event.is_none() {
-                        // Both streams reached EOF. Reap the child and obtain its status.
-                        let code = self.child.wait().await.ok().and_then(|s| s.code());
-                        self.exited = Some(code);
-                        return code;
-                    }
-                }
-            }
-        }
+        let code = self.child.wait().await.ok().and_then(|s| s.code());
+        self.exited = Some(code);
+        code
     }
 
     /// Stop and reap the process, from SIGTERM to SIGKILL at the deadline.
@@ -435,7 +394,7 @@ impl RunningDatapath {
         ErrorBody::new(
             ErrorCode::CoreExitedEarly,
             format!(
-                "Core exited before listening on {} (exit code {code_text})",
+                "Core exited during startup on {} (exit code {code_text})",
                 self.socks_addr
             ),
         )
@@ -470,12 +429,6 @@ impl RunningDatapath {
     }
 }
 
-enum WaitOutcome {
-    Ready(u64),
-    Exited(Option<i32>),
-    NotReady,
-}
-
 /// Send SIGTERM to a child.
 /// Tokio's start_kill sends SIGKILL and std does not provide arbitrary signal delivery. Use kill(2)
 /// with the PID.
@@ -493,21 +446,20 @@ fn send_sigterm(pid: u32) {
     }
 }
 
-/// Try each remaining listener once. Return true when no addresses remain pending.
-/// Remove successful addresses. Subsequent core output events trigger checks only of the remaining
-/// listeners.
-async fn probe_all(pending: &mut Vec<SocketAddr>) -> bool {
-    let mut still = Vec::with_capacity(pending.len());
-    for addr in pending.drain(..) {
-        if !addr_is_connectable(addr).await {
-            still.push(addr);
+/// Retain pending addresses across attempts, including when the deadline interrupts a probe.
+async fn wait_for_listeners(pending: &mut Vec<SocketAddr>) {
+    while !pending.is_empty() {
+        for i in (0..pending.len()).rev() {
+            if addr_is_connectable(pending[i]).await {
+                pending.remove(i);
+            }
+        }
+        if !pending.is_empty() {
+            tokio::time::sleep(READY_RETRY).await;
         }
     }
-    *pending = still;
-    pending.is_empty()
 }
 
-/// Attempt one local connection in response to core output or exit.
 async fn addr_is_connectable(addr: SocketAddr) -> bool {
     matches!(
         tokio::time::timeout(
@@ -523,7 +475,6 @@ fn spawn_reader<R>(
     reader: R,
     stream: &'static str,
     logs: broadcast::Sender<LogLine>,
-    ticks: mpsc::UnboundedSender<()>,
     recent: Arc<Mutex<VecDeque<String>>>,
     level: LogLevel,
 ) -> tokio::task::JoinHandle<()>
@@ -540,13 +491,9 @@ where
                 recent.push_back(text.clone());
             }
             let line = parse_log_line(&text, stream);
-            // Wake readiness waiters before forwarding output to subscribers.
-            let _ = ticks.send(());
             forward_to_tracing(&line, level);
             let _ = logs.send(line);
         }
-        // One stream's EOF does not imply process exit. recv() yields None only after both tick
-        // senders have been dropped.
     })
 }
 
@@ -758,148 +705,111 @@ mod tests {
         }
     }
 
-    /// Readiness requires every mandatory listener to accept a connection.
-    /// Regression test: the API can open later than SOCKS. Announcing Connected too soon can cause
-    /// the stats connection to fail for the lifetime of a session.
+    fn free_addr() -> SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    fn free_pair() -> (SocketAddr, SocketAddr) {
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        (first.local_addr().unwrap(), free_addr())
+    }
+
+    // The child owns these listeners. Open them one at a time without printing any output.
+    fn silent_core(
+        dir: &Path,
+        ports: &[SocketAddr],
+    ) -> (PathBuf, std::sync::MutexGuard<'static, ()>) {
+        let ports: Vec<u16> = ports.iter().map(SocketAddr::port).collect();
+        fake_core(
+            dir,
+            "fake-xray-silent",
+            &format!(
+                r#"exec python3 -c '
+import signal, socket, time
+listeners = []
+for port in {ports:?}:
+    time.sleep(0.1)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", port))
+    listener.listen()
+    listeners.append(listener)
+signal.pause()
+'"#
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn quiet_core_can_open_required_listeners_at_different_times() {
+        let dir = temp_dir("silent");
+        let (socks, api) = free_pair();
+        let (bin, _serial) = silent_core(&dir, &[socks, api]);
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        let mut spec = spec(bin, cfg, socks);
+        spec.required_addrs.push(api);
+        let mut dp = start(&spec).await.unwrap();
+        assert_eq!(dp.ready_at_ms(), None);
+        let info = dp.wait_ready_within(Duration::from_secs(5)).await.unwrap();
+        assert!(info.ready_at_ms > 1_700_000_000_000);
+        assert_eq!(dp.ready_at_ms(), Some(info.ready_at_ms));
+        assert!(info.version.starts_with("fake-xray"));
+        assert!(addr_is_connectable(api).await);
+        assert!(addr_is_connectable(socks).await);
+
+        // A previously ready child can die while the helper is committing routes.
+        dp.child.start_kill().unwrap();
+        let stalled_commit = std::future::pending::<()>();
+        let error = tokio::time::timeout(Duration::from_secs(2), dp.during_startup(stalled_commit))
+            .await
+            .expect("child exit should interrupt the commit")
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::CoreExitedEarly);
+        assert_eq!(
+            dp.wait_ready().await.unwrap_err().code,
+            ErrorCode::CoreExitedEarly
+        );
+        dp.stop().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn ready_requires_every_required_addr_to_accept() {
         let dir = temp_dir("multi");
-        // Use a real listener for the ready SOCKS port.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let socks = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                if listener.accept().await.is_err() {
-                    break;
-                }
-            }
-        });
-        // Port 1 has no listener, so the second address is still pending.
-        let not_yet: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let (bin, _serial) = fake_core(
-            &dir,
-            "fake-xray-multi",
-            "echo 'svc up'\nexec tail -f /dev/null",
-        );
+        let (socks, api) = free_pair();
+        let (bin, _serial) = silent_core(&dir, &[socks]);
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
-
-        let mut dp = start(&DatapathSpec {
-            xray_bin: bin,
-            config_path: cfg,
-            socks_addr: socks,
-            required_addrs: vec![not_yet],
-            log_level: LogLevel::Info,
-            tun_fd: None,
-        })
-        .await
-        .unwrap();
-
+        let mut spec = spec(bin, cfg, socks);
+        spec.required_addrs.push(api);
+        let mut dp = start(&spec).await.unwrap();
         let err = dp
-            .wait_ready_within(Duration::from_millis(300))
+            .wait_ready_within(Duration::from_secs(2))
             .await
             .unwrap_err();
-        assert_eq!(err.code, ErrorCode::DatapathUnavailable, "{err:?}");
-        let detail = err.detail.expect("expected error detail");
-        assert!(
-            detail["pending_addrs"]
-                .as_str()
-                .unwrap_or("")
-                .contains("127.0.0.1:1"),
-            "unready address must appear in detail: {detail}"
-        );
+        assert_eq!(err.code, ErrorCode::DatapathUnavailable);
+        assert_eq!(err.detail.unwrap()["pending_addrs"], api.to_string());
         dp.stop().await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Positive control: both required listeners accept connections.
     #[tokio::test]
-    async fn ready_when_all_required_addrs_accept() {
-        let dir = temp_dir("multi-ok");
-        let socks_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let socks = socks_listener.local_addr().unwrap();
-        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = api_listener.local_addr().unwrap();
-        for listener in [socks_listener, api_listener] {
-            tokio::spawn(async move {
-                loop {
-                    if listener.accept().await.is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        let (bin, _serial) = fake_core(
-            &dir,
-            "fake-xray-multi-ok",
-            "echo 'svc up'\nexec tail -f /dev/null",
-        );
-        let cfg = dir.join("config.json");
-        std::fs::write(&cfg, "{}").unwrap();
-
-        let mut dp = start(&DatapathSpec {
-            xray_bin: bin,
-            config_path: cfg,
-            socks_addr: socks,
-            required_addrs: vec![api],
-            log_level: LogLevel::Info,
-            tun_fd: None,
-        })
-        .await
-        .unwrap();
-        let info = dp.wait_ready_within(Duration::from_secs(5)).await.unwrap();
-        assert!(info.ready_at_ms > 1_700_000_000_000);
-        dp.stop().await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// One output line from the core triggers an actual TCP connection. Readiness does not depend
-    /// on matching log text.
-    #[tokio::test]
-    async fn ready_when_the_socks_port_accepts_a_connection() {
-        let dir = temp_dir("ready");
-        // Use a real listener to represent the ready SOCKS port.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    async fn preexisting_listener_cannot_make_an_unrelated_child_ready() {
+        let dir = temp_dir("occupied");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                if listener.accept().await.is_err() {
-                    break;
-                }
-            }
-        });
-        let (bin, _serial) = fake_core(
-            &dir,
-            "fake-xray",
-            "echo 'fake core started'\nexec tail -f /dev/null",
-        );
+        let (bin, _serial) = fake_core(&dir, "fake-xray", "exit 1");
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
-
-        let mut dp = start(&spec(bin, cfg, addr)).await.unwrap();
-        assert!(dp.pid().is_some());
-        assert_eq!(
-            dp.ready_at_ms(),
-            None,
-            "readiness timestamp must be None before readiness"
-        );
-
-        let info = dp.wait_ready_within(Duration::from_secs(5)).await.unwrap();
-        assert!(
-            info.ready_at_ms > 1_700_000_000_000,
-            "readiness timestamp must come from the clock"
-        );
-        assert_eq!(dp.ready_at_ms(), Some(info.ready_at_ms));
-        // The fixture returns a version string from its version subcommand just as a real Xray
-        // binary does.
-        assert!(
-            info.version.starts_with("fake-xray"),
-            "actual: {}",
-            info.version
-        );
-
-        dp.stop().await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut spec = spec(bin, cfg, free_addr());
+        spec.required_addrs.push(addr);
+        let error = start(&spec).await.err().expect("occupied API address");
+        assert_eq!(error.code, ErrorCode::DatapathUnavailable);
+        assert!(error.message.contains(&addr.to_string()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A child that dies before listening must report its status immediately, distinct from a
@@ -911,7 +821,7 @@ mod tests {
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
         // Use an unused listener port.
-        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let addr = free_addr();
 
         let mut dp = start(&spec(bin, cfg, addr)).await.unwrap();
         let started = std::time::Instant::now();
@@ -962,7 +872,7 @@ mod tests {
         let (bin, _serial) = fake_core(&dir, "fake-xray-quiet", "exec tail -f /dev/null");
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
-        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let addr = free_addr();
 
         let mut dp = start(&spec(bin, cfg, addr)).await.unwrap();
         let err = dp
@@ -982,7 +892,7 @@ mod tests {
         let (bin, _serial) = fake_core(&dir, "fake-xray-term", "echo 'up'\nexec tail -f /dev/null");
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
-        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let addr = free_addr();
 
         let dp = start(&spec(bin, cfg, addr)).await.unwrap();
         let pid = dp.pid().unwrap();
@@ -1007,7 +917,7 @@ mod tests {
         );
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
-        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let addr = free_addr();
 
         let dp = start(&spec(bin, cfg, addr)).await.unwrap();
         let pid = dp.pid().unwrap();

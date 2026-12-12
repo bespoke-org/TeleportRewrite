@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Datapath process startup, event-driven readiness, and shutdown"
+description = "Datapath process startup, listener readiness, and shutdown"
 
 [dependencies]
 tp-contract.workspace = true
