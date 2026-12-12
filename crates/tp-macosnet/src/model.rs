@@ -1,4 +1,4 @@
-//! Data types specified in docs/design/MACOS-APP-PLAN.md §5.
+//! Network configuration and rollback types. See docs/macos.md.
 //!
 //! The helper-facing interface does not expose daemon, Xray or subscription types.
 

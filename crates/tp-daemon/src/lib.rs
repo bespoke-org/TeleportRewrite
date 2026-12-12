@@ -2,9 +2,8 @@
 //!
 //! # Why the daemon runs in its own process
 //!
-//! A UI crash or reload leaves the tunnel running. CI can exercise the backend without a WebView,
-//! and the CLI and UI use the same contract. Isolating crashes costs an IPC round trip. This is
-//! the only process boundary added at this stage.
+//! A UI crash or reload leaves the tunnel running. The CLI and the Swift app use the same
+//! local socket protocol (docs/ipc.md).
 //!
 //! # Responsibilities
 //!

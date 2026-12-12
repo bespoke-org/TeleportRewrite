@@ -9,6 +9,5 @@ description = "macOS network primitives for utun, addresses, routes, DNS and sna
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tp-contract.workspace = true
 libc.workspace = true

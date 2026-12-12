@@ -5,7 +5,7 @@
 //! Reasons for a dedicated contract crate:
 //!
 //! The UI and daemon share one vocabulary across their process boundary. Changes to it affect both
-//! consumers. Minimal dependencies (serde and thiserror) let either side depend on it without cycles; Cargo
+//! consumers. Minimal dependencies (serde and serde_json) let either side depend on it without cycles; Cargo
 //! enforces the dependency direction. The closed [`ErrorCode`](crate::error::ErrorCode) enum in `Result<_, ErrorBody>` excludes
 //! Retry, Fallback and Degraded, preventing implicit recovery paths in the protocol.
 //!

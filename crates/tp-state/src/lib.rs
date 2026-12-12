@@ -1,7 +1,5 @@
 //! tp-state: pure connection lifecycle state machine without I/O or tokio.
 //!
-//! Owner: backend-1. See docs/architecture/00-CONTRACT-FREEZE.md for the division of responsibilities.
-//!
 //! Only State::to_view produces a ConnectionView. The UI should show Connected only when the state machine
 //! has evidence, including when an early exit prevents readiness.
 //!

@@ -1,7 +1,5 @@
 //! tp-nodes: catalog of imported nodes and explicit node selection.
 //!
-//! Owner: backend-2. See docs/architecture/00-CONTRACT-FREEZE.md for the division of responsibilities.
-//!
 //! Convert tp-subs parser results into tp-xrayconf's OutboundSpec. The configuration generator does not
 //! depend on ParsedNode.
 //!

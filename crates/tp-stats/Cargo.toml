@@ -12,4 +12,3 @@ h2.workspace = true
 http.workspace = true
 bytes.workspace = true
 tokio.workspace = true
-thiserror.workspace = true

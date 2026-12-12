@@ -1,10 +1,8 @@
 //! tp-macosnet provides macOS utun creation and teardown, address assignment, route and DNS changes, and
 //! snapshot rollback.
 //!
-//! Only the privileged helper calls this crate (docs/architecture/ARCHITECTURE.md §1.2). Other platforms
+//! Only the privileged helper calls this crate (see docs/macos.md). Other platforms
 //! build a stub returning Unsupported, allowing cargo test --workspace to run on Linux.
-//!
-//! Interface specified in docs/design/MACOS-APP-PLAN.md §5. Owner: macosnet (S1).
 
 pub mod model;
 #[cfg(any(target_os = "macos", test))]

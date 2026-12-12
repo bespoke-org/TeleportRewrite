@@ -12,4 +12,3 @@ tp-settings.workspace = true
 tp-subs.workspace = true
 tp-xrayconf.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true

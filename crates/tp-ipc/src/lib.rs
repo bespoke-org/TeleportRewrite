@@ -1,5 +1,5 @@
 //! Local AF_UNIX client and server using length-prefixed JSON frames.
-//! Owner: backend-1. See docs/architecture/00-CONTRACT-FREEZE.md. Frames start with a big-endian
+//! Frames start with a big-endian
 //! u32 payload length bounded by MAX_FRAME_BYTES. Reject oversized frames instead of fragmenting
 //! them. The transport waits for actual I/O, dispatches responses via oneshot channels and
 //! broadcasts events.

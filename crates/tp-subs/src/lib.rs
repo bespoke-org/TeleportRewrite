@@ -1,7 +1,5 @@
 //! tp-subs: pure parser for four subscription formats, returning a node list.
 //!
-//! Owner: backend-2. See docs/architecture/00-CONTRACT-FREEZE.md for the division of responsibilities.
-//!
 //! Parse a subscription body (&str) into nodes without I/O. The daemon fetches URLs so the parser can be
 //! tested independently of the network.
 //!

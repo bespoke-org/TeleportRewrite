@@ -131,8 +131,7 @@ pub async fn start(spec: &DatapathSpec) -> Result<RunningDatapath, ErrorBody> {
     if let Some(fd) = spec.tun_fd {
         // Clear FD_CLOEXEC before spawn. The daemon sets it when receiving the descriptor to avoid
         // accidental inheritance, but Xray must inherit this descriptor across exec. An invalid
-        // inherited number produces a misleading missing-device error. The original project
-        // documented this on 2026-10-16 in docs/02-tun-and-privileges.md.
+        // inherited number produces a misleading missing-device error. See docs/macos.md.
         clear_cloexec(fd)?;
         cmd.env("XRAY_TUN_FD", fd.to_string());
     }

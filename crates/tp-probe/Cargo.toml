@@ -8,6 +8,5 @@ description = "Latency probes with measured TTFB and event-driven results"
 
 [dependencies]
 tp-contract.workspace = true
-tp-subs.workspace = true
 tokio.workspace = true
 serde_json.workspace = true

@@ -4,7 +4,7 @@
 //!
 //! The root helper owns system network changes. It creates and removes utun interfaces, installs
 //! and removes routes, and updates and restores DNS. Xray runs as the ordinary user. The privilege
-//! boundary has three parts (see `docs/architecture/ARCHITECTURE.md`, section 1.2).
+//! boundary has three parts (see `docs/macos.md`).
 //!
 //! 1. **Protocol.** Only the commands in `tp-helperproto` are available. Unknown `cmd` and
 //!    `result` tags fail during deserialization.

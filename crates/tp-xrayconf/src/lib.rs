@@ -1,7 +1,5 @@
 //! tp-xrayconf: pure Xray configuration generation from nodes and settings.
 //!
-//! Owner: backend-2. See docs/architecture/00-CONTRACT-FREEZE.md for the division of responsibilities.
-//!
 //! Identical inputs yield identical output without files, processes or clocks. Unit tests check the
 //! generated configuration and the real core validates it separately using xray run -test -c.
 //!

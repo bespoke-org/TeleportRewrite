@@ -67,6 +67,7 @@ fn assert_xray_accepts(config: &str, label: &str) {
 
 /// Main instance: SOCKS, API, VLESS node and direct.
 #[test]
+#[ignore = "requires Xray, run just test-xray"]
 fn real_xray_accepts_the_proxy_config() {
     let (id, outbound) = node_from_link(
         "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:17443?encryption=none&security=none&type=tcp#E2E",
@@ -83,6 +84,7 @@ fn real_xray_accepts_the_proxy_config() {
 
 /// Probe instance with separate SOCKS inbounds and corresponding outbounds.
 #[test]
+#[ignore = "requires Xray, run just test-xray"]
 fn real_xray_accepts_the_probe_config() {
     let (id_a, outbound_a) = node_from_link(
         "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:17443?encryption=none&security=none#A",
@@ -101,6 +103,7 @@ fn real_xray_accepts_the_probe_config() {
 
 /// A REALITY/gRPC node exercises a combination prone to field-name mistakes.
 #[test]
+#[ignore = "requires Xray, run just test-xray"]
 fn real_xray_accepts_a_reality_grpc_node() {
     let (id, outbound) = node_from_link(
         "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:17445?encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=0123456789abcdef&type=grpc&serviceName=grpcsvc#REALITY",

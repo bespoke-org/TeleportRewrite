@@ -1,7 +1,5 @@
 //! tp-bus: in-process event broadcasts and a watch channel for the connection view.
 //!
-//! Owner: backend-1. See docs/architecture/00-CONTRACT-FREEZE.md for the division of responsibilities.
-//!
 //! Callbacks couple publishers to subscribers. The same daemon state change can interest IPC clients, the
 //! CLI, and future local subscribers. Synchronous callbacks would also let one slow consumer block the
 //! daemon. Broadcast lets a slow consumer miss frames without blocking publishers. IPC clients can detect

@@ -414,6 +414,7 @@ async fn list_subscriptions(client: &tp_ipc::Client) -> Vec<SubscriptionView> {
 /// Send more than a pipe buffer and put the invalid outbound at the end. Xray can report that
 /// protocol only after it has received the whole config and EOF.
 #[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
 async fn probe_reports_xray_diagnostic_for_config_on_stdin() {
     let dir = temp_dir("probe-stdin");
     // The state directory can disappear after daemon startup. The probe must recreate it.
@@ -439,6 +440,7 @@ async fn probe_reports_xray_diagnostic_for_config_on_stdin() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Xray, run just test-xray"]
 async fn real_xray_end_to_end() {
     let xray = xray_bin();
     let dir = temp_dir("run");

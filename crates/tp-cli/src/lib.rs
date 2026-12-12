@@ -1,9 +1,6 @@
 //! tp-cli: headless client for the daemon's UI protocol and end-to-end tests.
 //!
-//! Owner: backend-2. See docs/architecture/00-CONTRACT-FREEZE.md for the division of responsibilities.
-//!
-//! The CLI exercises the same operations as the UI using the same [`tp_ipc::Client`] and `tp-contract`. CI
-//! can therefore test the protocol end to end without a WebView (contract §1).
+//! The CLI uses [`tp_ipc::Client`] to speak the same protocol as the Swift app (docs/ipc.md).
 //!
 //! ## Event-driven completion (I1)
 //!

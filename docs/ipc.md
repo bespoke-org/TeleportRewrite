@@ -1,0 +1,35 @@
+# Local IPC
+
+The [Rust protocol](../crates/tp-contract/src/protocol.rs) defines the wire format. Update the [Swift codec](../macos/Sources/DaemonClient/DaemonProtocol.swift) and [protocol tests](../macos/Tests/DaemonClient/DaemonProtocolTests.swift) together when changing a shared operation.
+
+## Client connections
+
+The LaunchAgent runs with `--user-service`. Its socket is `$(getconf DARWIN_USER_TEMP_DIR)dev.bespoke.teleport.sock`. Both `just cli` and the Swift app accept a `TP_SOCKET` override. The Rust CLI itself requires `--socket`.
+
+Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-endian payload length. The maximum payload is 1 MiB. The first request on every connection must be a hello.
+
+```json
+{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":1}}
+```
+
+1. Match each response to its request ID. A protocol version mismatch ends the connection. The hello response advertises capabilities. Clients should offer only supported operations.
+2. Subscribe to `state` and `notice` before requesting `status`. The initial snapshot supersedes earlier state frames. Event sequence numbers start at 1 per connection. A gap means the client should report missing events and refresh its snapshot.
+3. Read `list_nodes` and `get_settings` for the picker. Use node IDs because display names can repeat. A successful `patch_settings` confirms a saved selection immediately.
+4. For `connect`, `switch_node` and `disconnect`, an `accepted` reply starts the wait for completion. Swift sends commands on separate connections, so the matching state can arrive first. Confirm the desired node and TUN mode for connect and switch.
+5. After losing the observation socket, reconnect, subscribe and fetch a fresh snapshot. Never replay a command merely because its reply was lost.
+
+Notices are broadcasts and omit the originating request ID. The Swift client currently assumes the bundled daemon's capabilities and does not check sequence gaps. The [Rust client](../crates/tp-ipc/src/lib.rs) checks event sequences.
+
+## Standalone mode
+
+Run a separate daemon with an isolated state directory. The standalone socket defaults to `/tmp/teleport.sock` when omitted. Use a short private path for parallel instances.
+
+```sh
+state=$(mktemp -d /tmp/teleport.XXXXXXXX)
+echo "$state/daemon.sock"
+cargo run --locked -p tp-daemon -- --state-dir "$state" --socket "$state/daemon.sock"
+```
+
+In another terminal, set `TP_SOCKET` to the printed path and run `just cli status`. To run the menu without registering services, quit the existing menu and launch `macos/.build/Teleport.app/Contents/MacOS/TeleportMenuBar` with that environment variable set. Stop the standalone daemon with Ctrl-C.
+
+[just test-integration](../macos/Tests/DaemonClient/DaemonIntegrationTests.swift) exercises this boundary with a fresh daemon and a local subscription fixture. It never sends Connect.

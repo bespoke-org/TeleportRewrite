@@ -3,8 +3,8 @@
 //! The helper knows seven operations: `Status`, `TunUp`, `TakeTunFd`, `CommitRoutes`, `TunDown`,
 //! `RestoreStale` and `DiscoverPhysical`. Added on 2026-10-01, `DiscoverPhysical` reports the
 //! physical interface used by the default route without changing it. The helper has no proxy
-//! commands and accepts no arbitrary commands, paths or file writes. This implements the C1+C2
-//! privilege boundary in `ARCHITECTURE.md`, section 1.2.
+//! commands and accepts no arbitrary commands, paths or file writes. This implements the
+//! privilege boundary in docs/macos.md.
 //!
 //! # Frame format
 //!

@@ -1,23 +1,7 @@
 # Third-party components
 
-The MIT [license](LICENSE) covers the source in this repository, including Rust, TypeScript, configuration and scripts.
+Teleport includes Rust code derived from the `xraytun-next/` subtree of [XrayTun Next v1.2.5](https://github.com/harodggg/xrayTun/tree/2e990323f1badc9b2c43a6a90bf7f7ebe2faf158/xraytun-next), commit `2e990323f1badc9b2c43a6a90bf7f7ebe2faf158`. The original copyright notice and MIT terms are in [LICENSE](LICENSE).
 
-Release DMGs and ZIPs also distribute the following components under their own licenses.
+[Xray-core](https://github.com/XTLS/Xray-core) runs as a separate executable under its own MPL-2.0 license. The current [app build](macos/build.sh) packages the Swift app, tp-daemon and tp-helperd. It does not copy Xray, geoip.dat or geosite.dat into the bundle.
 
-| Component | Location | License | Notes |
-|---|---|---|---|
-| **Xray-core** | `Contents/Resources/xray` | **MPL-2.0** | Invoked as an independent process. Upstream treats this as separate distribution rather than a derivative work. See the [Xray-core repository](https://github.com/XTLS/Xray-core). |
-| `geoip.dat` / `geosite.dat` | `Contents/Resources/` | Distributed with Xray-core | See above. |
-
-## Why this notice has its own file
-
-Adding these notices to `LICENSE` caused GitHub to report `{"key":"other"}` for `gh repo view --json licenseInfo`. Keeping the MIT text in `LICENSE` allows GitHub to recognize it while keeping the third-party notices available separately.
-
-## License wording in the UI and on the website
-
-State both licenses when describing distribution:
-
-* Repository source is **MIT**.
-* Bundled **Xray-core is MPL-2.0** and runs as an independent process.
-
-Avoid implying that the entire release is MIT-licensed.
+[Cargo.lock](Cargo.lock) records the versions of the Rust dependencies. Each dependency retains its own license.

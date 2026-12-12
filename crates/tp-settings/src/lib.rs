@@ -1,8 +1,6 @@
 //! tp-settings stores settings in one atomically replaced file.
 //!
-//! Owner: backend-2. See docs/architecture/00-CONTRACT-FREEZE.md for the division of responsibilities.
-//!
-//! Design decisions (see docs/architecture/sections/b2-config.md):
+//! Storage rules:
 //!
 //! 1. Three settings fit in an editable JSON file without a database or schema migrations.
 //! 2. Write to a temporary file in the same directory and rename it, so concurrent readers never see

@@ -1,30 +1,50 @@
 # Teleport
 
-Teleport starts with the Rust workspace from [XrayTun Next v1.2.5](https://github.com/harodggg/xrayTun/tree/2e990323f1badc9b2c43a6a90bf7f7ebe2faf158/xraytun-next). The native Swift menu bar app monitors the daemon’s connection status.
+Teleport is a native macOS menu bar app for connecting to a VPN through Xray. A per-user Rust daemon owns the connection. Quitting the menu bar app leaves an active tunnel running.
 
-| Path | Purpose |
-| --- | --- |
-| `Cargo.toml`, `crates/` | Rust workspace, including the daemon, CLI, IPC contract, Xray process manager and privileged helper. |
-| `macos/Sources/App/` | Native SwiftUI menu bar app and Settings window. |
-| `macos/Sources/DaemonClient/` | Read-only Swift client for the Rust daemon's Unix socket. The wire types are defined in [tp-contract](crates/tp-contract/src/protocol.rs). |
-| `macos/Tests/` | Tests for the macOS client. |
-| `scripts/` | Rust verification scripts. |
-| `docs/` | [Upstream architecture](docs/architecture/ARCHITECTURE.md), [macOS helper and rollback notes](docs/design/MACOS-APP-PLAN.md), and [historical upstream verification records](docs/verification/). |
+## Quick start
 
-## Run the macOS app
-
-On macOS 26 or later with Swift 6.2 or later, run this from the repository root:
+Use macOS 26+, Swift 6.2+, Rust 1.88+ with Cargo, and [just](https://just.systems/). The workspace uses the stable Rust toolchain. Install Xray separately before connecting. The background daemon searches Homebrew and system directories.
 
 ```sh
-./macos/build.sh --open
+just build
+just run
 ```
 
-The script builds and signs `macos/.build/Teleport.app`. Click the portal icon to see the connection status and browse destinations reported by the daemon. A checkmark identifies the connected destination. The app reads the initial status from `/tmp/teleport.sock`, subscribes to state changes and reconnects when the daemon restarts. To observe a different daemon, launch its executable with `TP_SOCKET=/path/to/socket macos/.build/Teleport.app/Contents/MacOS/TeleportMenuBar`. Use `tp-cli` to connect or disconnect.
+On first launch, click the permission message if macOS asks for approval. Enable Teleport under **System Settings → General → Login Items & Extensions → Background App Activity**. On the first connection, macOS may also ask for administrator approval for the network helper.
 
-## Run the Rust workspace
+Use the CLI to populate the menu. Import a file of share links or add a subscription, then reopen the menu and select a destination.
 
-Build the Rust workspace from the repository root with `cargo build --workspace --locked`. Running the daemon's real-Xray integration test also requires an Xray executable. Upstream used v26.3.27. Its release notes identify real-Mac TUN acceptance as outstanding. [Upstream release](https://github.com/harodggg/xrayTun/releases/tag/xraytun-next-v1.2.5)
+```sh
+just cli import-nodes - < links.txt
+just cli add-subscription "$SUBSCRIPTION_URL"
+just cli nodes
+just cli status
+just logs 50
+```
 
-Start `./target/debug/tp-daemon`, then run `./target/debug/tp-cli --socket /tmp/teleport.sock status` in another terminal. Use `TP_XRAY_BIN` to select an Xray executable. The daemon stores settings and subscriptions in `$XDG_DATA_HOME/teleport` or `~/.local/share/teleport`. To reuse existing settings, pass the previous directory with `--state-dir`.
+Selecting a destination while disconnected saves it for the next connection. Selecting one while connected switches the tunnel. The menu and CLI share the same daemon.
 
-The Rust crates come from the upstream `xraytun-next/` subtree at commit `2e990323f1badc9b2c43a6a90bf7f7ebe2faf158`. The English translations of the upstream app plans, installation guides and release notes are available in local commit `93917b7`. The [MIT license](LICENSE) and [third-party notices](THIRD-PARTY.md) are copied from the same commit. Xray-core is a separate executable.
+## Development
+
+Run `just` to list the commands. Run them from the checkout or any subdirectory.
+
+| Command | Purpose |
+| --- | --- |
+| `just build` / `just run` | Build the signed development bundle at `macos/.build/Teleport.app`, optionally opening it. |
+| `just install` / `just reinstall` | Install or replace `/Applications/TeleportRewrite.app`. See [service lifecycle](docs/macos.md). |
+| `just test` | Run the Rust workspace, Swift tests and a Swift-to-Rust integration test without Xray. |
+| `just test-rust` / `just test-swift` | Run either language's tests independently. The Rust suite also runs on Linux. |
+| `just test-integration` | Launch a temporary Rust daemon, read its state from Swift and save a destination. |
+| `just test-xray` | Validate generated configs, probe diagnostics and a loopback data transfer with real Xray. Set `TP_XRAY_BIN` or put `xray` on PATH. |
+| `just lint` | Run Clippy and compile the Swift app and tests with warnings treated as errors. |
+
+The tests use temporary state and local sockets. They do not establish a system VPN. For manual daemon development see [standalone mode](docs/ipc.md#standalone-mode).
+
+## Code and documentation
+
+- [Architecture](docs/architecture.md) covers the [Rust workspace](crates/) and [Swift app](macos/Sources/App/).
+- [IPC](docs/ipc.md) describes the protocol used by the [Swift client](macos/Sources/DaemonClient/) and [CLI](crates/tp-cli/).
+- [macOS](docs/macos.md) covers service registration, signing, versioning, networking and recovery.
+
+The Rust workspace originated in [XrayTun Next v1.2.5](https://github.com/harodggg/xrayTun/tree/2e990323f1badc9b2c43a6a90bf7f7ebe2faf158/xraytun-next). See the [MIT license](LICENSE) and [third-party notices](THIRD-PARTY.md).

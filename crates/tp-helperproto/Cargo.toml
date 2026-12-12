@@ -4,12 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Closed helper protocol over tp-ipc frames with no arbitrary commands, paths or writes"
+description = "Helper protocol, frame encoding and macOS readiness notification"
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tp-contract.workspace = true
-tp-ipc.workspace = true
