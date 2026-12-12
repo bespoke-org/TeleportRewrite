@@ -94,13 +94,21 @@ package enum DaemonStatus: Equatable, Sendable {
 }
 
 package struct Destination: Identifiable, Equatable, Decodable, Sendable {
+    package struct Source: Equatable, Decodable, Sendable {
+        package let id: String?
+    }
+
     package let id: String
     package let name: String
+    package var source: Source?
+    package var `protocol`: String?
+    package var endpoint: String?
 }
 
 package struct DestinationList: Equatable, Sendable {
     package let nodes: [Destination]
     package var savedNodeID: String?
+    package var subscriptionHosts: [String: String] = [:]
 }
 
 package enum ConnectionChange: Equatable, Sendable {

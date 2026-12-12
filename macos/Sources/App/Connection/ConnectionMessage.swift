@@ -121,7 +121,7 @@ extension ConnectionModel {
         switch pendingChange {
         case .disconnect: return "Disconnecting…"
         case .connect: return "Connecting…"
-        case .switchTo: return "Switching destination…"
+        case .switchTo: return "Switching…"
         case .save, nil: break
         }
         switch stage {

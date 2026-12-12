@@ -11,6 +11,7 @@ struct DaemonProtocolTests {
             (.status, 3, ["op": "status"]),
             (.listNodes, 4, ["op": "list_nodes"]),
             (.getSettings, 5, ["op": "get_settings"]),
+            (.listSubscriptions, 10, ["op": "list_subscriptions"]),
             (.change(.save("b")), 6, ["op": "patch_settings", "patch": ["selected_node": "b"]]),
             (.change(.switchTo("b")), 7, ["op": "switch_node", "node_id": "b"]),
             (.change(.connect("a")), 8, ["op": "connect", "node_id": "a", "mode": "tun"]),

@@ -50,6 +50,8 @@ struct DaemonClientTests {
         #expect(list.savedNodeID == "b")
         #expect(list.nodes.map(\.id) == ["a", "b"])
         #expect(list.nodes.map(\.name) == ["🇵🇱 Польша", "🇵🇱 Польша"])
+        #expect(list.nodes.map { $0.source?.id } == [nil, "sub-1"])
+        #expect(list.subscriptionHosts == ["sub-1": "atlas.example"])
     }
 
     private func replyAndClose(_ connection: NetworkConnection<TCP>, catalogOnly: Bool = false)
@@ -62,10 +64,19 @@ struct DaemonClientTests {
                     4, "list_nodes",
                     #"""
                     {"result":"nodes","nodes":[{"id":"a","name":"🇵🇱 Польша",\#
-                    "protocol":"vless"},{"id":"b","name":"🇵🇱 Польша"}]}
+                    "source":{"kind":"manual"}},{"id":"b","name":"🇵🇱 Польша",\#
+                    "source":{"kind":"subscription","id":"sub-1"}}]}
                     """#
                 ))
             replies.append((5, "get_settings", #"{"result":"settings","selected_node":"b"}"#))
+            replies.append(
+                (
+                    10, "list_subscriptions",
+                    #"""
+                    {"result":"subscriptions","subscriptions":[{"id":"sub-1",\#
+                    "url":"https://user:token@atlas.example/path?key=secret"}]}
+                    """#
+                ))
         } else {
             replies.append(
                 (2, "subscribe", #"{"result":"subscribed","topics":["state","notice"]}"#))

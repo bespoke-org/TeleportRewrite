@@ -50,7 +50,19 @@ package struct DaemonClient: Sendable {
             else {
                 throw DaemonProtocolError.unexpectedFrame
             }
-            return DestinationList(nodes: nodes, savedNodeID: savedID)
+            var list = DestinationList(nodes: nodes, savedNodeID: savedID)
+            let needsHosts = nodes.contains { node in
+                guard let id = node.source?.id else { return false }
+                return id != "local"
+            }
+            // The picker can fall back to subscription IDs if names are unavailable.
+            if needsHosts,
+                case .subscriptionHosts(let hosts) = try? await request(
+                    .listSubscriptions, on: connection)
+            {
+                list.subscriptionHosts = hosts
+            }
+            return list
         }
         return list
     }

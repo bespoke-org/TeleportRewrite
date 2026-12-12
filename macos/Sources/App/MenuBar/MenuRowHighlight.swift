@@ -1,24 +1,24 @@
 import SwiftUI
 
-struct MenuRowHighlight<S: Shape>: ViewModifier {
-    let shape: S
-    var isPressed = false
-    var foreground: Color = .primary
+struct MenuRowHighlight: ViewModifier {
+    let isPressed: Bool
+    let foreground: Color
     @Environment(\.isEnabled) private var isEnabled
     @State private var isHovered = false
 
     func body(content: Content) -> some View {
         let highlighted = isEnabled && (isHovered || isPressed)
-        let selectedText = Color(nsColor: .selectedMenuItemTextColor)
         content
-            .foregroundStyle(
-                highlighted ? selectedText : foreground,
-                highlighted ? selectedText : Color.secondary
-            )
+            .foregroundStyle(foreground, Color.secondary)
             .background {
-                shape.fill(highlighted ? Color(nsColor: .controlAccentColor) : .clear)
+                if highlighted {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.primary.opacity(0.1))
+                        .padding(1)
+                }
             }
-            .contentShape(shape)
+            // Keep the entire row interactive, including the space between rounded highlights.
+            .contentShape(.rect)
             .onHover { isHovered = $0 }
     }
 }

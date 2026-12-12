@@ -15,7 +15,7 @@ struct MenuBarView: View {
             header
 
             Divider()
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 12)
 
             DestinationPicker(model: model, rowHeight: Self.rowHeight)
                 .padding(.vertical, 4)
@@ -25,7 +25,7 @@ struct MenuBarView: View {
             }
 
             Divider()
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 12)
 
             VStack(spacing: 0) {
                 if model.awaitingHelperApproval {
@@ -36,9 +36,9 @@ struct MenuBarView: View {
                 command("Quit Teleport", key: "q") { NSApp.terminate(nil) }
             }
             .padding(.top, 6)
-            .padding(.bottom, 8)
+            .padding(.bottom, 4)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 4)
         .font(.system(size: 13))
         .frame(width: 280)
         .onAppear(perform: model.panelOpened)
@@ -66,7 +66,7 @@ struct MenuBarView: View {
                 .accessibilityIdentifier("connectionPower")
                 .disabled(model.powerAction == nil)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 12)
         .padding(.top, 2)
         .frame(height: 58)
     }
@@ -87,7 +87,7 @@ struct MenuBarView: View {
                 .help("Dismiss this message")
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 12)
         .padding(.bottom, 6)
     }
 
@@ -130,17 +130,17 @@ struct MenuBarView: View {
                 status.stage == .disconnecting
                 ? "Restoring your network settings" : model.statusTitle
         }
-        return Button(
-            label, systemImage: cancelling ? "xmark" : "power", action: model.toggleConnection
-        )
-        .labelStyle(.iconOnly)
-        .font(.system(size: 17, weight: .medium))
-        .buttonStyle(
-            MenuBarButtonStyle(
-                shape: .circle, width: 32, height: 32,
-                foreground: status.isVPNConnected ? .green : .secondary
-            )
-        )
+        return Button(action: model.toggleConnection) {
+            Label(label, systemImage: "power")
+                .labelStyle(.iconOnly)
+                .imageScale(.large)
+                .foregroundStyle(
+                    status.isVPNConnected ? Color.green : Color(nsColor: .secondaryLabelColor)
+                )
+        }
+        .buttonStyle(.glass)
+        .buttonBorderShape(.circle)
+        .controlSize(.large)
         .help(help)
     }
 
@@ -161,24 +161,30 @@ struct MenuBarView: View {
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 12)
         }
-        .buttonStyle(MenuBarButtonStyle(shape: .rect(cornerRadius: 6), height: Self.rowHeight))
+        .buttonStyle(.menuRow(height: Self.rowHeight))
         .keyboardShortcut(key, modifiers: .command)
     }
 }
 
-private struct MenuBarButtonStyle<S: Shape>: ButtonStyle {
-    let shape: S
-    var width: CGFloat?
+extension ButtonStyle where Self == MenuRowButtonStyle {
+    static func menuRow(height: CGFloat, foreground: Color = .primary, active: Bool = false) -> Self
+    {
+        Self(height: height, foreground: foreground, active: active)
+    }
+}
+
+struct MenuRowButtonStyle: ButtonStyle {
     let height: CGFloat
-    var foreground: Color = .primary
+    let foreground: Color
+    let active: Bool
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .frame(width: width, height: height)
+            .frame(height: height)
             .modifier(
                 MenuRowHighlight(
-                    shape: shape, isPressed: configuration.isPressed, foreground: foreground))
+                    isPressed: configuration.isPressed || active, foreground: foreground))
     }
 }

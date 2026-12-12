@@ -1,10 +1,10 @@
-import AppKit
 import DaemonClient
 import SwiftUI
 
 struct DestinationPicker: View {
     let model: ConnectionModel
     let rowHeight: CGFloat
+    @State private var browsing = false
 
     private var selectedID: String? {
         model.catalog.list?.selectedID(for: model.status, pendingChange: model.pendingChange)
@@ -31,105 +31,235 @@ struct DestinationPicker: View {
     }
 
     var body: some View {
-        HStack {
-            Text(verbatim: title)
-                .lineLimit(1)
-            Spacer()
-            if model.pendingChange != nil || model.status.stage == .connecting
-                || model.status.stage == .disconnecting
-            {
-                ProgressView().controlSize(.mini)
-            } else if isEnabled {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
+        Button {
+            browsing.toggle()
+        } label: {
+            HStack {
+                Text(verbatim: title).lineLimit(1)
+                Spacer()
+                if model.pendingChange != nil || model.status.stage == .connecting
+                    || model.status.stage == .disconnecting
+                {
+                    ProgressView().controlSize(.mini)
+                } else if isEnabled {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                }
+            }.padding(.horizontal, 12)
+        }
+        .buttonStyle(.menuRow(height: rowHeight, foreground: isEnabled ? .primary : .secondary))
+        .disabled(!isEnabled)
+        .accessibilityLabel("Destination")
+        .accessibilityValue(title)
+        .accessibilityIdentifier("destinationMenu")
+        .popover(isPresented: $browsing, arrowEdge: .trailing) {
+            if let list = model.catalog.list {
+                let groups = DestinationGroups(list)
+                DestinationMenu(
+                    nodes: groups.standalone, subscriptions: groups.subscriptions,
+                    selectedID: selectedID, dismiss: { browsing = false }
+                ) { id in
+                    browsing = false
+                    model.chooseDestination(id)
+                }
             }
         }
-        .padding(.horizontal, 8)
-        .frame(height: rowHeight)
-        .accessibilityHidden(true)
-        .overlay {
-            NativePicker(
-                destinations: model.catalog.list?.nodes ?? [], selectedID: selectedID, title: title,
-                choose: model.chooseDestination)
-        }
-        .modifier(
-            MenuRowHighlight(
-                shape: .rect(cornerRadius: 6),
-                foreground: isEnabled ? .primary : .secondary)
-        )
-        .disabled(!isEnabled)
-        .help(title)
+        .transaction { $0.disablesAnimations = true }
+        .onChange(of: isEnabled) { if !isEnabled { browsing = false } }
+        .onDisappear { browsing = false }
+    }
+}
+
+struct DestinationGroups {
+    struct Subscription: Identifiable {
+        let id: String
+        let name: String
+        let nodes: [Destination]
     }
 
-    private struct NativePicker: NSViewRepresentable {
-        let destinations: [Destination]
-        let selectedID: String?
-        let title: String
+    let standalone: [Destination]
+    let subscriptions: [Subscription]
 
-        let choose: (String) -> Void
-
-        final class Coordinator: NSObject {
-            var picker: NativePicker?
-
-            @objc func selectDestination(_ sender: NSMenuItem) {
-                guard let id = sender.representedObject as? String else { return }
-                picker?.choose(id)
+    init(_ list: DestinationList) {
+        var groups = Dictionary(grouping: list.nodes, by: { $0.source?.id })
+        standalone = groups.removeValue(forKey: nil) ?? []
+        let hosts = list.subscriptionHosts
+        let hostCounts = Dictionary(grouping: hosts.values, by: { $0 }).mapValues(\.count)
+        subscriptions = groups.compactMap { id, nodes -> Subscription? in
+            guard let id else { return nil }
+            let name: String
+            if id == "local" {
+                name = "Local File"
+            } else if let host = hosts[id], !host.isEmpty {
+                name = hostCounts[host] == 1 ? host : "\(host) · \(id)"
+            } else {
+                name = id.hasPrefix("sub-") ? "Subscription \(id.dropFirst(4))" : id
             }
-        }
+            return Subscription(id: id, name: name, nodes: nodes)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+}
 
-        func makeCoordinator() -> Coordinator { Coordinator() }
+extension Destination {
+    var detailedName: String {
+        [`protocol`, name, endpoint ?? id].compactMap { $0 }.joined(separator: " · ")
+    }
+}
 
-        func makeNSView(context: Context) -> NSPopUpButton {
-            let button = NSPopUpButton(frame: .zero, pullsDown: true)
-            button.isBordered = false
-            button.isTransparent = true
-            if let cell = button.cell as? NSPopUpButtonCell {
-                cell.arrowPosition = .noArrow
-                cell.altersStateOfSelectedItem = false
-            }
-            button.setAccessibilityLabel("Destination")
-            button.setAccessibilityIdentifier("destinationMenu")
-            return button
-        }
+private struct DestinationMenu: View {
+    var title: String?
+    let nodes: [Destination]
+    var subscriptions: [DestinationGroups.Subscription] = []
+    let selectedID: String?
+    let dismiss: () -> Void
+    let choose: (String) -> Void
 
-        func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context)
-            -> CGSize?
-        {
-            proposal.replacingUnspecifiedDimensions()
-        }
+    @FocusState private var focused: Bool
+    @State private var expanded: DestinationGroups.Subscription?
+    @State private var anchor = CGRect.zero
+    private let rowHeight: CGFloat = 24
 
-        func updateNSView(_ button: NSPopUpButton, context: Context) {
-            if button.isEnabled, !context.environment.isEnabled {
-                button.menu?.cancelTrackingWithoutAnimation()
-            }
-            button.isEnabled = context.environment.isEnabled
-            button.setAccessibilityValue(title)
+    private var showingSubscription: Binding<Bool> {
+        Binding(get: { expanded != nil }, set: { if !$0 { expanded = nil } })
+    }
 
-            let previous = context.coordinator.picker
-            context.coordinator.picker = self
-            let catalogChanged = destinations != (previous?.destinations ?? [])
-            if catalogChanged {
-                button.menu?.cancelTrackingWithoutAnimation()
-                let menu = NSMenu()
-                menu.autoenablesItems = false
-                // A pull-down button reserves its first item for the closed button's title.
-                menu.addItem(NSMenuItem(title: "Destination", action: nil, keyEquivalent: ""))
-                for node in destinations {
-                    let item = NSMenuItem(
-                        title: node.name, action: #selector(Coordinator.selectDestination(_:)),
-                        keyEquivalent: "")
-                    item.representedObject = node.id
-                    item.target = context.coordinator
-                    menu.addItem(item)
+    var body: some View {
+        let mixed = !nodes.isEmpty && !subscriptions.isEmpty
+        let count =
+            nodes.count + subscriptions.count + (mixed ? 1 : 0) + (subscriptions.isEmpty ? 0 : 1)
+        let names = Dictionary(grouping: nodes, by: \.name)
+        VStack(spacing: 0) {
+            if let title { heading(title) }
+            ScrollViewReader { reader in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        if mixed { heading("Standalone") }
+                        ForEach(nodes) { node in
+                            let duplicate = (names[node.name]?.count ?? 0) > 1
+                            Button {
+                                choose(node.id)
+                            } label: {
+                                row(
+                                    duplicate ? node.detailedName : node.name,
+                                    selected: node.id == selectedID
+                                )
+                                .truncationMode(duplicate ? .middle : .tail)
+                            }
+                            .buttonStyle(.menuRow(height: rowHeight))
+                            .onHover { if $0 { expanded = nil } }
+                        }
+                        if !subscriptions.isEmpty { heading("Subscriptions") }
+                        ForEach(subscriptions) { source in
+                            SubscriptionButton(
+                                source: source, selectedID: selectedID,
+                                active: expanded?.id == source.id, height: rowHeight
+                            ) { rect in
+                                anchor = rect
+                                expanded = source
+                            }
+                        }
+                    }
                 }
-                button.menu = menu
-            }
-            if catalogChanged || selectedID != previous?.selectedID {
-                for item in button.itemArray.dropFirst() {
-                    item.state = (item.representedObject as? String) == selectedID ? .on : .off
+                // An odd row count keeps both edges on whole rows when centering the selection.
+                .frame(height: CGFloat(min(11, count)) * rowHeight)
+                .onScrollPhaseChange { _, phase in
+                    if phase.isScrolling { expanded = nil }
+                }
+                // Move one popover between rows. Separate popovers compete for dismissal on hover.
+                .popover(
+                    isPresented: showingSubscription, attachmentAnchor: .rect(.rect(anchor)),
+                    arrowEdge: .trailing
+                ) {
+                    if let source = expanded {
+                        DestinationMenu(
+                            title: source.name, nodes: source.nodes, selectedID: selectedID,
+                            dismiss: { expanded = nil }, choose: selectFromSubscription
+                        ).id(source.id)
+                    }
+                }
+                .transaction { $0.disablesAnimations = true }
+                .focusable()
+                .focusEffectDisabled()
+                .focused($focused)
+                .onAppear {
+                    focused = true
+                    if let id = subscriptions.first(where: {
+                        $0.nodes.contains { $0.id == selectedID }
+                    })?.id ?? selectedID {
+                        reader.scrollTo(id, anchor: .center)
+                    }
                 }
             }
         }
+        .padding(4)
+        .frame(width: 264)
+        // The side popover has a wider corner curve than the menu bar window.
+        .clipShape(.rect(cornerRadius: 20, style: .continuous).inset(by: 5))
+        .font(.system(size: 13))
+        .onExitCommand(perform: dismiss)
+    }
+
+    private func selectFromSubscription(_ id: String) {
+        // Closing the parent first makes AppKit animate the child out independently.
+        withAnimation(nil, completionCriteria: .removed) {
+            expanded = nil
+        } completion: {
+            choose(id)
+        }
+    }
+
+    private func heading(_ text: String) -> some View {
+        Text(verbatim: text)
+            .lineLimit(1)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
+            .padding(.horizontal, 12)
+    }
+
+    private func row(_ label: String, selected: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark").font(.caption.weight(.semibold))
+                .frame(width: 12)
+                .opacity(selected ? 1 : 0).accessibilityHidden(true)
+            Text(verbatim: label).lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct SubscriptionButton: View {
+    let source: DestinationGroups.Subscription
+    let selectedID: String?
+    let active: Bool
+    let height: CGFloat
+    let open: (CGRect) -> Void
+    @State private var frame = CGRect.zero
+
+    var body: some View {
+        let selected = source.nodes.contains { $0.id == selectedID }
+        Button {
+            open(frame)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "chevron.left").font(.caption.weight(.semibold))
+                    .frame(width: 12)
+                    .foregroundStyle(.secondary)
+                Text(verbatim: source.name).lineLimit(1)
+                if selected { Image(systemName: "checkmark").font(.caption.weight(.semibold)) }
+                Spacer(minLength: 0)
+                Text("\(source.nodes.count)").monospacedDigit().foregroundStyle(.secondary)
+            }.padding(.horizontal, 12)
+        }
+        .buttonStyle(.menuRow(height: height, active: active))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .onGeometryChange(for: CGRect.self) {
+            $0.frame(in: .scrollView)
+        } action: {
+            frame = $0
+        }
+        .onHover { if $0 { open(frame) } }
     }
 }

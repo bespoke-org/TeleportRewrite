@@ -47,6 +47,9 @@ struct DaemonIntegrationTests {
         #expect(list.savedNodeID == nil)
         #expect(list.nodes.map(\.name) == ["Local"])
         let node = try #require(list.nodes.first)
+        #expect(node.source?.id == "local")
+        #expect(node.protocol == "vless")
+        #expect(node.endpoint == "127.0.0.1:443")
         try await client.submit(.save(node.id))
         #expect(try await client.destinationList().savedNodeID == node.id)
     }

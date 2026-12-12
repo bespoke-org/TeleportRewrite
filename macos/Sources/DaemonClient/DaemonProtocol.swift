@@ -33,6 +33,7 @@ struct DaemonRequest: Encodable, Sendable {
     static let status = Self(id: 3, request: Body(op: "status"))
     static let listNodes = Self(id: 4, request: Body(op: "list_nodes"))
     static let getSettings = Self(id: 5, request: Body(op: "get_settings"))
+    static let listSubscriptions = Self(id: 10, request: Body(op: "list_subscriptions"))
 
     static func change(_ change: ConnectionChange) -> Self {
         switch change {
@@ -85,11 +86,12 @@ struct IncomingFrame: Decodable {
         case hello, subscribed
         case status(ConnectionSnapshot)
         case nodes([Destination])
+        case subscriptionHosts([String: String])
         case settings(String?)
         case ok, accepted
 
         private enum CodingKeys: String, CodingKey {
-            case result, topics, nodes
+            case result, topics, nodes, subscriptions
             case protocolVersion = "protocol_version"
             case selectedNode = "selected_node"
         }
@@ -106,6 +108,18 @@ struct IncomingFrame: Decodable {
                 self = .status(try ConnectionSnapshot(from: decoder))
             case "nodes":
                 self = .nodes(try values.decode([Destination].self, forKey: .nodes))
+            case "subscriptions":
+                struct Subscription: Decodable {
+                    let id: String
+                    let url: String
+                }
+                // Subscription links can contain credentials. Only keep the host for display.
+                let subscriptions = try values.decode([Subscription].self, forKey: .subscriptions)
+                var hosts = [String: String]()
+                for subscription in subscriptions {
+                    hosts[subscription.id] = URLComponents(string: subscription.url)?.host
+                }
+                self = .subscriptionHosts(hosts)
             case "settings":
                 self = .settings(try values.decodeIfPresent(String.self, forKey: .selectedNode))
             case "ok": self = .ok

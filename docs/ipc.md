@@ -14,7 +14,7 @@ Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-
 
 1. Match each response to its request ID. A protocol version mismatch ends the connection. The hello response advertises capabilities. Clients should offer only supported operations.
 2. Subscribe to `state` and `notice` before requesting `status`. The initial snapshot supersedes earlier state frames. Event sequence numbers start at 1 per connection. A gap means the client should report missing events and refresh its snapshot.
-3. Read `list_nodes` and `get_settings` for the picker. Use node IDs because display names can repeat. A successful `patch_settings` confirms a saved selection immediately.
+3. Read `list_nodes` and `get_settings` for the picker. Use node IDs because display names can repeat. For remote subscriptions, the picker also reads `list_subscriptions` and keeps only the host for display. Subscription URLs can contain credentials. A successful `patch_settings` confirms a saved selection immediately.
 4. For `connect`, `switch_node` and `disconnect`, an `accepted` reply starts the wait for completion. Swift sends commands on separate connections, so the matching state can arrive first. Confirm the desired node and TUN mode for connect and switch.
 5. After losing the observation socket, reconnect, subscribe and fetch a fresh snapshot. Never replay a command merely because its reply was lost.
 
