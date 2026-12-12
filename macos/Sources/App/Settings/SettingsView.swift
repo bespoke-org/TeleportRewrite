@@ -1,3 +1,4 @@
+import ServiceManagement
 import SwiftUI
 
 enum SettingsPage: String, CaseIterable {
@@ -149,12 +150,13 @@ private struct AnimatedWindowHeight: ViewModifier, Animatable {
 
 private struct GeneralSettings: View {
     let model: ConnectionModel
-    private var services: BackgroundServices { model.services }
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("connectOnLaunch") private var connectOnLaunch = false
     @State private var formHeight: CGFloat = 140
 
     var body: some View {
+        @Bindable var services = model.services
+
         Form {
             Section("Startup") {
                 Toggle(
@@ -178,5 +180,15 @@ private struct GeneralSettings: View {
         .frame(height: formHeight)
         .scrollBounceBehavior(.basedOnSize)
         .onChange(of: scenePhase, initial: true) { services.refreshLoginItem() }
+        .alert("Couldn’t change “Launch at login”", isPresented: $services.loginItemChangeFailed) {
+            Button("Open Login Items", action: SMAppService.openSystemSettingsLoginItems)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if services.launchAtLogin {
+                Text("Teleport will still open when you log in.")
+            } else {
+                Text("Teleport won’t open automatically when you log in.")
+            }
+        }
     }
 }

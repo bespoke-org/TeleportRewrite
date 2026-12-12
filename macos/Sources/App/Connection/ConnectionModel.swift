@@ -359,13 +359,7 @@ final class ConnectionModel {
         lastMessage = error
     }
 
-    func dismissMessage() {
-        if connectionMessage == .loginItemFailed {
-            services.loginItemChangeFailed = false
-        } else {
-            lastMessage = nil
-        }
-    }
+    func dismissMessage() { lastMessage = nil }
 
     func panelOpened() {
         watchRegistration()

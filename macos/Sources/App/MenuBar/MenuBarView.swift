@@ -95,7 +95,7 @@ struct MenuBarView: View {
                 .font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
-            if message == model.lastMessage || message == .loginItemFailed {
+            if message == model.lastMessage {
                 Button(
                     "Dismiss Message", systemImage: "xmark.circle.fill",
                     action: model.dismissMessage
@@ -111,9 +111,8 @@ struct MenuBarView: View {
 
     @ViewBuilder private func messageView(_ message: ConnectionMessage) -> some View {
         switch message {
-        case .backgroundApproval, .loginItemFailed:
+        case .backgroundApproval:
             Button {
-                if message == .loginItemFailed { model.dismissMessage() }
                 dismiss()
                 SMAppService.openSystemSettingsLoginItems()
             } label: {

@@ -2,7 +2,6 @@ import DaemonClient
 
 enum ConnectionMessage: Equatable {
     case text(String)
-    case loginItemFailed
     case backgroundApproval
     case setUpHelper
     case retryHelperSetup
@@ -14,8 +13,6 @@ enum ConnectionMessage: Equatable {
     var text: String {
         switch self {
         case .text(let message): message
-        case .loginItemFailed:
-            "Couldn’t update Launch at login. Check Login Items…"
         case .backgroundApproval:
             """
             In System Settings › General › Login Items & Extensions, \
@@ -94,7 +91,7 @@ extension ConnectionModel {
             default: break
             }
         }
-        return lastMessage ?? (services.loginItemChangeFailed ? .loginItemFailed : nil)
+        return lastMessage
     }
 
     var statusTitle: String {
