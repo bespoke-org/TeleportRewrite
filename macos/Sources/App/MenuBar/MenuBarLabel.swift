@@ -4,22 +4,26 @@ struct MenuBarLabel: View {
     let connected: Bool
     @AppStorage("animateMenuBarIcon") private var animate = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hasOverlay = false
 
     var body: some View {
-        let moving = connected && animate && !reduceMotion
-        Image(nsImage: connected ? MenuBarIcon.connected : MenuBarIcon.disconnected)
+        let motion = animate && !reduceMotion
+        // MenuBarExtra flattens the label to a template. Keep a complete static
+        // icon if SwiftUI ever stops exposing the native button.
+        let openIcon = motion && hasOverlay ? MenuBarIcon.connectedRing : MenuBarIcon.connected
+        Image(nsImage: connected ? openIcon : MenuBarIcon.disconnected)
             .accessibilityLabel("Teleport")
             .accessibilityIdentifier("teleportStatusItem")
-            .task(id: moving) {
+            .task(id: [connected, motion]) {
                 guard !Task.isCancelled else { return }
-                // MenuBarExtra flattens its label to an image. Keep the template and native
-                // click handling even if SwiftUI stops exposing the status button.
                 for window in NSApp.windows {
                     if let button = window.contentView.flatMap(statusButton) {
-                        PortalParticles.setVisible(moving, on: button)
+                        PortalAnimation.update(on: button, connected: connected, animate: motion)
+                        hasOverlay = motion
                         return
                     }
                 }
+                hasOverlay = false
             }
     }
 
@@ -32,28 +36,40 @@ struct MenuBarLabel: View {
     }
 }
 
-final class PortalParticles: NSView {
-    static func setVisible(_ visible: Bool, on button: NSStatusBarButton) {
-        if let particles = button.subviews.first(where: { $0 is PortalParticles }) {
-            if !visible { particles.removeFromSuperview() }
-        } else if visible {
-            button.addSubview(PortalParticles(frame: button.bounds))
+final class PortalAnimation: NSView {
+    static func update(on button: NSStatusBarButton, connected: Bool, animate: Bool) {
+        let existing = button.subviews.compactMap { $0 as? PortalAnimation }.first
+        guard animate else {
+            existing?.removeFromSuperview()
+            return
         }
+        let overlay = existing ?? PortalAnimation(frame: button.bounds)
+        if existing == nil { button.addSubview(overlay) }
+        overlay.setConnected(connected)
     }
 
+    private let fill = CAShapeLayer()
     private let particles = CALayer()
+    private let mask = CALayer()
+    private let departing = CALayer()
+    private var connected: Bool?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         autoresizingMask = [.width, .height]
         setAccessibilityElement(false)
         wantsLayer = true
-        layer?.addSublayer(particles)
-        let mask = CALayer()
-        mask.frame = CGRect(x: 0, y: 0, width: 18, height: 18)
-        particles.bounds = mask.bounds
+        fill.bounds = CGRect(origin: .zero, size: MenuBarIcon.fillRect.size)
+        fill.path = CGPath(ellipseIn: fill.bounds, transform: nil)
+        layer?.addSublayer(fill)
+        for dots in [particles, departing] {
+            dots.bounds = CGRect(x: 0, y: 0, width: 18, height: 18)
+            dots.anchorPoint = CGPoint(x: MenuBarIcon.fillRect.midX / 18, y: 0.5)
+            layer?.addSublayer(dots)
+        }
+        mask.frame = particles.bounds
         particles.mask = mask
-        if let animation = Self.animation { mask.add(animation, forKey: "particles") }
+        departing.opacity = 0
     }
 
     required init?(coder: NSCoder) { nil }
@@ -62,7 +78,69 @@ final class PortalParticles: NSView {
 
     override func layout() {
         super.layout()
-        particles.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        let center = CGPoint(x: bounds.midX + MenuBarIcon.fillRect.midX - 9, y: bounds.midY)
+        fill.position = center
+        particles.position = center
+        departing.position = center
+    }
+
+    private func setConnected(_ open: Bool) {
+        guard connected != open else { return }
+        let animated = connected != nil
+        connected = open
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        let current = fill.presentation() ?? fill
+        let opacity = current.opacity
+        let scale = current.transform
+        fill.removeAllAnimations()
+        fill.opacity = open ? 0.58 : 0
+        let particleOpacity = particles.presentation()?.opacity ?? particles.opacity
+        particles.removeAllAnimations()
+        particles.opacity = open ? 1 : 0
+
+        let duration = open ? 0.26 : 0.34
+        let start = CACurrentMediaTime()
+        func transition(
+            _ layer: CALayer, _ key: String, from: Any, to: Any,
+            during range: ClosedRange<Double> = 0...1
+        ) {
+            guard animated else { return }
+            let change = CABasicAnimation(keyPath: key)
+            change.fromValue = from
+            change.toValue = to
+            change.duration = duration * (range.upperBound - range.lowerBound)
+            change.beginTime = start + range.lowerBound * duration
+            change.fillMode = .backwards
+            change.timingFunction = CAMediaTimingFunction(name: open ? .easeInEaseOut : .easeIn)
+            layer.add(change, forKey: key)
+        }
+
+        if open {
+            transition(fill, "opacity", from: opacity, to: fill.opacity)
+            if !CATransform3DIsIdentity(scale) {
+                transition(fill, "transform", from: scale, to: CATransform3DIdentity)
+            }
+            if let loop = Self.animation { mask.add(loop, forKey: "particles") }
+            transition(particles, "opacity", from: 0, to: 1)
+        } else if animated {
+            let collapsed = CATransform3DMakeScale(0, 0, 1)
+            transition(fill, "transform", from: scale, to: collapsed)
+            transition(fill, "opacity", from: opacity, to: 0, during: 0.85...1)
+
+            // Finish pulling in the visible frame even if a new stream starts immediately.
+            let snapshot = CALayer()
+            snapshot.frame = mask.frame
+            snapshot.contents = mask.presentation()?.contents
+            mask.removeAllAnimations()
+            departing.mask = snapshot
+            transition(
+                departing, "transform", from: CATransform3DIdentity, to: collapsed, during: 0...0.78
+            )
+            transition(departing, "opacity", from: particleOpacity, to: 0, during: 0.63...0.78)
+        }
     }
 
     override func viewWillDraw() {
@@ -79,7 +157,9 @@ final class PortalParticles: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let pressed = (superview as? NSStatusBarButton)?.isHighlighted == true
             let tint = pressed ? NSColor.selectedMenuItemTextColor : .labelColor
+            fill.fillColor = tint.cgColor
             particles.backgroundColor = tint.cgColor
+            departing.backgroundColor = tint.cgColor
         }
     }
 

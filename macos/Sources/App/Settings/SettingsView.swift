@@ -12,7 +12,7 @@ enum SettingsPage: String, CaseIterable {
 
         return switch self {
         case .general: ("General", symbol("gearshape"))
-        case .portals: ("Portals", MenuBarIcon.disconnected)
+        case .portals: ("Portals", MenuBarIcon.portals)
         case .routing: ("Routing", symbol("arrow.triangle.branch"))
         }
     }
@@ -197,7 +197,7 @@ private struct GeneralSettings: View {
             }
 
             Section("Menu Bar") {
-                Toggle("Animate icon when connected", isOn: $animateMenuBarIcon)
+                Toggle("Animate menu bar icon", isOn: $animateMenuBarIcon)
             }
 
             Section("Command Line") {

@@ -1,24 +1,31 @@
 import AppKit
 
 enum MenuBarIcon {
-    static let connected = image(connected: true)
-    static let disconnected = image(connected: false)
+    nonisolated static let fillRect = NSRect(x: 7.8, y: 4, width: 4.9, height: 10)
+    static let portals = image(outerOpacity: 0.86, inner: .outline)
+    static let disconnected = image(outerOpacity: 0.86)
+    static let connectedRing = image(outerOpacity: 1)
+    static let connected = image(outerOpacity: 1, inner: .fill)
 
-    private static func image(connected: Bool) -> NSImage {
+    private enum Inner { case outline, fill }
+
+    private static func image(outerOpacity: CGFloat, inner: Inner? = nil) -> NSImage {
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { @Sendable _ in
             let outer = NSBezierPath(ovalIn: NSRect(x: 6, y: 1.8, width: 8.4, height: 14.4))
             outer.lineWidth = 1.8
-            NSColor.black.withAlphaComponent(connected ? 1 : 0.86).setStroke()
+            NSColor.black.withAlphaComponent(outerOpacity).setStroke()
             outer.stroke()
 
-            let inner = NSBezierPath(ovalIn: NSRect(x: 7.8, y: 4, width: 4.9, height: 10))
-            if connected {
+            guard let inner else { return true }
+            let oval = NSBezierPath(ovalIn: fillRect)
+            switch inner {
+            case .fill:
                 NSColor.black.withAlphaComponent(0.58).setFill()
-                inner.fill()
-            } else {
-                inner.lineWidth = 1
+                oval.fill()
+            case .outline:
+                oval.lineWidth = 1
                 NSColor.black.withAlphaComponent(0.52).setStroke()
-                inner.stroke()
+                oval.stroke()
             }
             return true
         }
