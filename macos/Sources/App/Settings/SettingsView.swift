@@ -201,7 +201,7 @@ private struct GeneralSettings: View {
             }
 
             Section("Terminal") {
-                LabeledContent("Command line tool (`tp`)") {
+                LabeledContent("Teleport CLI — `tp`") {
                     Button(
                         tool.status == .installed ? "Uninstall…" : "Install…", action: changeTool
                     )
