@@ -5,7 +5,7 @@ The menu bar app and the CLI control the same user session. The daemon keeps tha
 ```text
 TeleportMenuBar ─┐
                  ├── Unix socket ── tp-daemon ── child process ── Xray
-tp-cli ──────────┘                       │
+tp ──────────────┘                       │
                                     Unix socket
                                          │
                                     tp-helperd ── macOS network settings

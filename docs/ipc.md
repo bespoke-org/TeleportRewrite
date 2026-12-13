@@ -4,7 +4,7 @@ The [Rust protocol](../crates/tp-contract/src/protocol.rs) defines the wire form
 
 ## Client connections
 
-On macOS, open Teleport to start the LaunchAgent (`tp-daemon --user-service`). The menu bar app and `tp-cli` use the same socket at `$(getconf DARWIN_USER_TEMP_DIR)dev.bespoke.teleport.sock`. Run `tp-cli status` or `tp-cli nodes` without any setup.
+On macOS, open Teleport to start the LaunchAgent (`tp-daemon --user-service`). The menu bar app and `tp` use the same socket at `$(getconf DARWIN_USER_TEMP_DIR)dev.bespoke.teleport.sock`. Run `tp status` or `tp nodes` without any setup.
 
 For a standalone daemon, pass `--socket` before or after the command. The CLI only tries the specified path. Other platforms require this option. The Swift app and `just cli` also accept `TP_SOCKET`. An explicit `--socket` takes precedence in `just cli`.
 
@@ -42,6 +42,6 @@ echo "$state/daemon.sock"
 cargo run --locked -p tp-daemon -- --state-dir "$state" --socket "$state/daemon.sock"
 ```
 
-In another terminal, run `tp-cli status --socket <printed-path>` or set `TP_SOCKET` to the printed path and run `just cli status`. To run the menu without registering services, quit the existing menu and launch `macos/.build/Teleport.app/Contents/MacOS/TeleportMenuBar` with that environment variable set. Stop the standalone daemon with Ctrl-C.
+In another terminal, run `tp status --socket <printed-path>` or set `TP_SOCKET` to the printed path and run `just cli status`. To run the menu without registering services, quit the existing menu and launch `macos/.build/Teleport.app/Contents/MacOS/TeleportMenuBar` with that environment variable set. Stop the standalone daemon with Ctrl-C.
 
 [just test-integration](../macos/Tests/DaemonClient/DaemonIntegrationTests.swift) exercises this boundary with a fresh daemon and a local subscription fixture. It never sends Connect.
