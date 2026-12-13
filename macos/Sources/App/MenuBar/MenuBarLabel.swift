@@ -105,14 +105,14 @@ final class PortalAnimation: NSView {
         let start = CACurrentMediaTime()
         func transition(
             _ layer: CALayer, _ key: String, from: Any, to: Any,
-            during range: ClosedRange<Double> = 0...1
+            delay: TimeInterval = 0, during range: ClosedRange<Double> = 0...1
         ) {
             guard animated else { return }
             let change = CABasicAnimation(keyPath: key)
             change.fromValue = from
             change.toValue = to
             change.duration = duration * (range.upperBound - range.lowerBound)
-            change.beginTime = start + range.lowerBound * duration
+            change.beginTime = start + delay + range.lowerBound * duration
             change.fillMode = .backwards
             change.timingFunction = CAMediaTimingFunction(name: open ? .easeInEaseOut : .easeIn)
             layer.add(change, forKey: key)
@@ -124,8 +124,7 @@ final class PortalAnimation: NSView {
                 transition(fill, "transform", from: scale, to: CATransform3DIdentity)
             }
             if let loop = Self.animation { mask.add(loop, forKey: "particles") }
-            // Give the portal a 120 ms head start without shortening the particle fade.
-            transition(particles, "opacity", from: 0, to: 1, during: 0.46...1.46)
+            transition(particles, "opacity", from: 0, to: 1, delay: 0.3)
         } else if animated {
             let collapsed = CATransform3DMakeScale(0, 0, 1)
             transition(fill, "transform", from: scale, to: collapsed)
