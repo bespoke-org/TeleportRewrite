@@ -205,6 +205,8 @@ private struct GeneralSettings: View {
                     Button(
                         tool.status == .installed ? "Uninstall…" : "Install…", action: changeTool
                     )
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
                     .disabled(tool.busy || (tool.status != .available && tool.status != .installed))
                 }
                 .help(toolHelp)
