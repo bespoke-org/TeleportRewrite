@@ -110,6 +110,38 @@ struct ConnectionModelTests {
         #expect(daemon.commands.isEmpty)
     }
 
+    @Test(arguments: [ConnectionStage.waitingForNetwork, .reconnecting])
+    func recoveryAllowsSwitchAndImmediateCancellation(stage: ConnectionStage) async throws {
+        let daemon = TestDaemon()
+        try await daemon.start(
+            snapshot: #""stage":"\#(stage.rawValue)","node_id":"oslo","mode":"tun""#)
+        let model = ConnectionModel(client: daemon.client, connectOnLaunch: true)
+        model.panelOpened()
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.catalog.list != nil && model.status.stage == stage }
+        #expect(!model.status.isVPNConnected)
+        #expect(
+            model.statusTitle
+                == (stage == .waitingForNetwork ? "Waiting for network…" : "Reconnecting…"))
+        model.chooseDestination("warsaw")
+        try await waitUntil { daemon.commands == ["switch_node"] }
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"waiting_for_network","mode":"tun","node_id":"warsaw"}}"#
+        )
+        try await waitUntil {
+            model.status.snapshot?.nodeID == "warsaw" && model.pendingChange == nil
+        }
+        #expect(model.statusTitle == "Waiting for network…")
+        model.chooseDestination("oslo")
+        try await waitUntil { daemon.commands == ["switch_node", "switch_node"] }
+        model.toggleConnection()
+        model.toggleConnection()
+        try await waitUntil { daemon.commands == ["switch_node", "switch_node", "disconnect"] }
+        daemon.emit(#"{"event":"state","view":{"stage":"disconnected"}}"#)
+        try await waitUntil { model.pendingChange == nil }
+        #expect(model.lastMessage == nil)
+    }
+
     @Test func selectionUsesSavedOrReportedIDAndBlocksChangesDuringTransitions() {
         let nodes = [
             Destination(id: "a", name: "Same"),
@@ -117,13 +149,18 @@ struct ConnectionModelTests {
             Destination(id: "c", name: "Next"),
         ]
         let list = DestinationList(nodes: nodes, savedNodeID: "a")
-        for stage in [ConnectionStage.disconnected, .connecting, .connected, .disconnecting] {
+        for stage in [
+            ConnectionStage.disconnected, .connecting, .connected, .disconnecting,
+            .waitingForNetwork, .reconnecting,
+        ] {
             let status = DaemonStatus.reported(
                 ConnectionSnapshot(stage: stage, mode: .tun, nodeID: "b", lastError: nil))
             #expect(ConnectionChange.disconnect.isConfirmed(by: status) == (stage == .disconnected))
             #expect(ConnectionChange.connect("b").isConfirmed(by: status) == (stage == .connected))
             #expect(!ConnectionChange.connect("a").isConfirmed(by: status))
-            #expect(ConnectionChange.switchTo("b").isConfirmed(by: status) == (stage == .connected))
+            #expect(
+                ConnectionChange.switchTo("b").isConfirmed(by: status)
+                    == (stage == .connected || status.isRecoveringVPN))
             #expect(!ConnectionChange.switchTo("a").isConfirmed(by: status))
             #expect(
                 list.selectedID(for: status, pendingChange: .switchTo("c"))
@@ -133,7 +170,7 @@ struct ConnectionModelTests {
                 #expect(list.selectedID(for: status) == "a")
                 #expect(list.change(to: "b", status: status) == .save("b"))
                 #expect(list.change(to: "a", status: status) == nil)
-            case .connected:
+            case .connected, .waitingForNetwork, .reconnecting:
                 #expect(list.selectedID(for: status) == "b")
                 #expect(list.change(to: "a", status: status) == .switchTo("a"))
                 #expect(list.change(to: "b", status: status) == nil)

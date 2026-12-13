@@ -3,6 +3,7 @@
 
 mod cleanup;
 mod connect;
+mod recovery;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use tp_datapath::RunningDatapath;
 use tp_state::{apply, begin_connect, begin_switch, Signal, State};
 use tp_stats::StatsClient;
 
-use crate::{catalog::PortalSource, helper::TunCleanup, now_ms, Shared};
+use crate::{catalog::PortalSource, helper::TunCleanup, network::Network, now_ms, Shared};
 
 #[derive(Clone, Copy)]
 pub(super) enum Intent {
@@ -96,6 +97,7 @@ struct Session {
     tun: TunCleanup,
     core: Option<Core>,
     stopping: watch::Receiver<bool>,
+    recovering: bool,
 }
 
 /// The log task and cached counters have the same lifetime as this child.
@@ -112,6 +114,7 @@ pub(super) fn spawn(
     shared: Arc<Shared>,
     tun: TunCleanup,
     stopping: watch::Receiver<bool>,
+    network: Network,
 ) -> (Handle, JoinHandle<Result<(), ErrorBody>>) {
     let (commands, rx) = mpsc::channel(16);
     let handle = Handle {
@@ -124,13 +127,18 @@ pub(super) fn spawn(
         tun,
         core: None,
         stopping,
+        recovering: false,
     };
-    (handle, tokio::spawn(session.run(rx)))
+    (handle, tokio::spawn(session.run(rx, network)))
 }
 
 impl Session {
-    async fn run(mut self, mut commands: mpsc::Receiver<Command>) -> Result<(), ErrorBody> {
-        let result = self.serve(&mut commands).await;
+    async fn run(
+        mut self,
+        mut commands: mpsc::Receiver<Command>,
+        mut network: Network,
+    ) -> Result<(), ErrorBody> {
+        let result = self.serve(&mut commands, &mut network).await;
         let stopped = self.stop_core().await;
         // Even an unconfirmed process exit must not block the final rollback attempt.
         // If the helper fails, release leaves the record for the next bootstrap.
@@ -138,11 +146,26 @@ impl Session {
         result.and(stopped)
     }
 
-    async fn serve(&mut self, commands: &mut mpsc::Receiver<Command>) -> Result<(), ErrorBody> {
+    async fn serve(
+        &mut self,
+        commands: &mut mpsc::Receiver<Command>,
+        network: &mut Network,
+    ) -> Result<(), ErrorBody> {
         while !*self.stopping.borrow() {
+            let active_tun = matches!(
+                self.state,
+                State::Connected {
+                    mode: RunMode::Tun,
+                    ..
+                }
+            );
             let command = tokio::select! {
                 biased;
                 _ = self.stopping.changed() => break,
+                Ok(()) = network.changed(), if active_tun => {
+                    self.recover(commands, network).await?;
+                    continue;
+                }
                 error = wait_for_exit(&mut self.core) => {
                     self.teardown(Some(error), commands).await?;
                     continue;
@@ -179,7 +202,7 @@ impl Session {
                 }) => match self.accept(&node, intent).await {
                     Ok(next) => {
                         let _ = accepted.send(Ok(()));
-                        self.start(next, commands).await?;
+                        self.start(next, commands, network).await?;
                     }
                     Err(error) => {
                         let _ = accepted.send(Err(error));
@@ -194,6 +217,7 @@ impl Session {
         &mut self,
         next: State,
         commands: &mut mpsc::Receiver<Command>,
+        network: &mut Network,
     ) -> Result<(), ErrorBody> {
         if self.state.stage() == Stage::Connected {
             // A disconnect during a switch makes the old core's teardown final.
@@ -202,6 +226,8 @@ impl Session {
                 return Ok(());
             }
         }
+        // Events before this manual start belong to the old session.
+        network.mark_unchanged();
         self.commit(next);
         // Startup records the TUN before taking its fd and stores the child at spawn.
         // Both disconnect and shutdown can interrupt a stalled helper call safely.
@@ -211,7 +237,7 @@ impl Session {
             biased;
             _ = stopping.wait_for(|stop| *stop) => return Ok(()),
             _ = next_disconnect(commands, &shared) => None,
-            result = self.connect() => match result {
+            result = self.connect(None) => match result {
                 Ok(()) => return Ok(()),
                 Err(error) => Some(error),
             },
@@ -261,7 +287,10 @@ impl Session {
 
     fn commit(&mut self, state: State) {
         self.state = state;
-        self.publish();
+        // A recovery spans teardown and startup. Publish its target throughout both.
+        if !self.recovering {
+            self.publish();
+        }
     }
 
     fn publish(&self) -> ConnectionView {
@@ -269,9 +298,15 @@ impl Session {
         let stats = core.and_then(|core| core.sample).map(|(sample, _)| sample);
         let mut view = tp_state::to_view(&self.state, stats, None);
         view.datapath.version = core.and_then(|core| core.process.version());
-        self.shared.bus.set_connection(view.clone());
-        self.shared.bus.publish(Event::State { view: view.clone() });
+        self.shared.publish_connection(&view);
         view
+    }
+}
+
+impl Shared {
+    fn publish_connection(&self, view: &ConnectionView) {
+        self.bus.set_connection(view.clone());
+        self.bus.publish(Event::State { view: view.clone() });
     }
 }
 

@@ -15,6 +15,7 @@ struct DestinationPicker: View {
             !list.nodes.isEmpty
         else { return false }
         return model.status.stage == .disconnected || model.status.isVPNConnected
+            || model.status.isRecoveringVPN
     }
 
     private var title: String {

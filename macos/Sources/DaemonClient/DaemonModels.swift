@@ -1,7 +1,8 @@
 import Foundation
 
 package enum ConnectionStage: String, Decodable, Sendable {
-    case disconnected, connecting, connected, disconnecting
+    case disconnected, connecting, connected, disconnecting, reconnecting
+    case waitingForNetwork = "waiting_for_network"
 }
 
 package enum RunMode: String, Codable, Sendable {
@@ -88,6 +89,9 @@ package enum DaemonStatus: Equatable, Sendable {
     }
 
     package var stage: ConnectionStage? { snapshot?.stage }
+    package var isRecoveringVPN: Bool {
+        snapshot?.mode == .tun && (stage == .waitingForNetwork || stage == .reconnecting)
+    }
     package var isAvailable: Bool { snapshot != nil }
     package var isVPNConnected: Bool { snapshot?.isVPNConnected == true }
     package var connectedVPNNodeID: String? { isVPNConnected ? snapshot?.nodeID : nil }

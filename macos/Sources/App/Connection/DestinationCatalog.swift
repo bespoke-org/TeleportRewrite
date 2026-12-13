@@ -107,10 +107,7 @@ extension DestinationList {
         guard nodes.contains(where: { $0.id == nodeID }), nodeID != selectedID(for: status) else {
             return nil
         }
-        switch status.stage {
-        case .disconnected: return .save(nodeID)
-        case .connected where status.isVPNConnected: return .switchTo(nodeID)
-        default: return nil
-        }
+        if status.isVPNConnected || status.isRecoveringVPN { return .switchTo(nodeID) }
+        return status.stage == .disconnected ? .save(nodeID) : nil
     }
 }

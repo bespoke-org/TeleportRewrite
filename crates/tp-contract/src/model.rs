@@ -59,14 +59,29 @@ pub enum RunMode {
     Tun,
 }
 
-/// User-visible connection stage. Each stage maps to a state in the tp-state transition table.
+/// User-visible connection stage. Automatic recovery spans several core lifecycle states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
     Disconnected,
     Connecting,
+    WaitingForNetwork,
+    Reconnecting,
     Connected,
     Disconnecting,
+}
+
+impl Stage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disconnected => "disconnected",
+            Self::Connecting => "connecting",
+            Self::WaitingForNetwork => "waiting_for_network",
+            Self::Reconnecting => "reconnecting",
+            Self::Connected => "connected",
+            Self::Disconnecting => "disconnecting",
+        }
+    }
 }
 
 /// A substage of Connecting identifies which step is taking time.

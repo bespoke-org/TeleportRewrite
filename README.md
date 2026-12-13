@@ -24,6 +24,8 @@ just logs 50
 
 Selecting a destination while disconnected saves it for the next connection. Selecting one while connected switches the tunnel.
 
+After sleep or a network change, Teleport waits for a network and reconnects to the same destination, even with the menu closed. Use the power button to cancel or choose another destination. Traffic may go directly over the network while the tunnel is being rebuilt. Teleport has no kill switch.
+
 To run `tp status` and `tp nodes` directly in Terminal, open the copy of Teleport in Applications, go to **Settings → General → Command Line** and click **Install**. The [bundled CLI](docs/macos.md#command-line-tool) automatically uses the menu bar app’s daemon. For a standalone daemon, pass [`--socket <path>`](docs/ipc.md#standalone-mode).
 
 ## Development

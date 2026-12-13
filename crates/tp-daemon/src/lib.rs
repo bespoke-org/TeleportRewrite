@@ -24,6 +24,7 @@ mod catalog;
 mod helper;
 mod ipc;
 mod logs;
+mod network;
 mod probe;
 mod session;
 mod storage;
@@ -268,12 +269,21 @@ impl BoundDaemon {
 
     /// Serve clients until shutdown, then stop any running datapath.
     pub async fn serve(self, shutdown: impl std::future::Future) -> Result<(), ErrorBody> {
+        let (network, _monitor) = network::observe().await;
+        self.serve_with_network(shutdown, network).await
+    }
+
+    async fn serve_with_network(
+        self,
+        shutdown: impl std::future::Future,
+        network: network::Network,
+    ) -> Result<(), ErrorBody> {
         let BoundDaemon {
             daemon: Daemon { shared, tun },
             server,
         } = self;
         let (stop, stopping) = tokio::sync::watch::channel(false);
-        let (session, mut task) = session::spawn(Arc::clone(&shared), tun, stopping);
+        let (session, mut task) = session::spawn(Arc::clone(&shared), tun, stopping, network);
         tokio::pin!(shutdown);
         let mut clients = tokio::task::JoinSet::new();
         clients.spawn(shared.clone().schedule_probes());

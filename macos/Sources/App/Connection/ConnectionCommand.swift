@@ -32,7 +32,7 @@ extension ConnectionChange {
     func canCancel(in status: DaemonStatus) -> Bool {
         // A startup observed before its acknowledgement is already running in the daemon.
         guard self != .disconnect else { return false }
-        if status.stage == .connecting { return true }
+        if status.stage == .connecting || status.isRecoveringVPN { return true }
         // Only teardown of the old node has a replacement left to cancel.
         if case .switchTo(let target) = self, status.stage == .disconnecting {
             return status.snapshot?.nodeID != target
@@ -51,7 +51,11 @@ extension ConnectionChange {
 
     func isConfirmed(by status: DaemonStatus) -> Bool {
         switch self {
-        case .connect(let id), .switchTo(let id): status.connectedVPNNodeID == id
+        case .connect(let id): status.connectedVPNNodeID == id
+        // During recovery only the selection is confirmed. The VPN remains unavailable.
+        case .switchTo(let id):
+            status.connectedVPNNodeID == id
+                || (status.isRecoveringVPN && status.snapshot?.nodeID == id)
         case .disconnect: status.stage == .disconnected
         case .save: false  // Confirmed by the settings reply.
         }
