@@ -15,7 +15,7 @@ install_signed() {
     mv -f "$2.new" "$2"
 }
 
-cargo build --release --locked -p tp-daemon
+cargo build --release --locked -p tp-daemon -p tp-cli
 rust_target=$(cargo metadata --locked --no-deps --format-version 1 | plutil -extract target_directory raw -o - -- -)
 swift build -c release --product TeleportMenuBar
 swift_bin=$(swift build -c release --show-bin-path)
@@ -42,6 +42,8 @@ requirement=$(codesign -d -r- "$daemon" 2>&1 | sed -En 's/^(# )?designated => //
 codesign --verify "-R=$requirement" "$daemon"
 TP_DAEMON_REQUIREMENT="$requirement" cargo build --release --locked -p tp-helperd
 install_signed "$rust_target/release/tp-helperd" "$contents/MacOS/tp-helperd" dev.bespoke.teleport.helper
+
+install_signed "$rust_target/release/tp" "$contents/MacOS/tp" dev.bespoke.teleport.cli
 
 menu="$contents/MacOS/TeleportMenuBar"
 install -m 755 "$swift_bin/TeleportMenuBar" "$menu.new"

@@ -1,4 +1,4 @@
-//! tp-cli entry point: parse arguments and use [`tp_cli::run`]'s return value as the exit code.
+//! tp entry point: parse arguments and use [`tp_cli::run`]'s return value as the exit code.
 //!
 //! Exit codes for scripts: 0 for success, 1 for daemon, I/O or protocol failure, and 2 for invalid usage or
 //! unsupported capability.

@@ -59,29 +59,6 @@ fn default_state_dir() -> PathBuf {
     std::env::temp_dir().join("teleport")
 }
 
-/// Resolve the same per-user directory as the menu bar app, independent of shell environment.
-#[cfg(target_os = "macos")]
-fn service_socket() -> std::io::Result<PathBuf> {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-
-    let mut buffer = [0u8; libc::PATH_MAX as usize];
-    // SAFETY: confstr writes at most buffer.len() bytes, including the terminating NUL.
-    let len = unsafe {
-        libc::confstr(
-            libc::_CS_DARWIN_USER_TEMP_DIR,
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-        )
-    };
-    if len == 0 || len > buffer.len() {
-        return Err(std::io::Error::other(
-            "Could not resolve the macOS user temporary directory",
-        ));
-    }
-    Ok(PathBuf::from(OsStr::from_bytes(&buffer[..len - 1])).join("dev.bespoke.teleport.sock"))
-}
-
 fn parse_level(raw: &str) -> LogLevel {
     match raw {
         "error" => LogLevel::Error,
@@ -115,7 +92,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(target_os = "macos")]
     let socket_path = if cli.user_service {
-        service_socket()?
+        tp_ipc::service_socket()?
     } else {
         cli.socket
     };

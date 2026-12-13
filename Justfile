@@ -32,7 +32,11 @@ uninstall:
 # Run a CLI command against the per-user daemon or TP_SOCKET.
 [group('Diagnostics')]
 cli +args:
-    @cargo run --locked --quiet -p tp-cli -- --socket "${TP_SOCKET:-$(getconf DARWIN_USER_TEMP_DIR)dev.bespoke.teleport.sock}" "$@"
+    @for arg in "$@"; do \
+            case "$arg" in --) break ;; --socket|--socket=*) unset TP_SOCKET; break ;; esac; \
+        done; \
+        if [ -n "${TP_SOCKET:-}" ]; then set -- --socket "$TP_SOCKET" "$@"; fi; \
+        cargo run --locked --quiet -p tp-cli -- "$@"
 
 # Read recent daemon log lines.
 [group('Diagnostics')]
