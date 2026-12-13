@@ -24,11 +24,15 @@ Notices are broadcasts and omit the originating request ID. The Swift client che
 
 ## Portal latency
 
-When the daemon advertises `probe_refresh`, subscribe to `probe` events and send `{"op":"refresh_probes","node_ids":["n1"]}` for visible rows. The reply contains cached results for up to 16 IDs. Each result includes the node ID, measurement time in Unix milliseconds and either HTTP time to first byte or an error. The daemon prioritizes the latest request and skips samples under five minutes old.
+When the daemon advertises `probe_refresh`, subscribe to `probe` events and send `{"op":"refresh_probes","node_ids":["n1"]}` for visible rows. The reply contains cached results for up to 16 IDs. Each result includes the node ID, measurement time in Unix milliseconds and either HTTP time to first byte or an error. The daemon prioritizes visible rows that have no measurement or are due for their daily check.
 
 For an explicit measurement like `tp probe`, use the `probe` capability and `probe_nodes`. Events are shared and arrive in completion order. Match them by node ID.
 
-Background checks start at most eight portals per minute. The active portal is due after five minutes. Disconnected portals last used within a day, week or month are due after 15 minutes, one hour or six hours respectively. Other portals and background failures wait a day. The daemon keeps measurements and usage times in memory. Automatic checks pause during connection changes. While connected, only the active portal is eligible and only if its endpoint is an IP address. A separate Xray process could resolve a hostname to an address outside the tunnel’s bypass routes. Explicit probes use the current system routes.
+Every portal follows the same 24-hour interval, including failed probes. The background scheduler takes up to eight due portals per minute. It skips missed ticks after sleep. Opening the picker can bring due portals forward. Only an explicit probe can repeat a fresh measurement.
+
+On clean shutdown the daemon saves a private `probes.json` cache of configuration fingerprints, timestamps and measurements. A missing latency records a failed check. On startup only unchanged configurations with a result under 24 hours old reuse that result. A crash or missing cache can cause an earlier check.
+
+Automatic probes pause during connection changes. While connected, Teleport binds the temporary Xray process’s portal connections to the physical interface selected during tunnel setup. This measures the direct path and exposes the uplink’s public IP to each portal provider, including providers you haven’t selected. Hostname resolution still uses the current resolver. Probes leave system routes and DNS settings alone.
 
 Checks send an HTTP request through each portal to `http://cp.cloudflare.com/generate_204` by default. For offline tests use synthetic loopback portals and a local target such as `--probe-url http://127.0.0.1:8080/`.
 

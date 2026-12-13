@@ -847,7 +847,7 @@ async fn real_xray_end_to_end() {
     std::fs::create_dir(dir.join("probe.json")).expect("reserve the old probe config path");
     let response = client
         .request(Request::RefreshProbes {
-            node_ids: vec![node1.clone(), node2.clone()],
+            node_ids: vec![node1.clone(), node2.clone(), node1.clone()],
         })
         .await
         .expect("RefreshProbes response");
@@ -873,7 +873,7 @@ async fn real_xray_end_to_end() {
 
     let Response::Probes { results: cached } = client
         .request(Request::RefreshProbes {
-            node_ids: vec![node1.clone(), node2.clone()],
+            node_ids: vec![node1.clone(), node2.clone(), node1.clone()],
         })
         .await
         .unwrap()

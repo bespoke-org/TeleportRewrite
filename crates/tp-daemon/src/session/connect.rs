@@ -233,7 +233,7 @@ impl Session {
             gateway: TUN_GATEWAY.to_string(),
             mtu: TUN_MTU,
             dns_server_addr: TUN_DNS_SERVER.to_string(),
-            physical_interface,
+            physical_interface: physical_interface.clone(),
         })?;
         self.shared.config.write_xray_config(&config)?;
         // Xray's static preflight opens a utun. Only the running core gets the inherited descriptor.
@@ -251,6 +251,8 @@ impl Session {
         // The helper releases an unclaimed session if this connection closes.
         self.tun.remember(&session)?;
         let fd = helper.take_tun_fd(&session).await?;
+        // Probe cores have no TUN inbound to select the physical uplink for them.
+        *self.shared.probe_interface.lock().await = Some(physical_interface);
         Ok((Tunnel { helper, session }, fd))
     }
 

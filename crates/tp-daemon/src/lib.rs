@@ -110,6 +110,7 @@ struct Shared {
     settings: Mutex<Settings>,
     logs: Mutex<VecDeque<LogLine>>,
     probe_lock: Mutex<()>,
+    probe_interface: Mutex<Option<String>>,
     visible: tokio::sync::watch::Sender<Vec<tp_contract::model::NodeId>>,
     subscriptions: Mutex<Vec<subs::SubscriptionRecord>>,
     started_at_ms: u64,
@@ -182,7 +183,8 @@ impl Daemon {
             settings.log_level = config.log_level;
         }
 
-        let (catalog, subscriptions) = catalog::load(&config).await;
+        let (mut catalog, subscriptions) = catalog::load(&config).await;
+        probe::restore(&mut catalog, &config.state_dir.join("probes.json")).await;
         let node_count = catalog.list().len();
         let shared = Arc::new(Shared {
             _state_dir_lock: directory,
@@ -192,6 +194,7 @@ impl Daemon {
             settings: Mutex::new(settings),
             logs: Mutex::new(VecDeque::new()),
             probe_lock: Mutex::new(()),
+            probe_interface: Mutex::new(None),
             visible: tokio::sync::watch::channel(Vec::new()).0,
             subscriptions: Mutex::new(subscriptions),
             started_at_ms: now_ms(),
@@ -300,6 +303,11 @@ impl BoundDaemon {
             None => task.await,
         };
         result.map_err(|error| internal(format!("Session task failed: {error}")))??;
+        probe::save(
+            &*shared.catalog.lock().await,
+            &shared.config.state_dir.join("probes.json"),
+        )
+        .await;
         shared.log_daemon(LogLevel::Info, "Daemon stopped").await;
         Ok(())
     }

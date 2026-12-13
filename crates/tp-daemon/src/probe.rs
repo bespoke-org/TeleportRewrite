@@ -1,42 +1,78 @@
 //! Probes use an independent Xray process and never change the active session.
-use crate::{now_ms, Shared};
+use crate::{now_ms, storage, Shared};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tp_contract::error::{ErrorBody, ErrorCode};
-use tp_contract::model::{ConnectionView, NodeId, ProbeResult, Stage};
+use tp_contract::model::{NodeId, ProbeResult, Stage};
 use tp_contract::protocol::Event;
+use tp_nodes::Catalog;
 use tp_probe::{ProbePlan, ProbeTarget, Prober};
 use tp_xrayconf::OutboundSpec;
 
 const BATCH: usize = 8;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
-const MINUTE: u64 = 60_000;
-const HOUR: u64 = 60 * MINUTE;
-const DAY: u64 = 24 * HOUR;
-
-fn interval(priority: bool, since_use: u64, failed: bool) -> u64 {
-    if priority {
-        5 * MINUTE
-    } else if failed {
-        DAY
-    } else if since_use < DAY {
-        15 * MINUTE
-    } else if since_use < 7 * DAY {
-        HOUR
-    } else if since_use < 30 * DAY {
-        6 * HOUR
-    } else {
-        DAY
-    }
+fn due(last: Option<&ProbeResult>, now: u64) -> bool {
+    last.is_none_or(|sample| now.saturating_sub(sample.at_ms) >= DAY_MS)
 }
 
-fn eligible(view: &ConnectionView, id: &NodeId) -> bool {
-    // The active tunnel only bypasses its own endpoint. Measuring another portal
-    // through it would include both hops and charge traffic to both accounts.
-    view.stage == Stage::Disconnected
-        || (view.stage == Stage::Connected && view.node_id.as_ref() == Some(id))
+// A disposable cache across clean restarts. Never store the portal, credentials or
+// diagnostic text. A changed configuration (or a different hash implementation) misses.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Sample {
+    key: u64,
+    at_ms: u64,
+    ttfb_ms: Option<u32>,
+}
+
+pub(super) async fn restore(catalog: &mut Catalog, path: &Path) {
+    let Ok(samples) = storage::read_records::<Sample>(path).await else {
+        return;
+    };
+    let now = now_ms();
+    let samples: HashMap<_, _> = samples
+        .into_iter()
+        .filter(|s| s.at_ms <= now && now - s.at_ms < DAY_MS)
+        .map(|s| (s.key, s))
+        .collect();
+    if samples.is_empty() {
+        return;
+    }
+    catalog.restore_probes(|key, id| {
+        let sample = samples.get(&key)?;
+        let id = id.clone();
+        Some(match sample.ttfb_ms {
+            Some(ms) => ProbeResult::measured(id, ms, sample.at_ms),
+            None => ProbeResult::failed(
+                id,
+                ErrorBody::new(ErrorCode::Io, "Probe failed"),
+                sample.at_ms,
+            ),
+        })
+    });
+}
+
+pub(super) async fn save(catalog: &Catalog, path: &Path) {
+    // A custom subscription file may already occupy either path.
+    if path.with_extension("json.tmp").exists()
+        || storage::read_records::<Sample>(path).await.is_err()
+    {
+        return;
+    }
+    let samples: Vec<_> = catalog
+        .probes()
+        .map(|(key, result)| Sample {
+            key: *key,
+            at_ms: result.at_ms,
+            ttfb_ms: result.ttfb_ms,
+        })
+        .collect();
+    if !samples.is_empty() && storage::write_json(path, &samples).is_err() {
+        tracing::warn!("Could not save probe cache");
+    }
 }
 
 impl Shared {
@@ -44,63 +80,45 @@ impl Shared {
         self: Arc<Self>,
         mut visible: tokio::sync::watch::Receiver<Vec<NodeId>>,
     ) {
-        let mut used = HashMap::new();
         let mut connection = self.bus.watch_connection();
         let mut timer = tokio::time::interval(Duration::from_secs(60));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         timer.tick().await;
         loop {
-            let view = connection.borrow_and_update().clone();
-            if let (Stage::Connected, Some(id)) = (view.stage, &view.node_id) {
-                used.insert(id.clone(), now_ms());
-            }
-            // Keep just the latest picker request during rapid scrolling. One background
-            // batch per minute bounds work after wake and on large imports.
+            // A visible row can move ahead in the queue, never shorten the daily interval.
             let requested = tokio::select! {
                 _ = timer.tick() => None,
                 _ = visible.changed() => Some(visible.borrow_and_update().clone()),
-                _ = connection.changed() => continue,
             };
             let _probe = self.probe_lock.lock().await;
-            let now = now_ms();
-            used.retain(|_, at| now.saturating_sub(*at) < 30 * DAY);
+            if !matches!(
+                connection.borrow_and_update().stage,
+                Stage::Disconnected | Stage::Connected
+            ) {
+                continue;
+            }
             let ids = {
                 let catalog = self.catalog.lock().await;
-                let priority = requested.is_some() || view.stage == Stage::Connected;
-                let mut ids = match requested {
-                    Some(ids) => ids,
-                    None if view.stage == Stage::Disconnected => catalog.ids(),
-                    None => view.node_id.clone().into_iter().collect(),
-                };
-                ids.retain(|id| {
-                    if !eligible(&view, id) {
-                        return false;
+                let now = now_ms();
+                let ready = |id: &NodeId| due(catalog.probe(id), now);
+                match requested {
+                    Some(mut ids) => {
+                        ids.retain(ready);
+                        ids
                     }
-                    // The temporary core does not share the tunnel's pinned DNS answers.
-                    if view.stage == Stage::Connected
-                        && catalog
-                            .get_parsed(id)
-                            .is_none_or(|node| node.endpoint.parse::<SocketAddr>().is_err())
-                    {
-                        return false;
-                    }
-                    let age = used.get(id).map_or(u64::MAX, |at| now.saturating_sub(*at));
-                    catalog.probe(id).is_none_or(|p| {
-                        now.saturating_sub(p.at_ms) >= interval(priority, age, p.error.is_some())
-                    })
-                });
-                if !priority {
-                    ids.sort_by_key(|id| {
-                        (!used.contains_key(id), catalog.probe(id).map(|p| p.at_ms))
-                    });
-                    ids.truncate(BATCH);
+                    None => catalog
+                        .unique_nodes()
+                        .map(|node| &node.id)
+                        .filter(|id| ready(id))
+                        .take(BATCH)
+                        .cloned()
+                        .collect(),
                 }
-                ids
             };
             for batch in ids.chunks(BATCH) {
                 tokio::select! {
                     biased;
-                    _ = connection.wait_for(|next| next.stage != view.stage || next.node_id != view.node_id) => break,
+                    _ = connection.changed() => break,
                     _ = self.probe_flow(batch) => {}
                 }
             }
@@ -137,7 +155,10 @@ impl Shared {
         // A rejected configuration can contain one invalid outbound. Check its neighbors
         // independently. Keep Xray's raw diagnostics out of shared events.
         let retry = specs.len() > 1
-            && matches!(error.code, ErrorCode::CoreExitedEarly | ErrorCode::Internal);
+            && matches!(
+                error.code,
+                ErrorCode::CoreExitedEarly | ErrorCode::Internal | ErrorCode::InvalidRequest
+            );
         for spec in &specs {
             let code = if retry {
                 match self.probe_batch(std::slice::from_ref(spec)).await {
@@ -176,7 +197,8 @@ impl Shared {
                     .all(|i| TcpListener::bind((Ipv4Addr::LOCALHOST, *base + i as u16)).is_ok())
             })
             .ok_or_else(|| ErrorBody::new(ErrorCode::Io, "No free probe ports"))?;
-        let (config_json, ports) = tp_xrayconf::generate_probe(specs, base)?;
+        let interface = self.probe_interface.lock().await.clone();
+        let (config_json, ports) = tp_xrayconf::generate_probe(specs, base, interface.as_deref())?;
         let prober = Prober::new(&self.config.probe_url)?;
         let targets = specs
             .iter()
@@ -206,29 +228,48 @@ impl Shared {
 mod tests {
     use super::*;
 
-    #[test]
-    fn prioritize_visible_and_active_portals_and_back_off_failures() {
-        assert_eq!(interval(true, 30 * DAY, true), 5 * MINUTE);
-        assert_eq!(interval(false, 0, false), 15 * MINUTE);
-        assert_eq!(interval(false, DAY, false), HOUR);
-        assert_eq!(interval(false, 7 * DAY, false), 6 * HOUR);
-        assert_eq!(interval(false, 30 * DAY, false), DAY);
-        assert_eq!(interval(false, 0, true), DAY);
+    #[tokio::test]
+    async fn restart_reuses_only_current_samples_for_unchanged_portals() {
+        use tp_contract::model::NodeSource;
+        let config = crate::helper::tests::daemon_config("probe-cache");
+        let path = config.state_dir.join("probes.json");
+        let mut catalog = Catalog::new();
+        let mut nodes = tp_subs::parse_links(
+            "trojan://secret@127.0.0.1:1#one\ntrojan://secret@127.0.0.1:2#two",
+        )
+        .unwrap();
+        catalog.replace_source(NodeSource::Manual, nodes.clone());
+        let now = now_ms();
+        catalog.restore_probes(|_, id| Some(ProbeResult::measured(id.clone(), 42, now)));
+        save(&catalog, &path).await;
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("secret") && !text.contains(nodes[0].id.as_str()));
+        nodes[1].outbound["settings"] = serde_json::json!({});
+        let mut restarted = Catalog::new();
+        restarted.replace_source(NodeSource::Manual, nodes.clone());
+        restore(&mut restarted, &path).await;
+        assert_eq!(restarted.probe(&nodes[0].id).unwrap().ttfb_ms, Some(42));
+        assert!(restarted.probe(&nodes[1].id).is_none());
+        std::fs::write(&path, "existing subscription").unwrap();
+        save(&catalog, &path).await;
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "existing subscription"
+        );
+        std::fs::remove_dir_all(config.state_dir).unwrap();
     }
 
     #[test]
-    fn avoid_nested_tunnels_and_transitions() {
-        let id = NodeId::new("active");
-        let other = NodeId::new("other");
-        let mut view = ConnectionView::default();
-        assert!(eligible(&view, &other));
-        view.node_id = Some(id.clone());
-        view.stage = Stage::Connecting;
-        assert!(!eligible(&view, &id));
-        view.stage = Stage::Connected;
-        assert!(eligible(&view, &id));
-        assert!(!eligible(&view, &other));
-        view.stage = Stage::Disconnecting;
-        assert!(!eligible(&view, &id));
+    fn successes_and_failures_are_due_after_one_day() {
+        let id = NodeId::new("local");
+        let error = ErrorBody::new(ErrorCode::Io, "timeout");
+        assert!(due(None, 1000));
+        for result in [
+            ProbeResult::measured(id.clone(), 30, 1000),
+            ProbeResult::failed(id, error, 1000),
+        ] {
+            assert!(!due(Some(&result), 1000 + DAY_MS - 1));
+            assert!(due(Some(&result), 1000 + DAY_MS));
+        }
     }
 }

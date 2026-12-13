@@ -166,6 +166,8 @@ async fn dispatch(
         Request::RefreshProbes { mut node_ids } => {
             // Only return the visible rows. The full catalog can already be near 1 MiB.
             node_ids.truncate(16);
+            let mut seen = std::collections::HashSet::new();
+            node_ids.retain(|id| seen.insert(id.clone()));
             let catalog = shared.catalog.lock().await;
             let results = node_ids
                 .iter()
