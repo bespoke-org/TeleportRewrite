@@ -124,7 +124,8 @@ final class PortalAnimation: NSView {
                 transition(fill, "transform", from: scale, to: CATransform3DIdentity)
             }
             if let loop = Self.animation { mask.add(loop, forKey: "particles") }
-            transition(particles, "opacity", from: 0, to: 1)
+            // Give the portal a 120 ms head start without shortening the particle fade.
+            transition(particles, "opacity", from: 0, to: 1, during: 0.46...1.46)
         } else if animated {
             let collapsed = CATransform3DMakeScale(0, 0, 1)
             transition(fill, "transform", from: scale, to: collapsed)
