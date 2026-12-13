@@ -221,10 +221,12 @@ private struct DestinationMenu: View {
 
     private func row(_ label: String, selected: Bool) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: "checkmark").font(.caption.weight(.semibold))
-                .frame(width: 12)
-                .opacity(selected ? 1 : 0).accessibilityHidden(true)
             Text(verbatim: label).lineLimit(1)
+            if selected {
+                Image(systemName: "checkmark").font(.caption.weight(.semibold))
+                    .fixedSize()
+                    .accessibilityHidden(true)
+            }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
