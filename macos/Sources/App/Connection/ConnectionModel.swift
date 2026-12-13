@@ -5,6 +5,7 @@ import Observation
 @Observable
 final class ConnectionModel {
     private(set) var status = DaemonStatus.checking
+    private(set) var probes: [String: ProbeResult] = [:]
     private var command = ConnectionCommand.idle
     private(set) var lastMessage: ConnectionMessage?
     let services: BackgroundServices
@@ -110,7 +111,10 @@ final class ConnectionModel {
         guard observation == nil, let client else { return }
         if !status.isAvailable { receive(.checking) }
         observation = Task { [weak self] in
-            await client.observe { @MainActor [weak self] status in
+            await client.observe(onProbe: { @MainActor [weak self] result in
+                guard !Task.isCancelled, case .loaded = self?.catalog else { return }
+                self?.recordProbe(result)
+            }) { @MainActor [weak self] status in
                 guard !Task.isCancelled else { return }
                 self?.receive(status)
             }
@@ -374,9 +378,28 @@ final class ConnectionModel {
         if status.isAvailable { startObservation(refresh: true) }
     }
 
-    func panelClosed() { destinations.close() }
+    func panelClosed() {
+        probes.removeAll()
+        destinations.close()
+    }
+
+    private func recordProbe(_ result: ProbeResult) {
+        // A live measurement can arrive before the cached reply on the other socket.
+        if result.at >= (probes[result.nodeID]?.at ?? 0) { probes[result.nodeID] = result }
+    }
+
+    func refreshProbes(_ ids: [String]) async {
+        guard !ids.isEmpty, let client, catalog.list?.capabilities.contains(.probeRefresh) == true
+        else { return }
+        try? await Task.sleep(for: .milliseconds(120))
+        guard !Task.isCancelled, let cached = try? await client.refreshProbes(ids),
+            !Task.isCancelled
+        else { return }
+        for result in cached { recordProbe(result) }
+    }
 
     func portalsChanged() {
+        probes.removeAll()
         if case .save = pendingChange {
             reloadAfterSave = true
         } else {

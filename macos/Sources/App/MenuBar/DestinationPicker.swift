@@ -57,7 +57,7 @@ struct DestinationPicker: View {
             if let list = model.catalog.list {
                 let groups = DestinationGroups(list, names: model.portals.names)
                 DestinationMenu(
-                    nodes: groups.standalone, subscriptions: groups.subscriptions,
+                    model: model, nodes: groups.standalone, subscriptions: groups.subscriptions,
                     selectedID: selectedID, dismiss: { browsing = false }
                 ) { id in
                     browsing = false
@@ -109,6 +109,8 @@ extension Destination {
 }
 
 private struct DestinationMenu: View {
+    let model: ConnectionModel
+    @State private var visible: [String] = []
     var title: String?
     let nodes: [Destination]
     var subscriptions: [DestinationGroups.Subscription] = []
@@ -143,7 +145,7 @@ private struct DestinationMenu: View {
                             } label: {
                                 row(
                                     duplicate ? node.detailedName : node.name,
-                                    selected: node.id == selectedID
+                                    selected: node.id == selectedID, probe: model.probes[node.id]
                                 )
                                 .truncationMode(duplicate ? .middle : .tail)
                             }
@@ -161,7 +163,12 @@ private struct DestinationMenu: View {
                             }
                         }
                     }
+                    .scrollTargetLayout()
                 }
+                .onScrollTargetVisibilityChange(idType: String.self) { ids in
+                    visible = ids.filter { id in nodes.contains { $0.id == id } }
+                }
+                .task(id: visible) { await model.refreshProbes(visible) }
                 // An odd row count keeps both edges on whole rows when centering the selection.
                 .frame(height: CGFloat(min(11, count)) * rowHeight)
                 .onScrollPhaseChange { _, phase in
@@ -174,7 +181,8 @@ private struct DestinationMenu: View {
                 ) {
                     if let source = expanded {
                         DestinationMenu(
-                            title: source.name, nodes: source.nodes, selectedID: selectedID,
+                            model: model, title: source.name, nodes: source.nodes,
+                            selectedID: selectedID,
                             dismiss: { expanded = nil }, choose: selectFromSubscription
                         ).id(source.id)
                     }
@@ -219,7 +227,7 @@ private struct DestinationMenu: View {
             .padding(.horizontal, 12)
     }
 
-    private func row(_ label: String, selected: Bool) -> some View {
+    private func row(_ label: String, selected: Bool, probe: ProbeResult?) -> some View {
         HStack(spacing: 8) {
             Text(verbatim: label).lineLimit(1)
             if selected {
@@ -228,9 +236,19 @@ private struct DestinationMenu: View {
                     .accessibilityHidden(true)
             }
             Spacer(minLength: 0)
+            Text(verbatim: probe?.label ?? "")
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(width: 58, alignment: .trailing)
         }
         .padding(.horizontal, 12)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+extension ProbeResult {
+    var label: String {
+        milliseconds.map { "\($0) ms" } ?? "Failed"
     }
 }
 

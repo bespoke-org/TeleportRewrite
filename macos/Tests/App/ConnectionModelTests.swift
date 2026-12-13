@@ -5,6 +5,30 @@ import Testing
 
 @MainActor
 struct ConnectionModelTests {
+    @Test func probeEventsLeaveUnmeasuredRowsBlankAndPreserveSelection() async throws {
+        let daemon = TestDaemon()
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let model = ConnectionModel(client: daemon.client)
+        model.panelOpened()
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.catalog.list?.savedNodeID == "oslo" }
+        let list = try #require(model.catalog.list)
+        let oslo = try #require(list.nodes.first)
+        let warsaw = try #require(list.nodes.last)
+        #expect(model.probes[oslo.id] == nil)
+        daemon.emit(#"{"event":"probe","result":{"node_id":"oslo","ttfb_ms":42,"at_ms":1}}"#)
+        try await waitUntil { model.probes[oslo.id]?.label == "42 ms" }
+        #expect(model.probes[warsaw.id] == nil)
+        daemon.emit(#"{"event":"probe","result":{"node_id":"oslo","ttfb_ms":100,"at_ms":0}}"#)
+        daemon.emit(
+            #"{"event":"probe","result":{"node_id":"warsaw","at_ms":2,"error":{"code":"io","message":"timeout"}}}"#
+        )
+        try await waitUntil { model.probes[warsaw.id]?.label == "Failed" }
+        #expect(model.probes[oslo.id]?.label == "42 ms")
+        #expect(model.catalog.list == list)
+        #expect(daemon.commands.isEmpty)
+    }
+
     @Test(arguments: [false, true])
     func launchConnectsOnceWithTheMenuClosed(openBriefly: Bool) async throws {
         let daemon = TestDaemon()
