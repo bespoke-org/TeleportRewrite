@@ -94,6 +94,7 @@ impl Handle {
 struct Session {
     shared: Arc<Shared>,
     state: State,
+    progress: Progress,
     tun: TunCleanup,
     core: Option<Core>,
     stopping: watch::Receiver<bool>,
@@ -123,6 +124,7 @@ pub(super) fn spawn(
     let session = Session {
         shared,
         state: State::disconnected(),
+        progress: Progress::AllStages,
         tun,
         core: None,
         stopping,
@@ -256,18 +258,18 @@ impl Session {
                 return Ok(());
             }
         }
-        let progress = Progress::for_operation(recovery.as_ref());
+        self.progress = Progress::for_operation(recovery.as_ref());
         if recovery.is_none() {
             network.mark_unchanged();
         }
-        self.commit(next, progress);
+        self.commit(next);
         let mut stopping = self.stopping.clone();
         let shared = self.shared.clone();
         // Hold the startup future across rejected commands. A replacement target or
         // a new path cancels this attempt and leaves recovery pending after rollback.
         let cause = {
             let expected = recovery.as_ref().and_then(|_| network.borrow().clone());
-            let startup = self.connect(expected.as_ref(), progress);
+            let startup = self.connect(expected.as_ref());
             tokio::pin!(startup);
             loop {
                 tokio::select! {
@@ -309,11 +311,11 @@ impl Session {
         if let Some(pending) = recovery {
             pending.limit = None;
         }
-        let progress = Progress::for_operation(recovery.as_ref());
+        self.progress = Progress::for_operation(recovery.as_ref());
         let shared = Arc::clone(&self.shared);
         let mut cancelled = false;
         {
-            let operation = self.disconnect(cause, progress);
+            let operation = self.disconnect(cause);
             tokio::pin!(operation);
             loop {
                 tokio::select! {
@@ -327,7 +329,7 @@ impl Session {
                 }
             }
         }
-        if cancelled && progress == Progress::ConnectedOnly {
+        if cancelled && self.progress == Progress::ConnectedOnly {
             self.publish();
         }
         Ok(cancelled)
@@ -343,14 +345,14 @@ impl Session {
         Ok(next)
     }
 
-    fn advance(&mut self, signal: Signal, progress: Progress) -> Result<(), ErrorBody> {
-        self.commit(apply(&self.state, signal, now_ms())?, progress);
+    fn advance(&mut self, signal: Signal) -> Result<(), ErrorBody> {
+        self.commit(apply(&self.state, signal, now_ms())?);
         Ok(())
     }
 
-    fn commit(&mut self, state: State, progress: Progress) {
+    fn commit(&mut self, state: State) {
         self.state = state;
-        if progress == Progress::AllStages || self.state.stage() == Stage::Connected {
+        if self.progress == Progress::AllStages || self.state.stage() == Stage::Connected {
             self.publish();
         }
     }
@@ -400,7 +402,7 @@ impl Core {
 }
 
 /// Keep the recovery target visible until the replacement commits its routes.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq)]
 enum Progress {
     AllStages,
     ConnectedOnly,

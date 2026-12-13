@@ -744,7 +744,7 @@ async fn disconnect_offline_prevents_revival() {
 }
 
 #[tokio::test]
-async fn disconnect_after_offline_switch_finishes_without_another_teardown() {
+async fn cancelling_an_offline_switch_restores_manual_connection_progress() {
     timeout(DEADLINE, async {
         let mut f = Fixture::start("offline-cancel").await;
         let old = session("old");
@@ -762,6 +762,17 @@ async fn disconnect_after_offline_switch_finishes_without_another_teardown() {
         assert_eq!(f.status().await.stage, Stage::WaitingForNetwork);
         f.client.request(Request::Disconnect).await.unwrap();
         assert!(f.wait_for(Stage::Disconnected).await.last_error.is_none());
+
+        update(&f.network, Some(wifi()));
+        let request = Request::Connect {
+            node_id: f.nodes[0].clone(),
+            mode: RunMode::Tun,
+        };
+        assert_eq!(f.client.request(request).await.unwrap(), Response::Accepted);
+        f.wait_for(Stage::Connecting).await;
+        let manual = session("manual");
+        let _child = f.connect(&manual).await;
+        f.disconnect(&manual).await;
         f.finish().await;
     })
     .await
