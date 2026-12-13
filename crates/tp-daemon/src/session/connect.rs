@@ -80,6 +80,8 @@ struct Tunnel {
 }
 
 impl Session {
+    /// Recovery supplies the expected uplink so discovery can reject a stale
+    /// interface or gateway before starting the replacement tunnel.
     pub(super) async fn connect(
         &mut self,
         expected: Option<&Uplink>,
@@ -218,6 +220,8 @@ impl Session {
             .ok_or_else(|| internal("Missing startup process"))
     }
 
+    /// During recovery, DNS and the kernel default route can lag behind DHCP.
+    /// Retry only read-only discovery. Once TUN setup begins, failures require rollback.
     async fn prepare_tunnel(
         &mut self,
         selected: OutboundSpec,
@@ -227,8 +231,6 @@ impl Session {
         expected: Option<&Uplink>,
         progress: Progress,
     ) -> Result<(Tunnel, OwnedFd), ErrorBody> {
-        // DHCP can report a path before DNS and the kernel default route are ready.
-        // Retry only those read-only steps, never a failed TUN mutation or core launch.
         let mut delays = [2, 5].into_iter();
         let (proxy, mut helper, physical_interface, gateway) = loop {
             let discovery = async {

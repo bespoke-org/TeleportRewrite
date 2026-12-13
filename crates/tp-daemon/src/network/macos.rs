@@ -27,6 +27,8 @@ fn string(value: CFType) -> Option<String> {
     Some(value.downcast_into::<CFString>()?.to_string())
 }
 
+/// Combine the primary interface and router with that interface's first IPv4
+/// address. Ignore tunnel and loopback interfaces to avoid observing our own VPN.
 fn sample(read: impl Fn(&str) -> Option<CFPropertyList>) -> Option<Uplink> {
     let global = read(GLOBAL)?.downcast_into::<CFDictionary>()?;
     let interface = string(value(&global, "PrimaryInterface")?)?;
@@ -50,6 +52,8 @@ extern "C" fn stop(_: CFFileDescriptorRef, _: CFOptionFlags, _: *mut c_void) {
     CFRunLoop::get_current().stop();
 }
 
+/// Publish a baseline after all subscriptions succeed, then process network
+/// and power events on this thread until the daemon closes its socket.
 pub(super) fn run(read: UnixStream, tx: watch::Sender<Option<Uplink>>) -> Result<(), &'static str> {
     let sleeping = Rc::new(Cell::new(false));
     let store = SCDynamicStoreBuilder::new("Teleport")

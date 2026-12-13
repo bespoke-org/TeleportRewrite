@@ -51,8 +51,8 @@ pub(crate) fn discover_physical() -> Result<crate::model::PhysicalUplink, ErrorB
     parse_physical_uplink(&out)
 }
 
-// A missing route and a deleted destination can both be NotFound. Keep the
-// command diagnostics for the CLI while identifying the cause for the menu.
+/// Tag a route failure so the menu can distinguish it from a deleted destination.
+/// Both can produce `NotFound`. Preserve the command diagnostics for the CLI.
 pub(super) fn unavailable(mut error: ErrorBody) -> ErrorBody {
     let detail = error.detail.get_or_insert_with(|| serde_json::json!({}));
     if let Some(fields) = detail.as_object_mut() {

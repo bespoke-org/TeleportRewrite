@@ -65,13 +65,16 @@ pub enum RunMode {
 pub enum Stage {
     Disconnected,
     Connecting,
+    /// An active VPN lost its uplink. The user can still switch destinations or disconnect.
     WaitingForNetwork,
+    /// The uplink is settling or the daemon is rebuilding the tunnel for the selected destination.
     Reconnecting,
     Connected,
     Disconnecting,
 }
 
 impl Stage {
+    /// The snake_case wire name used in CLI output and error messages.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Disconnected => "disconnected",

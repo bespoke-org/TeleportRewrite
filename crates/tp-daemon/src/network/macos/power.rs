@@ -5,6 +5,8 @@ use core_foundation::{
 };
 use std::{cell::Cell, ffi::c_void, ptr};
 
+/// Power transitions that require a fresh network sample. A request
+/// for permission to sleep can be cancelled, so it produces no event.
 pub(super) enum Event {
     Sleep,
     Wake,
@@ -30,6 +32,7 @@ extern "C" {
     fn IONotificationPortDestroy(port: *mut c_void);
 }
 
+/// Owns the IOKit handles, including any acquired before registration failed.
 #[derive(Default)]
 struct Registration {
     connection: u32,
@@ -53,11 +56,18 @@ impl Drop for Registration {
     }
 }
 
+/// IOKit needs the callback context before it returns the connection handle.
+/// The cell lets us fill in that handle without moving the context.
 struct Context<'a> {
     connection: Cell<u32>,
     notify: &'a dyn Fn(Event),
 }
 
+/// Acknowledge sleep requests and forward only confirmed transitions.
+///
+/// # Safety
+/// IOKit must invoke this on the registering thread with a live [`Context`]
+/// and the message argument from the same registration.
 unsafe extern "C" fn power_changed(
     context: *mut c_void,
     _: u32,
@@ -79,6 +89,8 @@ unsafe extern "C" fn power_changed(
     }
 }
 
+/// Deliver events while `run` drives this thread's default run loop.
+/// The subscription ends before this function returns, so `notify` can borrow local state.
 pub(super) fn with_notifications(
     notify: impl Fn(Event),
     run: impl FnOnce(),

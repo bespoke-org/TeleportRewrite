@@ -33,6 +33,8 @@ impl Session {
         result
     }
 
+    /// Stop the core and retry route cleanup before allowing a replacement.
+    /// On shutdown the session owner makes the final rollback attempt.
     pub(super) async fn disconnect(
         &mut self,
         cause: Option<ErrorBody>,

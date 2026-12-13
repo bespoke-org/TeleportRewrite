@@ -273,6 +273,7 @@ impl BoundDaemon {
         self.serve_with_network(shutdown, network).await
     }
 
+    /// Accept an injected network watch so tests can drive recovery without changing host routes.
     async fn serve_with_network(
         self,
         shutdown: impl std::future::Future,
