@@ -22,7 +22,7 @@ just cli status
 just logs 50
 ```
 
-Selecting a destination while disconnected saves it for the next connection. Selecting one while connected switches the tunnel. The menu and CLI share the same daemon.
+Selecting a destination while disconnected saves it for the next connection. Selecting one while connected switches the tunnel. On macOS, `tp-cli status` and `tp-cli nodes` automatically use the menu bar app’s daemon. For a standalone daemon, pass [`--socket <path>`](docs/ipc.md#standalone-mode).
 
 ## Development
 

@@ -799,6 +799,7 @@ dependencies = [
 name = "tp-ipc"
 version = "1.2.7"
 dependencies = [
+ "libc",
  "serde_json",
  "tokio",
  "tp-contract",

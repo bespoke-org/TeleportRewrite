@@ -41,11 +41,8 @@ const DEFAULT_TIMEOUT_MS: u64 = 30_000;
     long_about = "Use `subscriptions` to list subscriptions, `add-subscription` or `refresh-subscription` to fetch them through the daemon, and `import-nodes` to import pasted nodes. Commands fail if the daemon does not advertise the required capability."
 )]
 pub struct Cli {
-    /// Path to the daemon's AF_UNIX socket.
-    ///
-    /// Clap does not accept a required global option. Keep this optional so `--socket` works on either side
-    /// of the subcommand, and report its absence in `run` as a usage error (exit code 2).
-    #[arg(long, global = true)]
+    /// Unix socket path. Defaults to the menu bar app's daemon on macOS. Required elsewhere.
+    #[arg(long, global = true, value_name = "PATH")]
     pub socket: Option<PathBuf>,
 
     /// Print raw protocol JSON for scripts.
@@ -125,8 +122,7 @@ pub enum CliCommand {
 /// Parse the arguments and return an exit code: 0 for success, 1 for daemon or I/O errors, 2 for invalid
 /// usage or unsupported capability.
 pub async fn run(cli: Cli) -> i32 {
-    // A missing socket argument is a usage error. Every command needs the daemon, including remote
-    // subscription fetches.
+    #[cfg(not(target_os = "macos"))]
     if cli.socket.is_none() {
         eprintln!("--socket <path> is required (see --help)");
         return 2;
@@ -512,12 +508,29 @@ async fn delete(cli: &Cli, request: Request) -> Result<i32, ErrorBody> {
     Ok(0)
 }
 
+#[cfg(target_os = "macos")]
+async fn connect_managed(socket: std::io::Result<PathBuf>) -> Result<Client, ErrorBody> {
+    const HINT: &str = "Open Teleport or specify a daemon with --socket <path>.";
+    let path = socket.map_err(|e| ErrorBody::new(ErrorCode::Io, format!("{e}. {HINT}")))?;
+    Client::connect(&path, CLIENT_VERSION)
+        .await
+        .map_err(|mut error| {
+            if error.code == ErrorCode::Io {
+                error.message.push_str(". ");
+                error.message.push_str(HINT);
+            }
+            error
+        })
+}
+
 async fn connect(cli: &Cli) -> Result<Client, ErrorBody> {
-    let socket = cli
-        .socket
-        .as_ref()
-        .ok_or_else(|| bad_request("--socket <path> is required"))?;
-    let client = Client::connect(socket, CLIENT_VERSION).await?;
+    let client = match &cli.socket {
+        Some(path) => Client::connect(path, CLIENT_VERSION).await?,
+        #[cfg(target_os = "macos")]
+        None => connect_managed(tp_ipc::service_socket()).await?,
+        #[cfg(not(target_os = "macos"))]
+        None => return Err(bad_request("--socket <path> is required")),
+    };
     let required = match cli.command {
         CliCommand::Connect { .. } | CliCommand::Switch { .. } => Capability::TunMode,
         CliCommand::Probe { .. } => Capability::Probe,
@@ -865,12 +878,33 @@ mod tests {
         assert_eq!(cli.timeout_ms, DEFAULT_TIMEOUT_MS);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn missing_socket_is_a_usage_error() {
-        let cli = parse(&["tp-cli", "status"]);
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        let code = runtime.block_on(run(cli));
-        assert_eq!(code, 2);
+    fn managed_socket_matches_the_user_temporary_directory() {
+        let output = std::process::Command::new("getconf")
+            .arg("DARWIN_USER_TEMP_DIR")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let directory = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            tp_ipc::service_socket().unwrap(),
+            PathBuf::from(directory.trim_end()).join("dev.bespoke.teleport.sock")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn managed_socket_errors_explain_how_to_recover() {
+        for socket in [
+            Err(std::io::Error::other("directory unavailable")),
+            Ok(std::env::temp_dir().join(format!("tp-cli-missing-{}.sock", std::process::id()))),
+        ] {
+            let error = connect_managed(socket).await.err().unwrap();
+            assert_eq!(error.code, ErrorCode::Io);
+            assert!(error.message.contains("Open Teleport"));
+            assert!(error.message.contains("--socket"));
+        }
     }
 
     #[test]
@@ -938,9 +972,11 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(not(target_os = "macos"))]
     /// A missing `--socket` is a usage error (exit 2), distinct from a connection failure.
     #[tokio::test]
-    async fn subscription_commands_still_need_the_socket_flag() {
+    async fn missing_socket_is_a_usage_error() {
+        assert_eq!(run(parse(&["tp-cli", "status"])).await, 2);
         let add = parse(&["tp-cli", "add-subscription", "https://example.com/sub"]);
         assert_eq!(run(add).await, 2);
         let refresh = parse(&["tp-cli", "refresh-subscription", "sub-1"]);
@@ -973,20 +1009,22 @@ mod tests {
         assert_eq!(capability_str(Capability::ProxyMode), "proxy_mode");
     }
 
-    /// Socket connection failure must report an I/O error and exit with nonzero status.
     #[tokio::test]
-    async fn missing_socket_is_an_io_error() {
-        let dir = std::env::temp_dir().join(format!("tp-cli-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create directory");
-        let cli = parse(&[
-            "tp-cli",
-            "--socket",
-            dir.join("nope.sock").to_str().expect("path"),
-            "status",
-        ]);
-        let code = run(cli).await;
-        assert_eq!(code, 1);
+    async fn explicit_socket_before_or_after_command_never_falls_back() {
+        let path =
+            std::env::temp_dir().join(format!("tp-cli-override-{}.sock", std::process::id()));
+        let path = path.to_str().unwrap();
+        for args in [
+            ["tp-cli", "--socket", path, "status"],
+            ["tp-cli", "status", "--socket", path],
+        ] {
+            let cli = parse(&args);
+            let error = connect(&cli).await.err().unwrap();
+            assert_eq!(error.code, ErrorCode::Io);
+            assert!(error.message.contains(path));
+            assert!(!error.message.contains("Open Teleport"));
+            assert_eq!(run(cli).await, 1);
+        }
     }
 
     #[test]
