@@ -47,18 +47,32 @@ use crate::validate::validate_interface_name;
 /// An interface route may have no gateway line, such as a default on a point-to-point interface. Return
 /// None; imp::tun_up handles that case when it needs a gateway.
 pub(crate) fn discover_physical() -> Result<crate::model::PhysicalUplink, ErrorBody> {
-    let out = run(tools::ROUTE, &args(&["-n", "get", "default"]))?;
+    let out = run(tools::ROUTE, &args(&["-n", "get", "default"])).map_err(unavailable)?;
     parse_physical_uplink(&out)
-        .ok_or_else(|| not_found("No default route: route -n get default returned no interface"))
+}
+
+// A missing route and a deleted destination can both be NotFound. Keep the
+// command diagnostics for the CLI while identifying the cause for the menu.
+pub(super) fn unavailable(mut error: ErrorBody) -> ErrorBody {
+    let detail = error.detail.get_or_insert_with(|| serde_json::json!({}));
+    if let Some(fields) = detail.as_object_mut() {
+        fields.insert("reason".into(), "route_unavailable".into());
+    }
+    error
 }
 
 /// Parse route -n get default. Pure function, testable with captured output.
 ///
 /// Read the gateway and interface fields. No interface means no default route. An interface route can
 /// legitimately have no gateway.
-fn parse_physical_uplink(output: &str) -> Option<PhysicalUplink> {
+fn parse_physical_uplink(output: &str) -> Result<PhysicalUplink, ErrorBody> {
     let (interface, gateway) = route_get_fields(output);
-    interface.map(|interface| PhysicalUplink { interface, gateway })
+    let interface = interface.ok_or_else(|| {
+        unavailable(not_found(
+            "No default route: route -n get default returned no interface",
+        ))
+    })?;
+    Ok(PhysicalUplink { interface, gateway })
 }
 
 /// Extract (interface, gateway) from route -n get output.
@@ -413,9 +427,18 @@ destination: default
 
     #[test]
     fn default_route_without_interface_is_not_a_uplink() {
-        assert!(
-            parse_physical_uplink("   route to: default\n    gateway: 192.168.1.1\n").is_none()
-        );
+        let error =
+            parse_physical_uplink("   route to: default\n    gateway: 192.168.1.1\n").unwrap_err();
+        assert_eq!(error.detail.unwrap()["reason"], "route_unavailable");
+    }
+
+    #[test]
+    fn route_failure_keeps_the_command_diagnostics() {
+        let error = ErrorBody::new(tp_contract::error::ErrorCode::Io, "route failed")
+            .with_detail(serde_json::json!({"exit_code": 1}));
+        let detail = unavailable(error).detail.unwrap();
+        assert_eq!(detail["reason"], "route_unavailable");
+        assert_eq!(detail["exit_code"], 1);
     }
 
     #[test]

@@ -62,6 +62,10 @@ enum ConnectionMessage: Equatable {
             case .disconnect, .save: break
             }
         }
+        if failure?.isRouteUnavailable == true {
+            return .text(
+                "Teleport couldn’t find a network route. Check your connection and try again.")
+        }
         if failure?.code == .notFound, change != .disconnect {
             return .text("That destination is unavailable. Choose another.")
         }

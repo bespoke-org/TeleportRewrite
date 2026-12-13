@@ -47,6 +47,8 @@ package struct DaemonFailure: Equatable, Decodable, LocalizedError, Sendable {
         code == .coreExitedEarly && reason == "connection_interrupted"
     }
 
+    package var isRouteUnavailable: Bool { reason == "route_unavailable" }
+
     package var isRouteConflict: Bool {
         guard code == .conflict else { return false }
         if let reason { return reason == "route_conflict" }

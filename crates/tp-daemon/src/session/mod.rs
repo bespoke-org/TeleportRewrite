@@ -167,7 +167,7 @@ impl Session {
                         recovery.get_or_insert_with(|| Recovery { node: node.clone(), ready: None, limit: None });
                     }
                     if let Some(pending) = &mut recovery {
-                        pending.schedule(network, &self.shared);
+                        pending.network_changed(network, &self.shared);
                     }
                     continue;
                 }
@@ -280,7 +280,7 @@ impl Session {
                     }
                     Ok(()) = network.changed(), if recovery.is_some() => {
                         if let Some(pending) = recovery {
-                            pending.schedule(network, &shared);
+                            pending.network_changed(network, &shared);
                         }
                         break None;
                     }
@@ -423,17 +423,20 @@ struct Recovery {
 }
 
 impl Recovery {
+    fn network_changed(&mut self, network: &mut Network, shared: &Shared) {
+        self.schedule(network.borrow_and_update().is_some(), Instant::now());
+        self.publish(shared);
+    }
+
     // One quiet second, bounded to four seconds per burst.
-    fn schedule(&mut self, network: &mut Network, shared: &Shared) {
-        if network.borrow_and_update().is_some() {
-            let now = Instant::now();
+    fn schedule(&mut self, online: bool, now: Instant) {
+        if online {
             let limit = self.limit.get_or_insert(now + Duration::from_secs(4));
             self.ready = Some((*limit).min(now + Duration::from_secs(1)));
         } else {
             self.limit = None;
             self.ready = None;
         }
-        self.publish(shared);
     }
 
     async fn ready(pending: Option<&Self>) {

@@ -99,9 +99,11 @@ pub(crate) fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
     let defaults = validate::parse_cidrs(&req.default_routes)?;
 
     let physical = route::discover_physical()?;
-    let gateway = physical
-        .gateway
-        .ok_or_else(|| bad_request("physical uplink has no default gateway for bypass routes"))?;
+    let gateway = physical.gateway.ok_or_else(|| {
+        route::unavailable(bad_request(
+            "physical uplink has no default gateway for bypass routes",
+        ))
+    })?;
 
     let (fd, interface) = utun::create()?;
 

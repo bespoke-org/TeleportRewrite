@@ -6,9 +6,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as Tunnel;
 use std::time::Duration;
 
+use tokio::io::AsyncReadExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, watch};
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::{ConnectPhase, ConnectionView, NodeId, NodeSource, RunMode, Stage};
 use tp_contract::protocol::{Request, Response};
@@ -490,7 +491,8 @@ async fn shutdown_during_route_commit_reaps_core_before_cleanup() {
     timeout(DEADLINE, async {
         let f = Fixture::start("pending").await;
         let owned = session("first");
-        let (_unanswered, mut control) = f.prepare(&owned).await;
+        let (_unanswered, control) = f.prepare(&owned).await;
+        let pid = f.status().await.datapath.pid.unwrap();
         f.stop.send(()).unwrap();
 
         let mut cleanup = accept_status(&f.listener, Some(&owned)).await;
@@ -498,8 +500,16 @@ async fn shutdown_during_route_commit_reaps_core_before_cleanup() {
             read_request_frame(&mut cleanup).await,
             Call::TunDown { session: owned }
         );
+        // Check the child at the cleanup boundary. Socket EOF can arrive later.
+        // SAFETY: signal zero only checks whether the fixture's process still exists.
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
         control.set_nonblocking(true).unwrap();
-        assert_eq!(std::io::Read::read(&mut control, &mut [0]).unwrap(), 0);
+        let mut control = UnixStream::from_std(control).unwrap();
+        assert_eq!(control.read(&mut [0]).await.unwrap(), 0);
         write_response_frame(&mut cleanup, &Reply::Ok).await;
         f.task.await.unwrap().unwrap();
         assert!(!f.config.state_dir.join("tun-session.json").exists());
@@ -607,6 +617,39 @@ async fn cannot_delete_a_switch_target_or_active_portal() {
     .unwrap();
 }
 
+#[test]
+fn only_a_changed_uplink_advances_the_network_revision() {
+    let (tx, rx) = watch::channel(Some(wifi()));
+    update(&tx, Some(wifi()));
+    assert!(!rx.has_changed().unwrap());
+    update(
+        &tx,
+        Some(Uplink {
+            address: [192, 0, 2, 4].into(),
+            ..wifi()
+        }),
+    );
+    assert!(rx.has_changed().unwrap());
+}
+
+#[test]
+fn continuous_changes_cannot_delay_recovery_beyond_four_seconds() {
+    let mut recovery = super::Recovery {
+        node: NodeId::new("test"),
+        ready: None,
+        limit: None,
+    };
+    let start = Instant::now();
+    for millis in [0, 750, 1500, 2250, 3000, 3750] {
+        recovery.schedule(true, start + Duration::from_millis(millis));
+    }
+    assert_eq!(recovery.ready, Some(start + Duration::from_secs(4)));
+    recovery.schedule(false, start + Duration::from_secs(4));
+    assert_eq!(recovery.ready, None);
+    recovery.schedule(true, start + Duration::from_secs(5));
+    assert_eq!(recovery.ready, Some(start + Duration::from_secs(6)));
+}
+
 #[tokio::test]
 async fn sleep_and_wake_between_reads_recovers_once_on_the_same_network() {
     timeout(DEADLINE, async {
@@ -619,9 +662,6 @@ async fn sleep_and_wake_between_reads_recovers_once_on_the_same_network() {
         update(&f.network, Some(wifi()));
         let mut down = f.down(&old, false).await;
         assert_eq!(f.status().await.stage, Stage::Reconnecting);
-        for _ in 0..10 {
-            update(&f.network, Some(wifi()));
-        }
         write_response_frame(&mut down, &Reply::Ok).await;
         let _new = f.connect(&new).await;
         let after = f.status().await;
@@ -666,20 +706,6 @@ async fn offline_switch_waits_for_one_settled_path_and_uses_the_new_portal() {
             .is_err());
         update(&f.network, Some(wifi()));
         f.wait_for(Stage::Reconnecting).await;
-        update(
-            &f.network,
-            Some(Uplink {
-                router: [192, 0, 2, 3].into(),
-                ..wifi()
-            }),
-        );
-        update(
-            &f.network,
-            Some(Uplink {
-                address: [192, 0, 2, 4].into(),
-                ..wifi()
-            }),
-        );
         update(&f.network, Some(ethernet()));
         let _new = f.connect(&new).await;
         let config: serde_json::Value =
@@ -790,22 +816,30 @@ async fn route_discovery_retries_are_bounded_and_leave_the_actual_error() {
             }),
         );
         write_response_frame(&mut f.down(&old, false).await, &Reply::Ok).await;
-        for _ in 0..3 {
+        for attempt in 0..3 {
             let mut helper = accept_status(&f.listener, None).await;
             assert_eq!(
                 read_request_frame(&mut helper).await,
                 Call::DiscoverPhysical
             );
-            write_response_frame(
-                &mut helper,
-                &Reply::Error {
-                    error: ErrorBody::new(ErrorCode::NotFound, "Missing default route"),
-                },
-            )
-            .await;
+            let reply = if attempt == 0 {
+                // Same interface, but the kernel still has the previous gateway.
+                Reply::PhysicalUplink {
+                    interface: wifi().interface,
+                    gateway: Some(wifi().router.into()),
+                }
+            } else {
+                Reply::Error {
+                    error: ErrorBody::new(ErrorCode::NotFound, "Missing default route")
+                        .with_detail(serde_json::json!({"reason":"route_unavailable"})),
+                }
+            };
+            write_response_frame(&mut helper, &reply).await;
+            assert_eq!(helper.read(&mut [0]).await.unwrap(), 0, "unexpected TunUp");
         }
-        let view = f.wait_for(Stage::Disconnected).await;
-        assert_eq!(view.last_error.unwrap().message, "Missing default route");
+        let error = f.wait_for(Stage::Disconnected).await.last_error.unwrap();
+        assert_eq!(error.message, "Missing default route");
+        assert_eq!(error.detail.unwrap()["reason"], "route_unavailable");
         f.finish().await;
     })
     .await
@@ -856,7 +890,7 @@ async fn stale_or_incomplete_default_route_never_reaches_tun_up() {
                 },
             )
             .await;
-            assert!(!f.recorded());
+            assert_eq!(helper.read(&mut [0]).await.unwrap(), 0, "unexpected TunUp");
         }
         let _new = f.connect(&new).await;
         f.disconnect(&new).await;

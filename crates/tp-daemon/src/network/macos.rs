@@ -5,6 +5,7 @@ use core_foundation::{
     base::{CFOptionFlags, CFType, TCFType},
     dictionary::CFDictionary,
     filedescriptor::{kCFFileDescriptorReadCallBack, CFFileDescriptor, CFFileDescriptorRef},
+    propertylist::CFPropertyList,
     runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopSource, CFRunLoopSourceRef},
     string::CFString,
 };
@@ -26,14 +27,14 @@ fn string(value: CFType) -> Option<String> {
     Some(value.downcast_into::<CFString>()?.to_string())
 }
 
-fn sample(store: &SCDynamicStore) -> Option<Uplink> {
-    let global = store.get(GLOBAL)?.downcast_into::<CFDictionary>()?;
+fn sample(read: impl Fn(&str) -> Option<CFPropertyList>) -> Option<Uplink> {
+    let global = read(GLOBAL)?.downcast_into::<CFDictionary>()?;
     let interface = string(value(&global, "PrimaryInterface")?)?;
     if interface.starts_with("utun") || interface == "lo0" {
         return None;
     }
     let key = format!("State:/Network/Interface/{interface}/IPv4");
-    let details = store.get(key.as_str())?.downcast_into::<CFDictionary>()?;
+    let details = read(&key)?.downcast_into::<CFDictionary>()?;
     let addresses = value(&details, "Addresses")?.downcast_into::<CFArray>()?;
     // SAFETY: as above, the array owns its property list elements.
     let first = unsafe { CFType::wrap_under_get_rule(*addresses.get(0)?) };
@@ -114,7 +115,7 @@ unsafe extern "C" fn power_changed(
             }
         }
         SYSTEM_HAS_POWERED_ON if observer.sleeping.replace(false) => {
-            update(&observer.tx, sample(&observer.store));
+            update(&observer.tx, sample(|key| observer.store.get(key)));
         }
         _ => {}
     }
@@ -131,7 +132,7 @@ pub(super) fn run(read: UnixStream, tx: watch::Sender<Option<Uplink>>) -> Result
             info: (tx.clone(), sleeping.clone()),
             callout: |store, _, (tx, sleeping)| {
                 if !sleeping.get() {
-                    update(tx, sample(&store));
+                    update(tx, sample(|key| store.get(key)));
                 }
             },
         })
@@ -186,11 +187,38 @@ pub(super) fn run(read: UnixStream, tx: watch::Sender<Option<Uplink>>) -> Result
         run_loop.add_source(event, mode);
     }
     shutdown.enable_callbacks(kCFFileDescriptorReadCallBack);
-    observer.tx.send_replace(sample(&observer.store));
+    observer
+        .tx
+        .send_replace(sample(|key| observer.store.get(key)));
     CFRunLoop::run_current();
     for event in sources {
         run_loop.remove_source(event, mode);
     }
     shutdown.invalidate();
     Ok(())
+}
+
+#[test]
+fn reads_the_primary_ipv4_path_from_the_dynamic_store() {
+    use core_foundation::propertylist::CFPropertyListSubClass;
+    let global = CFDictionary::from_CFType_pairs(&[
+        (CFString::new("PrimaryInterface"), CFString::new("en7")),
+        (CFString::new("Router"), CFString::new("192.0.2.1")),
+    ])
+    .into_untyped();
+    let details = CFDictionary::from_CFType_pairs(&[(
+        CFString::new("Addresses"),
+        CFArray::from_CFTypes(&[CFString::new("192.0.2.3")]),
+    )])
+    .into_untyped();
+    let path = sample(|key| match key {
+        "State:/Network/Global/IPv4" => Some(global.to_CFPropertyList()),
+        "State:/Network/Interface/en7/IPv4" => Some(details.to_CFPropertyList()),
+        _ => None,
+    })
+    .expect("expected a usable physical interface");
+    assert_eq!(path.interface, "en7");
+    assert_eq!(path.router.octets(), [192, 0, 2, 1]);
+    assert_eq!(path.address.octets(), [192, 0, 2, 3]);
+    assert!(sample(|_| None).is_none());
 }

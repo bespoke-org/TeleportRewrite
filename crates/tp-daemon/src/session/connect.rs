@@ -241,7 +241,8 @@ impl Session {
                     return Err(ErrorBody::new(
                         ErrorCode::DatapathUnavailable,
                         "The default route does not match the current network",
-                    ));
+                    )
+                    .with_detail(serde_json::json!({"reason": "route_unavailable"})));
                 }
                 Ok((proxy, helper, interface, gateway))
             };

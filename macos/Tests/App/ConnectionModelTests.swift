@@ -710,6 +710,24 @@ struct ConnectionModelTests {
         #expect(model.connectionMessage == message)
     }
 
+    @Test func missingRouteDuringRecoveryDoesNotBlameTheDestination() async throws {
+        let daemon = TestDaemon()
+        try await daemon.start(snapshot: #""stage":"reconnecting","mode":"tun","node_id":"oslo""#)
+        let model = ConnectionModel(client: daemon.client)
+        try await waitUntil { model.status.stage == .reconnecting }
+        daemon.emit(
+            #"""
+            {"event":"state","view":{"stage":"disconnected","last_error":{"code":"not_found",\#
+            "message":"Missing default route","detail":{"reason":"route_unavailable"}}}}
+            """#
+        )
+        try await waitUntil { model.status.stage == .disconnected }
+        #expect(
+            model.connectionMessage
+                == .text(
+                    "Teleport couldn’t find a network route. Check your connection and try again."))
+    }
+
     @Test func routeConflictGuidanceCoversExistingAndUpdatedHelpers() async throws {
         let daemon = TestDaemon()
         let snapshot =
