@@ -63,7 +63,6 @@ final class PortalAnimation: NSView {
         layer?.addSublayer(fill)
         for dots in [particles, departing] {
             dots.bounds = CGRect(x: 0, y: 0, width: 18, height: 18)
-            dots.anchorPoint = CGPoint(x: MenuBarIcon.fillRect.midX / 18, y: 0.5)
             dots.mask = CALayer()
             dots.mask?.frame = dots.bounds
             layer?.addSublayer(dots)
@@ -77,8 +76,8 @@ final class PortalAnimation: NSView {
 
     override func layout() {
         super.layout()
-        let center = CGPoint(x: bounds.midX + MenuBarIcon.fillRect.midX - 9, y: bounds.midY)
-        fill.position = center
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        fill.position = CGPoint(x: center.x + MenuBarIcon.fillRect.midX - 9, y: center.y)
         particles.position = center
         departing.position = center
     }
@@ -121,22 +120,31 @@ final class PortalAnimation: NSView {
             if !CATransform3DIsIdentity(scale) {
                 transition(fill, "transform", from: scale, to: CATransform3DIdentity)
             }
-            if let loop = Self.animation { particles.mask?.add(loop, forKey: "particles") }
+            if let loop = Self.animation?.copy() as? CAKeyframeAnimation {
+                loop.beginTime = start
+                particles.mask?.add(loop, forKey: "particles")
+            }
             transition(particles, "opacity", from: 0, to: 1, delay: 0.3)
         } else if animated {
             let collapsed = CATransform3DMakeScale(0, 0, 1)
-            transition(fill, "transform", from: scale, to: collapsed, duration: 0.34)
-            transition(fill, "opacity", from: opacity, to: 0, duration: 0.05, delay: 0.29)
+            transition(fill, "transform", from: scale, to: collapsed, duration: 0.5)
+            transition(fill, "opacity", from: opacity, to: 0, duration: 0.074, delay: 0.426)
 
             // A reconnect can end before the new dots appear. Let the previous ones finish.
-            let frame = particles.mask?.presentation()?.contents
+            let loop = particles.mask?.animation(forKey: "particles")
             particles.mask?.removeAllAnimations()
-            guard particleOpacity > 0, let frame else { return }
-            departing.mask?.contents = frame
+            guard particleOpacity > 0, let loop else { return }
+            let elapsed = (start - loop.beginTime).truncatingRemainder(dividingBy: loop.duration)
+            let frames = Double(Self.loopFrameCount)
+            let phase = floor(elapsed / loop.duration * frames) / frames
+            let pull = CAKeyframeAnimation(keyPath: "contents")
+            pull.duration = 0.39
+            pull.values = (0...24).compactMap { Self.frame(phase: phase, pull: Double($0) / 24) }
+            pull.calculationMode = .discrete
+            pull.beginTime = start
+            departing.mask?.add(pull, forKey: "pull")
             transition(
-                departing, "transform", from: CATransform3DIdentity, to: collapsed, duration: 0.265)
-            transition(
-                departing, "opacity", from: particleOpacity, to: 0, duration: 0.05, delay: 0.215)
+                departing, "opacity", from: particleOpacity, to: 0, duration: 0.059, delay: 0.331)
         }
     }
 
@@ -161,9 +169,10 @@ final class PortalAnimation: NSView {
     }
 
     // Render one 4.5 second loop at 12 fps. Core Animation advances it outside the app.
+    private static let loopFrameCount = 54
     private static let animation: CAKeyframeAnimation? = {
         let animation = CAKeyframeAnimation(keyPath: "contents")
-        let count = 54
+        let count = loopFrameCount
         let frames = (0..<count).compactMap { frame(phase: Double($0) / Double(count)) }
         guard frames.count == count else { return nil }
         animation.values = frames + frames.prefix(1)
@@ -174,7 +183,7 @@ final class PortalAnimation: NSView {
         return animation
     }()
 
-    private static func frame(phase: Double) -> CGImage? {
+    private static func frame(phase: Double, pull: Double = 0) -> CGImage? {
         guard
             let context = CGContext(
                 data: nil, width: 36, height: 36, bitsPerComponent: 8,
@@ -189,10 +198,15 @@ final class PortalAnimation: NSView {
                 (phase + Double(i) / Double(offsets.count)).truncatingRemainder(dividingBy: 1) * 2.6
             guard t < 1 else { continue }
             let progress = t * (0.45 + 0.55 * t)
-            let x = 1 + 9 * progress
-            let y = 9 + offset * (1 - progress) * (1 - progress)
-            let radius = 1.05 - 0.45 * progress
-            context.setAlpha(0.82 * min(1, t * 4) * min(1, (1 - t) * 2.2))
+            // Nearer dots arrive first. Keep each dot full size until its last stretch.
+            let travel = min(1, pull / (1 - 0.4 * t))
+            let u = travel * (0.5 + 0.5 * travel)
+            let remaining = (1 - progress) * (1 - u)
+            let x = (1 + 9 * progress) * (1 - u) + MenuBarIcon.fillRect.midX * u
+            let y = 9 + offset * remaining * remaining
+            let radius = (1.05 - 0.45 * progress) * min(1, 7 * (1 - travel))
+            let alpha = 0.82 * min(1, t * 4) * min(1, (1 - t) * 2.2)
+            context.setAlpha(alpha + (0.96 - alpha) * min(1, travel * 4) * min(1, alpha * 4))
             context.fillEllipse(
                 in: CGRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius))
         }
