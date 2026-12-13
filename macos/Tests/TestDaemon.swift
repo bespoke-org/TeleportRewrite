@@ -49,7 +49,7 @@ final class TestDaemon {
                 switch op {
                 case "hello":
                     if await self?.shouldDropHello() == true { return }
-                    payload = #"{"result":"hello","protocol_version":2,"capabilities":[]}"#
+                    payload = #"{"result":"hello","protocol_version":4,"capabilities":[]}"#
                 case "subscribe": payload = #"{"result":"subscribed","topics":["state","notice"]}"#
                 case "status":
                     guard let (status, stream) = await self?.beginObservation() else { return }

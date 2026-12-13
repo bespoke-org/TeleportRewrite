@@ -6,8 +6,9 @@ import Testing
 struct DaemonProtocolTests {
     @Test func requestFramesMatchTheWireProtocol() throws {
         let requests: [(DaemonRequest, UInt64, [String: Any])] = [
-            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 2]),
-            (.subscribe, 2, ["op": "subscribe", "topics": ["state", "notice"]]),
+            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 4]),
+            (.subscribe, 2, ["op": "subscribe", "topics": ["state", "notice", "probe"]]),
+            (.probe(["a"]), 16, ["op": "refresh_probes", "node_ids": ["a"]]),
             (.status, 3, ["op": "status"]),
             (.listNodes(), 4, ["op": "list_nodes"]),
             (.listNodes(source: .manual), 4, ["op": "list_nodes", "source": ["kind": "manual"]]),

@@ -11,7 +11,7 @@ For a standalone daemon, pass `--socket` before or after the command. The CLI on
 Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-endian payload length. The maximum payload is 1 MiB. The first request on every connection must be a hello.
 
 ```json
-{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":2}}
+{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":4}}
 ```
 
 1. Match each response to its request ID. A protocol version mismatch ends the connection. The hello response advertises capabilities. Clients should offer only supported operations.
@@ -21,6 +21,16 @@ Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-
 5. After losing the observation socket, reconnect, subscribe and fetch a fresh snapshot. Never replay a command merely because its reply was lost.
 
 Notices are broadcasts and omit the originating request ID. The Swift client checks the capabilities required for portal changes. It does not check sequence gaps. The [Rust client](../crates/tp-ipc/src/lib.rs) checks event sequences.
+
+## Portal latency
+
+When the daemon advertises `probe_refresh`, subscribe to `probe` events and send `{"op":"refresh_probes","node_ids":["n1"]}` for visible rows. The reply contains cached results for up to 16 IDs. Each result includes the node ID, measurement time in Unix milliseconds and either HTTP time to first byte or an error. The daemon prioritizes the latest request and skips samples under five minutes old.
+
+For an explicit measurement like `tp probe`, use the `probe` capability and `probe_nodes`. Events are shared and arrive in completion order. Match them by node ID.
+
+Background checks start at most eight portals per minute. The active portal is due after five minutes. Disconnected portals last used within a day, week or month are due after 15 minutes, one hour or six hours respectively. Other portals and background failures wait a day. The daemon keeps measurements and usage times in memory. Automatic checks pause during connection changes. While connected, only the active portal is eligible and only if its endpoint is an IP address. A separate Xray process could resolve a hostname to an address outside the tunnel’s bypass routes. Explicit probes use the current system routes.
+
+Checks send an HTTP request through each portal to `http://cp.cloudflare.com/generate_204` by default. For offline tests use synthetic loopback portals and a local target such as `--probe-url http://127.0.0.1:8080/`.
 
 ## Portal management
 

@@ -14,6 +14,7 @@ struct DaemonRequest: Encodable, Sendable {
         var clientVersion: String?
         var protocolVersion: UInt32?
         var topics: [String]?
+        var nodeIDs: [String]?
         var source: Destination.Source?
         var patch: [String: String]?
         var nodeID: String?
@@ -27,6 +28,7 @@ struct DaemonRequest: Encodable, Sendable {
             case clientVersion = "client_version"
             case protocolVersion = "protocol_version"
             case nodeID = "node_id"
+            case nodeIDs = "node_ids"
         }
     }
 
@@ -36,13 +38,18 @@ struct DaemonRequest: Encodable, Sendable {
             request: Body(
                 op: "hello", clientVersion: version, protocolVersion: DaemonProtocol.version))
     }
-    static let subscribe = Self(id: 2, request: Body(op: "subscribe", topics: ["state", "notice"]))
+    static let subscribe = Self(
+        id: 2, request: Body(op: "subscribe", topics: ["state", "notice", "probe"]))
     static let status = Self(id: 3, request: Body(op: "status"))
     static let getSettings = Self(id: 5, request: Body(op: "get_settings"))
     static let listSubscriptions = Self(id: 10, request: Body(op: "list_subscriptions"))
 
     static func listNodes(source: Destination.Source? = nil) -> Self {
         Self(id: 4, request: Body(op: "list_nodes", source: source))
+    }
+
+    static func probe(_ ids: [String]) -> Self {
+        Self(id: 16, request: Body(op: "refresh_probes", nodeIDs: ids))
     }
 
     static func portal(_ change: PortalChange) -> Self {
@@ -81,7 +88,7 @@ struct DaemonRequest: Encodable, Sendable {
 }
 
 enum DaemonProtocol {
-    static let version: UInt32 = 2
+    static let version: UInt32 = 4
     static let maximumLength = 1_024 * 1_024
 
     static func payloadLength(_ prefix: Data) throws -> Int {
@@ -113,6 +120,7 @@ struct IncomingFrame: Decodable {
         case subscribed
         case status(ConnectionSnapshot)
         case nodes([Destination])
+        case probes([ProbeResult])
         case subscriptions([PortalSubscription])
         case settings(String?)
         case nodesImported([String])
@@ -120,7 +128,7 @@ struct IncomingFrame: Decodable {
         case ok, accepted
 
         private enum CodingKeys: String, CodingKey {
-            case result, topics, nodes, subscriptions, capabilities, ids, id
+            case result, results, topics, nodes, subscriptions, capabilities, ids, id
             case protocolVersion = "protocol_version"
             case selectedNode = "selected_node"
         }
@@ -137,6 +145,7 @@ struct IncomingFrame: Decodable {
                 self = .subscribed
             case "status":
                 self = .status(try ConnectionSnapshot(from: decoder))
+            case "probes": self = .probes(try values.decode([ProbeResult].self, forKey: .results))
             case "nodes":
                 self = .nodes(try values.decode([Destination].self, forKey: .nodes))
             case "subscriptions":
@@ -158,16 +167,18 @@ struct IncomingFrame: Decodable {
 
     enum Event: Decodable {
         case state(ConnectionSnapshot)
+        case probe(ProbeResult)
         case errorNotice
         case other
 
-        private enum Keys: CodingKey { case event, view, notice, severity }
+        private enum Keys: CodingKey { case event, view, notice, severity, result }
 
         init(from decoder: Decoder) throws {
             let fields = try decoder.container(keyedBy: Keys.self)
             switch try fields.decode(String.self, forKey: .event) {
             case "state":
                 self = .state(try fields.decode(ConnectionSnapshot.self, forKey: .view))
+            case "probe": self = .probe(try fields.decode(ProbeResult.self, forKey: .result))
             case "notice":
                 let notice = try fields.nestedContainer(keyedBy: Keys.self, forKey: .notice)
                 self =

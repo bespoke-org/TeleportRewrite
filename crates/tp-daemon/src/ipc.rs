@@ -31,6 +31,7 @@ impl Shared {
                 Capability::TunMode,
                 Capability::Stats,
                 Capability::Probe,
+                Capability::ProbeRefresh,
                 Capability::Subscriptions,
                 // Advertise offline manual import so the UI can show its paste action even with an
                 // empty catalog.
@@ -161,6 +162,17 @@ async fn dispatch(
         Request::ProbeNodes { node_ids } => {
             shared.start_probe(node_ids);
             Response::Accepted
+        }
+        Request::RefreshProbes { mut node_ids } => {
+            // Only return the visible rows. The full catalog can already be near 1 MiB.
+            node_ids.truncate(16);
+            let catalog = shared.catalog.lock().await;
+            let results = node_ids
+                .iter()
+                .filter_map(|id| catalog.probe(id).cloned())
+                .collect();
+            shared.visible.send_replace(node_ids);
+            Response::Probes { results }
         }
         Request::GetSettings => Response::Settings(shared.settings_view().await),
         Request::PatchSettings { patch } => {

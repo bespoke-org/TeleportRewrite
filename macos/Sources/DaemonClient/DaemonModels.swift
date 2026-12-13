@@ -111,6 +111,18 @@ package struct Destination: Identifiable, Equatable, Decodable, Sendable {
     package var endpoint: String?
 }
 
+package struct ProbeResult: Equatable, Decodable, Sendable {
+    package let nodeID: String
+    package let milliseconds: UInt32?
+    package let at: UInt64
+
+    private enum CodingKeys: String, CodingKey {
+        case nodeID = "node_id"
+        case milliseconds = "ttfb_ms"
+        case at = "at_ms"
+    }
+}
+
 package struct DestinationList: Equatable, Sendable {
     package let nodes: [Destination]
     package var savedNodeID: String?
@@ -145,6 +157,7 @@ extension PortalSubscription {
 }
 
 package enum PortalCapability: String, Sendable {
+    case probeRefresh = "probe_refresh"
     case nodeImport = "node_import"
     case subscriptions
     case subscriptionFetch = "subscription_fetch"

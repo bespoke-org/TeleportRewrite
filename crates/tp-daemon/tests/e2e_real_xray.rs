@@ -635,6 +635,7 @@ async fn real_xray_end_to_end() {
         Capability::TunMode,
         Capability::Stats,
         Capability::Probe,
+        Capability::ProbeRefresh,
         Capability::Subscriptions,
         Capability::NodeImport,
         Capability::SubscriptionFetch,
@@ -845,12 +846,12 @@ async fn real_xray_end_to_end() {
     // Reserve the old config path so writing probe.json would fail even if the probe later deleted it.
     std::fs::create_dir(dir.join("probe.json")).expect("reserve the old probe config path");
     let response = client
-        .request(Request::ProbeNodes {
+        .request(Request::RefreshProbes {
             node_ids: vec![node1.clone(), node2.clone()],
         })
         .await
-        .expect("ProbeNodes response");
-    assert!(matches!(response, Response::Accepted));
+        .expect("RefreshProbes response");
+    assert!(matches!(response, Response::Probes { results } if results.is_empty()));
     let results = wait_for_probes(&mut events, 2, PROBE_DEADLINE).await;
     for result in &results {
         assert!(
@@ -869,6 +870,18 @@ async fn real_xray_end_to_end() {
             result.ttfb_ms.unwrap_or(0)
         );
     }
+
+    let Response::Probes { results: cached } = client
+        .request(Request::RefreshProbes {
+            node_ids: vec![node1.clone(), node2.clone()],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected cached results")
+    };
+    assert_eq!(cached.len(), 2);
+    assert!(results.iter().all(|result| cached.contains(result)));
 
     // 12. Run three connect/disconnect cycles with a measured sample in each.
     // Regression test for independent API and SOCKS listener readiness. Waiting only for SOCKS

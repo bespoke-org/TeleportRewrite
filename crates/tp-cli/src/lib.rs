@@ -762,6 +762,7 @@ fn capability_str(capability: Capability) -> &'static str {
         Capability::TunMode => "tun_mode",
         Capability::Stats => "stats",
         Capability::Probe => "probe",
+        Capability::ProbeRefresh => "probe_refresh",
         Capability::Subscriptions => "subscriptions",
         Capability::SubscriptionFetch => "subscription_fetch",
         Capability::NodeImport => "node_import",
