@@ -201,22 +201,13 @@ private struct GeneralSettings: View {
             }
 
             Section("Terminal") {
-                LabeledContent {
+                LabeledContent("Control Teleport with `tp`") {
                     Button(
                         tool.status == .installed ? "Uninstall…" : "Install…", action: changeTool
                     )
                     .disabled(tool.busy || (tool.status != .available && tool.status != .installed))
-                } label: {
-                    Text("Command line tool")
-                    switch tool.status {
-                    case .available: Text("Control Teleport from Terminal with `tp`.")
-                    case .installed: Text("Installed at `/usr/local/bin/tp`")
-                    case .conflict: Text("Another item already uses `/usr/local/bin/tp`.")
-                    case .outsideApplications:
-                        Text("Open Teleport from Applications to install `tp`.")
-                    case .missing: Text("This copy of Teleport doesn’t include `tp`.")
-                    }
                 }
+                .help(toolHelp)
                 .alert("Couldn’t change the command line tool", isPresented: $toolChangeFailed) {
                     Button("OK") {}
                 } message: {
@@ -247,6 +238,16 @@ private struct GeneralSettings: View {
             } else {
                 Text("Teleport won’t open automatically when you log in.")
             }
+        }
+    }
+
+    private var toolHelp: LocalizedStringKey {
+        switch tool.status {
+        case .available: "Install the tp command at /usr/local/bin/tp."
+        case .installed: "Installed at /usr/local/bin/tp."
+        case .conflict: "Another item already uses /usr/local/bin/tp."
+        case .outsideApplications: "Open Teleport from Applications to install tp."
+        case .missing: "This copy of Teleport doesn’t include tp."
         }
     }
 
