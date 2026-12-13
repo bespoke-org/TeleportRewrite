@@ -80,8 +80,6 @@ struct Tunnel {
 }
 
 impl Session {
-    /// Recovery supplies the expected uplink so discovery can reject a stale
-    /// interface or gateway before starting the replacement tunnel.
     pub(super) async fn connect(
         &mut self,
         expected: Option<&Uplink>,

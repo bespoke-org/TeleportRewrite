@@ -1,4 +1,3 @@
-//! Local network changes that can invalidate an active tunnel.
 use std::net::Ipv4Addr;
 use tokio::sync::watch;
 
@@ -16,12 +15,11 @@ pub(crate) struct Uplink {
     pub address: Ipv4Addr,
 }
 
-/// The latest uplink, or `None` during sleep or while the path is unknown.
-/// A closed channel disables automatic recovery. Manual connections still work.
+/// `None` means wait for a path. A closed channel disables automatic recovery.
 pub(crate) type Network = watch::Receiver<Option<Uplink>>;
 
-/// Ignore duplicate samples. A transition through `None` advances the watch
-/// revision even if the same uplink returns before the session reads it.
+/// A transition through `None` advances the watch revision even if the same
+/// uplink returns before the session reads it.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn update(tx: &watch::Sender<Option<Uplink>>, uplink: Option<Uplink>) {
     tx.send_if_modified(|previous| {
@@ -31,7 +29,6 @@ pub(crate) fn update(tx: &watch::Sender<Option<Uplink>>, uplink: Option<Uplink>)
     });
 }
 
-/// Platforms without an observer start with recovery disabled.
 #[cfg(not(target_os = "macos"))]
 pub(crate) async fn observe() -> (Network, ()) {
     (watch::channel(None).1, ())
@@ -57,8 +54,6 @@ pub(crate) async fn observe() -> (Network, Option<std::os::unix::net::UnixStream
             })?;
         Ok(write)
     });
-    // Establish a baseline before accepting clients. Registration failure leaves manual
-    // connections available and closes the receiver, disabling the recovery branch.
     let monitor = match monitor {
         Ok(monitor) => monitor,
         Err(error) => {

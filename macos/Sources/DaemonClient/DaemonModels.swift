@@ -47,7 +47,6 @@ package struct DaemonFailure: Equatable, Decodable, LocalizedError, Sendable {
         code == .coreExitedEarly && reason == "connection_interrupted"
     }
 
-    /// A missing route and a deleted destination can share the same error code.
     package var isRouteUnavailable: Bool { reason == "route_unavailable" }
 
     package var isRouteConflict: Bool {
@@ -92,13 +91,9 @@ package enum DaemonStatus: Equatable, Sendable {
     }
 
     package var stage: ConnectionStage? { snapshot?.stage }
-
-    /// The user can switch or disconnect while the daemon restores the VPN.
-    /// The reported node is the target and may differ from the running core.
     package var isRecoveringVPN: Bool {
         snapshot?.mode == .tun && (stage == .waitingForNetwork || stage == .reconnecting)
     }
-
     package var isAvailable: Bool { snapshot != nil }
     package var isVPNConnected: Bool { snapshot?.isVPNConnected == true }
     package var connectedVPNNodeID: String? { isVPNConnected ? snapshot?.nodeID : nil }

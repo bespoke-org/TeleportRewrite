@@ -144,8 +144,6 @@ impl Session {
         result.and(stopped)
     }
 
-    /// Only a connected TUN can start recovery. Once pending, recovery survives
-    /// teardown so a switch or disconnect can still change what happens next.
     async fn serve(
         &mut self,
         commands: &mut mpsc::Receiver<Command>,
@@ -244,8 +242,6 @@ impl Session {
         Ok(())
     }
 
-    /// Start one attempt. A new uplink supersedes an in-flight recovery, which
-    /// must roll back before the session can try the latest path.
     async fn start(
         &mut self,
         next: State,
@@ -302,8 +298,7 @@ impl Session {
         Ok(())
     }
 
-    /// Finish cleanup even if the target changes. Return `true` if a disconnect
-    /// cancelled the replacement while cleanup was in progress.
+    /// Return `true` if a disconnect cancelled the pending switch during cleanup.
     async fn teardown(
         &mut self,
         cause: Option<ErrorBody>,
@@ -355,7 +350,6 @@ impl Session {
 
     fn commit(&mut self, state: State, progress: Progress) {
         self.state = state;
-        // During recovery the target stays visible until the replacement commits its routes.
         if progress == Progress::AllStages || self.state.stage() == Stage::Connected {
             self.publish();
         }
@@ -380,8 +374,6 @@ impl Shared {
         .await
     }
 
-    /// Update the snapshot before notifying subscribers so a follow-up status
-    /// request sees at least the state that triggered the event.
     fn publish_connection(&self, view: &ConnectionView) {
         self.bus.set_connection(view.clone());
         self.bus.publish(Event::State { view: view.clone() });
@@ -407,8 +399,7 @@ impl Core {
     }
 }
 
-/// Which core transitions clients see during one startup or teardown.
-/// During recovery, keep the target visible until the new tunnel commits its routes.
+/// Keep the recovery target visible until the replacement commits its routes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Progress {
     AllStages,
@@ -424,25 +415,22 @@ impl Progress {
     }
 }
 
-/// The destination to restore after an uplink change. A switch can replace
-/// the target even while offline. Disconnect drops the pending recovery.
+/// Outlives the old core so users can still switch targets or cancel
+/// recovery while offline or during rollback.
 struct Recovery {
     node: NodeId,
-    /// Earliest time to proceed with teardown or startup. Absent while offline.
     ready: Option<Instant>,
-    /// Deadline for the current burst of changes, measured from its first usable path.
     limit: Option<Instant>,
 }
 
 impl Recovery {
-    /// Consume the latest revision, including changes coalesced while cleanup ran.
     fn network_changed(&mut self, network: &mut Network, shared: &Shared) {
         self.schedule(network.borrow_and_update().is_some(), Instant::now());
         self.publish(shared);
     }
 
-    /// Wait for one quiet second, capped at four seconds per burst. Losing the
-    /// path clears both timers so the next usable path starts a fresh window.
+    /// Allow one quiet second for the path to settle. Cap the wait at four
+    /// seconds so continuous changes cannot postpone recovery indefinitely.
     fn schedule(&mut self, online: bool, now: Instant) {
         if online {
             let limit = self.limit.get_or_insert(now + Duration::from_secs(4));
@@ -453,7 +441,6 @@ impl Recovery {
         }
     }
 
-    /// Wait indefinitely when offline or idle so only an external event wakes the session.
     async fn ready(pending: Option<&Self>) {
         match pending.and_then(|p| p.ready) {
             Some(at) => sleep_until(at).await,
@@ -461,7 +448,6 @@ impl Recovery {
         }
     }
 
-    /// Show the intended destination even if the old core is still running.
     fn publish(&self, shared: &Shared) {
         shared.publish_connection(&ConnectionView {
             stage: if self.ready.is_some() {
@@ -476,8 +462,6 @@ impl Recovery {
     }
 }
 
-/// How a command affects the current attempt. A new target interrupts recovery
-/// startup. A disconnect also clears the pending target.
 #[derive(PartialEq, Eq)]
 enum CommandEffect {
     Continue,
@@ -486,8 +470,7 @@ enum CommandEffect {
 }
 
 impl Command {
-    /// Handle a command without dropping the in-flight operation. The caller
-    /// may cancel startup based on the result, but must always finish rollback.
+    /// A disconnect or new target can interrupt startup, but rollback must always finish.
     async fn interrupt(self, shared: &Shared, recovery: &mut Option<Recovery>) -> CommandEffect {
         match (self, recovery) {
             (Command::Disconnect, pending) => {
