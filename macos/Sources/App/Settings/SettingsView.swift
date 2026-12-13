@@ -202,7 +202,7 @@ private struct GeneralSettings: View {
 
             Section("Terminal") {
                 HStack {
-                    Text("Teleport CLI — `tp`")
+                    Text("Control Teleport from terminal with `tp`")
                     Spacer()
                     Button(
                         tool.status == .installed ? "Uninstall…" : "Install…", action: changeTool
