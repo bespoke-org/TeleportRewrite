@@ -50,7 +50,6 @@ final class PortalAnimation: NSView {
 
     private let fill = CAShapeLayer()
     private let particles = CALayer()
-    private let mask = CALayer()
     private let departing = CALayer()
     private var connected: Bool?
 
@@ -65,10 +64,10 @@ final class PortalAnimation: NSView {
         for dots in [particles, departing] {
             dots.bounds = CGRect(x: 0, y: 0, width: 18, height: 18)
             dots.anchorPoint = CGPoint(x: MenuBarIcon.fillRect.midX / 18, y: 0.5)
+            dots.mask = CALayer()
+            dots.mask?.frame = dots.bounds
             layer?.addSublayer(dots)
         }
-        mask.frame = particles.bounds
-        particles.mask = mask
         departing.opacity = 0
     }
 
@@ -101,18 +100,17 @@ final class PortalAnimation: NSView {
         particles.removeAllAnimations()
         particles.opacity = open ? 1 : 0
 
-        let duration = open ? 0.26 : 0.34
         let start = CACurrentMediaTime()
         func transition(
             _ layer: CALayer, _ key: String, from: Any, to: Any,
-            delay: TimeInterval = 0, during range: ClosedRange<Double> = 0...1
+            duration: TimeInterval = 0.26, delay: TimeInterval = 0
         ) {
             guard animated else { return }
             let change = CABasicAnimation(keyPath: key)
             change.fromValue = from
             change.toValue = to
-            change.duration = duration * (range.upperBound - range.lowerBound)
-            change.beginTime = start + delay + range.lowerBound * duration
+            change.duration = duration
+            change.beginTime = start + delay
             change.fillMode = .backwards
             change.timingFunction = CAMediaTimingFunction(name: open ? .easeInEaseOut : .easeIn)
             layer.add(change, forKey: key)
@@ -123,23 +121,22 @@ final class PortalAnimation: NSView {
             if !CATransform3DIsIdentity(scale) {
                 transition(fill, "transform", from: scale, to: CATransform3DIdentity)
             }
-            if let loop = Self.animation { mask.add(loop, forKey: "particles") }
+            if let loop = Self.animation { particles.mask?.add(loop, forKey: "particles") }
             transition(particles, "opacity", from: 0, to: 1, delay: 0.3)
         } else if animated {
             let collapsed = CATransform3DMakeScale(0, 0, 1)
-            transition(fill, "transform", from: scale, to: collapsed)
-            transition(fill, "opacity", from: opacity, to: 0, during: 0.85...1)
+            transition(fill, "transform", from: scale, to: collapsed, duration: 0.34)
+            transition(fill, "opacity", from: opacity, to: 0, duration: 0.05, delay: 0.29)
 
-            // Finish pulling in the visible frame even if a new stream starts immediately.
-            let snapshot = CALayer()
-            snapshot.frame = mask.frame
-            snapshot.contents = mask.presentation()?.contents
-            mask.removeAllAnimations()
-            departing.mask = snapshot
+            // A reconnect can end before the new dots appear. Let the previous ones finish.
+            let frame = particles.mask?.presentation()?.contents
+            particles.mask?.removeAllAnimations()
+            guard particleOpacity > 0, let frame else { return }
+            departing.mask?.contents = frame
             transition(
-                departing, "transform", from: CATransform3DIdentity, to: collapsed, during: 0...0.78
-            )
-            transition(departing, "opacity", from: particleOpacity, to: 0, during: 0.63...0.78)
+                departing, "transform", from: CATransform3DIdentity, to: collapsed, duration: 0.265)
+            transition(
+                departing, "opacity", from: particleOpacity, to: 0, duration: 0.05, delay: 0.215)
         }
     }
 
