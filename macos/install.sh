@@ -100,7 +100,7 @@ stage_build() {
     ditto macos/.build/Teleport.app "$stage/new.app"
     codesign --verify --deep --strict "$stage/new.app"
     [[ -n "$team" ]] || return 0
-    for component in "" /Contents/Resources/tp-daemon /Contents/MacOS/tp-helperd; do
+    for component in "" /Contents/Resources/tp-daemon /Contents/MacOS/tp-helperd /Contents/MacOS/tp; do
         [[ $(signing_team "$stage/new.app$component") == "$team" ]] ||
             fail "Set CODE_SIGN_IDENTITY to a signing identity for team $team."
     done
@@ -182,6 +182,12 @@ uninstall_app() {
         return
     fi
     prepare_change
+    if [[ -x "$app/Contents/MacOS/tp" && -L /usr/local/bin/tp ]]; then
+        "$menu" --uninstall-cli
+        # The user could have connected during the link authorization prompt.
+        inspect_installation
+        check_disconnected
+    fi
     "$menu" --unregister-services
     for job in "$agent" "$helper"; do
         if launchctl print "$job" >/dev/null 2>&1; then fail "$job is still registered."; fi

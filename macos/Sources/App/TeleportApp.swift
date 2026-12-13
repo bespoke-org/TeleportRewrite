@@ -7,6 +7,17 @@ enum TeleportMain {
         // Do this before constructing the menu, which starts observing the agent.
         let role: BundledService.Role
         switch CommandLine.arguments.dropFirst().first {
+        case "--uninstall-cli":
+            do {
+                let tool = CommandLineTool()
+                if tool.status == .installed { try await tool.setInstalled(false) }
+            } catch {
+                print(
+                    "Could not remove the Teleport command line tool. \(error.localizedDescription)"
+                )
+                exit(EXIT_FAILURE)
+            }
+            return
         case "--unregister-services":
             do {
                 try await BundledService(.userAgent).unregister()

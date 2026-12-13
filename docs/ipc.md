@@ -4,7 +4,7 @@ The [Rust protocol](../crates/tp-contract/src/protocol.rs) defines the wire form
 
 ## Client connections
 
-On macOS, open Teleport to start the LaunchAgent (`tp-daemon --user-service`). The menu bar app and `tp` use the same socket at `$(getconf DARWIN_USER_TEMP_DIR)dev.bespoke.teleport.sock`. Run `tp status` or `tp nodes` without any setup.
+On macOS, open Teleport to start the LaunchAgent (`tp-daemon --user-service`). The menu bar app and `tp` use the same socket at `$(getconf DARWIN_USER_TEMP_DIR)dev.bespoke.teleport.sock`. After [installing the command line tool](macos.md#command-line-tool), run `tp status` or `tp nodes` without specifying a socket.
 
 For a standalone daemon, pass `--socket` before or after the command. The CLI only tries the specified path. Other platforms require this option. The Swift app and `just cli` also accept `TP_SOCKET`. An explicit `--socket` takes precedence in `just cli`.
 

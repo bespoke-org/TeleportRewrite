@@ -22,12 +22,13 @@ struct SettingsView: View {
     let model: ConnectionModel
     @AppStorage("settingsPage") private var page = SettingsPage.general
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var commandLineTool = CommandLineTool()
     @State private var contentHeight: CGFloat = 0
 
     var body: some View {
         VStack(spacing: 0) {
             switch page {
-            case .general: GeneralSettings(model: model)
+            case .general: GeneralSettings(model: model, tool: commandLineTool)
             case .portals: PortalsSettings(store: model.portals)
             case .routing:
                 VStack(spacing: 8) {
@@ -173,6 +174,8 @@ private struct AnimatedWindowHeight: ViewModifier, Animatable {
 
 private struct GeneralSettings: View {
     let model: ConnectionModel
+    let tool: CommandLineTool
+    @State private var toolChangeFailed = false
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("connectOnLaunch") private var connectOnLaunch = false
     @AppStorage("animateMenuBarIcon") private var animateMenuBarIcon = true
@@ -196,6 +199,30 @@ private struct GeneralSettings: View {
             Section("Menu Bar") {
                 Toggle("Animate icon when connected", isOn: $animateMenuBarIcon)
             }
+
+            Section("Terminal") {
+                LabeledContent {
+                    Button(
+                        tool.status == .installed ? "Uninstall…" : "Install…", action: changeTool
+                    )
+                    .disabled(tool.busy || (tool.status != .available && tool.status != .installed))
+                } label: {
+                    Text("Command line tool")
+                    switch tool.status {
+                    case .available: Text("Control Teleport from Terminal with `tp`.")
+                    case .installed: Text("Installed at `/usr/local/bin/tp`")
+                    case .conflict: Text("Another item already uses `/usr/local/bin/tp`.")
+                    case .outsideApplications:
+                        Text("Open Teleport from Applications to install `tp`.")
+                    case .missing: Text("This copy of Teleport doesn’t include `tp`.")
+                    }
+                }
+                .alert("Couldn’t change the command line tool", isPresented: $toolChangeFailed) {
+                    Button("OK") {}
+                } message: {
+                    Text("Check permissions and whether another tool uses `/usr/local/bin/tp`.")
+                }
+            }
         }
         .formStyle(.grouped)
         .toggleStyle(.switch)
@@ -207,7 +234,10 @@ private struct GeneralSettings: View {
         }
         .frame(height: formHeight)
         .scrollBounceBehavior(.basedOnSize)
-        .onChange(of: scenePhase, initial: true) { services.refreshLoginItem() }
+        .onChange(of: scenePhase, initial: true) {
+            services.refreshLoginItem()
+            tool.refresh()
+        }
         .alert("Couldn’t change “Launch at login”", isPresented: $services.loginItemChangeFailed) {
             Button("Open Login Items", action: SMAppService.openSystemSettingsLoginItems)
             Button("Cancel", role: .cancel) {}
@@ -216,6 +246,19 @@ private struct GeneralSettings: View {
                 Text("Teleport will still open when you log in.")
             } else {
                 Text("Teleport won’t open automatically when you log in.")
+            }
+        }
+    }
+
+    private func changeTool() {
+        let install = tool.status == .available
+        Task {
+            do {
+                try await tool.setInstalled(install)
+            } catch is CancellationError {
+                return
+            } catch {
+                toolChangeFailed = true
             }
         }
     }

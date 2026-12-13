@@ -2,7 +2,7 @@
 
 ## Build and install
 
-[build.sh](../macos/build.sh) builds the Swift executable, tp-daemon and tp-helperd. It signs the daemon first and embeds its designated requirement in the helper. Keep the three components together when updating, especially with ad-hoc signatures.
+[build.sh](../macos/build.sh) builds the Swift executable, `tp`, `tp-daemon` and `tp-helperd`. It signs the daemon first and embeds its designated requirement in the helper. Keep the four components together when updating, especially with ad-hoc signatures.
 
 - `just build` creates `macos/.build/Teleport.app`. `just run` opens that development bundle.
 - `just install` installs and opens `/Applications/TeleportRewrite.app`. It refuses to overwrite an existing app. This path keeps a separate `/Applications/Teleport.app` untouched.
@@ -12,7 +12,7 @@
 
 The short version comes from `workspace.package.version` in [Cargo.toml](../Cargo.toml). Regenerate Cargo.lock after a version bump. The build number defaults to the current Git commit count, or 1 outside Git. Set `BUILD_NUMBER` to supply a specific number, especially with shallow history.
 
-New builds default to ad-hoc signing. For local Apple Development signing use `CODE_SIGN_IDENTITY="Apple Development" just install`. When the installed app or its registered services specify a signing team, `just reinstall` defaults to Apple Development and verifies that the app, daemon and helper match that team before replacing anything. Set `CODE_SIGN_IDENTITY` explicitly to select a particular certificate. For distribution, use a Developer ID Application identity and notarize and staple separately.
+New builds default to ad-hoc signing. For local Apple Development signing use `CODE_SIGN_IDENTITY="Apple Development" just install`. When the installed app or its registered services specify a signing team, `just reinstall` defaults to Apple Development and verifies that the app, CLI, daemon and helper match that team before replacing anything. Set `CODE_SIGN_IDENTITY` explicitly to select a particular certificate. For distribution, use a Developer ID Application identity and notarize and staple separately.
 
 If an earlier reinstall left the menu on **Checking connection…** because macOS rejected the services at launch, run `just reinstall` again. For a job that failed to spawn with exit 78 and has no process, the installer checks for outstanding tunnel cleanup and asks the newly installed app to renew that registration. If macOS removes the old job but rejects the replacement, the installer retries once. The menu can still open while the helper needs approval. In **System Settings → General → Login Items**, enable **TeleportRewrite.app** under Background Activity. If helper setup is still incomplete, open the Teleport menu and try connecting again.
 
@@ -33,6 +33,14 @@ Only the status checks use the previous CLI. The app, daemon and helper build fr
 `just install` reuses your settings, selected destination, imported nodes and subscriptions. Uninstall saves the signing team in the app preferences so the next install can verify the same team unless you override `CODE_SIGN_IDENTITY`. macOS may ask you to approve background activity again when the services register. The helper registers on demand.
 
 If the installed version predates `just uninstall`, run `just reinstall` once before uninstalling.
+
+## Command line tool
+
+The app includes a signed CLI at `Contents/MacOS/tp`. Open Teleport from `/Applications`. In **Settings → General → Terminal**, click **Install…** to link `/usr/local/bin/tp` to this copy of Teleport for all users. macOS may ask for administrator approval. Run `tp status` in Terminal to check the connection. If your shell doesn’t search `/usr/local/bin`, use `/usr/local/bin/tp status`.
+
+Replacing the app at the same path updates the CLI. Click **Uninstall…** before moving the app or dragging it to the Trash. This removes only the link to this copy. `just uninstall` also removes the matching link. Teleport leaves existing files and links to other tools alone.
+
+For development, `just cli status` works without installing the link. You can also build `target/debug/tp` with `cargo build --locked -p tp-cli`.
 
 ## Startup
 
