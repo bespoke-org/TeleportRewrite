@@ -201,12 +201,16 @@ private struct GeneralSettings: View {
             }
 
             Section("Terminal") {
-                LabeledContent("Teleport CLI — `tp`") {
+                HStack {
+                    Text("Teleport CLI — `tp`")
+                    Spacer()
                     Button(
                         tool.status == .installed ? "Uninstall…" : "Install…", action: changeTool
                     )
                     .buttonStyle(.glass)
                     .buttonBorderShape(.capsule)
+                    // Keep the glass capsule inside the form’s existing vertical insets.
+                    .padding(.vertical, -4)
                     .disabled(tool.busy || (tool.status != .available && tool.status != .installed))
                 }
                 .help(toolHelp)
