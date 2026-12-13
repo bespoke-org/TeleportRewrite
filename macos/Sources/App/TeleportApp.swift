@@ -40,12 +40,7 @@ struct TeleportApp: App {
         MenuBarExtra {
             MenuBarView(model: model)
         } label: {
-            Image(
-                nsImage: model.status.isVPNConnected
-                    ? MenuBarIcon.connected : MenuBarIcon.disconnected
-            )
-            .accessibilityLabel("Teleport")
-            .accessibilityIdentifier("teleportStatusItem")
+            MenuBarLabel(connected: model.status.isVPNConnected)
         }
         .menuBarExtraStyle(.window)
 

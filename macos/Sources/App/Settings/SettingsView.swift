@@ -175,6 +175,7 @@ private struct GeneralSettings: View {
     let model: ConnectionModel
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("connectOnLaunch") private var connectOnLaunch = false
+    @AppStorage("animateMenuBarIcon") private var animateMenuBarIcon = true
     @State private var formHeight: CGFloat = 140
 
     var body: some View {
@@ -190,6 +191,10 @@ private struct GeneralSettings: View {
                     .onChange(of: connectOnLaunch) {
                         if !connectOnLaunch { model.cancelLaunchConnection() }
                     }
+            }
+
+            Section("Menu Bar") {
+                Toggle("Animate icon when connected", isOn: $animateMenuBarIcon)
             }
         }
         .formStyle(.grouped)
