@@ -649,20 +649,21 @@ async fn offline_switch_waits_for_one_settled_path_and_uses_the_new_portal() {
         let waiting = f.wait_for(Stage::WaitingForNetwork).await;
         assert_eq!(waiting.node_id, Some(f.nodes[0].clone()));
         let target = f.nodes[1].clone();
-        assert_eq!(
-            f.client
-                .request(Request::SwitchNode {
-                    node_id: target.clone()
-                })
-                .await
-                .unwrap(),
-            Response::Accepted
-        );
-        write_response_frame(&mut f.down(&old, false).await, &Reply::Ok).await;
+        for (index, node) in [&target, &f.nodes[0], &target].into_iter().enumerate() {
+            let switch = Request::SwitchNode {
+                node_id: node.clone(),
+            };
+            assert_eq!(f.client.request(switch).await.unwrap(), Response::Accepted);
+            if index == 0 {
+                write_response_frame(&mut f.down(&old, false).await, &Reply::Ok).await;
+            }
+            let view = f.status().await;
+            assert_eq!(view.stage, Stage::WaitingForNetwork);
+            assert_eq!(view.node_id.as_ref(), Some(node));
+        }
         assert!(timeout(Duration::from_millis(1100), f.listener.accept())
             .await
             .is_err());
-        assert_eq!(f.status().await.node_id, Some(target.clone()));
         update(&f.network, Some(wifi()));
         f.wait_for(Stage::Reconnecting).await;
         update(

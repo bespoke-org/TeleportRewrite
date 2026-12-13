@@ -3,13 +3,13 @@
 
 mod cleanup;
 mod connect;
-mod recovery;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio::time::{sleep_until, Instant};
 use tp_contract::error::{conflict, internal, ErrorBody};
 use tp_contract::model::{ConnectionView, NodeId, RunMode, SettingsPatch, Stage, StatsView};
 use tp_contract::protocol::Event;
@@ -151,29 +151,60 @@ impl Session {
         commands: &mut mpsc::Receiver<Command>,
         network: &mut Network,
     ) -> Result<(), ErrorBody> {
+        let mut recovery: Option<Recovery> = None;
         while !*self.stopping.borrow() {
-            let active_tun = matches!(
-                self.state,
+            // Recovery hides the intermediate stop/start stages. Publish the final
+            // state only after readiness or confirmed cleanup.
+            if self.recovering && recovery.is_none() {
+                self.recovering = false;
+                self.publish();
+            }
+            let active = match &self.state {
                 State::Connected {
                     mode: RunMode::Tun,
+                    node_id,
                     ..
-                }
-            );
+                } => Some(node_id),
+                _ => None,
+            };
             let command = tokio::select! {
                 biased;
                 _ = self.stopping.changed() => break,
-                Ok(()) = network.changed(), if active_tun => {
-                    self.recover(commands, network).await?;
+                Ok(()) = network.changed(), if active.is_some() || recovery.is_some() => {
+                    if let Some(node) = active {
+                        recovery.get_or_insert_with(|| Recovery { node: node.clone(), ready: None, limit: None });
+                    }
+                    if let Some(pending) = &mut recovery {
+                        self.recovering = true;
+                        pending.schedule(network, &self.shared);
+                    }
                     continue;
                 }
                 error = wait_for_exit(&mut self.core) => {
-                    self.teardown(Some(error), commands).await?;
+                    self.teardown(recovery.is_none().then_some(error), commands, &mut recovery).await?;
                     continue;
                 }
                 command = commands.recv() => command,
+                _ = Recovery::ready(&recovery) => {
+                    // Keep the old tunnel until the path settles. After cleanup, check
+                    // commands and the latest path again before starting a replacement.
+                    if self.core.is_some() {
+                        self.teardown(None, commands, &mut recovery).await?;
+                    } else if let Some(pending) = &mut recovery {
+                        pending.limit = None;
+                        let next = begin_connect(&self.state, RunMode::Tun, pending.node.clone())?;
+                        self.start(next, commands, network, &mut recovery).await?;
+                    }
+                    continue;
+                }
             };
             match command {
                 None => break,
+                Some(command) if recovery.is_some() => {
+                    if command.interrupt(&self.shared, &mut recovery).await && self.core.is_some() {
+                        self.teardown(None, commands, &mut recovery).await?;
+                    }
+                }
                 Some(Command::Sample(reply)) => {
                     // TODO: Make proxy sampling interruptible so a stalled StatsService cannot
                     // delay disconnect, shutdown or detection of an unexpected core exit.
@@ -193,7 +224,7 @@ impl Session {
                     let _ = reply.send(result);
                 }
                 Some(Command::Disconnect) => {
-                    self.teardown(None, commands).await?;
+                    self.teardown(None, commands, &mut recovery).await?;
                 }
                 Some(Command::Start {
                     node,
@@ -202,7 +233,7 @@ impl Session {
                 }) => match self.accept(&node, intent).await {
                     Ok(next) => {
                         let _ = accepted.send(Ok(()));
-                        self.start(next, commands, network).await?;
+                        self.start(next, commands, network, &mut recovery).await?;
                     }
                     Err(error) => {
                         let _ = accepted.send(Err(error));
@@ -218,31 +249,51 @@ impl Session {
         next: State,
         commands: &mut mpsc::Receiver<Command>,
         network: &mut Network,
+        recovery: &mut Option<Recovery>,
     ) -> Result<(), ErrorBody> {
         if self.state.stage() == Stage::Connected {
             // A disconnect during a switch makes the old core's teardown final.
-            let cancelled = self.teardown(None, commands).await?;
+            let cancelled = self.teardown(None, commands, recovery).await?;
             if cancelled || *self.stopping.borrow() {
                 return Ok(());
             }
         }
-        // Events before this manual start belong to the old session.
-        network.mark_unchanged();
+        if recovery.is_none() {
+            network.mark_unchanged();
+        }
         self.commit(next);
-        // Startup records the TUN before taking its fd and stores the child at spawn.
-        // Both disconnect and shutdown can interrupt a stalled helper call safely.
         let mut stopping = self.stopping.clone();
-        let shared = Arc::clone(&self.shared);
-        let cause = tokio::select! {
-            biased;
-            _ = stopping.wait_for(|stop| *stop) => return Ok(()),
-            _ = next_disconnect(commands, &shared) => None,
-            result = self.connect(None) => match result {
-                Ok(()) => return Ok(()),
-                Err(error) => Some(error),
-            },
+        let shared = self.shared.clone();
+        // Hold the startup future across rejected commands. A replacement target or
+        // a new path cancels this attempt and leaves recovery pending after rollback.
+        let cause = {
+            let expected = recovery.as_ref().and_then(|_| network.borrow().clone());
+            let startup = self.connect(expected.as_ref());
+            tokio::pin!(startup);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stopping.changed() => return Ok(()),
+                    Some(command) = commands.recv() => {
+                        if command.interrupt(&shared, recovery).await { break None; }
+                    }
+                    Ok(()) = network.changed(), if recovery.is_some() => {
+                        if let Some(pending) = recovery {
+                            pending.schedule(network, &shared);
+                        }
+                        break None;
+                    }
+                    result = &mut startup => {
+                        *recovery = None;
+                        match result {
+                            Ok(()) => return Ok(()),
+                            Err(error) => break Some(error),
+                        }
+                    }
+                }
+            }
         };
-        self.teardown(cause, commands).await?;
+        self.teardown(cause, commands, recovery).await?;
         Ok(())
     }
 
@@ -251,7 +302,13 @@ impl Session {
         &mut self,
         cause: Option<ErrorBody>,
         commands: &mut mpsc::Receiver<Command>,
+        recovery: &mut Option<Recovery>,
     ) -> Result<bool, ErrorBody> {
+        // A path change during a long rollback starts a new burst.
+        if let Some(pending) = recovery {
+            pending.limit = None;
+        }
+        self.recovering = recovery.is_some();
         let shared = Arc::clone(&self.shared);
         let operation = self.disconnect(cause);
         tokio::pin!(operation);
@@ -259,7 +316,11 @@ impl Session {
         loop {
             tokio::select! {
                 biased;
-                Some(()) = next_disconnect(commands, &shared) => cancelled = true,
+                Some(command) = commands.recv() => {
+                    if command.interrupt(&shared, recovery).await && recovery.is_none() {
+                        cancelled = true;
+                    }
+                }
                 result = &mut operation => return result.map(|()| cancelled),
             }
         }
@@ -271,12 +332,7 @@ impl Session {
             Intent::Connect(mode) => begin_connect(&self.state, mode, node.clone()),
             Intent::Switch => begin_switch(&self.state, node.clone()),
         }?;
-        self.shared
-            .patch_settings(&SettingsPatch {
-                selected_node: Some(node.clone()),
-                ..Default::default()
-            })
-            .await?;
+        self.shared.select_node(node).await?;
         Ok(next)
     }
 
@@ -304,6 +360,14 @@ impl Session {
 }
 
 impl Shared {
+    async fn select_node(&self, node: &NodeId) -> Result<(), ErrorBody> {
+        self.patch_settings(&SettingsPatch {
+            selected_node: Some(node.clone()),
+            ..Default::default()
+        })
+        .await
+    }
+
     fn publish_connection(&self, view: &ConnectionView) {
         self.bus.set_connection(view.clone());
         self.bus.publish(Event::State { view: view.clone() });
@@ -329,21 +393,86 @@ impl Core {
     }
 }
 
-/// Serve the mailbox while a connection change is in progress. Only a disconnect can
-/// change the outcome. A closed mailbox leaves the owner to finish cleanup.
-async fn next_disconnect(commands: &mut mpsc::Receiver<Command>, shared: &Shared) -> Option<()> {
-    while let Some(command) = commands.recv().await {
-        match command {
-            Command::Start { accepted, .. } | Command::Delete(_, accepted) => {
-                let _ = accepted.send(Err(conflict("A connection change is already in progress")));
-            }
-            Command::Sample(reply) => {
-                let _ = reply.send(shared.bus.connection());
-            }
-            Command::Disconnect => return Some(()),
+struct Recovery {
+    node: NodeId,
+    ready: Option<Instant>,
+    limit: Option<Instant>,
+}
+
+impl Recovery {
+    // One quiet second, bounded to four seconds per burst.
+    fn schedule(&mut self, network: &mut Network, shared: &Shared) {
+        if network.borrow_and_update().is_some() {
+            let now = Instant::now();
+            let limit = self.limit.get_or_insert(now + Duration::from_secs(4));
+            self.ready = Some((*limit).min(now + Duration::from_secs(1)));
+        } else {
+            self.limit = None;
+            self.ready = None;
+        }
+        self.publish(shared);
+    }
+
+    async fn ready(pending: &Option<Self>) {
+        match pending.as_ref().and_then(|p| p.ready) {
+            Some(at) => sleep_until(at).await,
+            None => std::future::pending().await,
         }
     }
-    None
+
+    fn publish(&self, shared: &Shared) {
+        shared.publish_connection(&ConnectionView {
+            stage: if self.ready.is_some() {
+                Stage::Reconnecting
+            } else {
+                Stage::WaitingForNetwork
+            },
+            node_id: Some(self.node.clone()),
+            mode: Some(RunMode::Tun),
+            ..Default::default()
+        });
+    }
+}
+
+impl Command {
+    /// A disconnect or a new recovery target supersedes the current work.
+    async fn interrupt(self, shared: &Shared, recovery: &mut Option<Recovery>) -> bool {
+        match (self, recovery) {
+            (Command::Disconnect, pending) => {
+                if pending.take().is_some() {
+                    shared.publish_connection(&ConnectionView {
+                        stage: Stage::Disconnecting,
+                        ..shared.bus.connection()
+                    });
+                }
+                return true;
+            }
+            (
+                Command::Start {
+                    intent: Intent::Switch,
+                    node,
+                    accepted,
+                },
+                Some(pending),
+            ) => {
+                let result = shared.select_node(&node).await;
+                let changed = result.is_ok() && node != pending.node;
+                if changed {
+                    pending.node = node;
+                    pending.publish(shared);
+                }
+                let _ = accepted.send(result);
+                return changed;
+            }
+            (Command::Start { accepted, .. } | Command::Delete(_, accepted), _) => {
+                let _ = accepted.send(Err(conflict("A connection change is already in progress")));
+            }
+            (Command::Sample(reply), _) => {
+                let _ = reply.send(shared.bus.connection());
+            }
+        }
+        false
+    }
 }
 
 async fn wait_for_exit(core: &mut Option<Core>) -> ErrorBody {
