@@ -36,9 +36,9 @@ If the installed version predates `just uninstall`, run `just reinstall` once be
 
 ## Command line tool
 
-The app includes a signed CLI at `Contents/MacOS/tp`. Open Teleport from `/Applications`. In **Settings → General → Terminal**, click **Install…** to link `/usr/local/bin/tp` to this copy of Teleport for all users. macOS may ask for administrator approval. Run `tp status` in Terminal to check the connection. If your shell doesn’t search `/usr/local/bin`, use `/usr/local/bin/tp status`.
+The app includes a signed CLI at `Contents/MacOS/tp`. Open Teleport from `/Applications`. In **Settings → General → Command Line**, click **Install** to link `/usr/local/bin/tp` to this copy of Teleport for all users. macOS may ask for administrator approval. Run `tp status` in Terminal to check the connection. If your shell doesn’t search `/usr/local/bin`, use `/usr/local/bin/tp status`.
 
-Replacing the app at the same path updates the CLI. Click **Uninstall…** before moving the app or dragging it to the Trash. This removes only the link to this copy. `just uninstall` also removes the matching link. Teleport leaves existing files and links to other tools alone.
+Replacing the app at the same path updates the CLI. Click **Uninstall** before moving the app or dragging it to the Trash. This removes only the link to this copy. `just uninstall` also removes the matching link. Teleport leaves existing files and links to other tools alone.
 
 For development, `just cli status` works without installing the link. You can also build `target/debug/tp` with `cargo build --locked -p tp-cli`.
 

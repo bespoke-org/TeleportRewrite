@@ -37,7 +37,7 @@ const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 #[command(
     name = "tp",
     version,
-    about = "Headless Teleport client for the desktop daemon protocol",
+    about = "Headless Teleport client",
     long_about = "Use `subscriptions` to list subscriptions, `add-subscription` or `refresh-subscription` to fetch them through the daemon, and `import-nodes` to import pasted nodes. Commands fail if the daemon does not advertise the required capability."
 )]
 pub struct Cli {

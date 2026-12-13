@@ -200,12 +200,12 @@ private struct GeneralSettings: View {
                 Toggle("Animate icon when connected", isOn: $animateMenuBarIcon)
             }
 
-            Section("Terminal") {
+            Section("Command Line") {
                 HStack {
                     Text("Control Teleport from terminal with `tp`")
                     Spacer()
                     Button(
-                        tool.status == .installed ? "Uninstall…" : "Install…", action: changeTool
+                        tool.status == .installed ? "Uninstall" : "Install", action: changeTool
                     )
                     .buttonStyle(.glass)
                     .buttonBorderShape(.capsule)
