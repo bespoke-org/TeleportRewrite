@@ -5,6 +5,7 @@ struct PortalsSettings: View {
     let store: PortalStore
     @Environment(\.pixelLength) private var pixelLength
     @State private var height: CGFloat = 240
+    @State private var hasScrolled = false
     private let edgeInset: CGFloat = 12
 
     var body: some View {
@@ -65,12 +66,16 @@ struct PortalsSettings: View {
             }
         }
         .scrollBounceBehavior(.basedOnSize)
+        .onScrollPhaseChange { _, phase in
+            if phase.isScrolling { hasScrolled = true }
+        }
         .mask {
-            // Round the visible list while leaving the scrollbar in the window margin.
+            // AppKit flashes overlay scrollbars on resize. Reveal the margin on first scroll.
             HStack(spacing: 0) {
                 Rectangle().frame(width: 20)
                 RoundedRectangle(cornerRadius: 12)
                 Rectangle().frame(width: 20)
+                    .opacity(hasScrolled || NSScroller.preferredScrollerStyle == .legacy ? 1 : 0)
             }
         }
         .padding(.vertical, edgeInset)
