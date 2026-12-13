@@ -165,7 +165,9 @@ private struct AnimatedWindowHeight: ViewModifier, Animatable {
     var animatableData: CGFloat
 
     func body(content: Content) -> some View {
-        content.frame(height: animatableData > 0 ? animatableData : nil, alignment: .top)
+        // Match AppKit's whole-point window height to avoid half-point overflow in the form.
+        let height = animatableData.rounded()
+        content.frame(height: height > 0 ? height : nil, alignment: .top)
     }
 }
 
