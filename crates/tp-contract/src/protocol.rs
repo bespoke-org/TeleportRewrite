@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ErrorBody;
 use crate::model::{
-    ConnectionView, DaemonHello, LogLine, NodeId, NodeView, Notice, ProbeResult, RunMode,
-    SettingsPatch, SettingsView, SubscriptionId, SubscriptionView, Topic,
+    ConnectionView, DaemonHello, LogLine, NodeId, NodeSource, NodeView, Notice, ProbeResult,
+    RunMode, SettingsPatch, SettingsView, SubscriptionId, SubscriptionView, Topic,
 };
 
 pub type RequestId = u64;
@@ -43,7 +43,11 @@ pub enum Request {
     SwitchNode {
         node_id: NodeId,
     },
-    ListNodes,
+    /// Filter by source before deduplicating node IDs. Omit the source for the full catalog.
+    ListNodes {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<NodeSource>,
+    },
     /// Start probes and deliver each result as `Event::Probe`.
     ProbeNodes {
         node_ids: Vec<NodeId>,
@@ -57,6 +61,13 @@ pub enum Request {
         url: String,
     },
     RefreshSubscription {
+        id: SubscriptionId,
+    },
+    /// Remove one standalone import. Subscription nodes are managed by their provider.
+    DeleteNode {
+        node_id: NodeId,
+    },
+    DeleteSubscription {
         id: SubscriptionId,
     },
     /// Parse pasted subscriptions or share links and add the nodes to the local manual catalog.
@@ -97,9 +108,16 @@ pub enum Response {
     Logs {
         logs: Vec<LogLine>,
     },
+    /// Newly imported standalone nodes in input order, excluding duplicates.
+    NodesImported {
+        ids: Vec<NodeId>,
+    },
+    SubscriptionAdded {
+        id: SubscriptionId,
+    },
     /// Intent accepted. A later event reports success or failure.
     Accepted,
-    /// Synchronous success. No later completion event is required.
+    /// Synchronous success without a return value.
     Ok,
 }
 

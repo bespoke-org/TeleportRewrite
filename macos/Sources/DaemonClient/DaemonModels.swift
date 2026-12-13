@@ -94,12 +94,18 @@ package enum DaemonStatus: Equatable, Sendable {
 }
 
 package struct Destination: Identifiable, Equatable, Decodable, Sendable {
-    package struct Source: Equatable, Decodable, Sendable {
+    package struct Source: Equatable, Codable, Sendable {
+        private let kind: String
         package let id: String?
+
+        package static let manual = Self(kind: "manual", id: nil)
+        package static func subscription(_ id: String) -> Self {
+            Self(kind: "subscription", id: id)
+        }
     }
 
     package let id: String
-    package let name: String
+    package var name: String
     package var source: Source?
     package var `protocol`: String?
     package var endpoint: String?
@@ -108,7 +114,65 @@ package struct Destination: Identifiable, Equatable, Decodable, Sendable {
 package struct DestinationList: Equatable, Sendable {
     package let nodes: [Destination]
     package var savedNodeID: String?
-    package var subscriptionHosts: [String: String] = [:]
+    package var subscriptions: [PortalSubscription] = []
+    package var capabilities: Set<PortalCapability> = []
+}
+
+package struct PortalSubscription: Identifiable, Equatable, Decodable, Sendable {
+    package let id: String
+    package let host: String?
+    package let nodeCount: Int
+    package let updated: Date?
+}
+
+extension PortalSubscription {
+    private enum CodingKeys: String, CodingKey {
+        case id, url
+        case nodeCount = "node_count"
+        case fetchedAt = "fetched_at_ms"
+    }
+
+    package init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        // The URL may contain credentials. Only the host belongs in the app's catalog.
+        let url = try fields.decode(String.self, forKey: .url)
+        host = URLComponents(string: url)?.host
+        nodeCount = try fields.decode(Int.self, forKey: .nodeCount)
+        updated = try fields.decodeIfPresent(Double.self, forKey: .fetchedAt)
+            .map { Date(timeIntervalSince1970: $0 / 1000) }
+    }
+}
+
+package enum PortalCapability: String, Sendable {
+    case nodeImport = "node_import"
+    case subscriptions
+    case subscriptionFetch = "subscription_fetch"
+    case portalDeletion = "portal_deletion"
+}
+
+package enum PortalResult: Equatable, Sendable {
+    case nodesImported([String])
+    case subscriptionAdded(String)
+    case subscriptionRefreshed
+    case nodeDeleted(String)
+    case subscriptionDeleted(String)
+}
+
+package enum PortalChange: Sendable {
+    case importNode(String)
+    case addSubscription(String)
+    case refreshSubscription(String)
+    case deleteNode(String)
+    case deleteSubscription(String)
+
+    var requiredCapability: PortalCapability {
+        switch self {
+        case .importNode: .nodeImport
+        case .addSubscription, .refreshSubscription: .subscriptionFetch
+        case .deleteNode, .deleteSubscription: .portalDeletion
+        }
+    }
 }
 
 package enum ConnectionChange: Equatable, Sendable {

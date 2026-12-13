@@ -1,0 +1,126 @@
+import DaemonClient
+import Foundation
+import Observation
+
+/// Keep editing independent of the menu's short-lived selection and connection requests.
+@Observable
+final class PortalStore {
+    private let client: DaemonClient?
+    private let defaults: UserDefaults
+    private(set) var names: [String: String]
+    private(set) var list: DestinationList?
+    private(set) var busy = false
+    var notice: String?
+
+    init(client: DaemonClient?, defaults: UserDefaults = .standard) {
+        self.client = client
+        self.defaults = defaults
+        names = defaults.dictionary(forKey: "portalNames") as? [String: String] ?? [:]
+    }
+
+    // The original name participates in the node ID. A display name must never change selection.
+    func rename(_ key: String, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = trimmed.isEmpty ? nil : trimmed
+        guard names[key] != value else { return }
+        names[key] = value
+        defaults.set(names, forKey: "portalNames")
+    }
+
+    func load() async {
+        guard !busy, let client else { return }
+        busy = true
+        defer { busy = false }
+        await reload(using: client)
+    }
+
+    private func reload(using client: DaemonClient) async {
+        do {
+            list = try await client.destinationList(forManagement: true)
+        } catch {
+            // Keep the editor anchored to its row if the daemon stops responding.
+            if !Task.isCancelled, list != nil, notice == nil {
+                notice = "Couldn’t reload portals. Reopen Portals to try again."
+            }
+        }
+    }
+
+    @discardableResult
+    func update(_ change: PortalChange, name: String = "") async -> Bool {
+        guard !busy, let client else { return false }
+        busy = true
+        defer { busy = false }
+        do {
+            switch try await client.updatePortals(change) {
+            case .nodesImported(let ids) where ids.isEmpty:
+                notice = "This portal is already in your destinations."
+            case .nodesImported(let ids) where ids.count == 1:
+                rename(Destination.nameKey(ids[0]), to: name)
+            case .nodesImported:
+                if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    notice = "Use Edit to name the imported items."
+                }
+            case .subscriptionAdded(let id):
+                rename(PortalSubscription.nameKey(id), to: name)
+            case .subscriptionRefreshed: break
+            case .nodeDeleted(let id): rename(Destination.nameKey(id), to: "")
+            case .subscriptionDeleted(let id): rename(PortalSubscription.nameKey(id), to: "")
+            }
+            await reload(using: client)
+            return true
+        } catch DaemonProtocolError.unsupportedOperation {
+            notice = "Update Teleport’s background service to use this action."
+        } catch let failure as DaemonFailure {
+            // Provider diagnostics can contain credentials. Keep them out of alerts.
+            if failure.code == .notFound {
+                notice = "This item is no longer available."
+                await reload(using: client)
+                return false
+            }
+            switch change {
+            case .importNode: notice = "Couldn’t import the portal. Check the config link."
+            case .addSubscription:
+                notice = "Couldn’t add the subscription. Check its URL and your connection."
+            case .refreshSubscription:
+                notice =
+                    "Couldn’t refresh the subscription. The existing portals are still available."
+            case .deleteNode, .deleteSubscription:
+                notice =
+                    failure.code == .conflict
+                    ? "Switch destinations or disconnect before deleting this item."
+                    : "Couldn’t delete this item. Try again."
+                // The selection may have been cleared before the catalog write failed.
+                await reload(using: client)
+            }
+        } catch {
+            notice = "Couldn’t confirm the change. Check the list before trying again."
+            await reload(using: client)
+        }
+        return false
+    }
+}
+
+extension Destination {
+    static func nameKey(_ id: String) -> String { "node.\(id)" }
+    var nameKey: String { Self.nameKey(id) }
+
+    func displayName(_ names: [String: String]) -> String {
+        source?.id == nil ? names[nameKey] ?? name : name
+    }
+}
+
+extension PortalSubscription {
+    static func nameKey(_ id: String) -> String { "subscription.\(id)" }
+    var nameKey: String { Self.nameKey(id) }
+
+    static func displayName(id: String, host: String?, names: [String: String]) -> String {
+        if let name = names[nameKey(id)] { return name }
+        if id == "local" { return "Local File" }
+        guard let host, !host.isEmpty else { return "Subscription" }
+        return host
+    }
+}
+
+extension DestinationList {
+    var standalone: [Destination] { nodes.filter { $0.source?.id == nil } }
+}

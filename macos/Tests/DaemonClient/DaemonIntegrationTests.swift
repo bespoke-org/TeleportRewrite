@@ -2,6 +2,8 @@ import DaemonClient
 import Foundation
 import Testing
 
+@testable import TeleportMenuBar
+
 struct DaemonIntegrationTests {
     // The Rust daemon reads only the fixture in this directory. No system service or TUN is
     // involved.
@@ -10,6 +12,7 @@ struct DaemonIntegrationTests {
             if: ProcessInfo.processInfo.environment["TP_TEST_DAEMON"] != nil,
             "Run just test-integration"),
         .timeLimit(.minutes(1)))
+    @MainActor
     func savesDestinationThroughRustDaemon() async throws {
         let directory = URL(
             filePath: "/tmp/tp-ipc-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -40,7 +43,7 @@ struct DaemonIntegrationTests {
         let observation = Task { await client.observe { output.yield($0) } }
         defer { observation.cancel() }
 
-        let status = try #require(await updates.first(where: { $0.isAvailable }))
+        let status = try #require(await updates.first(where: { @Sendable in $0.isAvailable }))
         #expect(status.stage == .disconnected)
 
         let list = try await client.destinationList()
@@ -52,5 +55,74 @@ struct DaemonIntegrationTests {
         #expect(node.endpoint == "127.0.0.1:443")
         try await client.submit(.save(node.id))
         #expect(try await client.destinationList().savedNodeID == node.id)
+
+        // A shared portal appears once in the picker, but the standalone copy can be deleted.
+        let imported = try await client.updatePortals(.importNode(fixture))
+        #expect(imported == .nodesImported([node.id]))
+        let duplicate = try await client.updatePortals(.importNode(fixture))
+        #expect(duplicate == .nodesImported([]))
+        #expect(try await client.destinationList().nodes == [node])
+        let shared = try await client.destinationList(forManagement: true)
+        #expect(shared.standalone.map(\.id) == [node.id])
+        try await client.updatePortals(.deleteNode(node.id))
+        let remaining = try await client.destinationList()
+        #expect(remaining.nodes == [node])
+        #expect(remaining.savedNodeID == node.id)
+
+        let suite = "PortalDeletionTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = PortalStore(client: client, defaults: defaults)
+        let link = "trojan://fake@manual.example:443#Manual"
+        await store.update(.importNode(link), name: "Custom")
+        let managed = try #require(store.list)
+        #expect(managed.capabilities.contains(.portalDeletion))
+        #expect(managed.subscriptions.map(\.id) == ["local"])
+        #expect(managed.subscriptions.first?.nodeCount == 1)
+        #expect(managed.nodes.filter { $0.source?.id == nil }.map(\.name) == ["Manual"])
+        #expect(managed.savedNodeID == node.id)
+        await #expect(throws: DaemonFailure.self) {
+            try await client.updatePortals(.refreshSubscription("local"))
+        }
+        await #expect(throws: DaemonFailure.self) {
+            try await client.updatePortals(.deleteSubscription("local"))
+        }
+        #expect(
+            FileManager.default.fileExists(
+                atPath: directory.appending(path: "subscription.txt").path))
+
+        let manual = try #require(managed.standalone.first)
+        try await client.submit(.save(manual.id))
+        #expect(store.names[manual.nameKey] == "Custom")
+        // Another client adds a different portal between the last read and our duplicate import.
+        try await client.updatePortals(.importNode("trojan://fake@other.example:443#Other"))
+        await store.update(.importNode(link), name: "Wrong")
+        #expect(store.notice != nil)
+        #expect(store.names == [manual.nameKey: "Custom"])
+        store.notice = nil
+        let other = try #require(store.list?.standalone.first { $0.name == "Other" })
+        await store.update(.deleteNode(other.id))
+        await store.update(.deleteNode(manual.id))
+        #expect(store.notice == nil)
+        #expect(store.names[manual.nameKey] == nil)
+        #expect(store.list?.standalone == [])
+        #expect(try await client.destinationList().nodes == [node])
+        #expect(store.list?.savedNodeID == nil)
+        await #expect(throws: DaemonFailure.self) {
+            try await client.updatePortals(.deleteNode(manual.id))
+        }
+
+        let second = "trojan://fake@second.example:443#Second"
+        let batch = [link, second, link].joined(separator: "\n")
+        await store.update(.importNode(batch), name: "Ambiguous")
+        #expect(store.names.isEmpty)
+        #expect(store.notice != nil)
+        #expect(store.list?.standalone.map(\.name) == ["Manual", "Second"])
+        let secondID = try #require(store.list?.standalone.last?.id)
+        try await client.updatePortals(.deleteNode(secondID))
+        store.notice = nil
+        await store.update(.importNode(batch), name: "Only new node")
+        #expect(store.names == [Destination.nameKey(secondID): "Only new node"])
+        #expect(store.notice == nil)
     }
 }

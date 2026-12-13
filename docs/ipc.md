@@ -9,7 +9,7 @@ The LaunchAgent runs with `--user-service`. Its socket is `$(getconf DARWIN_USER
 Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-endian payload length. The maximum payload is 1 MiB. The first request on every connection must be a hello.
 
 ```json
-{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":1}}
+{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":2}}
 ```
 
 1. Match each response to its request ID. A protocol version mismatch ends the connection. The hello response advertises capabilities. Clients should offer only supported operations.
@@ -18,7 +18,17 @@ Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-
 4. For `connect`, `switch_node` and `disconnect`, an `accepted` reply starts the wait for completion. Swift sends commands on separate connections, so the matching state can arrive first. Confirm the desired node and TUN mode for connect and switch.
 5. After losing the observation socket, reconnect, subscribe and fetch a fresh snapshot. Never replay a command merely because its reply was lost.
 
-Notices are broadcasts and omit the originating request ID. The Swift client currently assumes the bundled daemon's capabilities and does not check sequence gaps. The [Rust client](../crates/tp-ipc/src/lib.rs) checks event sequences.
+Notices are broadcasts and omit the originating request ID. The Swift client checks the capabilities required for portal changes. It does not check sequence gaps. The [Rust client](../crates/tp-ipc/src/lib.rs) checks event sequences.
+
+## Portal management
+
+The `import_nodes` reply is `{"result":"nodes_imported","ids":["n1","n2"]}`. It lists only newly added standalone IDs in input order. A duplicate-only import returns an empty array. The app applies a custom name when there is exactly one new ID.
+
+The `add_subscription` reply is `{"result":"subscription_added","id":"1ac6d581-4eed-478a-983a-94b2666dd89d"}`, regardless of how many nodes it contains. The daemon generates a fresh UUID for each new subscription. Use the returned ID for refresh and deletion. Refreshing a subscription returns `ok`.
+
+The picker uses `list_nodes` without a `source` to show each destination once. Settings passes `"source":{"kind":"manual"}` to list standalone nodes. A source of `{"kind":"subscription","id":"1ac6d581-4eed-478a-983a-94b2666dd89d"}` selects one subscription. The daemon filters before deduplicating IDs, so a shared node appears in each source’s own list.
+
+Use `delete_node` with `node_id` for manual imports and `delete_subscription` with `id` for remote subscriptions. Both return `ok` after saving. The CLI exposes them as `just cli delete-node <id>` and `just cli delete-subscription <id>`. The daemon rejects deletion during connection changes or when the target supplies the active connection. The `local` subscription belongs to the external file and cannot be deleted through IPC.
 
 ## Standalone mode
 

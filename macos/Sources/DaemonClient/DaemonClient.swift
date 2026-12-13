@@ -43,33 +43,66 @@ package struct DaemonClient: Sendable {
     }
 
     @concurrent
-    package func destinationList() async throws -> DestinationList {
-        let (_, list) = try await open { connection in
-            guard case .nodes(let nodes) = try await request(.listNodes, on: connection),
+    package func destinationList(forManagement: Bool = false) async throws -> DestinationList {
+        let (_, list) = try await open { connection, capabilities in
+            // The picker merges duplicate IDs. Settings must still let the user delete a
+            // standalone import when a subscription also supplies that destination.
+            guard
+                case .nodes(let nodes) = try await request(
+                    .listNodes(source: forManagement ? .manual : nil), on: connection),
                 case .settings(let savedID) = try await request(.getSettings, on: connection)
             else {
                 throw DaemonProtocolError.unexpectedFrame
             }
-            var list = DestinationList(nodes: nodes, savedNodeID: savedID)
+            var list = DestinationList(
+                nodes: nodes, savedNodeID: savedID, capabilities: capabilities)
             let needsHosts = nodes.contains { node in
                 guard let id = node.source?.id else { return false }
                 return id != "local"
             }
-            // The picker can fall back to subscription IDs if names are unavailable.
-            if needsHosts,
-                case .subscriptionHosts(let hosts) = try? await request(
-                    .listSubscriptions, on: connection)
-            {
-                list.subscriptionHosts = hosts
+            // The picker can work without host names. Settings needs every subscription,
+            // even if all its nodes were deduplicated against another source.
+            if capabilities.contains(.subscriptions) && (forManagement || needsHosts) {
+                do {
+                    guard
+                        case .subscriptions(let subscriptions) = try await request(
+                            .listSubscriptions, on: connection)
+                    else { throw DaemonProtocolError.unexpectedFrame }
+                    list.subscriptions = subscriptions
+                } catch  where !forManagement && !Task.isCancelled {
+                    return list
+                }
             }
             return list
         }
         return list
     }
 
+    @discardableResult
+    @concurrent
+    package func updatePortals(_ change: PortalChange) async throws -> PortalResult {
+        // A provider fetch can take up to 20 seconds in the daemon.
+        let (_, result) = try await open(timeout: .seconds(25)) { connection, capabilities in
+            guard capabilities.contains(change.requiredCapability) else {
+                throw DaemonProtocolError.unsupportedOperation
+            }
+            try Task.checkCancellation()
+            let reply = try await request(.portal(change), on: connection)
+            switch (change, reply) {
+            case (.importNode, .nodesImported(let ids)): return PortalResult.nodesImported(ids)
+            case (.addSubscription, .subscriptionAdded(let id)): return .subscriptionAdded(id)
+            case (.refreshSubscription, .ok): return .subscriptionRefreshed
+            case (.deleteNode(let id), .ok): return .nodeDeleted(id)
+            case (.deleteSubscription(let id), .ok): return .subscriptionDeleted(id)
+            default: throw DaemonProtocolError.unexpectedFrame
+            }
+        }
+        return result
+    }
+
     @concurrent
     package func submit(_ change: ConnectionChange) async throws {
-        _ = try await open { connection in
+        _ = try await open { connection, _ in
             try Task.checkCancellation()
             let reply = try await request(.change(change), on: connection)
             switch (change, reply) {
@@ -82,7 +115,10 @@ package struct DaemonClient: Sendable {
     }
 
     private func open<Value: Sendable>(
-        _ read: @escaping @Sendable (NetworkConnection<TCP>) async throws -> Value
+        timeout: Duration = .seconds(5),
+        _ read:
+            @escaping @Sendable (NetworkConnection<TCP>, Set<PortalCapability>) async throws ->
+            Value
     ) async throws -> (NetworkConnection<TCP>, Value) {
         let (failures, signal) = AsyncStream<NWError>.makeStream(
             bufferingPolicy: .bufferingNewest(1))
@@ -95,17 +131,20 @@ package struct DaemonClient: Sendable {
         defer { signal.finish() }
         let result = try await withThrowingTaskGroup(of: Value.self) { group in
             group.addTask {
-                guard case .hello = try await request(.hello(clientVersion), on: connection) else {
+                guard
+                    case .hello(let capabilities) = try await request(
+                        .hello(clientVersion), on: connection)
+                else {
                     throw DaemonProtocolError.unexpectedFrame
                 }
-                return try await read(connection)
+                return try await read(connection, capabilities)
             }
             group.addTask {
                 for await error in failures { throw error }
                 throw CancellationError()
             }
             group.addTask {
-                try await Task.sleep(for: .seconds(5))
+                try await Task.sleep(for: timeout)
                 throw DaemonProtocolError.handshakeTimeout
             }
             defer { group.cancelAll() }
@@ -114,7 +153,10 @@ package struct DaemonClient: Sendable {
         return (connection, result)
     }
 
-    private func subscribeAndReadStatus(_ connection: NetworkConnection<TCP>) async throws
+    private func subscribeAndReadStatus(
+        _ connection: NetworkConnection<TCP>, _: Set<PortalCapability>
+    )
+        async throws
         -> ConnectionSnapshot
     {
         guard case .subscribed = try await request(.subscribe, on: connection),

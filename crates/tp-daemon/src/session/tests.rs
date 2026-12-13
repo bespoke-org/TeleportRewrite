@@ -10,7 +10,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 use tp_contract::error::{ErrorBody, ErrorCode};
-use tp_contract::model::{ConnectPhase, ConnectionView, NodeId, RunMode, Stage};
+use tp_contract::model::{ConnectPhase, ConnectionView, NodeId, NodeSource, RunMode, Stage};
 use tp_contract::protocol::{Request, Response};
 use tp_helperproto::{Request as Call, Response as Reply, SessionRef};
 use tp_ipc::Client;
@@ -83,8 +83,10 @@ sys.exit(1)
         let view = daemon.shared.bus.watch_connection();
         let nodes = daemon
             .shared
-            .list_nodes()
+            .catalog
+            .lock()
             .await
+            .list()
             .into_iter()
             .map(|n| n.id)
             .collect::<Vec<_>>();
@@ -473,6 +475,63 @@ async fn restart_finishes_failed_shutdown() {
         assert_eq!(restarted.shared.bus.connection().stage, Stage::Disconnected);
         assert!(!f.config.state_dir.join("tun-session.json").exists());
         std::fs::remove_dir_all(f.config.state_dir).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cannot_delete_a_switch_target_or_active_portal() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("active-delete").await;
+        let first = session("first");
+        let second = session("second");
+        let _old = f.connect(&first).await;
+        f.client
+            .request(Request::ImportNodes {
+                payload: "trojan://fake@127.0.0.1:445#manual".into(),
+            })
+            .await
+            .unwrap();
+        let Response::Nodes { nodes } = f
+            .client
+            .request(Request::ListNodes {
+                source: Some(NodeSource::Manual),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let node_id = nodes
+            .into_iter()
+            .find(|node| node.name == "manual")
+            .unwrap()
+            .id;
+        let delete = Request::DeleteNode {
+            node_id: node_id.clone(),
+        };
+        f.client
+            .request(Request::SwitchNode { node_id })
+            .await
+            .unwrap();
+        let mut down = f.down(&first, false).await;
+        assert_eq!(
+            f.client.request(delete.clone()).await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        write_response_frame(&mut down, &Reply::Ok).await;
+        let _new = f.connect(&second).await;
+        assert_eq!(
+            f.client.request(delete.clone()).await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(f.status().await.stage, Stage::Connected);
+        f.client.request(Request::Disconnect).await.unwrap();
+        write_response_frame(&mut f.down(&second, false).await, &Reply::Ok).await;
+        f.wait_for(Stage::Disconnected).await;
+        assert_eq!(f.client.request(delete).await.unwrap(), Response::Ok);
+        f.finish().await;
     })
     .await
     .unwrap();

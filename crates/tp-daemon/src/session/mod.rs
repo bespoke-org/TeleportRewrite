@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tp_contract::error::{conflict, internal, not_found, ErrorBody};
+use tp_contract::error::{conflict, internal, ErrorBody};
 use tp_contract::model::{ConnectionView, NodeId, RunMode, SettingsPatch, Stage, StatsView};
 use tp_contract::protocol::Event;
 use tp_datapath::RunningDatapath;
 use tp_state::{apply, begin_connect, begin_switch, Signal, State};
 use tp_stats::StatsClient;
 
-use crate::{helper::TunCleanup, now_ms, Shared};
+use crate::{catalog::PortalSource, helper::TunCleanup, now_ms, Shared};
 
 #[derive(Clone, Copy)]
 pub(super) enum Intent {
@@ -30,6 +30,7 @@ enum Command {
         intent: Intent,
         accepted: oneshot::Sender<Result<(), ErrorBody>>,
     },
+    Delete(PortalSource, oneshot::Sender<Result<(), ErrorBody>>),
     Disconnect,
     Sample(oneshot::Sender<ConnectionView>),
 }
@@ -52,6 +53,14 @@ impl Handle {
         reply
             .await
             .map_err(|_| internal("Session stopped before acknowledging request"))?
+    }
+
+    // Serialize deletion with session intents so even the gap between switch stages is protected.
+    pub(super) async fn delete(&self, target: PortalSource) -> Result<(), ErrorBody> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Command::Delete(target, tx)).await?;
+        rx.await
+            .map_err(|_| internal("Session stopped before acknowledging deletion"))?
     }
 
     pub(super) async fn disconnect(&self) -> Result<(), ErrorBody> {
@@ -91,6 +100,8 @@ struct Session {
 
 /// The log task and cached counters have the same lifetime as this child.
 struct Core {
+    // Preserve the actual origin even if a refresh changes the catalog while connected.
+    source: PortalSource,
     process: RunningDatapath,
     logs: JoinHandle<()>,
     stats: Option<StatsClient>,
@@ -147,6 +158,16 @@ impl Session {
                         core.sample_stats().await;
                     }
                     let _ = reply.send(self.publish());
+                }
+                Some(Command::Delete(target, reply)) => {
+                    let result = if self.core.as_ref().is_some_and(|core| core.source == target) {
+                        Err(conflict(
+                            "Switch destinations or disconnect before deleting the active portal",
+                        ))
+                    } else {
+                        self.shared.delete(target).await
+                    };
+                    let _ = reply.send(result);
                 }
                 Some(Command::Disconnect) => {
                     self.teardown(None, commands).await?;
@@ -220,12 +241,6 @@ impl Session {
 
     /// Check the current state and persist the selection before acknowledging an intent.
     async fn accept(&self, node: &NodeId, intent: Intent) -> Result<State, ErrorBody> {
-        let catalog = self.shared.catalog.lock().await;
-        if catalog.get(node).is_none() {
-            return Err(not_found(format!(
-                "Node {node} is not in the current catalog"
-            )));
-        }
         let next = match intent {
             Intent::Connect(mode) => begin_connect(&self.state, mode, node.clone()),
             Intent::Switch => begin_switch(&self.state, node.clone()),
@@ -284,7 +299,7 @@ impl Core {
 async fn next_disconnect(commands: &mut mpsc::Receiver<Command>, shared: &Shared) -> Option<()> {
     while let Some(command) = commands.recv().await {
         match command {
-            Command::Start { accepted, .. } => {
+            Command::Start { accepted, .. } | Command::Delete(_, accepted) => {
                 let _ = accepted.send(Err(conflict("A connection change is already in progress")));
             }
             Command::Sample(reply) => {

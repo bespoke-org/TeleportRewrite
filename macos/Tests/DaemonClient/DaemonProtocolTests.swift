@@ -6,12 +6,28 @@ import Testing
 struct DaemonProtocolTests {
     @Test func requestFramesMatchTheWireProtocol() throws {
         let requests: [(DaemonRequest, UInt64, [String: Any])] = [
-            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 1]),
+            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 2]),
             (.subscribe, 2, ["op": "subscribe", "topics": ["state", "notice"]]),
             (.status, 3, ["op": "status"]),
-            (.listNodes, 4, ["op": "list_nodes"]),
+            (.listNodes(), 4, ["op": "list_nodes"]),
+            (.listNodes(source: .manual), 4, ["op": "list_nodes", "source": ["kind": "manual"]]),
+            (
+                .listNodes(source: .subscription("sub-2")), 4,
+                ["op": "list_nodes", "source": ["kind": "subscription", "id": "sub-2"]]
+            ),
             (.getSettings, 5, ["op": "get_settings"]),
             (.listSubscriptions, 10, ["op": "list_subscriptions"]),
+            (.portal(.importNode("link")), 11, ["op": "import_nodes", "payload": "link"]),
+            (.portal(.addSubscription("url")), 12, ["op": "add_subscription", "url": "url"]),
+            (
+                .portal(.refreshSubscription("sub-1")), 13,
+                ["op": "refresh_subscription", "id": "sub-1"]
+            ),
+            (.portal(.deleteNode("a")), 14, ["op": "delete_node", "node_id": "a"]),
+            (
+                .portal(.deleteSubscription("sub-1")), 15,
+                ["op": "delete_subscription", "id": "sub-1"]
+            ),
             (.change(.save("b")), 6, ["op": "patch_settings", "patch": ["selected_node": "b"]]),
             (.change(.switchTo("b")), 7, ["op": "switch_node", "node_id": "b"]),
             (.change(.connect("a")), 8, ["op": "connect", "node_id": "a", "mode": "tun"]),
@@ -24,6 +40,25 @@ struct DaemonProtocolTests {
                 JSONSerialization.jsonObject(with: frame.dropFirst(4)) as? NSDictionary)
             #expect(json == ["kind": "request", "id": id, "request": expected] as NSDictionary)
         }
+    }
+
+    @Test func portalRepliesDistinguishImportsFromSubscriptions() throws {
+        func decode(_ json: String) throws -> IncomingFrame.Reply {
+            try JSONDecoder().decode(IncomingFrame.Reply.self, from: Data(json.utf8))
+        }
+        guard
+            case .nodesImported(let ids) = try decode(
+                #"{"result":"nodes_imported","ids":["b","a"]}"#),
+            case .subscriptionAdded(let id) = try decode(
+                #"{"result":"subscription_added","id":"sub-2"}"#)
+        else {
+            Issue.record("Expected distinct portal replies")
+            return
+        }
+        #expect(ids == ["b", "a"])
+        #expect(id == "sub-2")
+        #expect(throws: DecodingError.self) { try decode(#"{"result":"nodes_imported"}"#) }
+        #expect(throws: DecodingError.self) { try decode(#"{"result":"subscription_added"}"#) }
     }
 
     @Test func mutationErrorsPreserveDaemonMessage() throws {
@@ -143,7 +178,8 @@ struct DaemonProtocolTests {
 
     @Test func invalidHandshake() throws {
         for body in [
-            #"{"result":"hello","protocol_version":2}"#,
+            #"{"result":"hello","protocol_version":1,"capabilities":[]}"#,
+            #"{"result":"hello","protocol_version":3,"capabilities":[]}"#,
             #"{"result":"subscribed","topics":["log"]}"#,
         ] {
             let frame = #"{"kind":"response","id":1,"outcome":{"status":"ok","response":\#(body)}}"#

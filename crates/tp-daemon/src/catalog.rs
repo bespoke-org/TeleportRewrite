@@ -1,53 +1,68 @@
 //! Load and update the catalog and subscription records.
-use crate::storage::{
-    merge_imported, read_imported_nodes, save_imported_nodes, write_json, StoredNode,
-};
-use crate::{now_ms, subs, DaemonConfig, Shared};
+use crate::storage::{merge_imported, read_records, write_json, StoredNode};
+use crate::{subs, DaemonConfig, Shared};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 use tp_contract::error::{bad_request, not_found, ErrorBody, ErrorCode};
-use tp_contract::model::{LogLevel, NodeId, NodeSource, NodeView, SubscriptionId};
+use tp_contract::model::{LogLevel, NodeId, NodeSource, SubscriptionId};
 use tp_nodes::Catalog;
 
 pub(super) async fn load(config: &DaemonConfig) -> (Catalog, Vec<subs::SubscriptionRecord>) {
     let mut catalog = Catalog::new();
-    let mut subscriptions = subs::load(&config.subscriptions_path()).await;
-    // 1. Reconcile the local record with the current --subscription-file. Remove any stale
-    // record before reading the file again.
+    let mut subscriptions = load_at_startup(&config.subscriptions_path()).await;
     load_subscription(config, &mut subscriptions).await;
-    // 2. Load the persisted nodes for each reconciled subscription so startup can work offline.
-    // The order matters. Loading nodes first would leave stale local nodes in the catalog if
-    // the file is missing or fails to parse, even after the corresponding subscription
-    // disappears.
     // The first source wins duplicate node IDs. Keep the local file first in the
     // catalog without changing the order returned by ListSubscriptions.
     let local = subscriptions.iter().filter(|record| record.id == "local");
     let remote = subscriptions.iter().filter(|record| record.id != "local");
     for record in local.chain(remote) {
-        if record.nodes.is_empty() {
-            continue;
-        }
-        let source = NodeSource::Subscription {
-            id: SubscriptionId::new(record.id.clone()),
-        };
-        let nodes = record
-            .nodes
-            .iter()
-            .cloned()
-            .map(tp_subs::ParsedNode::from)
-            .collect();
-        catalog.replace_source(source, nodes);
+        restore_subscription(&mut catalog, record);
     }
-    load_imported_nodes_into(config, &mut catalog).await;
+    let manual = load_at_startup::<StoredNode>(&config.imported_nodes_path()).await;
+    if !manual.is_empty() {
+        catalog.replace_source(
+            NodeSource::Manual,
+            manual.into_iter().map(Into::into).collect(),
+        );
+    }
 
     (catalog, subscriptions)
 }
 
-impl Shared {
-    pub(crate) async fn list_nodes(&self) -> Vec<NodeView> {
-        self.catalog.lock().await.list()
-    }
+// Keep other sources usable. Before adding to an empty list we retry the read under its lock.
+async fn load_at_startup<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
+    read_records(path).await.unwrap_or_else(|error| {
+        tracing::error!(%error, "Could not load saved portals");
+        Vec::new()
+    })
+}
 
+fn restore_subscription(catalog: &mut Catalog, record: &subs::SubscriptionRecord) {
+    if !record.nodes.is_empty() {
+        let source = NodeSource::Subscription {
+            id: SubscriptionId::new(&record.id),
+        };
+        let nodes = record.nodes.iter().cloned().map(Into::into).collect();
+        catalog.replace_source(source, nodes);
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum PortalSource {
+    Manual(NodeId),
+    Subscription(SubscriptionId),
+}
+
+impl PortalSource {
+    pub(super) fn for_node(id: &NodeId, source: &NodeSource) -> Self {
+        match source {
+            NodeSource::Manual => Self::Manual(id.clone()),
+            NodeSource::Subscription { id } => Self::Subscription(id.clone()),
+        }
+    }
+}
+
+impl Shared {
     pub(crate) async fn outbound_spec(
         &self,
         id: &NodeId,
@@ -59,55 +74,145 @@ impl Shared {
     /// entries.
     /// Manual import runs offline. Remote fetching uses add_subscription. Surface parse and I/O
     /// errors rather than treating failures as empty imports.
-    pub(super) async fn import_nodes(&self, payload: String) -> Result<(), ErrorBody> {
+    pub(super) async fn import_nodes(&self, payload: String) -> Result<Vec<NodeId>, ErrorBody> {
         let parsed = tp_subs::parse(&payload)?;
-        // TODO: Serialize concurrent imports through read, merge, save and catalog replacement.
-        let path = self.config.imported_nodes_path();
-        let (merged, added) = merge_imported(read_imported_nodes(&path).await, parsed.nodes);
-        save_imported_nodes(&path, &merged).await?;
+        let mut catalog = self.catalog.lock().await;
+        let existing = match catalog.parsed_nodes_from(&NodeSource::Manual) {
+            [] => read_records(&self.config.imported_nodes_path()).await?,
+            nodes => nodes.iter().map(StoredNode::from).collect(),
+        };
+        let (merged, ids) = merge_imported(existing, parsed.nodes);
+        // Base64url IDs need two quotes and a comma each. Reserve 128 bytes for the
+        // response envelope so an oversized reply cannot fail after the file is saved.
+        let id_bytes: usize = ids.iter().map(|id| id.as_str().len() + 3).sum();
+        if id_bytes + 128 > tp_contract::MAX_FRAME_BYTES as usize {
+            return Err(bad_request(
+                "Import too large. Paste fewer links at a time.",
+            ));
+        }
         let total = merged.len();
-        let nodes: Vec<tp_subs::ParsedNode> =
-            merged.into_iter().map(tp_subs::ParsedNode::from).collect();
-        self.catalog
-            .lock()
-            .await
-            .replace_source(NodeSource::Manual, nodes);
+        self.save_manual_nodes(&mut catalog, merged)?;
+        drop(catalog);
         self.log_daemon(
             LogLevel::Info,
-            format!("Imported {added} new nodes ({total} manual nodes total)"),
+            format!(
+                "Imported {} new nodes ({total} manual nodes total)",
+                ids.len()
+            ),
         )
         .await;
+        Ok(ids)
+    }
+
+    fn save_manual_nodes(
+        &self,
+        catalog: &mut Catalog,
+        nodes: Vec<StoredNode>,
+    ) -> Result<(), ErrorBody> {
+        write_json(&self.config.imported_nodes_path(), &nodes)?;
+        catalog.replace_source(
+            NodeSource::Manual,
+            nodes.into_iter().map(Into::into).collect(),
+        );
+        Ok(())
+    }
+
+    /// Called by the session owner. Keep the same lock order as add, refresh and connect.
+    pub(super) async fn delete(&self, target: PortalSource) -> Result<(), ErrorBody> {
+        match &target {
+            PortalSource::Manual(id) => {
+                let mut catalog = self.catalog.lock().await;
+                let manual = catalog.parsed_nodes_from(&NodeSource::Manual);
+                let remaining: Vec<_> = manual
+                    .iter()
+                    .filter(|n| &n.id != id)
+                    .map(StoredNode::from)
+                    .collect();
+                if remaining.len() == manual.len() {
+                    return Err(not_found("Standalone portal not found"));
+                }
+                self.clear_selection_if_last_source(&catalog, &target)
+                    .await?;
+                self.save_manual_nodes(&mut catalog, remaining)?;
+            }
+            PortalSource::Subscription(id) => {
+                if id.as_str() == "local" {
+                    return Err(bad_request(
+                        "File subscriptions are managed outside Teleport",
+                    ));
+                }
+                let mut records = self.subscriptions.lock().await;
+                let index = records
+                    .iter()
+                    .position(|record| record.id == id.as_str())
+                    .ok_or_else(|| not_found("Subscription not found"))?;
+                let mut remaining: Vec<_> = records.iter().collect();
+                remaining.remove(index);
+                let mut catalog = self.catalog.lock().await;
+                self.clear_selection_if_last_source(&catalog, &target)
+                    .await?;
+                write_json(&self.config.subscriptions_path(), &remaining)?;
+                records.remove(index);
+                catalog.remove_source(&NodeSource::Subscription { id: id.clone() });
+            }
+        }
+        Ok(())
+    }
+
+    // Clear the selection first. If the catalog write fails, the portal remains available
+    // to select again. A successful deletion never leaves a dangling selection.
+    async fn clear_selection_if_last_source(
+        &self,
+        catalog: &Catalog,
+        target: &PortalSource,
+    ) -> Result<(), ErrorBody> {
+        let mut settings = self.settings.lock().await;
+        let should_clear = settings.selected_node.as_ref().is_some_and(|id| {
+            let mut entries = catalog.entries_for(id);
+            let Some((source, _)) = entries.next() else {
+                return false;
+            };
+            entries.next().is_none() && &PortalSource::for_node(id, source) == target
+        });
+        if should_clear {
+            let mut next = settings.clone();
+            next.selected_node = None;
+            tp_settings::save(&self.config.settings_path(), &next)?;
+            *settings = next;
+        }
         Ok(())
     }
 
     /// Validate the URL, download and parse its body, persist, then update the catalog.
     /// Propagate InvalidRequest, Io and parser errors. Never persist an empty record on failure.
-    pub(super) async fn add_subscription(&self, raw_url: String) -> Result<(), ErrorBody> {
+    pub(super) async fn add_subscription(
+        &self,
+        raw_url: String,
+    ) -> Result<SubscriptionId, ErrorBody> {
         let url = subs::validate_url(&raw_url)?;
         let body = subs::fetch_body(&url).await?;
         let parsed = tp_subs::parse(&body)?;
         let node_count = parsed.nodes.len();
+        let id = SubscriptionId::new(uuid::Uuid::new_v4().to_string());
+        let record = subs::SubscriptionRecord::fetched(&id, &url, &parsed.nodes);
         let path = self.config.subscriptions_path();
         {
             let mut records = self.subscriptions.lock().await;
-            let id = subs::next_id(records.as_slice());
-            let mut next = records.clone();
-            next.push(subs::SubscriptionRecord {
-                id: id.clone(),
-                url: url.clone(),
-                fetched_at_ms: Some(now_ms()),
-                nodes: parsed.nodes.iter().map(StoredNode::from).collect(),
-                last_error: None,
-            });
+            // The local file loads independently, even if subscriptions.json was unreadable.
+            let mut saved = Vec::new();
+            if records.iter().all(|r| r.id == "local") {
+                saved = read_records::<subs::SubscriptionRecord>(&path).await?;
+                saved.retain(|r| r.id != "local");
+            }
+            let mut catalog = self.catalog.lock().await;
+            let next: Vec<_> = records.iter().chain(&saved).chain([&record]).collect();
             write_json(&path, &next)?;
-            *records = next;
-            drop(records);
-            self.catalog.lock().await.replace_source(
-                NodeSource::Subscription {
-                    id: SubscriptionId::new(id),
-                },
-                parsed.nodes,
-            );
+            for previous in &saved {
+                restore_subscription(&mut catalog, previous);
+            }
+            records.append(&mut saved);
+            records.push(record);
+            catalog.replace_source(NodeSource::Subscription { id: id.clone() }, parsed.nodes);
         }
         self.log_daemon(
             LogLevel::Info,
@@ -118,7 +223,7 @@ impl Shared {
             ),
         )
         .await;
-        Ok(())
+        Ok(id)
     }
 
     /// Fetch a subscription again and replace its nodes.
@@ -140,36 +245,36 @@ impl Shared {
                 .url
                 .clone()
         };
+        let result = subs::fetch_body(&url)
+            .await
+            .and_then(|body| tp_subs::parse(&body));
         let path = self.config.subscriptions_path();
-        let body = match subs::fetch_body(&url).await {
-            Ok(body) => body,
-            Err(error) => return self.record_subscription_error(&path, &id, error).await,
-        };
-        let parsed = match tp_subs::parse(&body) {
-            Ok(parsed) => parsed,
-            Err(error) => return self.record_subscription_error(&path, &id, error).await,
-        };
-        let node_count = parsed.nodes.len();
+        let node_count;
         {
             let mut records = self.subscriptions.lock().await;
             let Some(index) = records.iter().position(|record| record.id == id.as_str()) else {
                 return Err(not_found(format!("Subscription {id} does not exist")));
             };
-            // Persist the cloned state before replacing the in-memory copy. If writing fails, the
-            // catalog, disk and UI must keep the same previous state. add_subscription and
-            // record_subscription_error use this ordering too.
-            let mut next = records.clone();
-            next[index].nodes = parsed.nodes.iter().map(StoredNode::from).collect();
-            next[index].fetched_at_ms = Some(now_ms());
-            next[index].last_error = None;
-            // save is synchronous, writes a few KiB, and holds no lock across an await point.
+            let parsed = match result {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let previous = records[index].last_error.replace(error.clone());
+                    if let Err(save_error) = write_json(&path, records.as_slice()) {
+                        records[index].last_error = previous;
+                        return Err(save_error);
+                    }
+                    return Err(error);
+                }
+            };
+            node_count = parsed.nodes.len();
+            let refreshed = subs::SubscriptionRecord::fetched(&id, &url, &parsed.nodes);
+            let mut next: Vec<_> = records.iter().collect();
+            next[index] = &refreshed;
+            let mut catalog = self.catalog.lock().await;
             write_json(&path, &next)?;
-            *records = next;
+            records[index] = refreshed;
+            catalog.replace_source(NodeSource::Subscription { id }, parsed.nodes);
         }
-        self.catalog
-            .lock()
-            .await
-            .replace_source(NodeSource::Subscription { id: id.clone() }, parsed.nodes);
         self.log_daemon(
             LogLevel::Info,
             format!(
@@ -180,39 +285,6 @@ impl Shared {
         .await;
         Ok(())
     }
-
-    /// Store last_error and return the same error to the caller.
-    async fn record_subscription_error(
-        &self,
-        path: &Path,
-        id: &SubscriptionId,
-        error: ErrorBody,
-    ) -> Result<(), ErrorBody> {
-        {
-            let mut records = self.subscriptions.lock().await;
-            if let Some(index) = records.iter().position(|record| record.id == id.as_str()) {
-                let mut next = records.clone();
-                next[index].last_error = Some(error.clone());
-                write_json(path, &next)?;
-                *records = next;
-            }
-        }
-        Err(error)
-    }
-}
-
-/// Reload manual nodes on startup independently of subscription files.
-async fn load_imported_nodes_into(config: &DaemonConfig, catalog: &mut Catalog) {
-    let nodes: Vec<tp_subs::ParsedNode> = read_imported_nodes(&config.imported_nodes_path())
-        .await
-        .into_iter()
-        .map(tp_subs::ParsedNode::from)
-        .collect();
-    if nodes.is_empty() {
-        return;
-    }
-    tracing::info!(count = nodes.len(), "Loaded manually imported nodes");
-    catalog.replace_source(NodeSource::Manual, nodes);
 }
 
 /// Read the local subscription file into the catalog.

@@ -800,6 +800,17 @@ struct ConnectionModelTests {
         #expect(model.pendingChange == nil)
     }
 
+    @Test func portalChangeDuringSelectionReloadsAfterAcknowledgement() async throws {
+        let daemon = TestDaemon()
+        let model = try await openPanel(daemon)
+        model.chooseDestination("warsaw")
+        #expect(model.pendingChange == .save("warsaw"))
+        model.portalsChanged()
+        daemon.savedDestination("removed")
+        try await waitUntil { model.catalog.list?.savedNodeID == "removed" }
+        #expect(model.powerAction == nil)
+    }
+
     @Test func pickerKeepsNamesWhileRefreshingAndUsesTheNewSettingsReply() async throws {
         let daemon = TestDaemon()
         let model = try await openPanel(daemon)

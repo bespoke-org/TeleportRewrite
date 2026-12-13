@@ -53,16 +53,44 @@ impl Catalog {
         self.sources.retain(|entry| entry.source != *source);
     }
 
-    /// List nodes in source insertion order, preserving parse order within each source.
-    ///
-    /// A NodeId shared across subscriptions appears only once, attributed to the first source. Probe stays
-    /// None (I3); the caller merges results measured by tp-probe.
+    /// Borrow this source's full connection configs, which may contain credentials.
+    /// Use [`Self::list_from`] for IPC responses.
+    pub fn parsed_nodes_from(&self, source: &NodeSource) -> &[ParsedNode] {
+        self.sources
+            .iter()
+            .find(|entry| &entry.source == source)
+            .map_or(&[], |entry| entry.nodes.as_slice())
+    }
+
+    /// Find every source containing this node, in catalog order.
+    /// Connections use the first match. Deletion checks whether another copy remains.
+    pub fn entries_for<'catalog, 'id>(
+        &'catalog self,
+        id: &'id NodeId,
+    ) -> impl Iterator<Item = (&'catalog NodeSource, &'catalog ParsedNode)> + use<'catalog, 'id>
+    {
+        self.sources.iter().filter_map(move |entry| {
+            let node = entry.nodes.iter().find(|node| &node.id == id)?;
+            Some((&entry.source, node))
+        })
+    }
+
+    /// Return one display summary per node ID, using the first source in catalog order.
     pub fn list(&self) -> Vec<NodeView> {
+        Self::collect_views(&self.sources)
+    }
+
+    /// Return one display summary per node ID in this source, including IDs shared with other sources.
+    pub fn list_from(&self, source: &NodeSource) -> Vec<NodeView> {
+        Self::collect_views(self.sources.iter().filter(|entry| &entry.source == source))
+    }
+
+    fn collect_views<'a>(sources: impl IntoIterator<Item = &'a SourceNodes>) -> Vec<NodeView> {
         let mut seen = std::collections::HashSet::new();
         let mut views = Vec::new();
-        for entry in &self.sources {
+        for entry in sources {
             for node in &entry.nodes {
-                if !seen.insert(node.id.clone()) {
+                if !seen.insert(&node.id) {
                     continue;
                 }
                 views.push(NodeView {
@@ -78,16 +106,14 @@ impl Catalog {
         views
     }
 
-    pub fn get(&self, id: &NodeId) -> Option<&ParsedNode> {
-        self.sources
-            .iter()
-            .flat_map(|entry| entry.nodes.iter())
-            .find(|node| node.id == *id)
+    /// Borrow the first matching connection config in catalog order.
+    pub fn get_parsed(&self, id: &NodeId) -> Option<&ParsedNode> {
+        self.entries_for(id).next().map(|(_, node)| node)
     }
 
     /// Select an existing catalog node without predicting availability. Missing IDs return NotFound.
     pub fn select(&mut self, id: &NodeId) -> Result<(), ErrorBody> {
-        if self.get(id).is_none() {
+        if self.get_parsed(id).is_none() {
             return Err(
                 not_found(format!("Node {id} is absent from the current catalog"))
                     .with_detail(serde_json::json!({ "node_id": id.as_str() })),
@@ -127,7 +153,7 @@ impl Catalog {
 
     /// Convert to the minimal shape used by tp-xrayconf. Return NotFound for a missing ID.
     pub fn outbound_spec(&self, id: &NodeId) -> Result<OutboundSpec, ErrorBody> {
-        let node = self.get(id).ok_or_else(|| {
+        let node = self.get_parsed(id).ok_or_else(|| {
             not_found(format!(
                 "Cannot generate configuration: node {id} is absent from the current catalog"
             ))
@@ -198,12 +224,20 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_node_across_sources_appears_once() {
+    fn filters_sources_before_deduplicating_nodes() {
         let mut catalog = Catalog::new();
         let node = parsed("vless", "a.example.com", "A");
         catalog.replace_source(sub_source("s1"), vec![node.clone()]);
         catalog.replace_source(NodeSource::Manual, vec![node]);
-        assert_eq!(catalog.list().len(), 1);
+        let all = catalog.list();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].source, sub_source("s1"));
+        assert_eq!(catalog.list_from(&sub_source("s1")), all);
+        assert!(catalog.list_from(&sub_source("missing")).is_empty());
+        let manual = catalog.list_from(&NodeSource::Manual);
+        assert_eq!(manual.len(), 1);
+        assert_eq!(manual[0].id, all[0].id);
+        assert_eq!(manual[0].source, NodeSource::Manual);
     }
 
     #[test]
@@ -227,6 +261,8 @@ mod tests {
         let old = parsed("vless", "old.example.com", "OLD");
         catalog.replace_source(sub_source("s1"), vec![old.clone()]);
         catalog.select(&old.id).expect("select");
+        let selected = catalog.get_parsed(&catalog.selected().unwrap());
+        assert_eq!(selected, Some(&old));
         assert!(catalog.selected_view().expect("still present").is_some());
 
         // Refresh removes the old node and replaces it with one with a different hostname.

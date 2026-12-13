@@ -1,7 +1,7 @@
 import Foundation
 
-enum DaemonProtocolError: Error {
-    case invalidLength, unexpectedFrame, handshakeTimeout
+package enum DaemonProtocolError: Error {
+    case invalidLength, unexpectedFrame, handshakeTimeout, unsupportedOperation
 }
 
 struct DaemonRequest: Encodable, Sendable {
@@ -14,12 +14,16 @@ struct DaemonRequest: Encodable, Sendable {
         var clientVersion: String?
         var protocolVersion: UInt32?
         var topics: [String]?
+        var source: Destination.Source?
         var patch: [String: String]?
         var nodeID: String?
         var mode: RunMode?
+        var payload: String?
+        var url: String?
+        var id: String?
 
         private enum CodingKeys: String, CodingKey {
-            case op, topics, patch, mode
+            case op, topics, source, patch, mode, payload, url, id
             case clientVersion = "client_version"
             case protocolVersion = "protocol_version"
             case nodeID = "node_id"
@@ -27,13 +31,34 @@ struct DaemonRequest: Encodable, Sendable {
     }
 
     static func hello(_ version: String) -> Self {
-        Self(id: 1, request: Body(op: "hello", clientVersion: version, protocolVersion: 1))
+        Self(
+            id: 1,
+            request: Body(
+                op: "hello", clientVersion: version, protocolVersion: DaemonProtocol.version))
     }
     static let subscribe = Self(id: 2, request: Body(op: "subscribe", topics: ["state", "notice"]))
     static let status = Self(id: 3, request: Body(op: "status"))
-    static let listNodes = Self(id: 4, request: Body(op: "list_nodes"))
     static let getSettings = Self(id: 5, request: Body(op: "get_settings"))
     static let listSubscriptions = Self(id: 10, request: Body(op: "list_subscriptions"))
+
+    static func listNodes(source: Destination.Source? = nil) -> Self {
+        Self(id: 4, request: Body(op: "list_nodes", source: source))
+    }
+
+    static func portal(_ change: PortalChange) -> Self {
+        switch change {
+        case .importNode(let link):
+            Self(id: 11, request: Body(op: "import_nodes", payload: link))
+        case .addSubscription(let url):
+            Self(id: 12, request: Body(op: "add_subscription", url: url))
+        case .refreshSubscription(let id):
+            Self(id: 13, request: Body(op: "refresh_subscription", id: id))
+        case .deleteNode(let id):
+            Self(id: 14, request: Body(op: "delete_node", nodeID: id))
+        case .deleteSubscription(let id):
+            Self(id: 15, request: Body(op: "delete_subscription", id: id))
+        }
+    }
 
     static func change(_ change: ConnectionChange) -> Self {
         switch change {
@@ -56,6 +81,7 @@ struct DaemonRequest: Encodable, Sendable {
 }
 
 enum DaemonProtocol {
+    static let version: UInt32 = 2
     static let maximumLength = 1_024 * 1_024
 
     static func payloadLength(_ prefix: Data) throws -> Int {
@@ -83,15 +109,18 @@ struct IncomingFrame: Decodable {
     }
 
     enum Reply: Decodable {
-        case hello, subscribed
+        case hello(Set<PortalCapability>)
+        case subscribed
         case status(ConnectionSnapshot)
         case nodes([Destination])
-        case subscriptionHosts([String: String])
+        case subscriptions([PortalSubscription])
         case settings(String?)
+        case nodesImported([String])
+        case subscriptionAdded(String)
         case ok, accepted
 
         private enum CodingKeys: String, CodingKey {
-            case result, topics, nodes, subscriptions
+            case result, topics, nodes, subscriptions, capabilities, ids, id
             case protocolVersion = "protocol_version"
             case selectedNode = "selected_node"
         }
@@ -99,8 +128,10 @@ struct IncomingFrame: Decodable {
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             switch try values.decode(String.self, forKey: .result) {
-            case "hello" where try values.decode(UInt32.self, forKey: .protocolVersion) == 1:
-                self = .hello
+            case "hello"
+            where try values.decode(UInt32.self, forKey: .protocolVersion) == DaemonProtocol.version:
+                let capabilities = try values.decode([String].self, forKey: .capabilities)
+                self = .hello(Set(capabilities.compactMap(PortalCapability.init(rawValue:))))
             case "subscribed"
             where try values.decode([String].self, forKey: .topics).contains("state"):
                 self = .subscribed
@@ -109,19 +140,14 @@ struct IncomingFrame: Decodable {
             case "nodes":
                 self = .nodes(try values.decode([Destination].self, forKey: .nodes))
             case "subscriptions":
-                struct Subscription: Decodable {
-                    let id: String
-                    let url: String
-                }
-                // Subscription links can contain credentials. Only keep the host for display.
-                let subscriptions = try values.decode([Subscription].self, forKey: .subscriptions)
-                var hosts = [String: String]()
-                for subscription in subscriptions {
-                    hosts[subscription.id] = URLComponents(string: subscription.url)?.host
-                }
-                self = .subscriptionHosts(hosts)
+                self = .subscriptions(
+                    try values.decode([PortalSubscription].self, forKey: .subscriptions))
             case "settings":
                 self = .settings(try values.decodeIfPresent(String.self, forKey: .selectedNode))
+            case "nodes_imported":
+                self = .nodesImported(try values.decode([String].self, forKey: .ids))
+            case "subscription_added":
+                self = .subscriptionAdded(try values.decode(String.self, forKey: .id))
             case "ok": self = .ok
             case "accepted": self = .accepted
             default:

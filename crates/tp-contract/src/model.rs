@@ -336,6 +336,8 @@ pub enum Capability {
     /// Listing existing subscriptions, fetching remote sources and importing pasted nodes correspond to
     /// three separate UI actions. Importing pasted nodes runs locally.
     NodeImport,
+    /// Remove a standalone import or a remote subscription.
+    PortalDeletion,
 }
 
 /// Subscription topics. Sending only requested event types reduces unnecessary work and power consumption.

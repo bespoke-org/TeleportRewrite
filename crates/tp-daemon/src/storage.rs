@@ -15,7 +15,7 @@ impl DaemonConfig {
     pub fn active_config_path(&self) -> PathBuf {
         self.state_dir.join("xray.json")
     }
-    // TODO: Write xray.json and imported-nodes.json atomically with mode 0600 in a private state directory.
+    // TODO: Write xray.json atomically with mode 0600 in a private state directory.
     pub(crate) fn write_xray_config(&self, json: &str) -> Result<(), ErrorBody> {
         let path = self.active_config_path();
         // Bootstrap already created and locked the directory. Finish this small write in
@@ -89,46 +89,34 @@ impl From<StoredNode> for tp_subs::ParsedNode {
     }
 }
 
-/// Merge by node ID, keeping the first occurrence, and return the merged list and number of
-/// additions. Pure for unit tests.
+/// Keep the first occurrence of each ID and report only what this request inserted.
 pub(crate) fn merge_imported(
-    existing: Vec<StoredNode>,
+    mut existing: Vec<StoredNode>,
     parsed: Vec<tp_subs::ParsedNode>,
-) -> (Vec<StoredNode>, usize) {
+) -> (Vec<StoredNode>, Vec<NodeId>) {
     let mut seen: std::collections::HashSet<String> =
         existing.iter().map(|node| node.id.clone()).collect();
-    let mut merged = existing;
-    let mut added = 0usize;
+    let mut ids = Vec::new();
     for node in parsed {
         if seen.insert(node.id.as_str().to_string()) {
-            merged.push(StoredNode::from(&node));
-            added += 1;
+            existing.push(StoredNode::from(&node));
+            ids.push(node.id);
         }
     }
-    (merged, added)
+    (existing, ids)
 }
 
-/// Read manual imports. A missing file is normal on first startup. A corrupt file starts empty and
-/// logs an error without preventing startup.
-pub(crate) async fn read_imported_nodes(path: &Path) -> Vec<StoredNode> {
-    match tokio::fs::read(path).await {
-        Ok(bytes) => match serde_json::from_slice::<Vec<StoredNode>>(&bytes) {
-            Ok(nodes) => nodes,
-            Err(error) => {
-                tracing::error!(
-                    error = %error,
-                    path = %path.display(),
-                    "Manual node file is corrupt. Starting with an empty manual list. Importing again will overwrite the file."
-                );
-                Vec::new()
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => {
-            tracing::error!(error = %error, path = %path.display(), "Could not read manual node file");
-            Vec::new()
-        }
-    }
+/// Only a missing file means there is no saved data. Never overwrite an unreadable list.
+pub(super) async fn read_records<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<Vec<T>, ErrorBody> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(file_error(path, error)),
+    };
+    // A decoding error can include the provider's raw data.
+    serde_json::from_slice(&bytes).map_err(|_| file_error(path, "Invalid saved portal data"))
 }
 
 pub(crate) fn file_error(path: &Path, error: impl std::fmt::Display) -> ErrorBody {
@@ -151,46 +139,11 @@ pub(crate) fn write_json(
         .mode(0o600)
         .open(&tmp)
         .map_err(|e| file_error(&tmp, e))?;
-    file.write_all(&bytes).map_err(|e| file_error(&tmp, e))?;
-    fs::rename(&tmp, path).map_err(|e| file_error(path, e))
-}
-
-/// Write to a temporary file and rename atomically so a crash cannot leave partial JSON.
-pub(crate) async fn save_imported_nodes(
-    path: &Path,
-    nodes: &[StoredNode],
-) -> Result<(), ErrorBody> {
-    if let Some(dir) = path.parent() {
-        tokio::fs::create_dir_all(dir).await.map_err(|error| {
-            ErrorBody::new(
-                ErrorCode::Io,
-                format!(
-                    "Could not create state directory {}: {error}",
-                    dir.display()
-                ),
-            )
-        })?;
+    let result = file.write_all(&bytes).and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    let body = serde_json::to_vec_pretty(nodes).map_err(|error| {
-        ErrorBody::new(
-            ErrorCode::Internal,
-            format!("Could not serialize imported nodes: {error}"),
-        )
-    })?;
-    let tmp = path.with_extension("json.tmp");
-    tokio::fs::write(&tmp, &body).await.map_err(|error| {
-        ErrorBody::new(
-            ErrorCode::Io,
-            format!("Could not write {}: {error}", tmp.display()),
-        )
-    })?;
-    tokio::fs::rename(&tmp, path).await.map_err(|error| {
-        ErrorBody::new(
-            ErrorCode::Io,
-            format!("Could not atomically replace {}: {error}", path.display()),
-        )
-    })?;
-    Ok(())
+    result.map_err(|e| file_error(path, e))
 }
 
 #[cfg(test)]
@@ -218,17 +171,18 @@ mod tests {
     fn merge_imported_keeps_existing_and_dedupes_by_id() {
         let node = parsed("new.example.com");
         let (merged, added) = merge_imported(vec![stored("keep")], vec![node.clone()]);
-        assert_eq!(added, 1, "new node must count as an addition");
+        assert_eq!(added, std::slice::from_ref(&node.id));
         assert_eq!(merged.len(), 2, "previous imports must survive");
 
         // Importing an existing ID again does not duplicate it or count as an addition.
         let (again, added_again) = merge_imported(merged, vec![node.clone()]);
-        assert_eq!(
-            added_again, 0,
-            "repeat import must not count as an addition"
-        );
+        assert!(added_again.is_empty());
         assert_eq!(again.len(), 2);
         assert!(again.iter().any(|n| n.id == node.id.as_str()));
+        let one = parsed("one.example");
+        let two = parsed("two.example");
+        let (_, batch) = merge_imported(again, vec![two.clone(), node, one.clone(), two.clone()]);
+        assert_eq!(batch, [two.id, one.id]);
     }
 
     #[test]

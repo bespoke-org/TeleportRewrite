@@ -1,4 +1,5 @@
 //! Local client protocol and event delivery.
+use crate::catalog::PortalSource;
 use crate::subs;
 use crate::{
     session::{Handle, Intent},
@@ -37,6 +38,7 @@ impl Shared {
                 // Advertise curl-based remote fetching separately from local NodeImport; they have
                 // different network requirements.
                 Capability::SubscriptionFetch,
+                Capability::PortalDeletion,
             ],
             pid: std::process::id(),
             started_at_ms: self.started_at_ms,
@@ -136,9 +138,14 @@ async fn dispatch(
             Response::Subscribed { topics }
         }
         Request::Status => Response::Status(session.status().await),
-        Request::ListNodes => Response::Nodes {
-            nodes: shared.list_nodes().await,
-        },
+        Request::ListNodes { source } => {
+            let catalog = shared.catalog.lock().await;
+            let nodes = match source {
+                Some(source) => catalog.list_from(&source),
+                None => catalog.list(),
+            };
+            Response::Nodes { nodes }
+        }
         Request::Connect { node_id, mode } => {
             session.start(node_id, Intent::Connect(mode)).await?;
             Response::Accepted
@@ -169,14 +176,20 @@ async fn dispatch(
                 .map(subs::view)
                 .collect(),
         },
-        Request::ImportNodes { payload } => {
-            shared.import_nodes(payload).await?;
+        Request::DeleteNode { node_id } => {
+            session.delete(PortalSource::Manual(node_id)).await?;
             Response::Ok
         }
-        Request::AddSubscription { url } => {
-            shared.add_subscription(url).await?;
+        Request::DeleteSubscription { id } => {
+            session.delete(PortalSource::Subscription(id)).await?;
             Response::Ok
         }
+        Request::ImportNodes { payload } => Response::NodesImported {
+            ids: shared.import_nodes(payload).await?,
+        },
+        Request::AddSubscription { url } => Response::SubscriptionAdded {
+            id: shared.add_subscription(url).await?,
+        },
         Request::RefreshSubscription { id } => {
             shared.refresh_subscription(id).await?;
             Response::Ok

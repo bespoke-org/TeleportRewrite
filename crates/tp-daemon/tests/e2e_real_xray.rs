@@ -14,8 +14,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::error::RecvError;
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::{
-    Capability, ConnectionView, LogLevel, NodeSource, ProbeResult, RunMode, Stage, SubscriptionId,
-    SubscriptionView,
+    Capability, ConnectionView, LogLevel, NodeId, NodeSource, NodeView, ProbeResult, RunMode,
+    SettingsPatch, Stage, SubscriptionId, SubscriptionView,
 };
 use tp_contract::protocol::{Event, Request, Response};
 use tp_daemon::{Daemon, DaemonConfig};
@@ -340,25 +340,15 @@ impl ControlHarness {
     /// Write a supplied local_subscription as --subscription-file so the startup catalog contains
     /// "local". Refresh must reject an existing local record.
     async fn start(tag: &str, local_subscription: Option<&str>) -> ControlHarness {
-        ControlHarness::start_with_saved_subscriptions(tag, local_subscription, None).await
+        let dir = temp_dir(tag);
+        if let Some(body) = local_subscription {
+            std::fs::write(dir.join("subscription.txt"), body).unwrap();
+        }
+        Self::start_in(dir).await
     }
 
-    /// Seed subscriptions.json to simulate a previous run. When --subscription-file is missing,
-    /// startup must remove the local record and its nodes from the catalog.
-    async fn start_with_saved_subscriptions(
-        tag: &str,
-        local_subscription: Option<&str>,
-        saved_subscriptions: Option<&str>,
-    ) -> ControlHarness {
-        let dir = temp_dir(tag);
+    async fn start_in(dir: PathBuf) -> ControlHarness {
         let subscription_file = dir.join("subscription.txt");
-        if let Some(body) = local_subscription {
-            std::fs::write(&subscription_file, body).expect("write local subscription file");
-        }
-        if let Some(state) = saved_subscriptions {
-            std::fs::write(dir.join("subscriptions.json"), state)
-                .expect("write subscription state file");
-        }
         let socket_path = dir.join("daemon.sock");
         let daemon = Daemon::bootstrap(DaemonConfig {
             socket_path: socket_path.clone(),
@@ -407,15 +397,32 @@ impl ControlHarness {
     }
 }
 
+async fn list_nodes(client: &tp_ipc::Client) -> Vec<NodeView> {
+    match client
+        .request(Request::ListNodes { source: None })
+        .await
+        .expect("ListNodes")
+    {
+        Response::Nodes { nodes } => nodes,
+        other => panic!("ListNodes expected Nodes, got {other:?}"),
+    }
+}
+
+fn select_node(id: &NodeId) -> Request {
+    Request::PatchSettings {
+        patch: SettingsPatch {
+            selected_node: Some(id.clone()),
+            ..Default::default()
+        },
+    }
+}
+
 /// A stale switch must not select a node or start a proxy after the tunnel has stopped.
 #[tokio::test]
 async fn disconnected_switch_is_rejected() {
     let source = format!("vless://{UUID_1}@127.0.0.1:443?encryption=none#Test");
     let harness = ControlHarness::start("idle-switch", Some(&source)).await;
-    let Response::Nodes { nodes } = harness.client.request(Request::ListNodes).await.unwrap()
-    else {
-        panic!("expected nodes")
-    };
+    let nodes = list_nodes(&harness.client).await;
     let switch = Request::SwitchNode {
         node_id: nodes[0].id.clone(),
     };
@@ -436,19 +443,12 @@ async fn disconnected_switch_is_rejected() {
 async fn failed_destination_save_keeps_the_previous_selection() {
     let source = format!("vless://{UUID_1}@127.0.0.1:443?encryption=none#Test");
     let harness = ControlHarness::start("pick-save", Some(&source)).await;
-    let Response::Nodes { nodes } = harness.client.request(Request::ListNodes).await.unwrap()
-    else {
-        panic!("expected nodes")
-    };
+    let nodes = list_nodes(&harness.client).await;
     let id = nodes[0].id.clone();
     std::fs::create_dir(harness.dir.join("settings.json")).unwrap(); // Reject atomic replacement.
 
-    let patch = tp_contract::model::SettingsPatch {
-        selected_node: Some(id.clone()),
-        ..Default::default()
-    };
     for request in [
-        Request::PatchSettings { patch },
+        select_node(&id),
         Request::Connect {
             node_id: id,
             mode: RunMode::Tun,
@@ -466,6 +466,17 @@ async fn failed_destination_save_keeps_the_previous_selection() {
         assert_eq!(settings.selected_node, None);
     }
     harness.shutdown().await;
+}
+
+async fn add_subscription(client: &tp_ipc::Client, url: &str) -> SubscriptionId {
+    match client
+        .request(Request::AddSubscription { url: url.into() })
+        .await
+        .expect("AddSubscription response")
+    {
+        Response::SubscriptionAdded { id } => id,
+        other => panic!("AddSubscription expected SubscriptionAdded, got {other:?}"),
+    }
 }
 
 /// Check the response variant here so the tests can focus on the list contents.
@@ -495,7 +506,7 @@ async fn probe_reports_xray_diagnostic_for_config_on_stdin() {
         working_dir: dir.clone(),
         config_json,
         targets: vec![tp_probe::ProbeTarget {
-            node_id: tp_contract::model::NodeId::new("local"),
+            node_id: NodeId::new("local"),
             socks_addr: "127.0.0.1:0".parse().unwrap(),
         }],
     };
@@ -637,10 +648,7 @@ async fn real_xray_end_to_end() {
     }
 
     let mut events = client.events();
-    let nodes = match client.request(Request::ListNodes).await.expect("ListNodes") {
-        Response::Nodes { nodes } => nodes,
-        other => panic!("ListNodes expected Nodes, got {other:?}"),
-    };
+    let nodes = list_nodes(&client).await;
     assert_eq!(
         nodes.len(),
         2,
@@ -670,18 +678,15 @@ async fn real_xray_end_to_end() {
         })
         .await
         .expect("ImportNodes response");
-    assert!(
-        matches!(response, Response::Ok),
-        "import must succeed, got {response:?}"
-    );
-    let imported = match client.request(Request::ListNodes).await.expect("ListNodes") {
-        Response::Nodes { nodes } => nodes,
-        other => panic!("ListNodes expected Nodes, got {other:?}"),
+    let Response::NodesImported { ids } = response else {
+        panic!("import must return node IDs, got {response:?}");
     };
+    assert_eq!(ids.len(), 1);
+    let imported = list_nodes(&client).await;
     assert!(
-        imported
-            .iter()
-            .any(|node| node.name == "ImportedNode" && node.source == NodeSource::Manual),
+        imported.iter().any(|node| node.id == ids[0]
+            && node.name == "ImportedNode"
+            && node.source == NodeSource::Manual),
         "imported node must appear in the catalog under Manual: {imported:?}"
     );
     assert_eq!(
@@ -873,7 +878,7 @@ async fn real_xray_end_to_end() {
     // Exercise quiet startup separately from the earlier log forwarding assertion.
     let reply = client
         .request(Request::PatchSettings {
-            patch: tp_contract::model::SettingsPatch {
+            patch: SettingsPatch {
                 log_level: Some(LogLevel::Error),
                 ..Default::default()
             },
@@ -1012,15 +1017,7 @@ async fn remote_subscription_add_list_and_refresh() {
     let url = format!("http://{origin}/sub");
 
     // ---- 1. AddSubscription -------------------------------------------------
-    let response = harness
-        .client
-        .request(Request::AddSubscription { url: url.clone() })
-        .await
-        .expect("AddSubscription response");
-    assert!(
-        matches!(response, Response::Ok),
-        "adding subscription must succeed, got {response:?}"
-    );
+    let id = add_subscription(&harness.client, &url).await;
     // A cache hit or old file would not increment the origin's counter.
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -1036,10 +1033,8 @@ async fn remote_subscription_add_list_and_refresh() {
     );
     let remote = views
         .iter()
-        .find(|view| view.id.as_str() == "sub-1")
-        .unwrap_or_else(|| {
-            panic!("new subscription must be sub-1 (local is not numbered): {views:?}")
-        });
+        .find(|view| view.id == id)
+        .expect("the added subscription must appear in the list");
     assert_eq!(
         remote.url, url,
         "list must return the URL supplied by the user"
@@ -1061,24 +1056,14 @@ async fn remote_subscription_add_list_and_refresh() {
     );
 
     // Fetched nodes must enter the catalog under their subscription for grouping in the UI.
-    let nodes = match harness
-        .client
-        .request(Request::ListNodes)
-        .await
-        .expect("ListNodes")
-    {
-        Response::Nodes { nodes } => nodes,
-        other => panic!("ListNodes expected Nodes, got {other:?}"),
-    };
-    let source = NodeSource::Subscription {
-        id: SubscriptionId::new("sub-1"),
-    };
+    let nodes = list_nodes(&harness.client).await;
+    let source = NodeSource::Subscription { id: id.clone() };
     for name in ["remote-1", "remote-2"] {
         assert!(
             nodes
                 .iter()
                 .any(|node| node.name == name && node.source == source),
-            "remote node {name} must appear under sub-1: {nodes:?}"
+            "remote node {name} must appear under {id}: {nodes:?}"
         );
     }
     assert!(
@@ -1094,15 +1079,10 @@ async fn remote_subscription_add_list_and_refresh() {
     // 2. Refresh and check for a second HTTP request.
     let response = harness
         .client
-        .request(Request::RefreshSubscription {
-            id: SubscriptionId::new("sub-1"),
-        })
+        .request(Request::RefreshSubscription { id: id.clone() })
         .await
         .expect("RefreshSubscription response");
-    assert!(
-        matches!(response, Response::Ok),
-        "refresh must succeed, got {response:?}"
-    );
+    assert_eq!(response, Response::Ok);
     assert_eq!(
         hits.load(Ordering::SeqCst),
         2,
@@ -1111,8 +1091,8 @@ async fn remote_subscription_add_list_and_refresh() {
     let views = list_subscriptions(&harness.client).await;
     let remote = views
         .iter()
-        .find(|view| view.id.as_str() == "sub-1")
-        .expect("sub-1 must remain listed after refresh");
+        .find(|view| view.id == id)
+        .expect("refresh must preserve the subscription ID");
     assert_eq!(
         remote.node_count, 2,
         "refresh should still return two nodes: {remote:?}"
@@ -1218,26 +1198,198 @@ async fn saved_local_subscription_is_pruned_when_the_file_is_gone() {
         "last_error": null
       }
     ]"#;
-    let harness =
-        ControlHarness::start_with_saved_subscriptions("subs-stale", None, Some(saved)).await;
+    let dir = temp_dir("subs-stale");
+    std::fs::write(dir.join("subscriptions.json"), saved).unwrap();
+    let harness = ControlHarness::start_in(dir).await;
 
     assert!(
         list_subscriptions(&harness.client).await.is_empty(),
         "remove the local record when the subscription file no longer exists"
     );
-    let nodes = match harness
-        .client
-        .request(Request::ListNodes)
-        .await
-        .expect("ListNodes")
-    {
-        Response::Nodes { nodes } => nodes,
-        other => panic!("ListNodes expected Nodes, got {other:?}"),
-    };
+    let nodes = list_nodes(&harness.client).await;
     assert!(
         nodes.is_empty(),
         "nodes must not outlive their subscription record: {nodes:?}"
     );
 
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_startup_reads_protect_both_files_until_they_can_be_loaded() {
+    let dir = temp_dir("unreadable-portals");
+    let manual = dir.join("imported-nodes.json");
+    let remote = dir.join("subscriptions.json");
+    let local = "trojan://fake@local.example:443#Local";
+    std::fs::write(dir.join("subscription.txt"), local).unwrap();
+    std::fs::write(&manual, "[").unwrap();
+    std::fs::write(&remote, "[").unwrap();
+    let harness = ControlHarness::start_in(dir).await;
+    let client = &harness.client;
+    let import = Request::ImportNodes {
+        payload: "trojan://fake@manual.example:443#New".into(),
+    };
+    let (origin, _) =
+        start_subscription_server("trojan://fake@remote.example:443#NewRemote".into());
+    let url = format!("http://{origin}/feed");
+    for request in [
+        import.clone(),
+        Request::AddSubscription { url: url.clone() },
+    ] {
+        assert_eq!(
+            client.request(request).await.unwrap_err().code,
+            ErrorCode::Io
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&manual).unwrap(), "[");
+    assert_eq!(std::fs::read_to_string(&remote).unwrap(), "[");
+    assert_eq!(list_nodes(client).await[0].name, "Local");
+
+    // Restore the original files while the daemon is still running.
+    let old = tp_subs::parse_links("trojan://fake@old.example:443#Old").unwrap();
+    std::fs::write(&manual, serde_json::to_vec(&old).unwrap()).unwrap();
+    let remote_nodes = tp_subs::parse_links("trojan://fake@saved.example:443#OldRemote").unwrap();
+    let saved = serde_json::json!([{"id":"previous","url":url,"nodes":remote_nodes}]);
+    std::fs::write(&remote, saved.to_string()).unwrap();
+    client.request(import).await.unwrap();
+    add_subscription(client, &url).await;
+    assert_eq!(list_subscriptions(client).await.len(), 3);
+    let mut names: Vec<_> = list_nodes(client)
+        .await
+        .into_iter()
+        .map(|n| n.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Local", "New", "NewRemote", "Old", "OldRemote"]);
+    for (path, count) in [(manual, 2), (remote, 3)] {
+        let records: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(records.len(), count);
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn deleting_shared_subscription_preserves_the_other_source_and_its_selection() {
+    let harness = ControlHarness::start("delete-shared", None).await;
+    let client = &harness.client;
+    let (origin, _) = start_subscription_server("trojan://fake@shared.example:443#First".into());
+    let url = format!("http://{origin}/feed");
+    let first_id = add_subscription(client, &url).await;
+    let second_id = add_subscription(client, &url).await;
+    let nodes = list_nodes(client).await;
+    assert_eq!(nodes.len(), 1);
+    let node_id = nodes[0].id.clone();
+    let second = NodeSource::Subscription {
+        id: second_id.clone(),
+    };
+    let Response::Nodes { nodes: filtered } = client
+        .request(Request::ListNodes {
+            source: Some(second.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected nodes from second subscription")
+    };
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].source, second);
+    let select = select_node(&node_id);
+    client.request(select.clone()).await.unwrap();
+    let single = Request::DeleteNode {
+        node_id: node_id.clone(),
+    };
+    assert_eq!(
+        client.request(single).await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    let delete = |id| Request::DeleteSubscription { id };
+    client.request(delete(first_id.clone())).await.unwrap();
+    // The full catalog now matches the second subscription's original view.
+    assert_eq!(list_nodes(client).await, filtered);
+    let settings = harness.dir.join("settings.json");
+    assert_eq!(
+        tp_settings::load(&settings).unwrap().selected_node,
+        Some(node_id)
+    );
+    client.request(delete(second_id.clone())).await.unwrap();
+    assert_eq!(tp_settings::load(&settings).unwrap().selected_node, None);
+    assert_eq!(
+        std::fs::read_to_string(harness.dir.join("subscriptions.json")).unwrap(),
+        "[]"
+    );
+    assert_eq!(
+        client.request(select).await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
+
+    // A delayed request for an old ID must not touch the new subscription.
+    let replacement = add_subscription(client, &url).await;
+    for id in [first_id, second_id] {
+        assert_eq!(
+            client.request(delete(id)).await.unwrap_err().code,
+            ErrorCode::NotFound
+        );
+    }
+    assert_eq!(list_subscriptions(client).await[0].id, replacement);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_import_reply_does_not_commit_nodes() {
+    let harness = ControlHarness::start("import-size", None).await;
+    // A long label fits in a request but expands when encoded in a base64url ID.
+    let payload = format!("trojan://fake@manual.example:443#{}", "a".repeat(800_000));
+    let error = harness
+        .client
+        .request(Request::ImportNodes { payload })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(!harness.dir.join("imported-nodes.json").exists());
+    assert!(list_nodes(&harness.client).await.is_empty());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_delete_keeps_the_portal_and_reflects_each_saved_change() {
+    let harness = ControlHarness::start("delete-failed", None).await;
+    let client = &harness.client;
+    client
+        .request(Request::ImportNodes {
+            payload: "trojan://fake@manual.example:443#Manual".into(),
+        })
+        .await
+        .unwrap();
+    let nodes = list_nodes(client).await;
+    let node_id = nodes[0].id.clone();
+    client.request(select_node(&node_id)).await.unwrap();
+    let settings = harness.dir.join("settings.json");
+    let catalog = harness.dir.join("imported-nodes.json");
+    let original = std::fs::read(&catalog).unwrap();
+    let delete = Request::DeleteNode {
+        node_id: node_id.clone(),
+    };
+    // Block each atomic rename in turn. Only the second failure leaves the portal unselected.
+    for (path, expected) in [(&settings, Some(node_id)), (&catalog, None)] {
+        let backup = path.with_extension("original");
+        std::fs::rename(path, &backup).unwrap();
+        std::fs::create_dir(path).unwrap();
+        assert_eq!(
+            client.request(delete.clone()).await.unwrap_err().code,
+            ErrorCode::Io
+        );
+        std::fs::remove_dir(path).unwrap();
+        std::fs::rename(backup, path).unwrap();
+
+        let saved = tp_settings::load(&settings).unwrap();
+        assert_eq!(saved.selected_node, expected);
+        assert_eq!(
+            client.request(Request::GetSettings).await.unwrap(),
+            Response::Settings(saved.view())
+        );
+        assert_eq!(std::fs::read(&catalog).unwrap(), original);
+        assert_eq!(list_nodes(client).await, nodes);
+    }
     harness.shutdown().await;
 }

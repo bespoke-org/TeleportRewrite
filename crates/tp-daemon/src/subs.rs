@@ -26,8 +26,6 @@
 //! `tests/e2e_real_xray.rs` exercise fetching, parsing and catalog updates against a local HTTP
 //! server, so CI can run them without public internet access.
 
-use std::path::Path;
-
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
 use tp_contract::model::{SubscriptionId, SubscriptionView};
 
@@ -45,7 +43,7 @@ const USER_AGENT: &str = concat!("Teleport/", env!("CARGO_PKG_VERSION"));
 /// Full on-disk subscription record.
 /// The URL may contain tokens. Keep it within the state file, memory and SubscriptionView. Use
 /// redact_url for all logs and errors.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SubscriptionRecord {
     pub(crate) id: String,
     /// Original user-supplied URL, including any tokens.
@@ -61,42 +59,16 @@ pub(crate) struct SubscriptionRecord {
     pub(crate) last_error: Option<ErrorBody>,
 }
 
-/// Load the records. A missing file means no subscriptions on first launch. Log corrupt data and
-/// start with an empty list.
-pub(crate) async fn load(path: &Path) -> Vec<SubscriptionRecord> {
-    match tokio::fs::read(path).await {
-        Ok(bytes) => match serde_json::from_slice::<Vec<SubscriptionRecord>>(&bytes) {
-            Ok(records) => records,
-            Err(error) => {
-                tracing::error!(
-                    error = %error,
-                    path = %path.display(),
-                    "Subscription state file is corrupt. Showing an empty list. Adding subscriptions will replace it."
-                );
-                Vec::new()
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => {
-            tracing::error!(error = %error, path = %path.display(), "Could not read subscription state file");
-            Vec::new()
+impl SubscriptionRecord {
+    pub(super) fn fetched(id: &SubscriptionId, url: &str, nodes: &[tp_subs::ParsedNode]) -> Self {
+        Self {
+            id: id.to_string(),
+            url: url.to_owned(),
+            fetched_at_ms: Some(crate::now_ms()),
+            nodes: nodes.iter().map(StoredNode::from).collect(),
+            last_error: None,
         }
     }
-}
-
-/// Generate sub-<n> using one more than the highest existing number so IDs survive restarts.
-pub(crate) fn next_id(records: &[SubscriptionRecord]) -> String {
-    let mut max = 0u32;
-    for record in records {
-        let number = record
-            .id
-            .strip_prefix("sub-")
-            .and_then(|rest| rest.parse::<u32>().ok());
-        if let Some(number) = number {
-            max = max.max(number);
-        }
-    }
-    format!("sub-{}", max + 1)
 }
 
 /// Build the UI view and derive the count from the stored nodes.
@@ -367,19 +339,6 @@ mod tests {
     }
 
     #[test]
-    fn next_id_keeps_numbering_stable_across_restarts() {
-        assert_eq!(next_id(&[]), "sub-1");
-        let records = vec![
-            record("sub-1", "https://a.com"),
-            record("sub-3", "https://b.com"),
-        ];
-        assert_eq!(next_id(&records), "sub-4");
-        // The local file subscription does not participate in sub-<n> numbering.
-        let with_local = vec![record("local", "/tmp/subscription.txt")];
-        assert_eq!(next_id(&with_local), "sub-1");
-    }
-
-    #[test]
     fn view_reports_the_real_node_count() {
         let mut one = record("sub-1", "https://a.com");
         let nodes = tp_subs::parse_links("trojan://test@a.example.com:443#n1").unwrap();
@@ -413,7 +372,9 @@ mod tests {
             "subscription state with tokens must have mode 0600"
         );
 
-        let back = load(&path).await;
+        let back = crate::storage::read_records::<SubscriptionRecord>(&path)
+            .await
+            .unwrap();
         assert_eq!(
             back, records,
             "reloaded records must match the saved records"

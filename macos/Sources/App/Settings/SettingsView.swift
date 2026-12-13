@@ -24,7 +24,8 @@ struct SettingsView: View {
         VStack(spacing: 0) {
             switch page {
             case .general: GeneralSettings(model: model)
-            case .portals, .routing, .diagnostics: Color.clear.frame(height: 280)
+            case .portals: PortalsSettings(store: model.portals)
+            case .routing, .diagnostics: Color.clear.frame(height: 280)
             }
         }
         .contentShape(Rectangle())

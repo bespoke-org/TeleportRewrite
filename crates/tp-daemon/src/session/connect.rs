@@ -1,7 +1,7 @@
 //! Prepare the selected mode, launch one core and publish readiness after the last required step.
 
 use super::{Core, Session};
-use crate::{helper::HelperClient, logs, now_ms};
+use crate::{catalog::PortalSource, helper::HelperClient, logs, now_ms};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
@@ -98,9 +98,9 @@ impl Session {
         let socks_addr = parse_loopback_addr(&settings.socks_listen, "SOCKS listen address")?;
         let api_addr = api_addr_for(socks_addr)?;
         let xray_bin = self.shared.config.resolve_xray_bin()?;
-        let (selected, endpoint) = {
+        let (selected, endpoint, source) = {
             let catalog = self.shared.catalog.lock().await;
-            let node = catalog.get(&node_id).ok_or_else(|| {
+            let (source, node) = catalog.entries_for(&node_id).next().ok_or_else(|| {
                 ErrorBody::new(
                     ErrorCode::NotFound,
                     "The selected destination is no longer in the catalog",
@@ -112,6 +112,7 @@ impl Session {
                     outbound: node.outbound.clone(),
                 },
                 node.endpoint.clone(),
+                PortalSource::for_node(&node_id, source),
             )
         };
 
@@ -150,6 +151,7 @@ impl Session {
         let tunnel = tunnel.map(|(tunnel, _fd)| tunnel);
         let logs = tokio::spawn(logs::pump_logs(Arc::clone(&self.shared), process.logs()));
         let core = self.core.insert(Core {
+            source,
             process,
             logs,
             stats: None,

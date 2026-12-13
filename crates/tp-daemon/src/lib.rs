@@ -129,6 +129,14 @@ impl Shared {
 
     async fn patch_settings(&self, patch: &SettingsPatch) -> Result<(), ErrorBody> {
         {
+            // Check and save under the same catalog lock as deletion. A stale picker must
+            // not restore a selected ID after its last source has been removed.
+            let catalog = self.catalog.lock().await;
+            if let Some(node) = &patch.selected_node {
+                if catalog.get_parsed(node).is_none() {
+                    return Err(tp_contract::error::not_found("Portal not found"));
+                }
+            }
             let mut settings = self.settings.lock().await;
             let mut next = settings.clone();
             next.apply_patch(patch);
@@ -174,6 +182,7 @@ impl Daemon {
         }
 
         let (catalog, subscriptions) = catalog::load(&config).await;
+        let node_count = catalog.list().len();
         let shared = Arc::new(Shared {
             _state_dir_lock: directory,
             config,
@@ -186,7 +195,6 @@ impl Daemon {
             started_at_ms: now_ms(),
         });
 
-        let node_count = shared.list_nodes().await.len();
         shared
             .log_daemon(
                 LogLevel::Info,

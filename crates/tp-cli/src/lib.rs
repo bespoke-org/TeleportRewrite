@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use tokio::sync::broadcast;
-use tp_contract::error::{bad_request, internal, ErrorBody, ErrorCode};
+use tp_contract::error::{bad_request, internal, unsupported, ErrorBody, ErrorCode};
 use tp_contract::model::{
-    Capability, ConnectionView, LogLevel, NodeId, NodeSource, NoticeSeverity, ProbeResult, RunMode,
+    Capability, ConnectionView, LogLevel, NodeId, NoticeSeverity, ProbeResult, RunMode,
     SettingsPatch, SettingsView, Stage, SubscriptionId,
 };
 use tp_contract::protocol::{Event, Request, Response};
@@ -107,6 +107,10 @@ pub enum CliCommand {
         /// Subscription ID from the first column of `tp-cli subscriptions`.
         id: String,
     },
+    /// Delete one manually imported node by ID.
+    DeleteNode { node: String },
+    /// Delete a remote subscription and its cached nodes.
+    DeleteSubscription { id: String },
     /// Import pasted node definitions or share links. Parses locally without network access.
     ImportNodes {
         /// Node text, or `-` to read from stdin. Use a pipe for subscriptions that exceed command-line
@@ -131,7 +135,10 @@ pub async fn run(cli: Cli) -> i32 {
         Ok(code) => code,
         Err(error) => {
             report_error(&error, cli.json);
-            1
+            match error.code {
+                ErrorCode::Unsupported => 2,
+                _ => 1,
+            }
         }
     }
 }
@@ -186,18 +193,19 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             client.close().await;
             Ok(0)
         }
-        // The daemon advertises `subscription_fetch`, so send the request. Preserve daemon errors and print
-        // only the host because URLs often contain tokens.
         CliCommand::AddSubscription { url } => {
             let client = connect(cli).await?;
-            let outcome = client
+            let reply = client
                 .request(Request::AddSubscription { url: url.clone() })
                 .await?;
-            expect_ok(outcome)?;
-            println!(
-                "Added subscription {}. Use `tp-cli subscriptions` to see its node count.",
-                redact_url(url)
-            );
+            let Response::SubscriptionAdded { id } = &reply else {
+                return Err(unexpected("add-subscription", &reply));
+            };
+            if cli.json {
+                print_json(&reply)?;
+            } else {
+                println!("Added subscription {id}.");
+            }
             client.close().await;
             Ok(0)
         }
@@ -215,21 +223,36 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             client.close().await;
             Ok(0)
         }
+        CliCommand::DeleteNode { node } => {
+            delete(
+                cli,
+                Request::DeleteNode {
+                    node_id: NodeId::new(node.clone()),
+                },
+            )
+            .await
+        }
+        CliCommand::DeleteSubscription { id } => {
+            delete(
+                cli,
+                Request::DeleteSubscription {
+                    id: SubscriptionId::new(id.clone()),
+                },
+            )
+            .await
+        }
         CliCommand::ImportNodes { payload } => {
             let payload = read_payload(payload)?;
             let client = connect(cli).await?;
-            let outcome = client.request(Request::ImportNodes { payload }).await?;
-            expect_ok(outcome)?;
-            // Report the daemon's count. Sending a request does not establish how many nodes were imported.
-            let nodes = match client.request(Request::ListNodes).await? {
-                Response::Nodes { nodes } => nodes,
-                other => return Err(unexpected("nodes", &other)),
+            let reply = client.request(Request::ImportNodes { payload }).await?;
+            let Response::NodesImported { ids } = &reply else {
+                return Err(unexpected("import-nodes", &reply));
             };
-            let manual = nodes
-                .iter()
-                .filter(|node| matches!(node.source, NodeSource::Manual))
-                .count();
-            println!("Imported nodes: {manual} manual, {} total", nodes.len());
+            if cli.json {
+                print_json(&reply)?;
+            } else {
+                println!("New nodes imported: {}", ids.len());
+            }
             client.close().await;
             Ok(0)
         }
@@ -265,7 +288,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
         }
         CliCommand::Nodes => {
             let client = connect(cli).await?;
-            let nodes = match client.request(Request::ListNodes).await? {
+            let nodes = match client.request(Request::ListNodes { source: None }).await? {
                 Response::Nodes { nodes } => nodes,
                 other => return Err(unexpected("nodes", &other)),
             };
@@ -471,16 +494,22 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                 },
             };
             let client = connect(cli).await?;
-            match client.request(Request::PatchSettings { patch }).await? {
-                // The daemon can acknowledge with Ok or return the updated Settings.
-                Response::Ok => println!("Settings updated"),
-                Response::Settings(settings) => print_settings(&settings, cli.json)?,
-                other => return Err(unexpected("patch-settings", &other)),
-            }
+            expect_ok(client.request(Request::PatchSettings { patch }).await?)?;
+            println!("Settings updated");
             client.close().await;
             Ok(0)
         }
     }
+}
+
+async fn delete(cli: &Cli, request: Request) -> Result<i32, ErrorBody> {
+    let client = connect(cli).await?;
+    expect_ok(client.request(request).await?)?;
+    if cli.json {
+        print_json(&Response::Ok)?;
+    }
+    client.close().await;
+    Ok(0)
 }
 
 async fn connect(cli: &Cli) -> Result<Client, ErrorBody> {
@@ -488,7 +517,27 @@ async fn connect(cli: &Cli) -> Result<Client, ErrorBody> {
         .socket
         .as_ref()
         .ok_or_else(|| bad_request("--socket <path> is required"))?;
-    Client::connect(socket, CLIENT_VERSION).await
+    let client = Client::connect(socket, CLIENT_VERSION).await?;
+    let required = match cli.command {
+        CliCommand::Connect { .. } | CliCommand::Switch { .. } => Capability::TunMode,
+        CliCommand::Probe { .. } => Capability::Probe,
+        CliCommand::Subscriptions => Capability::Subscriptions,
+        CliCommand::AddSubscription { .. } | CliCommand::RefreshSubscription { .. } => {
+            Capability::SubscriptionFetch
+        }
+        CliCommand::ImportNodes { .. } => Capability::NodeImport,
+        CliCommand::DeleteNode { .. } | CliCommand::DeleteSubscription { .. } => {
+            Capability::PortalDeletion
+        }
+        _ => return Ok(client),
+    };
+    if !client.hello().capabilities.contains(&required) {
+        return Err(unsupported(format!(
+            "The daemon does not support {}",
+            capability_str(required)
+        )));
+    }
+    Ok(client)
 }
 
 /// Final-state criteria. Wait until one of these outcomes completes the intent.
@@ -634,21 +683,6 @@ fn read_payload(payload: &str) -> Result<String, ErrorBody> {
     Ok(body)
 }
 
-/// Print only `scheme://host/…`. CLI output may reach logs or chat transcripts.
-fn redact_url(url: &str) -> String {
-    match url.split_once("://") {
-        Some((scheme, rest)) => {
-            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-            if authority.is_empty() {
-                format!("{scheme}://…")
-            } else {
-                format!("{scheme}://{authority}/…")
-            }
-        }
-        None => "subscription URL".to_string(),
-    }
-}
-
 fn unexpected(what: &str, response: &Response) -> ErrorBody {
     internal(format!("Unexpected response for {what}: {response:?}"))
 }
@@ -714,6 +748,7 @@ fn capability_str(capability: Capability) -> &'static str {
         Capability::Subscriptions => "subscriptions",
         Capability::SubscriptionFetch => "subscription_fetch",
         Capability::NodeImport => "node_import",
+        Capability::PortalDeletion => "portal_deletion",
     }
 }
 
@@ -845,44 +880,62 @@ mod tests {
         assert!(parse_log_level("loud").is_err());
     }
 
-    /// Advertised commands send real requests. With no daemon, all three must report I/O failure (exit 1),
-    /// rather than unsupported capability (exit 2).
     #[tokio::test]
-    async fn subscription_commands_need_a_daemon_and_report_io() {
-        let dir = std::env::temp_dir().join(format!("tp-cli-fetch-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create directory");
-        let socket = dir.join("nope.sock");
-        let socket = socket.to_str().expect("path");
-        for args in [
-            vec![
-                "tp-cli",
-                "--socket",
-                socket,
-                "add-subscription",
-                "https://example.com/sub",
-            ],
-            vec![
-                "tp-cli",
-                "--socket",
-                socket,
-                "refresh-subscription",
-                "sub-1",
-            ],
-            vec![
-                "tp-cli",
-                "--socket",
-                socket,
-                "import-nodes",
-                "vless://a@b:443",
-            ],
-        ] {
-            assert_eq!(
-                run(parse(&args)).await,
-                1,
-                "expected an I/O error: {args:?}"
-            );
+    async fn unsupported_commands_stop_after_handshake_and_exit_with_two() {
+        use tp_contract::model::{DaemonHello, ALL_TOPICS};
+        use tp_contract::protocol::{Frame, Outcome};
+
+        let dir = std::env::temp_dir().join(format!("tp-cli-caps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
+        let commands: &[&[&str]] = &[
+            &["tp-cli", "connect", "a"],
+            &["tp-cli", "switch", "b"],
+            &["tp-cli", "probe", "a"],
+            &["tp-cli", "subscriptions"],
+            &["tp-cli", "add-subscription", "https://example.com/sub"],
+            &["tp-cli", "refresh-subscription", "sub-1"],
+            &["tp-cli", "import-nodes", "vless://a@b:443"],
+            &["tp-cli", "delete-node", "a"],
+            &["tp-cli", "delete-subscription", "sub-1"],
+        ];
+        for args in commands {
+            let mut cli = parse(args);
+            cli.socket = Some(dir.join("missing.sock"));
+            assert_eq!(run(cli).await, 1, "expected I/O failure for {args:?}");
+
+            let mut cli = parse(args);
+            cli.socket = Some(server.path().to_owned());
+            let handshake = async {
+                let mut conn = server.accept().await.unwrap();
+                for reply in [
+                    Response::Hello(DaemonHello {
+                        daemon_version: "test".into(),
+                        protocol_version: tp_contract::PROTOCOL_VERSION,
+                        capabilities: vec![],
+                        pid: 1,
+                        started_at_ms: 1,
+                    }),
+                    Response::Subscribed {
+                        topics: ALL_TOPICS.to_vec(),
+                    },
+                ] {
+                    let Frame::Request { id, .. } = conn.next_frame().await.unwrap() else {
+                        panic!("expected handshake request")
+                    };
+                    conn.send(Frame::response(id, Outcome::ok(reply)))
+                        .await
+                        .unwrap();
+                }
+                assert!(
+                    conn.next_frame().await.is_err(),
+                    "unexpected command {args:?}"
+                );
+            };
+            let (code, ()) = tokio::join!(run(cli), handshake);
+            assert_eq!(code, 2, "expected unsupported capability for {args:?}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A missing `--socket` is a usage error (exit 2), distinct from a connection failure.
@@ -907,31 +960,6 @@ mod tests {
             read_payload("vless://a@b:443").expect("direct input"),
             "vless://a@b:443"
         );
-    }
-
-    #[test]
-    fn redact_url_keeps_only_scheme_and_host() {
-        assert_eq!(
-            redact_url("https://a.com/p?token=SECRET"),
-            "https://a.com/…"
-        );
-        assert!(!redact_url("https://a.com/p?token=SECRET").contains("SECRET"));
-        assert_eq!(redact_url("not a URL"), "subscription URL");
-    }
-
-    /// `subscriptions` is implemented. A missing daemon must produce an I/O failure (exit 1).
-    #[tokio::test]
-    async fn subscriptions_needs_a_daemon_and_reports_io() {
-        let dir = std::env::temp_dir().join(format!("tp-cli-sub-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create directory");
-        let cli = parse(&[
-            "tp-cli",
-            "--socket",
-            dir.join("nope.sock").to_str().expect("path"),
-            "subscriptions",
-        ]);
-        assert_eq!(run(cli).await, 1);
     }
 
     #[test]

@@ -58,7 +58,10 @@ check_recovery() {
 check_disconnected() {
     local status
     if [[ -n "$agent_job" ]] && ! failed_to_launch "$agent_job"; then
-        status=$(cargo run --locked --quiet -p tp-cli -- --socket "$socket" --json status)
+        # During a protocol upgrade, query the installed daemon with its matching CLI.
+        status=$(cargo run --locked --quiet --manifest-path "${TP_CLI_MANIFEST:-Cargo.toml}" \
+            -p tp-cli -- --socket "$socket" --json status) ||
+            fail "Could not verify the connection. For a protocol upgrade, see docs/macos.md."
         [[ $(plutil -extract stage raw -o - -- - <<<"$status") == disconnected ]] ||
             fail "Disconnect Teleport Rewrite first."
     fi

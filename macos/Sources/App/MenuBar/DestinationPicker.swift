@@ -25,7 +25,8 @@ struct DestinationPicker: View {
         case .loaded(let list), .loading(let list?), .failed(let list?):
             guard !list.nodes.isEmpty else { return "No destinations" }
             guard let selectedID else { return "Destinations" }
-            return list.nodes.first(where: { $0.id == selectedID })?.name
+            return list.nodes.first(where: { $0.id == selectedID })?.displayName(
+                model.portals.names)
                 ?? "Destination unavailable"
         }
     }
@@ -54,7 +55,7 @@ struct DestinationPicker: View {
         .accessibilityIdentifier("destinationMenu")
         .popover(isPresented: $browsing, arrowEdge: .trailing) {
             if let list = model.catalog.list {
-                let groups = DestinationGroups(list)
+                let groups = DestinationGroups(list, names: model.portals.names)
                 DestinationMenu(
                     nodes: groups.standalone, subscriptions: groups.subscriptions,
                     selectedID: selectedID, dismiss: { browsing = false }
@@ -66,6 +67,7 @@ struct DestinationPicker: View {
         }
         .transaction { $0.disablesAnimations = true }
         .onChange(of: isEnabled) { if !isEnabled { browsing = false } }
+        .onChange(of: model.portals.list) { model.portalsChanged() }
         .onDisappear { browsing = false }
     }
 }
@@ -80,23 +82,23 @@ struct DestinationGroups {
     let standalone: [Destination]
     let subscriptions: [Subscription]
 
-    init(_ list: DestinationList) {
+    init(_ list: DestinationList, names: [String: String] = [:]) {
         var groups = Dictionary(grouping: list.nodes, by: { $0.source?.id })
-        standalone = groups.removeValue(forKey: nil) ?? []
-        let hosts = list.subscriptionHosts
-        let hostCounts = Dictionary(grouping: hosts.values, by: { $0 }).mapValues(\.count)
+        standalone = (groups.removeValue(forKey: nil) ?? []).map { node in
+            var displayed = node
+            displayed.name = node.displayName(names)
+            return displayed
+        }
+        var hosts = [String: String]()
+        for source in list.subscriptions { hosts[source.id] = source.host }
         subscriptions = groups.compactMap { id, nodes -> Subscription? in
             guard let id else { return nil }
-            let name: String
-            if id == "local" {
-                name = "Local File"
-            } else if let host = hosts[id], !host.isEmpty {
-                name = hostCounts[host] == 1 ? host : "\(host) · \(id)"
-            } else {
-                name = id.hasPrefix("sub-") ? "Subscription \(id.dropFirst(4))" : id
-            }
+            let name = PortalSubscription.displayName(id: id, host: hosts[id], names: names)
             return Subscription(id: id, name: name, nodes: nodes)
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }.sorted {
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
     }
 }
 

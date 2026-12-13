@@ -16,6 +16,18 @@ New builds default to ad-hoc signing. For local Apple Development signing use `C
 
 If an earlier reinstall left the menu on **Checking connection…** because macOS rejected the services at launch, run `just reinstall` again. For a job that failed to spawn with exit 78 and has no process, the installer checks for outstanding tunnel cleanup and asks the newly installed app to renew that registration. If macOS removes the old job but rejects the replacement, the installer retries once. The menu can still open while the helper needs approval. In **System Settings → General → Login Items**, enable **TeleportRewrite.app** under Background Activity. If helper setup is still incomplete, open the Teleport menu and try connecting again.
 
+### Upgrading from IPC v1 to v2
+
+The installer checks that the running daemon is disconnected before replacing it. If you see `Protocol version 2 does not match daemon version 1`, disconnect Rewrite and run the following from the current checkout.
+
+```sh
+previous=$(mktemp -d)
+git archive 4d77ead | tar -x -C "$previous"
+TP_CLI_MANIFEST="$previous/Cargo.toml" just reinstall
+```
+
+Only the status checks use the previous CLI. The app, daemon and helper build from the current checkout. Once the upgrade succeeds, you can discard the temporary directory and use `just reinstall` normally. To remove an older installation instead, use the same override with `just uninstall`.
+
 ### Installing again after uninstall
 
 `just install` reuses your settings, selected destination, imported nodes and subscriptions. Uninstall saves the signing team in the app preferences so the next install can verify the same team unless you override `CODE_SIGN_IDENTITY`. macOS may ask you to approve background activity again when the services register. The helper registers on demand.
@@ -27,6 +39,14 @@ If the installed version predates `just uninstall`, run `just reinstall` once be
 In **Settings → General → Startup**, **Launch at login** opens the menu bar app when you sign in. The switch reflects the macOS login item and is independent of permission to run the background services.
 
 **Connect on launch** takes effect the next time the menu bar app starts. It attempts one VPN connection using the selected portal if the daemon is disconnected and the portal is still available. It leaves an existing session alone. Disconnecting later keeps the VPN off until you connect again or relaunch the app.
+
+## Portals
+
+In **Settings → Portals**, use **+** to add a standalone share link or a subscription URL. Leave the name blank to use the imported name or provider host. Use **Edit** to rename an entry or clear its custom name. Display names are local to the Mac app and leave the daemon's node IDs, CLI names and connection selection intact.
+
+Subscription rows show the provider's full portal count. The menu lists a shared destination only once. **Edit → Refresh** downloads the latest list for a remote subscription. A local subscription file reloads when the daemon starts.
+
+Choose **Edit → Delete** to remove a standalone portal or a remote subscription immediately. Deleting a subscription removes its cached portals. Shared destinations remain available through their other sources. If the last copy of your selected portal is removed, choose another in the menu before connecting. Switch destinations or disconnect before removing an active portal or its subscription.
 
 ## Service ownership
 

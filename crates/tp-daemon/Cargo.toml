@@ -21,6 +21,7 @@ tp-datapath.workspace = true
 tp-helperproto.workspace = true
 which.workspace = true
 tokio.workspace = true
+uuid.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 clap.workspace = true

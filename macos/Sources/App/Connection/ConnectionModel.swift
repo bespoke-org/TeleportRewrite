@@ -8,11 +8,13 @@ final class ConnectionModel {
     private var command = ConnectionCommand.idle
     private(set) var lastMessage: ConnectionMessage?
     let services: BackgroundServices
+    let portals: PortalStore
     private let destinations: DestinationStore
     private let client: DaemonClient?
     private let confirmationTimeout: Duration
     @ObservationIgnored private var observation: Task<Void, Never>?
     @ObservationIgnored private var changeRequest: Task<Void, Never>?
+    @ObservationIgnored private var reloadAfterSave = false
 
     var catalog: DestinationCatalog { destinations.catalog }
     var pendingChange: ConnectionChange? { command.change }
@@ -49,6 +51,7 @@ final class ConnectionModel {
         confirmationTimeout: Duration = .seconds(30), failure: AgentState? = nil
     ) {
         self.client = client
+        portals = PortalStore(client: client)
         destinations = DestinationStore(client: client)
         services = BackgroundServices(agent: agent, helper: helper, failure: failure)
         self.confirmationTimeout = confirmationTimeout
@@ -357,6 +360,10 @@ final class ConnectionModel {
         changeRequest = nil
         command = .idle
         lastMessage = error
+        if reloadAfterSave {
+            reloadAfterSave = false
+            destinations.refresh()
+        }
     }
 
     func dismissMessage() { lastMessage = nil }
@@ -368,6 +375,14 @@ final class ConnectionModel {
     }
 
     func panelClosed() { destinations.close() }
+
+    func portalsChanged() {
+        if case .save = pendingChange {
+            reloadAfterSave = true
+        } else {
+            destinations.refresh()
+        }
+    }
 
     isolated deinit {
         changeRequest?.cancel()

@@ -4,7 +4,7 @@ Teleport is a native macOS menu bar app for connecting to a VPN through Xray. A 
 
 ## Quick start
 
-Use macOS 26+, Swift 6.2+, Rust 1.88+ with Cargo, and [just](https://just.systems/). The workspace uses the stable Rust toolchain. Install Xray separately before connecting. The background daemon searches Homebrew and system directories.
+Use macOS 26+, Swift 6.2+, Rust 1.89+ with Cargo, and [just](https://just.systems/). The workspace uses the stable Rust toolchain. Install Xray separately before connecting. The background daemon searches Homebrew and system directories.
 
 ```sh
 just run
@@ -12,7 +12,7 @@ just run
 
 On first launch, click the permission message if macOS asks for approval. Enable Teleport under **System Settings → General → Login Items & Extensions → Background App Activity**. On the first connection, macOS may also ask for administrator approval for the network helper.
 
-Use the CLI to populate the menu. Import a file of share links or add a subscription, then reopen the menu and select a destination.
+Open **Settings → Portals** and click **+** beside Standalone to paste a share link or beside Subscriptions to add a provider URL. Select a destination from the menu bar. You can also import from the CLI.
 
 ```sh
 just cli import-nodes - < links.txt
