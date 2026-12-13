@@ -510,15 +510,13 @@ async fn probe_reports_xray_diagnostic_for_config_on_stdin() {
             socks_addr: "127.0.0.1:0".parse().unwrap(),
         }],
     };
-    let results = tp_probe::Prober::new("http://127.0.0.1/")
+    let error = tp_probe::Prober::new("http://127.0.0.1/")
         .unwrap()
-        .run(&plan)
+        .run(&plan, |_| async {
+            panic!("invalid core produced a result")
+        })
         .await
-        .unwrap();
-    let error = results[0]
-        .error
-        .as_ref()
-        .expect("Xray must reject the unknown protocol");
+        .unwrap_err();
     assert_eq!(error.code, ErrorCode::CoreExitedEarly);
     let detail = error.detail.as_ref().expect("Xray exit details");
     let lines = detail["recent_output"].as_array().expect("Xray output");

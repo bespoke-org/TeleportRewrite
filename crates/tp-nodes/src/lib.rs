@@ -12,10 +12,11 @@
 //! restore_selection accepts a saved ID before the daemon loads its catalog. selected_view and
 //! outbound_spec validate membership when the selection is used.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use tp_contract::error::{not_found, ErrorBody};
-use tp_contract::model::{NodeId, NodeSource, NodeView};
+use tp_contract::model::{NodeId, NodeSource, NodeView, ProbeResult};
 use tp_subs::ParsedNode;
 use tp_xrayconf::OutboundSpec;
 
@@ -26,11 +27,12 @@ struct SourceNodes {
     nodes: Vec<ParsedNode>,
 }
 
-/// Catalog grouped by source, with the current selection. No derived index or cache to go stale.
+/// Catalog grouped by source, with the current selection.
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
     sources: Vec<SourceNodes>,
     selected: Option<NodeId>,
+    probes: HashMap<NodeId, ProbeResult>,
 }
 
 impl Catalog {
@@ -43,13 +45,24 @@ impl Catalog {
     /// Replacing the whole group ensures nodes removed upstream disappear from the catalog.
     pub fn replace_source(&mut self, source: NodeSource, nodes: Vec<ParsedNode>) {
         match self.sources.iter_mut().find(|entry| entry.source == source) {
-            Some(entry) => entry.nodes = nodes,
+            Some(entry) => {
+                // Credentials and transport options can change without changing the node ID.
+                let replacements: HashMap<_, _> =
+                    nodes.iter().map(|n| (&n.id, &n.outbound)).collect();
+                for old in &entry.nodes {
+                    if replacements.get(&old.id).copied() != Some(&old.outbound) {
+                        self.probes.remove(&old.id);
+                    }
+                }
+                entry.nodes = nodes;
+            }
             None => self.sources.push(SourceNodes { source, nodes }),
         }
     }
 
     /// Remove a source when its subscription is deleted.
     pub fn remove_source(&mut self, source: &NodeSource) {
+        self.replace_source(source.clone(), vec![]);
         self.sources.retain(|entry| entry.source != *source);
     }
 
@@ -104,6 +117,32 @@ impl Catalog {
             }
         }
         views
+    }
+
+    pub fn ids(&self) -> Vec<NodeId> {
+        let mut seen = std::collections::HashSet::new();
+        self.sources
+            .iter()
+            .flat_map(|s| &s.nodes)
+            .filter(|n| seen.insert(&n.id))
+            .map(|n| n.id.clone())
+            .collect()
+    }
+
+    pub fn probe(&self, id: &NodeId) -> Option<&ProbeResult> {
+        self.probes.get(id)
+    }
+
+    /// Ignore a late measurement if a refresh replaced the configuration mid-probe.
+    pub fn record_probe(&mut self, spec: &OutboundSpec, result: &ProbeResult) -> bool {
+        if self
+            .get_parsed(&spec.node_id)
+            .is_none_or(|node| node.outbound != spec.outbound)
+        {
+            return false;
+        }
+        self.probes.insert(spec.node_id.clone(), result.clone());
+        true
     }
 
     /// Borrow the first matching connection config in catalog order.
@@ -193,6 +232,22 @@ mod tests {
         tp_subs::parse_links(&line)
             .expect("build test node")
             .remove(0)
+    }
+
+    #[test]
+    fn refresh_discards_obsolete_probes_even_with_the_same_id() {
+        let mut catalog = Catalog::new();
+        let mut node = parsed("vless", "example.test", "test");
+        catalog.replace_source(NodeSource::Manual, vec![node.clone()]);
+        let spec = catalog.outbound_spec(&node.id).unwrap();
+        let result = ProbeResult::measured(node.id.clone(), 42, 1);
+        assert!(catalog.record_probe(&spec, &result));
+        catalog.replace_source(NodeSource::Manual, vec![node.clone()]);
+        assert_eq!(catalog.probe(&spec.node_id), Some(&result));
+        node.outbound["settings"] = json!({});
+        catalog.replace_source(NodeSource::Manual, vec![node]);
+        assert!(!catalog.record_probe(&spec, &result));
+        assert!(catalog.probe(&spec.node_id).is_none());
     }
 
     fn sub_source(id: &str) -> NodeSource {
