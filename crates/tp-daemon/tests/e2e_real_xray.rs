@@ -103,6 +103,10 @@ async fn start_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
                         Err(_) => return,
                     }
                 }
+                if buf.starts_with(b"GET /generate_204 ") {
+                    let _ = socket.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+                    return;
+                }
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -725,7 +729,7 @@ async fn real_xray_end_to_end() {
     eprintln!("[e2e] Connected pid={pid1} version={version}");
 
     // 6. Send a SOCKS5 request through the daemon's listener.
-    let body = socks5_get(socks_addr, "127.0.0.1", origin_addr.port(), "/generate_204").await;
+    let body = socks5_get(socks_addr, "127.0.0.1", origin_addr.port(), "/payload").await;
     assert_eq!(
         body.len(),
         PAYLOAD_LEN,
@@ -784,7 +788,7 @@ async fn real_xray_end_to_end() {
         !process_alive(pid1),
         "old core must exit after switching nodes"
     );
-    let body2 = socks5_get(socks_addr, "127.0.0.1", origin_addr.port(), "/generate_204").await;
+    let body2 = socks5_get(socks_addr, "127.0.0.1", origin_addr.port(), "/payload").await;
     assert_eq!(
         body2,
         expected_payload(),
@@ -914,7 +918,7 @@ async fn real_xray_end_to_end() {
             .pid
             .expect("Connected must include the PID");
 
-        let body = socks5_get(socks_addr, "127.0.0.1", origin_addr.port(), "/generate_204").await;
+        let body = socks5_get(socks_addr, "127.0.0.1", origin_addr.port(), "/payload").await;
         assert_eq!(
             body.len(),
             PAYLOAD_LEN,
@@ -958,23 +962,37 @@ async fn real_xray_end_to_end() {
         previous_pid = pid;
     }
 
-    // 12.5. T2: the daemon must accept a TUN intent.
-    // As of 2026-10-01, the daemon advertises TunMode and accepts TUN requests. Check Accepted
-    // only: a host without the privileged helper will then report a connection error. Attempt
-    // cleanup in case the session is still active.
+    // The origin is still reachable directly, but this portal can no longer reach it.
+    server.stop().await.expect("stop Xray server");
     let response = client
         .request(Request::Connect {
             node_id: node1.clone(),
-            mode: RunMode::Tun,
+            mode: RunMode::Proxy,
         })
         .await
-        .expect("Connect(tun) response");
-    assert!(
-        matches!(response, Response::Accepted),
-        "TUN intent must be accepted (T2), got {response:?}"
-    );
-    eprintln!("[e2e] Connect(tun) accepted. Final state depends on helper availability.");
-    let _ = client.request(Request::Disconnect).await;
+        .unwrap();
+    assert_eq!(response, Response::Accepted);
+    let mut ready_pid = None;
+    tokio::time::timeout(CONNECT_DEADLINE, async {
+        loop {
+            let Event::State { view } = events.recv().await.unwrap() else {
+                continue;
+            };
+            assert_ne!(view.stage, Stage::Connected);
+            if view.datapath.ready_at_ms.is_some() {
+                ready_pid = view.datapath.pid;
+            }
+            if view.stage == Stage::Disconnected {
+                let error = view.last_error.unwrap();
+                assert_eq!(error.code, ErrorCode::DatapathUnavailable);
+                assert!(error.message.contains("verify"));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!process_alive(ready_pid.expect("local Xray became ready")));
 
     // 13. Shut down.
     shutdown_tx.send(()).expect("send shutdown signal");
@@ -983,7 +1001,6 @@ async fn real_xray_end_to_end() {
         .expect("daemon must return after shutdown")
         .expect("join serve task")
         .expect("serve must exit normally");
-    server.stop().await.expect("stop Xray server");
     origin_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

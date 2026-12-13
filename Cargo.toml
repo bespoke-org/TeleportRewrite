@@ -53,6 +53,7 @@ which = "8.0.7"
 # Send SIGTERM to the Xray child. Tokio's Child only offers SIGKILL.
 # libc is already a transitive dependency of Tokio.
 libc = "0.2"
+socket2 = { version = "0.6", features = ["all"] }
 
 tp-contract = { path = "crates/tp-contract" }
 tp-bus = { path = "crates/tp-bus" }

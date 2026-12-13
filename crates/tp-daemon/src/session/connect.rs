@@ -10,6 +10,7 @@ use tp_contract::error::{bad_request, internal, ErrorBody, ErrorCode};
 use tp_contract::model::{LogLevel, NoticeSeverity, RunMode};
 use tp_datapath::DatapathSpec;
 use tp_helperproto::{SessionRef, TunUpArgs};
+use tp_probe::{verify_session, SessionPath};
 use tp_state::{Signal, State};
 use tp_stats::StatsClient;
 use tp_xrayconf::OutboundSpec;
@@ -148,7 +149,7 @@ impl Session {
             tun_fd: tunnel.as_ref().map(|(_, fd)| fd.as_fd()),
         })
         .await?;
-        let tunnel = tunnel.map(|(tunnel, _fd)| tunnel);
+        let mut tunnel = tunnel.map(|(tunnel, _fd)| tunnel);
         let logs = tokio::spawn(logs::pump_logs(Arc::clone(&self.shared), process.logs()));
         let core = self.core.insert(Core {
             source,
@@ -163,11 +164,10 @@ impl Session {
             .ok_or_else(|| internal("Core PID is unavailable"))?;
         self.advance(Signal::CoreStarted { pid })?;
         let ready = self.core_mut()?.process.wait_ready().await?;
-        let signal = Signal::CoreReady {
+        self.advance(Signal::CoreReady {
             at_ms: ready.ready_at_ms,
-        };
-        if let Some(mut tunnel) = tunnel {
-            self.advance(signal)?;
+        })?;
+        let path = if let Some(tunnel) = &mut tunnel {
             // A lost reply can mean the routes are already installed. Teardown uses a new socket.
             let commit = tokio::time::timeout(
                 Duration::from_secs(20),
@@ -183,17 +183,23 @@ impl Session {
                         "Timed out committing TUN routes",
                     )
                 })??;
-            self.advance(Signal::RoutesCommitted)?;
+            SessionPath::Tun(&tunnel.session.interface)
         } else {
             self.warm_up_stats(api_addr).await?;
-            self.advance(signal)?;
-        }
+            SessionPath::Socks(socks_addr)
+        };
+        let shared = Arc::clone(&self.shared);
+        self.core_mut()?
+            .process
+            .during_startup(verify_session(path, &shared.config.probe_url))
+            .await??;
+        self.advance(Signal::TrafficVerified)?;
         self.shared
             .log_daemon(
                 LogLevel::Info,
                 format!(
                     "Connected to {node_id} (PID {pid}, ready in {}ms)",
-                    ready.ready_at_ms.saturating_sub(started)
+                    now_ms().saturating_sub(started)
                 ),
             )
             .await;

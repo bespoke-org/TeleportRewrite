@@ -6,12 +6,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as Tunnel;
 use std::time::Duration;
 
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 use tp_contract::error::{ErrorBody, ErrorCode};
-use tp_contract::model::{ConnectPhase, ConnectionView, NodeId, NodeSource, RunMode, Stage};
-use tp_contract::protocol::{Request, Response};
+use tp_contract::model::{ConnectPhase, ConnectionView, NodeId, NodeSource, RunMode, Stage, Topic};
+use tp_contract::protocol::{Event, Request, Response};
 use tp_helperproto::{Request as Call, Response as Reply, SessionRef};
 use tp_ipc::Client;
 
@@ -25,6 +26,8 @@ const DEADLINE: Duration = Duration::from_secs(8);
 struct Fixture {
     config: DaemonConfig,
     listener: UnixListener,
+    origin: TcpListener,
+    events: tp_bus::EventStream,
     client: Client,
     nodes: Vec<NodeId>,
     view: watch::Receiver<ConnectionView>,
@@ -40,6 +43,8 @@ impl Fixture {
     async fn start_at(tag: &str, host: &str) -> Self {
         let mut config = daemon_config(tag);
         let socket = config.state_dir.join("h");
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        config.probe_url = format!("http://{}/generate_204", origin.local_addr().unwrap());
         config.xray_bin = config.state_dir.join("fake-xray");
         std::fs::write(
             &config.subscription_file,
@@ -81,6 +86,7 @@ sys.exit(1)
             .await
             .unwrap();
         let view = daemon.shared.bus.watch_connection();
+        let events = daemon.shared.bus.subscribe(&[Topic::State]);
         let nodes = daemon
             .shared
             .catalog
@@ -103,6 +109,8 @@ sys.exit(1)
         Self {
             config,
             listener,
+            origin,
+            events,
             client,
             nodes,
             view,
@@ -186,9 +194,30 @@ sys.exit(1)
     async fn connect(&mut self, session: &SessionRef) -> Tunnel {
         let (mut stream, control) = self.prepare(session).await;
         write_response_frame(&mut stream, &Reply::Ok).await;
+        self.verify().await;
         let view = self.wait_for(Stage::Connected).await;
         assert_eq!(view.mode, Some(RunMode::Tun));
         control
+    }
+
+    async fn request(&self) -> TcpStream {
+        let (mut stream, _) = self.origin.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut stream).lines();
+        assert_eq!(
+            lines.next_line().await.unwrap().unwrap(),
+            "GET /generate_204 HTTP/1.1"
+        );
+        while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+        assert_eq!(self.status().await.stage, Stage::Connecting);
+        stream
+    }
+
+    async fn verify(&self) {
+        self.request()
+            .await
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
     }
 
     async fn down(&self, session: &SessionRef, restarted: bool) -> UnixStream {
@@ -215,7 +244,12 @@ sys.exit(1)
 fn session(id: &str) -> SessionRef {
     SessionRef {
         id: id.into(),
-        interface: "utun-test".into(),
+        interface: if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        }
+        .into(),
     }
 }
 
@@ -234,6 +268,7 @@ async fn tun_resolves_the_server_before_committing_dns() {
         let config: serde_json::Value =
             serde_json::from_slice(&std::fs::read(f.config.active_config_path()).unwrap()).unwrap();
         write_response_frame(&mut stream, &Reply::Ok).await;
+        f.verify().await;
         f.wait_for(Stage::Connected).await;
         f.client.request(Request::Disconnect).await.unwrap();
         write_response_frame(&mut f.down(&owned, false).await, &Reply::Ok).await;
@@ -257,6 +292,72 @@ async fn tun_resolves_the_server_before_committing_dns() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn missing_tunnel_never_falls_back_to_direct_traffic() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("missing-interface").await;
+        let mut owned = session("first");
+        owned.interface = "utun-missing".into();
+        let (mut stream, _child) = f.prepare(&owned).await;
+        write_response_frame(&mut stream, &Reply::Ok).await;
+        let mut cleanup = tokio::select! {
+            biased;
+            _ = f.origin.accept() => panic!("reached the origin outside the tunnel"),
+            cleanup = f.down(&owned, false) => cleanup,
+        };
+        write_response_frame(&mut cleanup, &Reply::Ok).await;
+        let error = f.wait_for(Stage::Disconnected).await.last_error.unwrap();
+        assert_eq!(error.code, ErrorCode::DatapathUnavailable);
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_or_failed_verification_never_publishes_connected() {
+    for cancel in [true, false] {
+        timeout(DEADLINE, async {
+            let mut f = Fixture::start("verify").await;
+            let owned = session("first");
+            let (mut stream, _child) = f.prepare(&owned).await;
+            write_response_frame(&mut stream, &Reply::Ok).await;
+            let mut request = f.request().await;
+            if cancel {
+                f.client.request(Request::Disconnect).await.unwrap();
+            } else {
+                request
+                    .write_all(b"HTTP/1.1 302 Found\r\nLocation: /login\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            let mut cleanup = f.down(&owned, false).await;
+            assert_eq!(f.status().await.stage, Stage::Disconnecting);
+            write_response_frame(&mut cleanup, &Reply::Ok).await;
+            loop {
+                let Event::State { view } = f.events.recv().await.unwrap() else {
+                    unreachable!()
+                };
+                assert_ne!(view.stage, Stage::Connected);
+                if view.stage == Stage::Disconnected {
+                    if cancel {
+                        assert!(view.last_error.is_none());
+                    } else {
+                        assert_eq!(
+                            view.last_error.unwrap().code,
+                            ErrorCode::DatapathUnavailable
+                        );
+                    }
+                    break;
+                }
+            }
+            f.finish().await;
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]

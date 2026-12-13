@@ -43,6 +43,13 @@ fn states() -> Vec<State> {
         },
         State::Connecting {
             phase: ConnectPhase::AwaitingReady,
+            mode: RunMode::Proxy,
+            node_id: node("n1"),
+            pid: Some(7),
+            ready_at_ms: Some(1000),
+        },
+        State::Connecting {
+            phase: ConnectPhase::AwaitingReady,
             mode: RunMode::Tun,
             node_id: node("n1"),
             pid: Some(7),
@@ -87,7 +94,7 @@ fn signals() -> Vec<(&'static str, Signal)> {
         ("config_ready", Signal::ConfigReady),
         ("core_started", Signal::CoreStarted { pid: 8 }),
         ("core_ready", Signal::CoreReady { at_ms: 1234 }),
-        ("routes_committed", Signal::RoutesCommitted),
+        ("traffic_verified", Signal::TrafficVerified),
         ("core_exited", Signal::CoreExited { error: boom() }),
         ("disconnected", Signal::Disconnected),
     ]
@@ -104,6 +111,12 @@ fn tag(state: &State) -> &'static str {
             phase: ConnectPhase::StartingCore,
             ..
         } => "starting_core",
+        State::Connecting {
+            phase: ConnectPhase::AwaitingReady,
+            mode: RunMode::Proxy,
+            ready_at_ms: Some(_),
+            ..
+        } => "verifying_proxy",
         State::Connecting {
             phase: ConnectPhase::AwaitingReady,
             mode: RunMode::Proxy,
@@ -142,13 +155,15 @@ fn want(state_tag: &str, sig: &str) -> Result<&'static str, ()> {
         // Connection progress
         ("preparing_config", "config_ready") => Ok("starting_core"),
         ("starting_core", "core_started") => Ok("awaiting_ready_proxy"),
-        ("awaiting_ready_proxy", "core_ready") => Ok("connected_proxy"),
+        ("awaiting_ready_proxy", "core_ready") => Ok("verifying_proxy"),
+        ("verifying_proxy", "traffic_verified") => Ok("connected_proxy"),
         ("awaiting_ready_tun", "core_ready") => Ok("committing_routes"),
-        ("committing_routes", "routes_committed") => Ok("connected_tun"),
+        ("committing_routes", "traffic_verified") => Ok("connected_tun"),
 
         // Failures enter Disconnected
         ("preparing_config", "core_exited")
         | ("starting_core", "core_exited")
+        | ("verifying_proxy", "core_exited")
         | ("awaiting_ready_proxy", "core_exited")
         | ("awaiting_ready_tun", "core_exited")
         | ("committing_routes", "core_exited")
@@ -162,6 +177,7 @@ fn want(state_tag: &str, sig: &str) -> Result<&'static str, ()> {
         ("connected_tun", "disconnected") => Ok("disconnecting_tun"),
         ("preparing_config", "disconnected")
         | ("starting_core", "disconnected")
+        | ("verifying_proxy", "disconnected")
         | ("awaiting_ready_proxy", "disconnected") => Ok("disconnecting_proxy"),
         ("awaiting_ready_tun", "disconnected") | ("committing_routes", "disconnected") => {
             Ok("disconnecting_tun")
@@ -227,7 +243,7 @@ fn transition_matrix_is_exhaustive() {
 }
 
 #[test]
-fn proxy_connect_only_reaches_connected_after_core_ready() {
+fn proxy_connect_only_reaches_connected_after_verification() {
     let started = begin_connect(&State::disconnected(), RunMode::Proxy, node("n1")).unwrap();
     assert_eq!(
         started,
@@ -250,8 +266,9 @@ fn proxy_connect_only_reaches_connected_after_core_ready() {
     // The UI cannot report Connected before CoreReady.
     assert_ne!(awaiting.stage(), Stage::Connected);
 
-    // Use a different now_ms from at_ms to check that connected_since_ms reflects the observation time.
-    let connected = apply(&awaiting, Signal::CoreReady { at_ms: 1111 }, 9999).unwrap();
+    let ready = apply(&awaiting, Signal::CoreReady { at_ms: 1111 }, 1111).unwrap();
+    assert_eq!(ready.stage(), Stage::Connecting);
+    let connected = apply(&ready, Signal::TrafficVerified, 9999).unwrap();
     assert_eq!(
         connected,
         State::Connected {
@@ -259,13 +276,13 @@ fn proxy_connect_only_reaches_connected_after_core_ready() {
             node_id: node("n1"),
             pid: 4242,
             ready_at_ms: 1111,
-            connected_since_ms: 1111,
+            connected_since_ms: 9999,
         }
     );
 
     let view = to_view(&connected, None, None);
     assert_eq!(view.stage, Stage::Connected);
-    assert_eq!(view.connected_since_ms, Some(1111));
+    assert_eq!(view.connected_since_ms, Some(9999));
     assert_eq!(view.datapath.pid, Some(4242));
     assert_eq!(view.datapath.ready_at_ms, Some(1111));
     // Unsampled is None, not zero.
@@ -283,7 +300,7 @@ fn tun_connect_requires_routes_before_connected() {
     assert_eq!(tag(&t), "committing_routes");
     assert_ne!(t.stage(), Stage::Connected);
 
-    let t = apply(&t, Signal::RoutesCommitted, 777).unwrap();
+    let t = apply(&t, Signal::TrafficVerified, 777).unwrap();
     assert_eq!(
         t,
         State::Connected {
@@ -296,7 +313,7 @@ fn tun_connect_requires_routes_before_connected() {
     );
     let view = to_view(&t, None, None);
     assert_eq!(view.stage, Stage::Connected);
-    // In TUN mode the core-ready time precedes the committed-routes connection time. Both reflect actual
+    // In TUN mode the core-ready time precedes the traffic verification time. Both reflect actual
     // observations.
     assert_eq!(view.datapath.ready_at_ms, Some(111));
     assert_eq!(view.connected_since_ms, Some(777));

@@ -38,7 +38,7 @@ struct Cli {
     #[arg(long)]
     subscription_file: Option<PathBuf>,
 
-    /// Probe target URL. Use a loopback address for offline tests.
+    /// HTTP target for latency and startup checks. Offline tests need a loopback URL returning 204.
     #[arg(long, default_value = tp_probe::DEFAULT_PROBE_URL)]
     probe_url: String,
 }

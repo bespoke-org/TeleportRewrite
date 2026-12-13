@@ -20,6 +20,9 @@
 //! A core exit or startup timeout produces one failure per target.
 //! Probe nodes sequentially so simultaneous tests do not compete for CPU and uplink bandwidth.
 
+mod verify;
+pub use verify::{verify_session, SessionPath};
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -202,17 +205,26 @@ impl Prober {
         }
     }
 
+    fn request(&self) -> String {
+        let authority = if self.port == 80 {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        };
+        format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: tp-probe/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            self.path,
+            authority,
+            env!("CARGO_PKG_VERSION")
+        )
+    }
+
     /// Connect through socks_addr, issue a GET and measure milliseconds to the first response byte.
     pub async fn measure(&self, socks_addr: SocketAddr) -> Result<u32, ErrorBody> {
         let deadline = Instant::now() + self.deadline;
         let mut stream = socks5_connect(socks_addr, &self.host, self.port, deadline).await?;
 
-        let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: tp-probe/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-            self.path,
-            self.host,
-            env!("CARGO_PKG_VERSION")
-        );
+        let request = self.request();
         // Start timing when sending the request, including the local write in the elapsed time.
         let started = Instant::now();
         write_before(
@@ -705,6 +717,7 @@ mod tests {
         let p = Prober::new("http://127.0.0.1:18080/").unwrap();
         assert_eq!(p.host, "127.0.0.1");
         assert_eq!(p.port, 18080);
+        assert!(p.request().contains("\r\nHost: 127.0.0.1:18080\r\n"));
         assert_eq!(p.path, "/");
 
         let p = Prober::new("http://[::1]:9090/x").unwrap();
@@ -726,6 +739,48 @@ mod tests {
         assert!(err.message.contains("http://"));
     }
 
+    async fn accept_request(listener: &tokio::net::TcpListener) -> (tokio::net::TcpStream, String) {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut greet = [0u8; 3];
+        sock.read_exact(&mut greet).await.unwrap();
+        sock.write_all(&[0x05, 0x00]).await.unwrap();
+        let mut head = [0u8; 5];
+        sock.read_exact(&mut head).await.unwrap();
+        let alen = head[4] as usize;
+        let mut rest = vec![0u8; alen + 2];
+        sock.read_exact(&mut rest).await.unwrap();
+        sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(&mut sock).lines();
+        while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+        (sock, String::from_utf8(rest[..alen].to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn verification_retries_another_service_through_the_same_proxy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut first, host) = accept_request(&listener).await;
+            first
+                .write_all(b"HTTP/1.1 503 Unavailable\r\n\r\n")
+                .await
+                .unwrap();
+            let (mut second, fallback) = accept_request(&listener).await;
+            assert_ne!(host, fallback);
+            second
+                .write_all(b"HTTP/1.1 204 No Content\r\n")
+                .await
+                .unwrap();
+            second.write_all(b"\r\n").await.unwrap();
+        });
+        verify_session(SessionPath::Socks(addr), DEFAULT_PROBE_URL)
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
     /// Use a minimal local SOCKS5 server to verify the handshake and TTFB measurement independently of
     /// Xray.
     #[tokio::test]
@@ -733,21 +788,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut greet = [0u8; 3];
-            sock.read_exact(&mut greet).await.unwrap();
-            sock.write_all(&[0x05, 0x00]).await.unwrap();
-            let mut head = [0u8; 5];
-            sock.read_exact(&mut head).await.unwrap();
-            let alen = head[4] as usize;
-            let mut rest = vec![0u8; alen + 2];
-            sock.read_exact(&mut rest).await.unwrap();
-            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await
-                .unwrap();
-            // Return a single byte after receiving the request.
-            let mut buf = [0u8; 256];
-            let _ = sock.read(&mut buf).await;
+            let (mut sock, _) = accept_request(&listener).await;
             sock.write_all(b"H").await.unwrap();
         });
 

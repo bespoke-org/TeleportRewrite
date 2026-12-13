@@ -77,9 +77,9 @@ pub enum ConnectPhase {
     PreparingConfig,
     /// Launch the core process.
     StartingCore,
-    /// Await actual readiness (SOCKS accepts connections in proxy mode; routes committed in TUN mode).
+    /// Wait for the core and, in proxy mode, verify traffic through SOCKS.
     AwaitingReady,
-    /// Final TUN step: take over the default routes.
+    /// Install routes and verify traffic through the new tunnel.
     CommittingRoutes,
 }
 

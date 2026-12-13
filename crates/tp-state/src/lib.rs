@@ -25,16 +25,14 @@ pub enum State {
         pid: Option<u32>,
         ready_at_ms: Option<u64>,
     },
-    /// Readiness established: the SOCKS listener accepted connections, or TUN default routes were
-    /// committed.
+    /// Traffic verified through the selected portal.
     Connected {
         mode: RunMode,
         node_id: NodeId,
         pid: u32,
         /// Observed core-ready time from CoreReady.at_ms, used to calculate startup duration.
         ready_at_ms: u64,
-        /// Time the state entered Connected. Equals ready_at_ms for proxy mode and the route commit time
-        /// for TUN.
+        /// Time the session passed traffic verification.
         connected_since_ms: u64,
     },
     /// Tearing down. A missing PID means the core never started, for example after cancellation before
@@ -73,8 +71,8 @@ pub enum Signal {
     CoreStarted { pid: u32 },
     /// The core is reachable. Proxy mode has a working SOCKS listener; TUN still needs its route commit.
     CoreReady { at_ms: u64 },
-    /// TUN default routes have been committed.
-    RoutesCommitted,
+    /// A request through the active session succeeded after any required route commit.
+    TrafficVerified,
     /// The data path failed or exited. This signal carries the actual error and is also used for
     /// config-generation and spawn failures.
     CoreExited { error: ErrorBody },
@@ -170,58 +168,38 @@ pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<State, ErrorB
         (
             State::Connecting {
                 phase: AwaitingReady,
-                mode: RunMode::Proxy,
+                mode,
                 node_id,
                 pid,
-                ..
-            },
-            Signal::CoreReady { at_ms },
-        ) => {
-            let pid = *pid;
-            Ok(State::Connected {
-                mode: RunMode::Proxy,
-                node_id: node_id.clone(),
-                pid: pid.ok_or_else(pid_missing)?,
-                ready_at_ms: *at_ms,
-                connected_since_ms: *at_ms,
-            })
-        }
-        (
-            State::Connecting {
-                phase: AwaitingReady,
-                mode: RunMode::Tun,
-                node_id,
-                pid,
-                ..
+                ready_at_ms: None,
             },
             Signal::CoreReady { at_ms },
         ) => Ok(State::Connecting {
-            phase: CommittingRoutes,
-            mode: RunMode::Tun,
+            phase: match mode {
+                RunMode::Proxy => AwaitingReady,
+                RunMode::Tun => CommittingRoutes,
+            },
+            mode: *mode,
             node_id: node_id.clone(),
             pid: *pid,
             ready_at_ms: Some(*at_ms),
         }),
         (
             State::Connecting {
-                phase: CommittingRoutes,
+                phase: AwaitingReady | CommittingRoutes,
                 mode,
                 node_id,
                 pid,
-                ready_at_ms,
+                ready_at_ms: Some(ready_at_ms),
             },
-            Signal::RoutesCommitted,
-        ) => {
-            let pid = *pid;
-            let ready_at_ms = *ready_at_ms;
-            Ok(State::Connected {
-                mode: *mode,
-                node_id: node_id.clone(),
-                pid: pid.ok_or_else(pid_missing)?,
-                ready_at_ms: ready_at_ms.ok_or_else(ready_missing)?,
-                connected_since_ms: now_ms,
-            })
-        }
+            Signal::TrafficVerified,
+        ) => Ok(State::Connected {
+            mode: *mode,
+            node_id: node_id.clone(),
+            pid: pid.ok_or_else(pid_missing)?,
+            ready_at_ms: *ready_at_ms,
+            connected_since_ms: now_ms,
+        }),
 
         // Failures enter Disconnected with their actual cause.
         (State::Connecting { .. }, Signal::CoreExited { error })
@@ -343,13 +321,9 @@ pub fn to_view(
     }
 }
 
-/// Report invariant violations, such as CoreReady before an observed PID.
+/// Report invariant violations, such as TrafficVerified before an observed PID.
 fn pid_missing() -> ErrorBody {
-    internal("State machine invariant violated: CoreReady with unknown core PID")
-}
-
-fn ready_missing() -> ErrorBody {
-    internal("State machine invariant violated: RoutesCommitted without a CoreReady timestamp")
+    internal("State machine invariant violated: TrafficVerified with unknown core PID")
 }
 
 fn stage_str(stage: Stage) -> &'static str {
@@ -366,7 +340,7 @@ fn signal_str(signal: &Signal) -> &'static str {
         Signal::ConfigReady => "config_ready",
         Signal::CoreStarted { .. } => "core_started",
         Signal::CoreReady { .. } => "core_ready",
-        Signal::RoutesCommitted => "routes_committed",
+        Signal::TrafficVerified => "traffic_verified",
         Signal::CoreExited { .. } => "core_exited",
         Signal::Disconnected => "disconnected",
     }
