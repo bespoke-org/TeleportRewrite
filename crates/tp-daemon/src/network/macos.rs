@@ -124,7 +124,7 @@ extern "C" fn stop(_: CFFileDescriptorRef, _: CFOptionFlags, _: *mut c_void) {
     CFRunLoop::get_current().stop();
 }
 
-pub(super) fn run(read: UnixStream, tx: watch::Sender<Option<Uplink>>) -> Option<()> {
+pub(super) fn run(read: UnixStream, tx: watch::Sender<Option<Uplink>>) -> Result<(), &'static str> {
     let sleeping = Rc::new(Cell::new(false));
     let store = SCDynamicStoreBuilder::new("Teleport")
         .callback_context(SCDynamicStoreCallBackContext {
@@ -135,16 +135,22 @@ pub(super) fn run(read: UnixStream, tx: watch::Sender<Option<Uplink>>) -> Option
                 }
             },
         })
-        .build()?;
+        .build()
+        .ok_or("could not open the SystemConfiguration store")?;
     if !store.set_notification_keys(
         &CFArray::from_CFTypes(&[CFString::new(GLOBAL)]),
         &CFArray::from_CFTypes(&[CFString::new("State:/Network/Interface/[^/]+/IPv4")]),
     ) {
-        return None;
+        return Err("could not subscribe to IPv4 changes");
     }
-    let network = store.create_run_loop_source()?;
-    let shutdown = CFFileDescriptor::new(read.as_raw_fd(), false, stop, None)?;
-    let source = shutdown.to_run_loop_source(0)?;
+    let network = store
+        .create_run_loop_source()
+        .ok_or("could not create the network event source")?;
+    let shutdown = CFFileDescriptor::new(read.as_raw_fd(), false, stop, None)
+        .ok_or("could not monitor the shutdown socket")?;
+    let source = shutdown
+        .to_run_loop_source(0)
+        .ok_or("could not create the shutdown event source")?;
     let observer = Observer {
         tx,
         sleeping,
@@ -164,13 +170,13 @@ pub(super) fn run(read: UnixStream, tx: watch::Sender<Option<Uplink>>) -> Option
         )
     };
     if power.connection == 0 || power.port.is_null() {
-        return None;
+        return Err("could not register for IOKit power notifications");
     }
     observer.connection.set(power.connection);
     // SAFETY: the port owns the source. Retain it for the duration of the loop.
     let raw = unsafe { IONotificationPortGetRunLoopSource(power.port) };
     if raw.is_null() {
-        return None;
+        return Err("could not get the IOKit power event source");
     }
     let wake = unsafe { CFRunLoopSource::wrap_under_get_rule(raw) };
     let run_loop = CFRunLoop::get_current();
@@ -186,5 +192,5 @@ pub(super) fn run(read: UnixStream, tx: watch::Sender<Option<Uplink>>) -> Option
         run_loop.remove_source(event, mode);
     }
     shutdown.invalidate();
-    Some(())
+    Ok(())
 }

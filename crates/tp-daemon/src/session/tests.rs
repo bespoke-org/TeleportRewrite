@@ -718,6 +718,31 @@ async fn disconnect_offline_prevents_revival() {
 }
 
 #[tokio::test]
+async fn disconnect_after_offline_switch_finishes_without_another_teardown() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("offline-cancel").await;
+        let old = session("old");
+        let _old = f.connect(&old).await;
+        update(&f.network, None);
+        f.wait_for(Stage::WaitingForNetwork).await;
+        let switch = Request::SwitchNode {
+            node_id: f.nodes[1].clone(),
+        };
+        assert_eq!(f.client.request(switch).await.unwrap(), Response::Accepted);
+        write_response_frame(&mut f.down(&old, false).await, &Reply::Ok).await;
+        while f.recorded() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(f.status().await.stage, Stage::WaitingForNetwork);
+        f.client.request(Request::Disconnect).await.unwrap();
+        assert!(f.wait_for(Stage::Disconnected).await.last_error.is_none());
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn loss_during_commit_rolls_back_before_replacing_and_disconnect_wins() {
     timeout(DEADLINE, async {
         let mut f = Fixture::start("recovery-race").await;
@@ -727,6 +752,7 @@ async fn loss_during_commit_rolls_back_before_replacing_and_disconnect_wins() {
         update(&f.network, Some(ethernet()));
         write_response_frame(&mut f.down(&old, false).await, &Reply::Ok).await;
         let (_pending, _child) = f.prepare(&interrupted).await;
+        assert_eq!(f.status().await.stage, Stage::Reconnecting);
         update(&f.network, None);
         let mut cleanup = f.down(&interrupted, false).await;
         let target = f.nodes[1].clone();

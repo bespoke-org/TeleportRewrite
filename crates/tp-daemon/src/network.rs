@@ -37,16 +37,26 @@ pub(crate) async fn observe() -> (Network, Option<std::os::unix::net::UnixStream
         std::thread::Builder::new()
             .name("network".into())
             .spawn(move || {
-                macos::run(read, tx);
+                if let Err(reason) = macos::run(read, tx) {
+                    tracing::warn!(reason, "Automatic tunnel recovery unavailable");
+                }
             })?;
         Ok(write)
     });
     // Establish a baseline before accepting clients. Registration failure leaves manual
     // connections available and closes the receiver, disabling the recovery branch.
+    let monitor = match monitor {
+        Ok(monitor) => monitor,
+        Err(error) => {
+            tracing::warn!(%error, "Could not start the network observer");
+            return (watch::channel(None).1, None);
+        }
+    };
     match tokio::time::timeout(std::time::Duration::from_secs(5), rx.changed()).await {
-        Ok(Ok(())) => (rx, monitor.ok()),
-        _ => {
-            tracing::warn!("Automatic tunnel recovery unavailable");
+        Ok(Ok(())) => (rx, Some(monitor)),
+        Ok(Err(_)) => (rx, None), // The observer logged the registration error.
+        Err(_) => {
+            tracing::warn!("Timed out starting the network observer");
             (watch::channel(None).1, None)
         }
     }

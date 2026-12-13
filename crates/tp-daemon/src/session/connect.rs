@@ -1,6 +1,6 @@
 //! Prepare the selected mode, launch one core and publish readiness after the last required step.
 
-use super::{Core, Session};
+use super::{Core, Progress, Session};
 use crate::network::Uplink;
 use crate::{catalog::PortalSource, helper::HelperClient, logs, now_ms};
 use std::net::{IpAddr, SocketAddr};
@@ -80,7 +80,11 @@ struct Tunnel {
 }
 
 impl Session {
-    pub(super) async fn connect(&mut self, expected: Option<&Uplink>) -> Result<(), ErrorBody> {
+    pub(super) async fn connect(
+        &mut self,
+        expected: Option<&Uplink>,
+        progress: Progress,
+    ) -> Result<(), ErrorBody> {
         let State::Connecting {
             mode, ref node_id, ..
         } = self.state
@@ -128,12 +132,19 @@ impl Session {
                 })?;
                 self.shared.config.write_xray_config(&json)?;
                 tp_datapath::validate_config(&xray_bin, &config_path).await?;
-                self.advance(Signal::ConfigReady)?;
+                self.advance(Signal::ConfigReady, progress)?;
                 (socks_addr, vec![api_addr], None)
             }
             RunMode::Tun => {
                 let tunnel = self
-                    .prepare_tunnel(selected, &endpoint, api_addr, settings.log_level, expected)
+                    .prepare_tunnel(
+                        selected,
+                        &endpoint,
+                        api_addr,
+                        settings.log_level,
+                        expected,
+                        progress,
+                    )
                     .await?;
                 (api_addr, vec![], Some(tunnel))
             }
@@ -162,13 +173,13 @@ impl Session {
             .process
             .pid()
             .ok_or_else(|| internal("Core PID is unavailable"))?;
-        self.advance(Signal::CoreStarted { pid })?;
+        self.advance(Signal::CoreStarted { pid }, progress)?;
         let ready = self.core_mut()?.process.wait_ready().await?;
         let signal = Signal::CoreReady {
             at_ms: ready.ready_at_ms,
         };
         if let Some(mut tunnel) = tunnel {
-            self.advance(signal)?;
+            self.advance(signal, progress)?;
             // A lost reply can mean the routes are already installed. Teardown uses a new socket.
             let commit = tokio::time::timeout(
                 Duration::from_secs(20),
@@ -184,10 +195,10 @@ impl Session {
                         "Timed out committing TUN routes",
                     )
                 })??;
-            self.advance(Signal::RoutesCommitted)?;
+            self.advance(Signal::RoutesCommitted, progress)?;
         } else {
             self.warm_up_stats(api_addr).await?;
-            self.advance(signal)?;
+            self.advance(signal, progress)?;
         }
         self.shared
             .log_daemon(
@@ -214,6 +225,7 @@ impl Session {
         api_addr: SocketAddr,
         log_level: LogLevel,
         expected: Option<&Uplink>,
+        progress: Progress,
     ) -> Result<(Tunnel, OwnedFd), ErrorBody> {
         // DHCP can report a path before DNS and the kernel default route are ready.
         // Retry only those read-only steps, never a failed TUN mutation or core launch.
@@ -267,7 +279,7 @@ impl Session {
         })?;
         self.shared.config.write_xray_config(&config)?;
         // Xray's static preflight opens a utun. Only the running core gets the inherited descriptor.
-        self.advance(Signal::ConfigReady)?;
+        self.advance(Signal::ConfigReady, progress)?;
 
         let session = helper
             .tun_up(TunUpArgs {
