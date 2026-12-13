@@ -2,14 +2,18 @@ import ServiceManagement
 import SwiftUI
 
 enum SettingsPage: String, CaseIterable {
-    case general, portals, routing, diagnostics
+    case general, portals, routing
 
-    var label: (title: String, symbol: String) {
-        switch self {
-        case .general: ("General", "gearshape")
-        case .portals: ("Portals", "circle.circle")
-        case .routing: ("Routing", "arrow.triangle.branch")
-        case .diagnostics: ("Nerd Shit", "terminal")
+    var label: (title: String, icon: NSImage?) {
+        func symbol(_ name: String) -> NSImage? {
+            NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 14, weight: .medium, scale: .medium))
+        }
+
+        return switch self {
+        case .general: ("General", symbol("gearshape"))
+        case .portals: ("Portals", MenuBarIcon.disconnected)
+        case .routing: ("Routing", symbol("arrow.triangle.branch"))
         }
     }
 }
@@ -25,7 +29,24 @@ struct SettingsView: View {
             switch page {
             case .general: GeneralSettings(model: model)
             case .portals: PortalsSettings(store: model.portals)
-            case .routing, .diagnostics: Color.clear.frame(height: 280)
+            case .routing:
+                VStack(spacing: 8) {
+                    Image(systemName: "point.bottomleft.forward.to.point.topright.scurvepath")
+                        .font(.system(size: 44, weight: .light))
+                        .foregroundStyle(.primary, .secondary)
+                        .accessibilityHidden(true)
+                        .padding(.bottom, 8)
+                    Text("Routing is coming soon")
+                        .font(.title2.weight(.semibold))
+                    Text(
+                        "You’ll be able to choose which sites use Teleport and which connect directly."
+                    )
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 280)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 40)
             }
         }
         .contentShape(Rectangle())
@@ -67,8 +88,9 @@ private struct SettingsPicker: NSViewRepresentable {
 
     func makeNSView(context: Context) -> TabControl {
         let hairSpace = "\u{200A}"
+        let labels = Self.pages.map(\.label)
         let control = TabControl(
-            labels: Self.pages.map { hairSpace + $0.label.title }, trackingMode: .selectOne,
+            labels: labels.map { hairSpace + $0.title }, trackingMode: .selectOne,
             target: nil, action: #selector(TabControl.selectPage)
         )
         control.target = control
@@ -76,10 +98,8 @@ private struct SettingsPicker: NSViewRepresentable {
         #if canImport(AppKit, _version: 2775)  // macOS 27 SDK
             if #available(macOS 27, *) { control.role = .tabs }
         #endif
-        let iconSize = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium, scale: .medium)
-        for (index, page) in Self.pages.enumerated() {
-            let icon = NSImage(systemSymbolName: page.label.symbol, accessibilityDescription: nil)
-            control.setImage(icon?.withSymbolConfiguration(iconSize), forSegment: index)
+        for (index, label) in labels.enumerated() {
+            control.setImage(label.icon, forSegment: index)
         }
         return control
     }
