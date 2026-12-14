@@ -50,7 +50,7 @@ The `add_subscription` reply is `{"result":"subscription_added","id":"1ac6d581-4
 
 Each `list_subscriptions` entry can include an optional `announcement`. Display it as untrusted plain text. The daemon prefers the final response’s `announce` header and falls back to a `#announce:` line in a plain or Base64-encoded link list or a leading Clash YAML comment. Both accept UTF-8 text or a `base64:` value. A successful refresh replaces the message or clears it if no valid notice remains. A failed refresh keeps the previous message with the saved portals.
 
-The final response can also supply `profile-title` (plain UTF-8 or `base64:`), `support-url` and `profile-web-page-url`. The optional IPC fields `profile_title`, `support_url` and `profile_web_page_url` describe the subscription as a whole. A successful refresh clears missing or invalid values independently. Failed refreshes preserve them. Treat titles as plain text and links as sensitive. Open only HTTP(S) links without embedded credentials, on explicit user action. Keep them out of logs and diagnostics.
+The optional `profile_title` field names the subscription as a whole. The daemon reads the final response’s `profile-title` header as plain UTF-8 or `base64:` text. A successful refresh clears a missing or invalid title. Failed refreshes preserve the last valid title.
 
 The optional `usage` object reflects account-wide figures from the last successful fetch’s `subscription-userinfo` header. `used_bytes` sums upload and download when both are valid. A zero `total_bytes` means unlimited. A missing or null value means unknown. `expires_at_ms` converts positive Unix seconds to milliseconds. Invalid fields are ignored independently, and a successful refresh without data clears earlier figures.
 

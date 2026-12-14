@@ -129,28 +129,6 @@ struct DestinationGroupsTests {
         #expect(try group().name == "north.example")
     }
 
-    @Test func providerActionsStayWithTheirSubscription() throws {
-        let sources = try JSONDecoder().decode(
-            [PortalSubscription].self,
-            from: Data(
-                #"""
-                [
-                    {"id":"a","url":"https://north.example/a","node_count":1,
-                     "support_url":"https://help.example/faq","profile_web_page_url":"https://account.example/a?key=test"},
-                    {"id":"b","url":"https://north.example/b","node_count":2,
-                     "support_url":"file:///tmp/test","profile_web_page_url":"http://account.example/b"},
-                    {"id":"c","url":"https://north.example/c","node_count":3,
-                     "support_url":"https://user:pass@help.example","profile_web_page_url":"https:///missing-host"}
-                ]
-                """#.utf8))
-        #expect(sources[0].supportURL?.host == "help.example")
-        #expect(sources[0].accountURL?.absoluteString == "https://account.example/a?key=test")
-        #expect(sources[1].supportURL == nil)
-        #expect(sources[1].accountURL?.path == "/b")
-        #expect(sources[2].supportURL == nil)
-        #expect(sources[2].accountURL == nil)
-    }
-
     @Test func failedReloadKeepsPortalRowsAvailable() async throws {
         let daemon = TestDaemon()
         try await daemon.start(snapshot: #""stage":"disconnected""#)

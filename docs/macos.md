@@ -58,8 +58,6 @@ In **Settings → General → Startup**, **Launch at login** opens the menu bar 
 
 In **Settings → Portals**, use **+** to add a standalone share link or a subscription URL. Leave the name blank to use the imported portal name or the subscription’s provider title. If the provider supplies no title, Teleport uses the subscription hostname. Click the sliders at the end of a row to rename the entry or clear its custom name. Custom names survive refreshes. They are local to the Mac app and leave the daemon's node IDs, CLI names and connection selection intact.
 
-The subscription editor shows **Support** and **Account** when the provider supplies those links. Hover over either link to check its hostname. Click to open it in your browser.
-
 Each subscription shows its full portal count. The menu lists a shared destination only once. When the provider supplies more information, click the megaphone to read its announcement or the ring to see account usage, quota and expiration in local time. The ring shows the fraction used. **∞** means unlimited and **?** means the provider supplied only partial information.
 
 Click the sliders to see the last update. Choose **Refresh** to download the latest portals and provider information. A local subscription file reloads when the daemon starts.

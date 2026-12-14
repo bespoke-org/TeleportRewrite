@@ -163,24 +163,12 @@ package struct PortalSubscription: Identifiable, Equatable, Decodable, Sendable 
     package let announcement: String?
     package let usage: SubscriptionUsage?
     package var profileTitle: String?
-    package var supportURL: URL?
-    package var accountURL: URL?
 }
 
 extension PortalSubscription {
-    private static func webURL(_ value: String?) -> URL? {
-        guard let value, let url = URL(string: value, encodingInvalidCharacters: false),
-            let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
-            url.host?.isEmpty == false, url.user == nil, url.password == nil
-        else { return nil }
-        return url
-    }
-
     private enum CodingKeys: String, CodingKey {
         case id, url, announcement, usage
         case profileTitle = "profile_title"
-        case supportURL = "support_url"
-        case accountURL = "profile_web_page_url"
         case nodeCount = "node_count"
         case fetchedAt = "fetched_at_ms"
     }
@@ -192,8 +180,6 @@ extension PortalSubscription {
         let url = try fields.decode(String.self, forKey: .url)
         host = URLComponents(string: url)?.host
         profileTitle = try fields.decodeIfPresent(String.self, forKey: .profileTitle)
-        supportURL = Self.webURL(try fields.decodeIfPresent(String.self, forKey: .supportURL))
-        accountURL = Self.webURL(try fields.decodeIfPresent(String.self, forKey: .accountURL))
         usage = try fields.decodeIfPresent(SubscriptionUsage.self, forKey: .usage)
         announcement = try fields.decodeIfPresent(String.self, forKey: .announcement)
         nodeCount = try fields.decode(Int.self, forKey: .nodeCount)

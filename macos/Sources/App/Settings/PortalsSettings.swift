@@ -248,7 +248,6 @@ private struct PortalEditor: View {
     @State private var name: String
     @State private var link = ""
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
 
     init(store: PortalStore, target: PortalTarget) {
         self.store = store
@@ -306,13 +305,6 @@ private struct PortalEditor: View {
             }
             .textFieldStyle(.roundedBorder)
             .controlSize(.large)
-            if let subscription, subscription.supportURL != nil || subscription.accountURL != nil {
-                HStack(spacing: 16) {
-                    if let url = subscription.supportURL { providerLink("Support", url: url) }
-                    if let url = subscription.accountURL { providerLink("Account", url: url) }
-                }
-                .disabled(store.busy)
-            }
             HStack(spacing: 8) {
                 if let deletion = target.deletion,
                     store.list?.capabilities.contains(.portalDeletion) == true
@@ -359,19 +351,6 @@ private struct PortalEditor: View {
             return ""
         }
         return parts.compactMap { $0 }.joined(separator: " · ")
-    }
-
-    private func providerLink(_ title: LocalizedStringKey, url: URL) -> some View {
-        Button {
-            openURL(url)
-        } label: {
-            HStack(spacing: 4) {
-                Text(title)
-                Image(systemName: "arrow.up.right").imageScale(.small)
-            }
-        }
-        .buttonStyle(.link)
-        .help(url.host ?? "")
     }
 
     private func save() {

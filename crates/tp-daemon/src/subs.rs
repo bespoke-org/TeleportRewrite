@@ -53,10 +53,6 @@ pub(crate) struct SubscriptionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) profile_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) support_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) profile_web_page_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) usage: Option<SubscriptionUsage>,
     /// Last successful fetch timestamp, or None if a fetch has never succeeded.
     #[serde(default)]
@@ -77,8 +73,6 @@ impl SubscriptionRecord {
             fetched_at_ms: Some(crate::now_ms()),
             announcement: parsed.announcement.clone(),
             profile_title: parsed.profile_title.clone(),
-            support_url: parsed.support_url.clone(),
-            profile_web_page_url: parsed.profile_web_page_url.clone(),
             usage: parsed.usage.clone(),
             nodes: parsed.nodes.iter().map(StoredNode::from).collect(),
             last_error: None,
@@ -93,8 +87,6 @@ pub(crate) fn view(record: &SubscriptionRecord) -> SubscriptionView {
         url: record.url.clone(),
         announcement: record.announcement.clone(),
         profile_title: record.profile_title.clone(),
-        support_url: record.support_url.clone(),
-        profile_web_page_url: record.profile_web_page_url.clone(),
         usage: record.usage.clone(),
         node_count: record.nodes.len() as u32,
         fetched_at_ms: record.fetched_at_ms,
@@ -186,10 +178,7 @@ pub(crate) async fn fetch(url: &str) -> Result<tp_subs::Subscription, ErrorBody>
             "--silent",
             // curl 7.84+ extracts headers from the final response after redirects. A header value cannot contain LF.
             "--write-out",
-            concat!(
-                "\n%header{announce}\n%header{subscription-userinfo}",
-                "\n%header{profile-title}\n%header{support-url}\n%header{profile-web-page-url}"
-            ),
+            "\n%header{announce}\n%header{subscription-userinfo}\n%header{profile-title}",
             "--show-error",
             // Make curl report HTTP 4xx and 5xx failures directly so an error page cannot
             // masquerade as an invalid subscription.
@@ -237,10 +226,8 @@ pub(crate) async fn fetch(url: &str) -> Result<tp_subs::Subscription, ErrorBody>
             ),
         ));
     }
-    let mut parts = output.stdout.rsplitn(6, |byte| *byte == b'\n');
+    let mut parts = output.stdout.rsplitn(4, |byte| *byte == b'\n');
     let mut header = || std::str::from_utf8(parts.next()?).ok();
-    let account = header();
-    let support = header();
     let title = header();
     let userinfo = header();
     let notice = header();
@@ -260,8 +247,6 @@ pub(crate) async fn fetch(url: &str) -> Result<tp_subs::Subscription, ErrorBody>
     }
     parsed.usage = userinfo.and_then(tp_subs::parse_userinfo);
     parsed.profile_title = title.and_then(tp_subs::parse_profile_title);
-    parsed.support_url = support.and_then(tp_subs::parse_provider_url);
-    parsed.profile_web_page_url = account.and_then(tp_subs::parse_provider_url);
     Ok(parsed)
 }
 
@@ -275,8 +260,6 @@ mod tests {
             url: url.to_string(),
             announcement: None,
             profile_title: None,
-            support_url: None,
-            profile_web_page_url: None,
             usage: None,
             fetched_at_ms: None,
             nodes: Vec::new(),
