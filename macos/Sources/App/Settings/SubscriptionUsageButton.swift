@@ -55,7 +55,7 @@ struct SubscriptionUsageButton: View {
         .help(summary)
         .accessibilityLabel("Subscription traffic usage")
         .accessibilityValue(summary)
-        .popover(isPresented: $showsDetails, arrowEdge: .bottom) {
+        .popover(isPresented: $showsDetails) {
             Text(verbatim: summary)
                 .monospacedDigit()
                 .lineSpacing(4)
