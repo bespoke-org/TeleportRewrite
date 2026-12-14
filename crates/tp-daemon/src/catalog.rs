@@ -190,11 +190,10 @@ impl Shared {
         raw_url: String,
     ) -> Result<SubscriptionId, ErrorBody> {
         let url = subs::validate_url(&raw_url)?;
-        let body = subs::fetch_body(&url).await?;
-        let parsed = tp_subs::parse(&body)?;
+        let parsed = subs::fetch(&url).await?;
         let node_count = parsed.nodes.len();
         let id = SubscriptionId::new(uuid::Uuid::new_v4().to_string());
-        let record = subs::SubscriptionRecord::fetched(&id, &url, &parsed.nodes);
+        let record = subs::SubscriptionRecord::fetched(&id, &url, &parsed);
         let path = self.config.subscriptions_path();
         {
             let mut records = self.subscriptions.lock().await;
@@ -245,9 +244,7 @@ impl Shared {
                 .url
                 .clone()
         };
-        let result = subs::fetch_body(&url)
-            .await
-            .and_then(|body| tp_subs::parse(&body));
+        let result = subs::fetch(&url).await;
         let path = self.config.subscriptions_path();
         let node_count;
         {
@@ -267,7 +264,7 @@ impl Shared {
                 }
             };
             node_count = parsed.nodes.len();
-            let refreshed = subs::SubscriptionRecord::fetched(&id, &url, &parsed.nodes);
+            let refreshed = subs::SubscriptionRecord::fetched(&id, &url, &parsed);
             let mut next: Vec<_> = records.iter().collect();
             next[index] = &refreshed;
             let mut catalog = self.catalog.lock().await;
@@ -306,6 +303,7 @@ async fn load_subscription(
                 id,
                 url,
                 fetched_at_ms: None,
+                announcement: None,
                 nodes: Vec::new(),
                 last_error: Some(ErrorBody::new(
                     ErrorCode::Io,
@@ -323,6 +321,7 @@ async fn load_subscription(
                 id,
                 url,
                 fetched_at_ms,
+                announcement: parsed.announcement,
                 nodes: parsed.nodes.iter().map(StoredNode::from).collect(),
                 last_error: None,
             });
@@ -332,6 +331,7 @@ async fn load_subscription(
                 id,
                 url,
                 fetched_at_ms: file_mtime_ms(&config.subscription_file),
+                announcement: None,
                 nodes: Vec::new(),
                 last_error: Some(error),
             });

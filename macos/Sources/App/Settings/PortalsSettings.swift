@@ -46,6 +46,7 @@ struct PortalsSettings: View {
                         store: store, target: .portal(node), name: node.displayName(store.names))
                 }
                 if list.capabilities.contains(.subscriptions) {
+                    let hasAnnouncements = list.subscriptions.contains { $0.announcement != nil }
                     group(
                         "Subscriptions", items: list.subscriptions,
                         add: list.capabilities.contains(.subscriptionFetch)
@@ -53,7 +54,9 @@ struct PortalsSettings: View {
                     ) { source in
                         let name = PortalSubscription.displayName(
                             id: source.id, host: source.host, names: store.names)
-                        return PortalButton(store: store, target: .subscription(source), name: name)
+                        return PortalButton(
+                            store: store, target: .subscription(source), name: name,
+                            hasAnnouncements: hasAnnouncements)
                     }
                 }
             }
@@ -160,6 +163,7 @@ private struct PortalButton: View {
     let store: PortalStore
     let target: PortalTarget
     var name = ""
+    var hasAnnouncements = false
     @State private var editing = false
 
     var body: some View {
@@ -170,6 +174,14 @@ private struct PortalButton: View {
                 if case .subscription(let source?) = target {
                     Text(source.nodeCount == 1 ? "1 portal" : "\(source.nodeCount) portals")
                         .foregroundStyle(.secondary).fixedSize()
+                    if hasAnnouncements {
+                        ZStack {
+                            if let announcement = source.announcement {
+                                ProviderAnnouncement(name: name, message: announcement)
+                            }
+                        }
+                        .frame(width: 20)
+                    }
                 }
             }
             Button {
@@ -189,6 +201,39 @@ private struct PortalButton: View {
             .popover(isPresented: $editing) {
                 PortalEditor(store: store, target: target, originalName: name)
             }
+        }
+    }
+}
+
+private struct ProviderAnnouncement: View {
+    let name: String
+    let message: String
+    @State private var showing = false
+
+    var body: some View {
+        Button("Provider Announcement", systemImage: "megaphone") {
+            showing.toggle()
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .help("Show Provider Announcement")
+        .accessibilityLabel("Announcement from \(name)")
+        .popover(isPresented: $showing) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Announcement from \(name)")
+                    .font(.headline)
+                    .lineLimit(2)
+                ScrollView {
+                    Text(verbatim: message)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight: 240)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(16)
+            .frame(width: 320)
         }
     }
 }

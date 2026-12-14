@@ -65,6 +65,7 @@ pub struct ParsedNode {
 pub struct Subscription {
     pub format: SubscriptionFormat,
     pub nodes: Vec<ParsedNode>,
+    pub announcement: Option<String>,
 }
 
 /// Detect the format and parse the subscription body.
@@ -76,34 +77,73 @@ pub fn parse(body: &str) -> Result<Subscription, ErrorBody> {
         ));
     }
 
-    match detect(trimmed)? {
-        SubscriptionFormat::UriList => Ok(Subscription {
-            format: SubscriptionFormat::UriList,
-            nodes: parse_links(trimmed)?,
-        }),
-        SubscriptionFormat::Base64UriList => {
-            let decoded = uri::decode_base64(trimmed).map_err(|reason| {
-                bad_request("Subscription is not valid base64")
-                    .with_detail(serde_json::json!({ "reason": reason }))
-            })?;
-            let text = String::from_utf8(decoded).map_err(|err| {
-                bad_request("Decoded base64 subscription is not UTF-8")
-                    .with_detail(serde_json::json!({ "reason": err.to_string() }))
-            })?;
-            Ok(Subscription {
-                format: SubscriptionFormat::Base64UriList,
-                nodes: parse_links(&text)?,
-            })
-        }
-        SubscriptionFormat::ClashYaml => Ok(Subscription {
-            format: SubscriptionFormat::ClashYaml,
-            nodes: clash::parse(trimmed)?,
-        }),
-        SubscriptionFormat::XrayJson => Ok(Subscription {
-            format: SubscriptionFormat::XrayJson,
-            nodes: xray_json::parse(trimmed)?,
-        }),
+    let format = detect(trimmed)?;
+    let decoded;
+    let text = if format == SubscriptionFormat::Base64UriList {
+        let bytes = uri::decode_base64(trimmed).map_err(|reason| {
+            bad_request("Subscription is not valid base64")
+                .with_detail(serde_json::json!({ "reason": reason }))
+        })?;
+        decoded = String::from_utf8(bytes).map_err(|err| {
+            bad_request("Decoded base64 subscription is not UTF-8")
+                .with_detail(serde_json::json!({ "reason": err.to_string() }))
+        })?;
+        &decoded
+    } else {
+        trimmed
+    };
+    let nodes = match format {
+        SubscriptionFormat::UriList | SubscriptionFormat::Base64UriList => parse_links(text)?,
+        SubscriptionFormat::ClashYaml => clash::parse(text)?,
+        SubscriptionFormat::XrayJson => xray_json::parse(text)?,
+    };
+    let announcement = text
+        .lines()
+        // In YAML a later indented line can be part of a multiline password.
+        .take_while(|line| {
+            format != SubscriptionFormat::ClashYaml
+                || line.trim().is_empty()
+                || line.trim_start().starts_with('#')
+        })
+        .filter_map(announce_line)
+        .find_map(parse_announcement);
+    Ok(Subscription {
+        format,
+        nodes,
+        announcement,
+    })
+}
+
+fn announce_line(line: &str) -> Option<&str> {
+    let field = line.trim_start().strip_prefix('#')?;
+    let (key, value) = field.split_once(':').unwrap_or((field, ""));
+    key.trim().eq_ignore_ascii_case("announce").then_some(value)
+}
+
+/// Provider notices are optional plain text, even when received as Base64.
+pub fn parse_announcement(value: &str) -> Option<String> {
+    const MAX_NOTICE_BYTES: usize = 4096;
+    let value = value.trim();
+    if value.len() > 2 * MAX_NOTICE_BYTES {
+        return None;
     }
+    let decoded;
+    let text = if let Some(encoded) = value.strip_prefix("base64:") {
+        decoded = String::from_utf8(uri::decode_base64(encoded).ok()?).ok()?;
+        decoded.trim()
+    } else {
+        value
+    };
+    if text.is_empty()
+        || text.len() > MAX_NOTICE_BYTES
+        || text.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return None;
+    }
+    Some(text.to_owned())
 }
 
 /// Parse a list containing VMess, SS, Trojan or VLESS share links.
@@ -114,8 +154,7 @@ pub fn parse_links(text: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
     let mut nodes = Vec::new();
     for (idx, raw) in text.lines().enumerate() {
         let line = raw.trim();
-        // Blank lines contain no node entries and can be skipped safely.
-        if line.is_empty() {
+        if line.is_empty() || announce_line(line).is_some() {
             continue;
         }
         nodes.push(uri::parse_share_link(line, idx + 1)?);
@@ -134,7 +173,10 @@ fn detect(body: &str) -> Result<SubscriptionFormat, ErrorBody> {
         // Input identified as JSON must parse as JSON. A shape error does not turn it into base64.
         return Ok(SubscriptionFormat::XrayJson);
     }
-    if body.contains("proxies:") || body.contains("proxy-groups:") {
+    if body.lines().any(|line| {
+        announce_line(line).is_none()
+            && (line.contains("proxies:") || line.contains("proxy-groups:"))
+    }) {
         return Ok(SubscriptionFormat::ClashYaml);
     }
     if uri::looks_like_link_list(body) {
@@ -233,6 +275,58 @@ pub(crate) fn snippet(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notices_are_metadata_in_plain_and_encoded_lists() {
+        let link = "trojan://fake@node.example:443#Portal";
+        let list = format!("#Announce: base64:SGVsbG8K8J+MjQ==\r\n{link}");
+        for feed in [list.clone(), URL_SAFE_NO_PAD.encode(&list)] {
+            let parsed = parse(&feed).unwrap();
+            assert_eq!(parsed.announcement.as_deref(), Some("Hello\n🌍"));
+            assert_eq!(parsed.nodes, parse_links(link).unwrap());
+        }
+        let feed = format!("{link}\n#announce: proxies: maintenance");
+        assert_eq!(
+            parse(&feed).unwrap().announcement.as_deref(),
+            Some("proxies: maintenance")
+        );
+        assert!(parse(&format!("#announce: Test\n{link}\ninvalid")).is_err());
+    }
+
+    #[test]
+    fn only_leading_yaml_comments_can_announce() {
+        let yaml = "proxies:
+  - name: Test
+    type: ss
+    server: node.example
+    port: 443
+    cipher: chacha20-ietf-poly1305
+    password: |-
+      #announce: private";
+        assert_eq!(parse(yaml).unwrap().announcement, None);
+        let feed = format!("#announce: Public\n{yaml}");
+        assert_eq!(
+            parse(&feed).unwrap().announcement.as_deref(),
+            Some("Public")
+        );
+    }
+
+    #[test]
+    fn malformed_notices_do_not_reject_valid_portals() {
+        for value in [
+            " ",
+            "base64:???",
+            "base64:/w==",
+            "a\0b",
+            "a\u{202e}b",
+            &"x".repeat(4097),
+        ] {
+            let feed = format!("#announce: {value}\ntrojan://fake@node.example:443#Portal");
+            let parsed = parse(&feed).unwrap();
+            assert_eq!(parsed.announcement, None);
+            assert_eq!(parsed.nodes.len(), 1);
+        }
+    }
 
     #[test]
     fn node_id_is_stable_readable_and_credential_free() {

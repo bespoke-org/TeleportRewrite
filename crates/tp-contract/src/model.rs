@@ -277,6 +277,8 @@ pub struct SubscriptionView {
     pub url: String,
     pub node_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announcement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<crate::error::ErrorBody>,

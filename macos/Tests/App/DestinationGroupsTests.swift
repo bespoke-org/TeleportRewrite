@@ -16,8 +16,12 @@ struct DestinationGroupsTests {
                 Destination(id: "e", name: "East", source: .subscription("sub-1")),
             ],
             subscriptions: [
-                .init(id: "sub-1", host: "north.example", nodeCount: 2, updated: nil),
-                .init(id: "sub-2", host: "atlas.example", nodeCount: 1, updated: nil),
+                .init(
+                    id: "sub-1", host: "north.example", nodeCount: 2, updated: nil,
+                    announcement: nil),
+                .init(
+                    id: "sub-2", host: "atlas.example", nodeCount: 1, updated: nil,
+                    announcement: nil),
             ])
         let groups = DestinationGroups(list)
         #expect(groups.standalone.map(\.id) == ["a", "d"])
@@ -30,9 +34,13 @@ struct DestinationGroupsTests {
         let list = DestinationList(
             nodes: ids.map { Destination(id: $0, name: "Relay", source: .subscription($0)) },
             subscriptions: [
-                .init(id: "sub-1", host: "atlas.example", nodeCount: 1, updated: nil),
-                .init(id: "sub-2", host: "atlas.example", nodeCount: 1, updated: nil),
-                .init(id: "sub-4", host: nil, nodeCount: 1, updated: nil),
+                .init(
+                    id: "sub-1", host: "atlas.example", nodeCount: 1, updated: nil,
+                    announcement: nil),
+                .init(
+                    id: "sub-2", host: "atlas.example", nodeCount: 1, updated: nil,
+                    announcement: nil),
+                .init(id: "sub-4", host: nil, nodeCount: 1, updated: nil, announcement: nil),
             ])
         let groups = DestinationGroups(list)
         #expect(groups.standalone.isEmpty)
@@ -51,7 +59,7 @@ struct DestinationGroupsTests {
         let store = PortalStore(client: nil, defaults: defaults)
         let manual = Destination(id: "a", name: "Original")
         let source = PortalSubscription(
-            id: "sub-1", host: "example.com", nodeCount: 2, updated: nil)
+            id: "sub-1", host: "example.com", nodeCount: 2, updated: nil, announcement: nil)
         let list = DestinationList(
             nodes: [manual, Destination(id: "b", name: "Relay", source: .subscription(source.id))],
             savedNodeID: manual.id, subscriptions: [source])

@@ -140,11 +140,12 @@ package struct PortalSubscription: Identifiable, Equatable, Decodable, Sendable 
     package let host: String?
     package let nodeCount: Int
     package let updated: Date?
+    package let announcement: String?
 }
 
 extension PortalSubscription {
     private enum CodingKeys: String, CodingKey {
-        case id, url
+        case id, url, announcement
         case nodeCount = "node_count"
         case fetchedAt = "fetched_at_ms"
     }
@@ -155,6 +156,7 @@ extension PortalSubscription {
         // The URL may contain credentials. Only the host belongs in the app's catalog.
         let url = try fields.decode(String.self, forKey: .url)
         host = URLComponents(string: url)?.host
+        announcement = try fields.decodeIfPresent(String.self, forKey: .announcement)
         nodeCount = try fields.decode(Int.self, forKey: .nodeCount)
         updated = try fields.decodeIfPresent(Double.self, forKey: .fetchedAt)
             .map { Date(timeIntervalSince1970: $0 / 1000) }
