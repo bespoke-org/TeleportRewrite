@@ -1,10 +1,9 @@
-//! Parse VMess, SS, VLESS and Trojan share links.
+//! Parse VMess, SS, VLESS, Hysteria 2 and Trojan share links.
 //!
 //! Real links vary: VMess ports can be strings, SS supports SIP002 and full-payload base64, query keys vary
 //! in case and fragment names need percent decoding. Accept flexible optional field types.
 //!
-//! Tolerate variant spellings while requiring UUIDs, passwords and ports where appropriate. Include the
-//! original line and its number in errors.
+//! Hysteria 2 errors include only a line number and a reason because links contain authentication data.
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -35,7 +34,15 @@ pub(crate) fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
 }
 
 pub(crate) fn looks_like_link(line: &str) -> bool {
-    const SCHEMES: [&str; 5] = ["vmess://", "vless://", "trojan://", "ss://", "ssr://"];
+    const SCHEMES: [&str; 7] = [
+        "hysteria2://",
+        "hy2://",
+        "vmess://",
+        "vless://",
+        "trojan://",
+        "ss://",
+        "ssr://",
+    ];
     let line = line.trim_start();
     SCHEMES.iter().any(|scheme| {
         // Use str::get because a byte offset may fall inside a multibyte character in pasted text.
@@ -47,7 +54,12 @@ pub(crate) fn looks_like_link(line: &str) -> bool {
 /// Parse one share link and include the original one-based line_no in any error.
 pub(crate) fn parse_share_link(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
     let lower = line.to_ascii_lowercase();
-    if lower.starts_with("vmess://") {
+    if lower.starts_with("hy2://") || lower.starts_with("hysteria2://") {
+        crate::hysteria::parse_link(line).map_err(|reason| {
+            crate::bad_request(format!("Failed to parse line {line_no}: {reason}"))
+                .with_detail(json!({"line": line_no, "reason":reason}))
+        })
+    } else if lower.starts_with("vmess://") {
         parse_vmess(line, line_no)
     } else if lower.starts_with("ss://") {
         parse_ss(line, line_no)
@@ -62,7 +74,7 @@ pub(crate) fn parse_share_link(line: &str, line_no: usize) -> Result<ParsedNode,
     } else {
         Err(entry_error(
             Where::LineRaw(line_no, &snippet(line, 120)),
-            "Unrecognized share link (supported: vmess://, ss://, vless://, trojan://)",
+            "Unrecognized share link (supported: vmess://, ss://, vless://, trojan://, hysteria2://, hy2://)",
         ))
     }
 }

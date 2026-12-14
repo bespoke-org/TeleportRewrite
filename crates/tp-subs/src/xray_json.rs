@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use tp_contract::error::{bad_request, ErrorBody};
 
-use crate::{endpoint_of, node_id, snippet, ParsedNode, Where};
+use crate::{endpoint_of, node_id, ParsedNode};
 
 pub(crate) fn parse(body: &str) -> Result<(Vec<ParsedNode>, Option<String>), ErrorBody> {
     let document: Value = serde_json::from_str(body).map_err(|err| {
@@ -117,10 +117,9 @@ fn parse_object(document: &Value) -> Result<Vec<ParsedNode>, ErrorBody> {
             .and_then(Value::as_str)
             .unwrap_or_default();
         if let Some(node) = convert(outbound, name).map_err(|reason| {
-            crate::entry_error(
-                Where::Index(index + 1, &snippet(&outbound.to_string(), 160)),
-                reason,
-            )
+            // Authentication may be nested anywhere in the outbound, including streamSettings.
+            bad_request(format!("Failed to parse entry {}: {reason}", index + 1))
+                .with_detail(serde_json::json!({"index": index + 1, "reason": reason}))
         })? {
             nodes.push(node);
         }
@@ -169,26 +168,27 @@ fn convert(outbound: &Value, name: &str) -> Result<Option<ParsedNode>, String> {
     }))
 }
 
-/// Read the first server's address and port from settings. VMess and VLESS use vnext; Trojan, Shadowsocks,
-/// SOCKS and HTTP use servers.
+/// Hysteria has one flat endpoint. Other protocols use the first vnext or servers entry.
 fn endpoint_from_settings(outbound: &Value, protocol: &str) -> Result<(String, u64), String> {
     let settings = outbound
         .get("settings")
         .ok_or("outbound is missing settings")?;
-    let list_key = match protocol {
-        "vmess" | "vless" => "vnext",
-        "trojan" | "shadowsocks" | "ss" | "socks" | "http" => "servers",
-        other => {
-            return Err(format!(
-                "unsupported protocol: {other} (expected vmess/vless/trojan/shadowsocks/socks/http)"
-            ))
+    let first = match protocol {
+        "hysteria" => {
+            if settings["version"] != 2 {
+                return Err("only Hysteria version 2 is supported".into());
+            }
+            crate::hysteria::validate_stream(&outbound["streamSettings"])?;
+            settings
         }
+        "vmess" | "vless" => settings["vnext"]
+            .get(0)
+            .ok_or("no server in settings.vnext")?,
+        "trojan" | "shadowsocks" | "ss" | "socks" | "http" => settings["servers"]
+            .get(0)
+            .ok_or("no server in settings.servers")?,
+        _ => return Err("unsupported Xray outbound protocol".into()),
     };
-    let first = settings
-        .get(list_key)
-        .and_then(Value::as_array)
-        .and_then(|list| list.first())
-        .ok_or_else(|| format!("no server in settings.{list_key}"))?;
     let address = first
         .get("address")
         .and_then(Value::as_str)
@@ -292,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_protocol_reports_index_and_raw() {
+    fn unsupported_protocol_reports_index_without_raw_credentials() {
         let body = json!({
             "outbounds": [
                 { "tag": "ok", "protocol": "vless", "settings": { "vnext": [{ "address": "a.com", "port": 443 }] } },
@@ -303,9 +303,7 @@ mod tests {
         let err = parse(&body).expect_err("expected an error");
         let detail = err.detail.expect("error detail");
         assert_eq!(detail["index"], json!(2));
-        assert!(detail["raw"]
-            .as_str()
-            .is_some_and(|raw| raw.contains("wireguard")));
+        assert!(detail.get("raw").is_none());
     }
 
     #[test]

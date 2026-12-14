@@ -1,5 +1,5 @@
 //! End-to-end test with an HTTP origin, Xray server, daemon and SOCKS5 request.
-//! The origin uses a real socket, VLESS runs over loopback, the daemon speaks AF_UNIX IPC, and
+//! The origin uses a real socket, VLESS and Hysteria 2 run over loopback, the daemon speaks AF_UNIX IPC, and
 //! StatsService provides the byte counts. All waits use events and deadlines without polling or
 //! sleeps.
 
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::broadcast::error::RecvError;
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::{
@@ -160,8 +160,31 @@ fn subscription_responses(
     (addr, hits)
 }
 
-/// Perform a SOCKS5 handshake and CONNECT, then return the HTTP response body.
-async fn socks5_get(socks: SocketAddr, host: &str, port: u16, path: &str) -> Vec<u8> {
+// Keep the SOCKS association open while using the UDP relay it assigned.
+async fn udp_round_trip(socks: SocketAddr, origin: &UdpSocket) {
+    let mut control = socks_session(socks).await;
+    control
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut reply = [0; 10];
+    control.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+    let relay = (socks.ip(), u16::from_be_bytes([reply[8], reply[9]]));
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
+    packet.extend_from_slice(&origin.local_addr().unwrap().port().to_be_bytes());
+    packet.extend_from_slice(b"ping");
+    client.send_to(&packet, relay).await.unwrap();
+    let mut buf = [0; 128];
+    let (len, peer) = origin.recv_from(&mut buf).await.unwrap();
+    assert_eq!(&buf[..len], b"ping");
+    origin.send_to(b"pong", peer).await.unwrap();
+    let (len, _) = client.recv_from(&mut buf).await.unwrap();
+    assert_eq!(&buf[10..len], b"pong");
+}
+
+async fn socks_session(socks: SocketAddr) -> TcpStream {
     let mut stream = TcpStream::connect(socks)
         .await
         .expect("connect to daemon SOCKS listener");
@@ -183,6 +206,12 @@ async fn socks5_get(socks: SocketAddr, host: &str, port: u16, path: &str) -> Vec
         "daemon SOCKS listener must accept unauthenticated connections"
     );
 
+    stream
+}
+
+/// Perform a SOCKS5 handshake and CONNECT, then return the HTTP response body.
+async fn socks5_get(socks: SocketAddr, host: &str, port: u16, path: &str) -> Vec<u8> {
+    let mut stream = socks_session(socks).await;
     // 2. CONNECT to the origin on 127.0.0.1.
     let ip: std::net::Ipv4Addr = host.parse().expect("test uses IPv4 only");
     let mut request = vec![0x05, 0x01, 0x00, 0x01];
@@ -552,7 +581,20 @@ async fn real_xray_end_to_end() {
     let (origin_addr, origin_handle) = start_origin().await;
     eprintln!("[e2e] Origin http://{origin_addr} ({PAYLOAD_LEN} deterministic bytes)");
 
-    // 2. Start the loopback Xray server with a VLESS inbound and freedom outbound.
+    let udp_origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // Trust a disposable certificate only in this test's Hysteria client.
+    let cert = std::process::Command::new(&xray)
+        .args(["tls", "cert", "-domain=server.test", "-json"])
+        .output()
+        .unwrap();
+    assert!(cert.status.success());
+    let cert: serde_json::Value = serde_json::from_slice(&cert.stdout).unwrap();
+    let quic_port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    // 2. Start the loopback Xray server with VLESS and Hysteria 2 inbounds.
     let server_port = free_port_pair();
     let server_addr = SocketAddr::from(([127, 0, 0, 1], server_port));
     let server_config = serde_json::json!({
@@ -563,16 +605,27 @@ async fn real_xray_end_to_end() {
             "port": server_port,
             "protocol": "vless",
             "settings": {
-                "clients": [{ "id": UUID_1 }, { "id": UUID_2 }],
+                "clients": [{ "id": UUID_1 }],
                 "decryption": "none"
             },
             "streamSettings": { "network": "tcp" }
+        }, {
+            "listen": "127.0.0.1", "port": quic_port, "protocol": "hysteria",
+            "settings": {"version": 2, "users": [{"auth": "test-auth"}]},
+            "streamSettings": {
+                "network": "hysteria", "security": "tls",
+                "tlsSettings": {"certificates": [cert], "alpn": ["h3"]},
+                "hysteriaSettings": {"version": 2}
+            }
         }],
         "outbounds": [{
             "tag": "freedom-out",
             "protocol": "freedom",
             // Xray blocks loopback by default. Allow the HTTP origin for this test.
-            "settings": { "finalRules": [{ "action": "allow", "ip": ["127.0.0.1"], "port": origin_addr.port() }] }
+            "settings": { "finalRules": [
+                { "action": "allow", "ip": ["127.0.0.1"], "port": origin_addr.port() },
+                { "action": "allow", "ip": ["127.0.0.1"], "port": udp_origin.local_addr().unwrap().port() }
+            ] }
         }]
     });
     let server_config_path = dir.join("server.json");
@@ -603,10 +656,26 @@ async fn real_xray_end_to_end() {
         format!(r#"{{"socks_listen":"127.0.0.1:{socks_port}","log_level":"info"}}"#),
     )
     .expect("write settings.json");
+    let hysteria = serde_json::json!({
+        "remarks": "n2", "outbounds": [{
+            "protocol": "hysteria", "tag": "proxy",
+            "settings": {"version": 2, "address": "127.0.0.1", "port": quic_port},
+            "streamSettings": {
+                "network": "hysteria", "security": "tls",
+                "hysteriaSettings": {"version": 2, "auth": "test-auth"},
+                "tlsSettings": {
+                    "serverName": "server.test", "alpn": ["h3"], "fingerprint": "firefox",
+                    "disableSystemRoot": true,
+                    "certificates": [{"usage":"verify", "certificate":cert["certificate"]}]
+                },
+                "finalmask": {"quicParams":{"congestion":"bbr", "debug":false}}
+            }
+        }]
+    });
     let subscription = serde_json::json!([
         profile("n1", UUID_1, server_port),
         {"outbounds":[{"protocol":"unsupported"}]},
-        profile("n2", UUID_2, server_port)
+        hysteria
     ])
     .to_string();
     let subscription_path = dir.join("subscription.txt");
@@ -808,6 +877,10 @@ async fn real_xray_end_to_end() {
         body2.len()
     );
 
+    tokio::time::timeout(CONNECT_DEADLINE, udp_round_trip(socks_addr, &udp_origin))
+        .await
+        .expect("UDP through Hysteria 2");
+
     // Sample the second node's real counters. They must be positive.
     let status = match client.request(Request::Status).await.expect("Status(2)") {
         Response::Status(view) => view,
@@ -896,6 +969,39 @@ async fn real_xray_end_to_end() {
     };
     assert_eq!(cached.len(), 2);
     assert!(results.iter().all(|result| cached.contains(result)));
+
+    // Change one field at a time against the same working server and trust root.
+    let mut wrong_auth = hysteria.clone();
+    wrong_auth["remarks"] = "Bad auth".into();
+    wrong_auth["outbounds"][0]["streamSettings"]["hysteriaSettings"]["auth"] = "incorrect".into();
+    let mut wrong_name = hysteria;
+    wrong_name["remarks"] = "Bad certificate".into();
+    wrong_name["outbounds"][0]["streamSettings"]["tlsSettings"]["serverName"] = "wrong.test".into();
+    let Response::NodesImported { ids } = client
+        .request(Request::ImportNodes {
+            payload: serde_json::json!([wrong_auth, wrong_name]).to_string(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected imported nodes")
+    };
+    assert_eq!(ids.len(), 2);
+    // A working control in the same process rules out a failed probe-core launch.
+    client
+        .request(Request::ProbeNodes {
+            node_ids: vec![node2.clone(), ids[0].clone(), ids[1].clone()],
+        })
+        .await
+        .unwrap();
+    let results = wait_for_probes(&mut events, 3, PROBE_DEADLINE).await;
+    assert!(results
+        .iter()
+        .any(|r| r.node_id == node2 && r.ttfb_ms.is_some()));
+    for id in ids {
+        let result = results.iter().find(|r| r.node_id == id).unwrap();
+        assert_eq!(result.error.as_ref().unwrap().code, ErrorCode::Io);
+    }
 
     // 12. Run three connect/disconnect cycles with a measured sample in each.
     // Regression test for independent API and SOCKS listener readiness. Waiting only for SOCKS
