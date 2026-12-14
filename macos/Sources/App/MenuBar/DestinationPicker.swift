@@ -118,7 +118,6 @@ private struct DestinationMenu: View {
     let dismiss: () -> Void
     let choose: (String) -> Void
 
-    @Environment(\.colorSchemeContrast) private var contrast
     @FocusState private var focused: Bool
     @State private var expanded: DestinationGroups.Subscription?
     @State private var anchor = CGRect.zero
@@ -238,10 +237,7 @@ private struct DestinationMenu: View {
                     .accessibilityHidden(true)
             }
             Spacer(minLength: 0)
-            Text(verbatim: probe?.label ?? "")
-                .font(.system(size: 11))
-                .monospacedDigit()
-                .opacity(contrast == .increased ? 1 : 0.32)
+            MenuDetail(text: probe?.label ?? "")
                 .frame(width: 48, alignment: .trailing)
         }
         .padding(.horizontal, 12)
@@ -252,6 +248,18 @@ private struct DestinationMenu: View {
 extension ProbeResult {
     var label: String {
         milliseconds.map { "\($0) ms" } ?? "Failed"
+    }
+}
+
+private struct MenuDetail: View {
+    let text: String
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        Text(verbatim: text)
+            .font(.system(size: 11))
+            .monospacedDigit()
+            .opacity(contrast == .increased ? 1 : 0.38)
     }
 }
 
@@ -275,7 +283,7 @@ private struct SubscriptionButton: View {
                 Text(verbatim: source.name).lineLimit(1)
                 if selected { Image(systemName: "checkmark").font(.caption.weight(.semibold)) }
                 Spacer(minLength: 0)
-                Text("\(source.nodes.count)").monospacedDigit().foregroundStyle(.secondary)
+                MenuDetail(text: "\(source.nodes.count)")
             }.padding(.horizontal, 12)
         }
         .buttonStyle(.menuRow(height: height, active: active))
