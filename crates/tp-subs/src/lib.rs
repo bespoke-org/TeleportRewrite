@@ -79,9 +79,7 @@ pub fn parse(body: impl AsRef<[u8]>) -> Result<Subscription, ErrorBody> {
     }
 
     // Inspect valid lines for format detection. Each parser validates all non-notice bytes.
-    let mut lines = body
-        .split(|&b| b == b'\n')
-        .filter_map(|line| std::str::from_utf8(line).ok());
+    let mut lines = feed_lines(body).filter_map(|line| std::str::from_utf8(line).ok());
     let mut announcement = None;
     let (format, nodes) = if body.starts_with(b"{") {
         (SubscriptionFormat::XrayJson, xray_json::parse(utf8(body)?)?)
@@ -118,6 +116,27 @@ pub fn parse(body: impl AsRef<[u8]>) -> Result<Subscription, ErrorBody> {
     })
 }
 
+// Match YAML's line breaks so a notice cannot absorb the next field. Keep the terminator
+// for slicing off leading comments, counting CRLF as a single break.
+fn feed_lines(mut body: &[u8]) -> impl Iterator<Item = &[u8]> + Clone {
+    std::iter::from_fn(move || {
+        if body.is_empty() {
+            return None;
+        }
+        let end = (0..body.len())
+            .find_map(|i| match &body[i..] {
+                [b'\r', b'\n', ..] | [0xc2, 0x85, ..] => Some(i + 2),
+                [b'\r' | b'\n', ..] => Some(i + 1),
+                [0xe2, 0x80, 0xa8 | 0xa9, ..] => Some(i + 3),
+                _ => None,
+            })
+            .unwrap_or(body.len());
+        let (line, rest) = body.split_at(end);
+        body = rest;
+        Some(line)
+    })
+}
+
 fn trim_body(body: &[u8]) -> &[u8] {
     body.strip_prefix(b"\xef\xbb\xbf")
         .unwrap_or(body)
@@ -133,9 +152,9 @@ fn yaml_after_comments<'a>(
     mut body: &'a [u8],
     announcement: &mut Option<String>,
 ) -> Result<&'a str, ErrorBody> {
-    for line in body.split_inclusive(|&b| b == b'\n') {
+    for line in feed_lines(body) {
         let trimmed = line.trim_ascii_start();
-        if !trimmed.is_empty() && !trimmed.starts_with(b"#") {
+        if !trimmed.starts_with(b"#") && !utf8(trimmed)?.trim().is_empty() {
             break;
         }
         if !take_announcement(line, announcement) {
@@ -239,7 +258,7 @@ fn parse_link_list(
     announcement: &mut Option<String>,
 ) -> Result<Vec<ParsedNode>, ErrorBody> {
     let mut nodes = Vec::new();
-    for (idx, raw) in body.split(|&b| b == b'\n').enumerate() {
+    for (idx, raw) in feed_lines(body).enumerate() {
         if take_announcement(raw, announcement) {
             continue;
         }
@@ -380,6 +399,16 @@ mod tests {
     }
 
     #[test]
+    fn mixed_line_endings_keep_portals_out_of_notices() {
+        let list = "#announce: Hello\rtrojan://fake@node.example:443#First\r\ntrojan://fake@node.example:444#Second";
+        let parsed = parse(list).unwrap();
+        assert_eq!(parsed.announcement.as_deref(), Some("Hello"));
+        assert_eq!(parsed.nodes.len(), 2);
+        let err = parse(format!("{list}\ninvalid")).unwrap_err();
+        assert_eq!(err.detail.unwrap()["line"], 4);
+    }
+
+    #[test]
     fn encoded_lists_accept_a_bom_before_the_notice() {
         let list = "\u{feff}#announce: Hello\ntrojan://fake@node.example:443#Portal";
         let parsed = parse(URL_SAFE_NO_PAD.encode(list)).unwrap();
@@ -422,11 +451,10 @@ mod tests {
         assert_eq!(parse(yaml).unwrap().announcement, None);
         let malformed = format!("#announce: a\x01b\n{yaml}");
         assert_eq!(parse(&malformed).unwrap(), parse(yaml).unwrap());
-        let feed = format!("#announce: Public\n{yaml}");
-        assert_eq!(
-            parse(&feed).unwrap().announcement.as_deref(),
-            Some("Public")
-        );
+        for separator in ["\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}"] {
+            let feed = format!("#announce: Public{separator}secret: private\n{yaml}");
+            assert_eq!(parse(feed).unwrap().announcement.as_deref(), Some("Public"));
+        }
     }
 
     #[test]
