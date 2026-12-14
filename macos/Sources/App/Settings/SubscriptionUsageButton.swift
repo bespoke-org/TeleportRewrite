@@ -37,11 +37,14 @@ struct SubscriptionUsageButton: View {
             showsDetails.toggle()
         } label: {
             ZStack {
-                Circle().stroke(.secondary, lineWidth: 2)
+                Circle()
+                    .trim(from: usage.fractionUsed ?? 0, to: 1)
+                    .stroke(.secondary, lineWidth: 2)
+                    .rotationEffect(.degrees(-90))
                 if let fraction = usage.fractionUsed {
                     Circle()
                         .trim(from: 0, to: fraction)
-                        .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .stroke(.primary, lineWidth: 2)
                         .rotationEffect(.degrees(-90))
                 } else {
                     Image(systemName: usage.totalBytes == 0 ? "infinity" : "questionmark")

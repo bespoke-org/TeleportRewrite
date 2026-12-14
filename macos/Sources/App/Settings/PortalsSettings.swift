@@ -196,7 +196,8 @@ private struct PortalButton: View {
                     editorButton
                 }
                 .buttonStyle(.borderless)
-                .foregroundStyle(Color.primary.opacity(0.8))
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(.secondary, .tertiary)
             } else {
                 editorButton
                     .buttonStyle(.glass)
