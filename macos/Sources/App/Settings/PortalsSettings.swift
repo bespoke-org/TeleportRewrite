@@ -184,18 +184,28 @@ private struct PortalButton: View {
                     }
                 }
             }
-            Button {
-                editing = true
-            } label: {
+            Group {
                 if target.key == nil {
-                    Image(systemName: "plus").help(target.title)
+                    Button {
+                        editing = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.circle)
+                    .controlSize(.small)
                 } else {
-                    Text("Edit")
+                    Button {
+                        editing = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .frame(width: 20, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
                 }
             }
-            .buttonStyle(.glass)
-            .buttonBorderShape(target.key == nil ? .circle : .capsule)
-            .controlSize(.small)
+            .help(target.title)
             .accessibilityLabel(target.key == nil ? target.title : "Edit \(name)")
             .disabled(store.busy && !editing)
             .popover(isPresented: $editing) {

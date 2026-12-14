@@ -58,7 +58,7 @@ final class PortalStore {
                 rename(Destination.nameKey(ids[0]), to: name)
             case .nodesImported:
                 if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    notice = "Use Edit to name the imported items."
+                    notice = "Use the sliders beside each portal to give it a name."
                 }
             case .subscriptionAdded(let id):
                 rename(PortalSubscription.nameKey(id), to: name)
