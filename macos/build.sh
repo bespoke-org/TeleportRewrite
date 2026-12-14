@@ -22,18 +22,15 @@ swift_bin=$(swift build -c release --show-bin-path)
 
 mkdir -p "$contents/Resources" "$contents/MacOS" \
     "$contents/Library/LaunchAgents" "$contents/Library/LaunchDaemons"
-cp LaunchAgents/*.plist "$contents/Library/LaunchAgents/"
-cp LaunchDaemons/*.plist "$contents/Library/LaunchDaemons/"
-cp ../LICENSE "$contents/Resources/LICENSE"
-mkdir -p "$contents/Resources/LICENSES"
-cp ../LICENSES/XrayTun-MIT.txt "$contents/Resources/LICENSES/"
-cp ../THIRD-PARTY.md "$contents/Resources/"
+cp Resources/dev.bespoke.teleport.daemon.plist "$contents/Library/LaunchAgents/"
+cp Resources/dev.bespoke.teleport.helper.plist "$contents/Library/LaunchDaemons/"
+cp ../LICENSE ../THIRD-PARTY.md "$contents/Resources/"
 
 package_id=$(cargo pkgid --locked -p tp-daemon)
 version=${package_id##*#}
 build_number=${BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}
 plist="$contents/Info.plist"
-cp Info.plist "$plist"
+cp Resources/Info.plist "$plist"
 plutil -insert CFBundleShortVersionString -string "$version" "$plist"
 plutil -insert CFBundleVersion -string "$build_number" "$plist"
 
