@@ -34,11 +34,11 @@ To run `tp status` and `tp nodes` directly in Terminal, open the copy of Telepor
 
 Teleport saves subscription URLs, imported credentials and generated Xray configurations in [local files](docs/macos.md#local-files). Uninstalling the app keeps your data. Use only providers you trust. Keep links, configs and logs private.
 
-The [network helper](docs/macos.md#tunnel-setup-and-recovery) runs as root to change routes and DNS. [Portal checks](docs/ipc.md#portal-latency) send an HTTP request through each tested portal to Cloudflare by default. [Report security issues privately](SECURITY.md).
+The [network helper](docs/macos.md#tunnel-setup-and-recovery) runs as root to change routes and DNS. [Portal checks](docs/ipc.md#portal-latency) send an HTTP request through each tested portal to Cloudflare by default. [Report security issues privately](.github/SECURITY.md).
 
 ## Development
 
-See [Contributing](CONTRIBUTING.md) for isolated testing and pull requests. [CI](.github/workflows/ci.yml) runs `just lint`, `just test`, `just test-xray` and `just build` on macOS. A separate Linux job tests the Rust workspace with the minimum supported Rust version.
+See [Contributing](.github/CONTRIBUTING.md) for isolated testing and pull requests. [CI](.github/workflows/ci.yml) runs `just lint`, `just test`, `just test-xray` and `just build` on macOS. A separate Linux job tests the Rust workspace with the minimum supported Rust version.
 
 The daemon uses `/usr/bin/curl` 7.84 or later to read subscription headers from the final HTTP response.
 
@@ -72,4 +72,4 @@ The tests use temporary state and local sockets. They do not establish a system 
 
 Teleport is free software. You can redistribute it and modify it under the [GNU General Public License](LICENSE) as published by the Free Software Foundation, either version 3 or, at your option, any later version (`GPL-3.0-or-later`). It comes without warranty, including any implied warranty of merchantability or fitness for a particular purpose.
 
-The Rust workspace is based on [XrayTun Next v1.2.5](https://github.com/harodggg/xrayTun/tree/2e990323f1badc9b2c43a6a90bf7f7ebe2faf158/xraytun-next). Its original code remains available under the [upstream MIT license](LICENSES/XrayTun-MIT.txt). See [third-party notices](THIRD-PARTY.md).
+The Rust workspace is based on [XrayTun Next v1.2.5](https://github.com/harodggg/xrayTun/tree/2e990323f1badc9b2c43a6a90bf7f7ebe2faf158/xraytun-next). See [third-party notices](THIRD-PARTY.md) for the original MIT license and attribution.

@@ -66,9 +66,9 @@ Click the sliders and choose **Delete** to remove a standalone portal or a remot
 
 ## Service ownership
 
-The app registers the [LaunchAgent](../macos/LaunchAgents/dev.bespoke.teleport.daemon.plist) using SMAppService. The agent runs as the logged-in user. Its PATH includes /opt/homebrew/bin and /usr/local/bin for an externally installed Xray. Use `TP_XRAY_BIN` or `--xray` when launching the daemon manually.
+The app registers the [LaunchAgent](../macos/Resources/dev.bespoke.teleport.daemon.plist) using SMAppService. The agent runs as the logged-in user. Its PATH includes /opt/homebrew/bin and /usr/local/bin for an externally installed Xray. Use `TP_XRAY_BIN` or `--xray` when launching the daemon manually.
 
-On first Connect, the app registers the [LaunchDaemon](../macos/LaunchDaemons/dev.bespoke.teleport.helper.plist). If startup recovery needs the helper before the daemon is available, click **Set Up Connection…** in the Teleport menu. Click the permission message to open **System Settings → General → Login Items & Extensions**. Enable Teleport under **Background App Activity**. The app checks for approval while permission is pending. The helper runs as root and restricts its socket to root and the admin group.
+On first Connect, the app registers the [LaunchDaemon](../macos/Resources/dev.bespoke.teleport.helper.plist). If startup recovery needs the helper before the daemon is available, click **Set Up Connection…** in the Teleport menu. Click the permission message to open **System Settings → General → Login Items & Extensions**. Enable Teleport under **Background App Activity**. The app checks for approval while permission is pending. The helper runs as root and restricts its socket to root and the admin group.
 
 If the daemon becomes unavailable, **Check Again** in the Teleport menu reopens the status connection. **Reset Connection** re-registers the user agent and can interrupt a running tunnel. Quitting the menu leaves the agent and any active connection running.
 

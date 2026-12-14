@@ -4,7 +4,7 @@ For a bug, include the commit, macOS and Xray versions, steps to reproduce, and 
 
 ## Develop without touching your VPN
 
-Start with the [build requirements](README.md#quick-start) and [architecture](docs/architecture.md). Run these commands from the repository root on macOS.
+Start with the [build requirements](../README.md#quick-start) and [architecture](../docs/architecture.md). Run these commands from the repository root on macOS.
 
 ```sh
 just lint
@@ -15,7 +15,7 @@ just build
 
 The Xray tests use loopback. The build signs a local bundle and leaves it closed. On Linux, run `cargo test --workspace --locked` for the Rust workspace.
 
-For manual testing, use [standalone mode](docs/ipc.md#standalone-mode) with temporary state, a private socket and synthetic portals. Set `TP_SOCKET` before using `just cli`. The app still uses your macOS preferences, so use a separate test account for UI work. A standalone daemon does not isolate system routes or DNS. Leave Connect off unless you intend to change the machine’s network.
+For manual testing, use [standalone mode](../docs/ipc.md#standalone-mode) with temporary state, a private socket and synthetic portals. Set `TP_SOCKET` before using `just cli`. The app still uses your macOS preferences, so use a separate test account for UI work. A standalone daemon does not isolate system routes or DNS. Leave Connect off unless you intend to change the machine’s network.
 
 ## Send a pull request
 
@@ -24,4 +24,4 @@ For manual testing, use [standalone mode](docs/ipc.md#standalone-mode) with temp
 - Review the diff and any screenshots for personal or provider data. Use fictional names and reserved domains such as `example.invalid`. Keep real links, configs, logs and credentials out of Git and GitHub.
 - Preserve third-party notices and identify any new dependencies or borrowed code and their licenses.
 
-Submit only work you have permission to contribute under [GPL-3.0-or-later](LICENSE).
+Submit only work you have permission to contribute under [GPL-3.0-or-later](../LICENSE).
