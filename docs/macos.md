@@ -16,17 +16,17 @@ New builds default to ad-hoc signing. For local Apple Development signing use `C
 
 If an earlier reinstall left the menu on **Checking connection…** because macOS rejected the services at launch, run `just reinstall` again. For a job that failed to spawn with exit 78 and has no process, the installer checks for outstanding tunnel cleanup and asks the newly installed app to renew that registration. If macOS removes the old job but rejects the replacement, the installer retries once. The menu can still open while the helper needs approval. In **System Settings → General → Login Items**, enable **TeleportRewrite.app** under Background Activity. If helper setup is still incomplete, open the Teleport menu and try connecting again.
 
-### Upgrading from IPC v1 to v2
+### Upgrading to IPC v7
 
-The installer checks that the running daemon is disconnected before replacing it. If you see `Protocol version 2 does not match daemon version 1`, disconnect Rewrite and run the following from the current checkout.
+The installer checks that the running daemon is disconnected before replacing it. If you see `Protocol version 7 does not match daemon version 6`, disconnect Rewrite and run the following from the current checkout.
 
 ```sh
 previous=$(mktemp -d)
-git archive 4d77ead | tar -x -C "$previous"
+git archive 39f82e2 | tar -x -C "$previous"
 TP_CLI_MANIFEST="$previous/Cargo.toml" just reinstall
 ```
 
-Only the status checks use the previous CLI. The app, daemon and helper build from the current checkout. Once the upgrade succeeds, you can discard the temporary directory and use `just reinstall` normally. To remove an older installation instead, use the same override with `just uninstall`.
+For earlier versions, replace `39f82e2` with the commit used to build the installed daemon. For IPC v2 use `c32d8e9`, and for v1 use `4d77ead`. Only the status checks use the previous CLI. The app, daemon and helper build from the current checkout. Once the upgrade succeeds, you can discard the temporary directory and use `just reinstall` normally. To remove an older installation instead, use the same override with `just uninstall`.
 
 ### Installing again after uninstall
 

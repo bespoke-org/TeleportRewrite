@@ -1,6 +1,7 @@
 //! Prepare the selected mode, launch one core and publish readiness after the last required step.
 
 use super::{Core, Session};
+use crate::network::Uplink;
 use crate::{catalog::PortalSource, helper::HelperClient, logs, now_ms};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
@@ -79,7 +80,7 @@ struct Tunnel {
 }
 
 impl Session {
-    pub(super) async fn connect(&mut self) -> Result<(), ErrorBody> {
+    pub(super) async fn connect(&mut self, expected: Option<&Uplink>) -> Result<(), ErrorBody> {
         let State::Connecting {
             mode, ref node_id, ..
         } = self.state
@@ -132,7 +133,7 @@ impl Session {
             }
             RunMode::Tun => {
                 let tunnel = self
-                    .prepare_tunnel(selected, &endpoint, api_addr, settings.log_level)
+                    .prepare_tunnel(selected, &endpoint, api_addr, settings.log_level, expected)
                     .await?;
                 (api_addr, vec![], Some(tunnel))
             }
@@ -206,16 +207,46 @@ impl Session {
             .ok_or_else(|| internal("Missing startup process"))
     }
 
+    /// During recovery, DNS and the kernel default route can lag behind DHCP.
+    /// Retry only read-only discovery. Once TUN setup begins, failures require rollback.
     async fn prepare_tunnel(
         &mut self,
         selected: OutboundSpec,
         endpoint: &str,
         api_addr: SocketAddr,
         log_level: LogLevel,
+        expected: Option<&Uplink>,
     ) -> Result<(Tunnel, OwnedFd), ErrorBody> {
-        let proxy = proxy_routes(endpoint).await?;
-        let mut helper = HelperClient::connect_for_tun(&self.tun.socket).await?;
-        let (physical_interface, gateway) = helper.discover_physical().await?;
+        let mut delays = [2, 5].into_iter();
+        let (proxy, mut helper, physical_interface, gateway) = loop {
+            let discovery = async {
+                let proxy = proxy_routes(endpoint).await?;
+                let mut helper = HelperClient::connect_for_tun(&self.tun.socket).await?;
+                let (interface, gateway) = helper.discover_physical().await?;
+                if expected.is_some_and(|path| {
+                    path.interface != interface || gateway != Some(IpAddr::V4(path.router))
+                }) {
+                    return Err(ErrorBody::new(
+                        ErrorCode::DatapathUnavailable,
+                        "The default route does not match the current network",
+                    )
+                    .with_detail(serde_json::json!({"reason": "route_unavailable"})));
+                }
+                Ok((proxy, helper, interface, gateway))
+            };
+            let error = match discovery.await {
+                Ok(found) => break found,
+                Err(error) => error,
+            };
+            let transient = matches!(
+                error.code,
+                ErrorCode::DatapathUnavailable | ErrorCode::NotFound | ErrorCode::Io
+            );
+            let Some(seconds) = delays.next().filter(|_| expected.is_some() && transient) else {
+                return Err(error);
+            };
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+        };
         let uplink = match gateway {
             Some(gateway) => format!("Physical uplink: {physical_interface} (gateway {gateway})"),
             None => format!(

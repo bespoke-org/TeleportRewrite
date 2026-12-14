@@ -715,7 +715,7 @@ fn print_view(view: &ConnectionView, json: bool) -> Result<(), ErrorBody> {
     if json {
         return print_json(view);
     }
-    println!("stage: {}", stage_str(view.stage));
+    println!("stage: {}", view.stage.as_str());
     if let Some(phase) = view.phase {
         println!("phase: {}", phase.as_str());
     }
@@ -743,15 +743,6 @@ fn print_view(view: &ConnectionView, json: bool) -> Result<(), ErrorBody> {
         println!("last_error: [{}] {}", error.code, error.message);
     }
     Ok(())
-}
-
-fn stage_str(stage: Stage) -> &'static str {
-    match stage {
-        Stage::Disconnected => "disconnected",
-        Stage::Connecting => "connecting",
-        Stage::Connected => "connected",
-        Stage::Disconnecting => "disconnecting",
-    }
 }
 
 /// Map each capability explicitly to its wire name. New variants require a decision at compile time.
@@ -792,7 +783,7 @@ fn print_event(event: &Event, json: bool) -> Result<(), ErrorBody> {
     }
     match event {
         Event::State { view } => {
-            print!("state: {}", stage_str(view.stage));
+            print!("state: {}", view.stage.as_str());
             if let Some(phase) = view.phase {
                 print!(" ({})", phase.as_str());
             }

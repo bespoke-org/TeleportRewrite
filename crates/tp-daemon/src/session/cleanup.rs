@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 use tp_contract::error::{ErrorBody, ErrorCode};
-use tp_contract::model::{LogLevel, NoticeSeverity, Stage};
+use tp_contract::model::{LogLevel, Stage};
 use tp_state::Signal;
 
 use super::Session;
@@ -33,10 +33,8 @@ impl Session {
         result
     }
 
-    pub(super) async fn disconnect(&mut self, cause: Option<ErrorBody>) -> Result<(), ErrorBody> {
-        let stage = self.state.stage();
-        if matches!(stage, Stage::Connected | Stage::Connecting) {
-            self.advance(Signal::Disconnected)?;
+    pub(super) async fn disconnect(&mut self, cause: Option<&ErrorBody>) -> Result<(), ErrorBody> {
+        if self.state.stage() == Stage::Disconnecting {
             self.shared
                 .log_daemon(LogLevel::Info, "Disconnecting")
                 .await;
@@ -59,16 +57,11 @@ impl Session {
             delay = (delay * 2).min(Duration::from_secs(30));
         }
         if let Some(error) = cause {
-            self.advance(Signal::CoreExited {
+            self.transition(Signal::CoreExited {
                 error: error.clone(),
             })?;
-            self.shared
-                .emit_notice(NoticeSeverity::Error, error.code, error.message)
-                .await;
-        } else if stage == Stage::Disconnected {
-            self.publish(); // Preserve the previous failure.
-        } else {
-            self.advance(Signal::Disconnected)?;
+        } else if self.state.stage() == Stage::Disconnecting {
+            self.transition(Signal::Disconnected)?;
             self.shared.log_daemon(LogLevel::Info, "Disconnected").await;
         }
         Ok(())

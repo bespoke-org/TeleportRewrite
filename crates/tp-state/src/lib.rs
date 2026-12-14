@@ -1,7 +1,7 @@
 //! tp-state: pure connection lifecycle state machine without I/O or tokio.
 //!
-//! Only [`to_view`] produces a ConnectionView. The UI should show Connected only when the state machine
-//! has evidence, including when an early exit prevents readiness.
+//! Only [`to_view`] can report a connected core. The daemon publishes a separate recovery
+//! stage while replacing a tunnel, until the new core has satisfied the same readiness checks.
 //!
 //! Test the whole transition matrix without real processes, sockets or clocks.
 
@@ -98,7 +98,7 @@ pub fn begin_connect(state: &State, mode: RunMode, node_id: NodeId) -> Result<St
         }),
         other => Err(conflict(format!(
             "Cannot connect during stage {}; disconnect first",
-            stage_str(other.stage())
+            other.stage().as_str()
         ))),
     }
 }
@@ -122,7 +122,7 @@ pub fn begin_switch(state: &State, node_id: NodeId) -> Result<State, ErrorBody> 
         )),
         other => Err(conflict(format!(
             "Cannot switch nodes during stage {}",
-            stage_str(other.stage())
+            other.stage().as_str()
         ))),
     }
 }
@@ -258,7 +258,7 @@ pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<State, ErrorB
         // Every remaining state/signal pair is invalid.
         _ => Err(conflict(format!(
             "Invalid transition: state {} cannot accept signal {}",
-            stage_str(state.stage()),
+            state.stage().as_str(),
             signal_str(&signal)
         ))),
     }
@@ -350,15 +350,6 @@ fn pid_missing() -> ErrorBody {
 
 fn ready_missing() -> ErrorBody {
     internal("State machine invariant violated: RoutesCommitted without a CoreReady timestamp")
-}
-
-fn stage_str(stage: Stage) -> &'static str {
-    match stage {
-        Stage::Disconnected => "disconnected",
-        Stage::Connecting => "connecting",
-        Stage::Connected => "connected",
-        Stage::Disconnecting => "disconnecting",
-    }
 }
 
 fn signal_str(signal: &Signal) -> &'static str {

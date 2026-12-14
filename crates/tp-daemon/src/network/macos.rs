@@ -1,0 +1,165 @@
+use super::{update, Network, Uplink};
+use core_foundation::{
+    array::CFArray,
+    base::{CFType, TCFType},
+    dictionary::CFDictionary,
+    propertylist::CFPropertyList,
+    runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopRunResult},
+    string::CFString,
+};
+use std::time::Duration;
+use system_configuration::dynamic_store::{SCDynamicStoreBuilder, SCDynamicStoreCallBackContext};
+use tokio::sync::watch;
+
+const GLOBAL: &str = "State:/Network/Global/IPv4";
+
+fn value(dict: &CFDictionary, key: &str) -> Option<CFType> {
+    let value = dict.find(CFString::new(key).as_CFTypeRef())?;
+    // SAFETY: the dynamic store returns property lists. Retain the value while dict owns it.
+    Some(unsafe { CFType::wrap_under_get_rule(*value) })
+}
+
+fn string(value: CFType) -> Option<String> {
+    Some(value.downcast_into::<CFString>()?.to_string())
+}
+
+fn sample(read: impl Fn(&str) -> Option<CFPropertyList>) -> Option<Uplink> {
+    let global = read(GLOBAL)?.downcast_into::<CFDictionary>()?;
+    let interface = string(value(&global, "PrimaryInterface")?)?;
+    if interface.starts_with("utun") || interface == "lo0" {
+        return None;
+    }
+    let key = format!("State:/Network/Interface/{interface}/IPv4");
+    let details = read(&key)?.downcast_into::<CFDictionary>()?;
+    let addresses = value(&details, "Addresses")?.downcast_into::<CFArray>()?;
+    // SAFETY: as above, the array owns its property list elements.
+    let first = unsafe { CFType::wrap_under_get_rule(*addresses.get(0)?) };
+    let uplink = Uplink {
+        interface,
+        router: string(value(&global, "Router")?)?.parse().ok()?,
+        address: string(first)?.parse().ok()?,
+    };
+    (!uplink.router.is_unspecified() && !uplink.address.is_unspecified()).then_some(uplink)
+}
+
+pub(crate) fn observe() -> Network {
+    let (tx, rx) = watch::channel(None);
+    tokio::task::spawn_blocking(move || {
+        while !tx.is_closed() {
+            if let Err(reason) = run(&tx, wake_time()) {
+                tracing::warn!(reason, "Retrying network observation");
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+    });
+    Network::new(rx)
+}
+
+fn wake_time() -> Option<(i64, i32)> {
+    let mut time = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut len = std::mem::size_of_val(&time);
+    // SAFETY: the kernel may write at most one timeval. No new value is supplied.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"kern.waketime".as_ptr(),
+            std::ptr::from_mut(&mut time).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (result == 0 && len == std::mem::size_of_val(&time)).then_some((time.tv_sec, time.tv_usec))
+}
+
+fn run(
+    tx: &watch::Sender<Option<Uplink>>,
+    mut wake: Option<(i64, i32)>,
+) -> Result<(), &'static str> {
+    if wake.is_none() {
+        tracing::warn!("Could not read the last wake time for tunnel recovery");
+    }
+    let store = SCDynamicStoreBuilder::new("Teleport")
+        .callback_context(SCDynamicStoreCallBackContext {
+            info: (),
+            callout: |_, _, _| {},
+        })
+        .build()
+        .ok_or("could not open the SystemConfiguration store")?;
+    if !store.set_notification_keys(
+        &CFArray::from_CFTypes(&[CFString::new(GLOBAL)]),
+        &CFArray::from_CFTypes(&[CFString::new("State:/Network/Interface/[^/]+/IPv4")]),
+    ) {
+        return Err("could not subscribe to IPv4 changes");
+    }
+    let network = store
+        .create_run_loop_source()
+        .ok_or("could not create the network event source")?;
+    let run_loop = CFRunLoop::get_current();
+    let mode = unsafe { kCFRunLoopDefaultMode };
+    run_loop.add_source(&network, mode);
+    // Send a fresh snapshot after re-registration, even if the same path returned.
+    tx.send_replace(sample(|key| store.get(key)));
+    while !tx.is_closed() {
+        // Network changes wake us immediately. Check for same-network wake even when
+        // SystemConfiguration has nothing to report.
+        let result = CFRunLoop::run_in_mode(mode, Duration::from_secs(1), true);
+        if matches!(
+            result,
+            CFRunLoopRunResult::Finished | CFRunLoopRunResult::Stopped
+        ) {
+            run_loop.remove_source(&network, mode);
+            return Err("network event loop stopped");
+        }
+        let current = wake_time().or(wake);
+        if current != wake {
+            wake = current;
+            tx.send_replace(sample(|key| store.get(key)));
+        } else if result == CFRunLoopRunResult::HandledSource {
+            update(tx, sample(|key| store.get(key)));
+        }
+    }
+    run_loop.remove_source(&network, mode);
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_observer_reports_a_new_wake_time_and_stops() {
+    let (tx, mut rx) = watch::channel(None);
+    let task = tokio::task::spawn_blocking(move || run(&tx, Some((-1, 0))));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        rx.changed().await.unwrap();
+        rx.changed().await.unwrap();
+        drop(rx);
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn reads_the_primary_ipv4_path_from_the_dynamic_store() {
+    use core_foundation::propertylist::CFPropertyListSubClass;
+    let global = CFDictionary::from_CFType_pairs(&[
+        (CFString::new("PrimaryInterface"), CFString::new("en7")),
+        (CFString::new("Router"), CFString::new("192.0.2.1")),
+    ])
+    .into_untyped();
+    let details = CFDictionary::from_CFType_pairs(&[(
+        CFString::new("Addresses"),
+        CFArray::from_CFTypes(&[CFString::new("192.0.2.3")]),
+    )])
+    .into_untyped();
+    let path = sample(|key| match key {
+        "State:/Network/Global/IPv4" => Some(global.to_CFPropertyList()),
+        "State:/Network/Interface/en7/IPv4" => Some(details.to_CFPropertyList()),
+        _ => None,
+    })
+    .expect("expected a usable physical interface");
+    assert_eq!(path.interface, "en7");
+    assert_eq!(path.router.octets(), [192, 0, 2, 1]);
+    assert_eq!(path.address.octets(), [192, 0, 2, 3]);
+    assert!(sample(|_| None).is_none());
+}

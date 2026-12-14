@@ -62,6 +62,10 @@ enum ConnectionMessage: Equatable {
             case .disconnect, .save: break
             }
         }
+        if failure?.isRouteUnavailable == true {
+            return .text(
+                "Teleport couldn’t find a network route. Check your connection and try again.")
+        }
         if failure?.code == .notFound, change != .disconnect {
             return .text("That destination is unavailable. Choose another.")
         }
@@ -106,13 +110,15 @@ extension ConnectionModel {
         if stage == .disconnecting, !canCancelConnection { return "Disconnecting…" }
         switch pendingChange {
         case .disconnect: return "Disconnecting…"
-        case .connect: return "Connecting…"
-        case .switchTo: return "Switching…"
-        case .save, nil: break
+        case .connect where stage != .waitingForNetwork: return "Connecting…"
+        case .switchTo where stage != .waitingForNetwork: return "Switching…"
+        default: break
         }
         switch stage {
         case .disconnected: return "Disconnected"
         case .connecting: return "Connecting…"
+        case .reconnecting: return "Reconnecting…"
+        case .waitingForNetwork: return "Waiting for network…"
         case .disconnecting: return "Disconnecting…"
         case .connected:
             if status.isVPNConnected { return "Connected" }

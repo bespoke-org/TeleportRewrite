@@ -11,7 +11,7 @@ For a standalone daemon, pass `--socket` before or after the command. The CLI on
 Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-endian payload length. The maximum payload is 1 MiB. The first request on every connection must be a hello.
 
 ```json
-{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":6}}
+{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":7}}
 ```
 
 1. Match each response to its request ID. A protocol version mismatch ends the connection. The hello response advertises capabilities. Clients should offer only supported operations.
@@ -35,6 +35,12 @@ The daemon keeps results in memory. Restarting it clears all measurements. Chang
 Automatic probes pause during connection changes. While connected, Teleport binds the temporary Xray process’s portal connections to the physical interface selected during tunnel setup. This measures the direct path and exposes the uplink’s public IP to each portal provider, including providers you haven’t selected. Hostname resolution still uses the current resolver. During tunnel setup the helper adds one default route scoped to that physical interface. Other apps explicitly binding to that interface can also use it. Ordinary IPv4 traffic continues through the tunnel. If the bound route is unavailable, the daemon returns a local error without caching a portal failure, and the picker keeps the previous measurement.
 
 Checks send an HTTP request through each portal to `http://cp.cloudflare.com/generate_204` by default. For offline tests use synthetic loopback portals and a local target such as `--probe-url http://127.0.0.1:8080/`.
+
+## Tunnel recovery
+
+IPC v7 adds two TUN stages. During `waiting_for_network` the Mac lacks a primary IPv4 path. During `reconnecting` the daemon waits for changes to settle and rebuilds the tunnel. Both carry the intended `node_id` and accept `disconnect` and `switch_node`. A switch stops the old portal and replaces the recovery target. When the snapshot shows the new target, the picker can accept another change. Wait for `connected` on that target before showing the VPN as connected.
+
+During a TUN session the daemon listens for changes to the primary interface, router and local address. Once a second it checks the macOS wake timestamp so a wake on the same network also triggers recovery. It waits one second after the last change, up to four seconds per burst. Before creating a replacement tunnel it checks that the kernel default route matches the observed interface and router. It can retry DNS resolution and route discovery after two and five seconds. A failed startup ends in `disconnected` with `last_error` once cleanup succeeds. Proxy sessions and disconnected clients ignore these events. A failure with `last_error.detail.reason` set to `route_unavailable` refers to the local network route, even when the error code is `not_found`.
 
 ## Portal management
 

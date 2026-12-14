@@ -19,7 +19,8 @@ final class ConnectionModel {
     var catalog: DestinationCatalog { destinations.catalog }
     var pendingChange: ConnectionChange? { command.change }
     var canCancelConnection: Bool {
-        pendingChange?.canCancel(in: status) ?? (status.stage == .connecting)
+        pendingChange?.canCancel(in: status)
+            ?? (status.stage == .connecting || status.isRecoveringVPN)
     }
 
     convenience init() {

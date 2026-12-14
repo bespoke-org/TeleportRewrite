@@ -1,0 +1,75 @@
+use std::net::Ipv4Addr;
+use tokio::sync::watch;
+
+/// The primary IPv4 path macOS reports for traffic outside the tunnel.
+///
+/// Xray binds outbound sockets to `interface`. Bypass routes send traffic
+/// to the VPN server through `router`. The local `address` is part of the
+/// comparison because DHCP can assign a new IP without changing either.
+///
+/// An uplink alone does not establish that the VPN server is reachable.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Uplink {
+    pub interface: String,
+    pub router: Ipv4Addr,
+    pub address: Ipv4Addr,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Network {
+    receiver: Option<watch::Receiver<Option<Uplink>>>,
+    initial: bool,
+}
+
+impl Network {
+    #[cfg(any(test, target_os = "macos"))]
+    pub fn new(rx: watch::Receiver<Option<Uplink>>) -> Self {
+        Self {
+            receiver: Some(rx),
+            initial: true,
+        }
+    }
+
+    pub async fn changed(&mut self) -> Option<bool> {
+        let rx = self.receiver.as_mut()?;
+        rx.changed().await.ok()?;
+        Some(rx.borrow_and_update().is_some())
+    }
+
+    /// Recovery must match the observed path. A manual start discovers its own route,
+    /// but records later changes even while startup is still in progress.
+    pub async fn prepare(&mut self, recovering: bool) -> Option<Uplink> {
+        let rx = self.receiver.as_mut()?;
+        if recovering {
+            return rx.borrow().clone();
+        }
+        if std::mem::take(&mut self.initial) {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rx.changed()).await;
+        } else {
+            rx.mark_unchanged();
+        }
+        None
+    }
+}
+
+/// A transition through `None` advances the watch revision even if the same
+/// uplink returns before the session reads it.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn update(tx: &watch::Sender<Option<Uplink>>, uplink: Option<Uplink>) {
+    tx.send_if_modified(|previous| {
+        let changed = *previous != uplink;
+        *previous = uplink;
+        changed
+    });
+}
+
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos::observe;
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn observe() -> Network {
+    Network::default()
+}

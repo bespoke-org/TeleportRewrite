@@ -969,24 +969,8 @@ async fn real_xray_end_to_end() {
         previous_pid = pid;
     }
 
-    // 12.5. T2: the daemon must accept a TUN intent.
-    // As of 2026-10-01, the daemon advertises TunMode and accepts TUN requests. Check Accepted
-    // only: a host without the privileged helper will then report a connection error. Attempt
-    // cleanup in case the session is still active.
-    let response = client
-        .request(Request::Connect {
-            node_id: node1.clone(),
-            mode: RunMode::Tun,
-        })
-        .await
-        .expect("Connect(tun) response");
-    assert!(
-        matches!(response, Response::Accepted),
-        "TUN intent must be accepted (T2), got {response:?}"
-    );
-    eprintln!("[e2e] Connect(tun) accepted. Final state depends on helper availability.");
-    let _ = client.request(Request::Disconnect).await;
-
+    // TUN acceptance is exercised in session/tests.rs with an isolated helper.
+    // Even a promptly cancelled TUN request here could reach the installed helper.
     // 13. Shut down.
     shutdown_tx.send(()).expect("send shutdown signal");
     tokio::time::timeout(STOP_DEADLINE, serve)
