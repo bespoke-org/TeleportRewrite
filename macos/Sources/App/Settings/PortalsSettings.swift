@@ -178,49 +178,51 @@ private struct PortalButton: View {
                     }
                 }
                 Spacer(minLength: 0)
-                if case .subscription(let source?) = target {
-                    if let announcement = source.announcement {
-                        ProviderAnnouncement(name: name, message: announcement)
-                            .frame(width: 20)
-                    }
-                    if hasUsage {
-                        ZStack {
-                            if let usage = source.usage {
-                                SubscriptionUsageButton(usage: usage)
-                            }
+                HStack(spacing: 12) {
+                    if case .subscription(let source?) = target {
+                        if let announcement = source.announcement {
+                            ProviderAnnouncement(name: name, message: announcement)
+                                .frame(width: 20)
                         }
-                        .frame(width: 20)
+                        if hasUsage {
+                            ZStack {
+                                if let usage = source.usage {
+                                    SubscriptionUsageButton(usage: usage)
+                                }
+                            }
+                            .frame(width: 20)
+                        }
                     }
+                    editorButton
                 }
-            }
-            Group {
-                if target.key == nil {
-                    Button {
-                        editing = true
-                    } label: {
-                        Image(systemName: "plus")
-                    }
+                .buttonStyle(.borderless)
+                .foregroundStyle(Color.primary.opacity(0.8))
+            } else {
+                editorButton
                     .buttonStyle(.glass)
                     .buttonBorderShape(.circle)
                     .controlSize(.small)
-                } else {
-                    Button {
-                        editing = true
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .frame(width: 20, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(Color.primary.opacity(0.8))
-                }
             }
-            .help(target.title)
-            .accessibilityLabel(target.key == nil ? target.title : "Edit \(name)")
-            .disabled(store.busy && !editing)
-            .popover(isPresented: $editing) {
-                PortalEditor(store: store, target: target, originalName: name)
+        }
+    }
+
+    private var editorButton: some View {
+        Button {
+            editing = true
+        } label: {
+            if target.key == nil {
+                Image(systemName: "plus")
+            } else {
+                Image(systemName: "slider.horizontal.3")
+                    .frame(width: 20, height: 24)
+                    .contentShape(Rectangle())
             }
+        }
+        .help(target.title)
+        .accessibilityLabel(target.key == nil ? target.title : "Edit \(name)")
+        .disabled(store.busy && !editing)
+        .popover(isPresented: $editing) {
+            PortalEditor(store: store, target: target, originalName: name)
         }
     }
 }
@@ -235,8 +237,6 @@ private struct ProviderAnnouncement: View {
             showing.toggle()
         }
         .labelStyle(.iconOnly)
-        .buttonStyle(.borderless)
-        .foregroundStyle(Color.primary.opacity(0.8))
         .help("Show Provider Announcement")
         .accessibilityLabel("Announcement from \(name)")
         .popover(isPresented: $showing) {

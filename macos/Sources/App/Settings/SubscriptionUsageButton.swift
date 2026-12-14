@@ -37,7 +37,7 @@ struct SubscriptionUsageButton: View {
             showsDetails.toggle()
         } label: {
             ZStack {
-                Circle().stroke(.foreground.opacity(0.4), lineWidth: 2)
+                Circle().stroke(.secondary, lineWidth: 2)
                 if let fraction = usage.fractionUsed {
                     Circle()
                         .trim(from: 0, to: fraction)
@@ -52,8 +52,6 @@ struct SubscriptionUsageButton: View {
             .frame(width: 20, height: 24)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.borderless)
-        .foregroundStyle(Color.primary.opacity(0.8))
         .help(summary)
         .accessibilityLabel("Subscription traffic usage")
         .accessibilityValue(summary)
