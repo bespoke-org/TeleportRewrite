@@ -236,7 +236,7 @@ async fn probe_another_portal_on_the_physical_uplink_while_connected() {
         let mut events = f.client.events();
         let other = f.nodes[1].clone();
         f.client
-            .request(Request::RefreshProbes {
+            .request(Request::ProbeNodes {
                 node_ids: vec![other.clone()],
             })
             .await

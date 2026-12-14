@@ -50,8 +50,8 @@ struct DaemonIntegrationTests {
 
         let list = try await client.destinationList()
         #expect(list.savedNodeID == nil)
-        #expect(list.capabilities.contains(.probeRefresh))
-        #expect(try await client.refreshProbes([]).isEmpty)
+        #expect(list.capabilities.contains(.probeCache))
+        #expect(list.probes.isEmpty)
         #expect(list.nodes.map(\.name) == ["Local"])
         let node = try #require(list.nodes.first)
         #expect(node.source?.id == "local")

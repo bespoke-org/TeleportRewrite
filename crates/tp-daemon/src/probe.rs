@@ -99,51 +99,40 @@ async fn has_uplink(interface: &str) -> bool {
 }
 
 impl Shared {
-    pub(super) async fn schedule_probes(
-        self: Arc<Self>,
-        mut visible: tokio::sync::watch::Receiver<Vec<NodeId>>,
-    ) {
+    pub(super) async fn schedule_probes(self: Arc<Self>) {
         let mut connection = self.bus.watch_connection();
         let mut timer = tokio::time::interval(Duration::from_secs(60));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        timer.tick().await;
+        timer.tick().await; // Skip the immediate tick at startup.
+        let mut next = 0;
         loop {
-            // A visible row can move ahead in the queue, never shorten the daily interval.
-            let requested = tokio::select! {
-                _ = timer.tick() => None,
-                _ = visible.changed() => Some(visible.borrow_and_update().clone()),
-            };
+            timer.tick().await;
             let _probe = self.probe_lock.lock().await;
-            if !matches!(
-                connection.borrow_and_update().stage,
-                Stage::Disconnected | Stage::Connected
-            ) {
+            let session = connection.borrow().clone();
+            if !matches!(session.stage, Stage::Disconnected | Stage::Connected) {
                 continue;
             }
-            let ids = {
+            let ids: Vec<_> = {
                 let catalog = self.catalog.lock().await;
                 let now = now_ms();
-                let ready = |id: &NodeId| due(catalog.probe(id), now);
-                match requested {
-                    Some(mut ids) => {
-                        ids.retain(ready);
-                        ids
-                    }
-                    None => catalog
-                        .unique_nodes()
-                        .map(|node| &node.id)
-                        .filter(|id| ready(id))
-                        .take(BATCH)
-                        .cloned()
-                        .collect(),
-                }
+                catalog
+                    .unique_nodes()
+                    // A local failure leaves no cached result. Still advance past that batch.
+                    .skip(next)
+                    .inspect(|_| next += 1)
+                    .filter(|node| due(catalog.probe(&node.id), now))
+                    .take(BATCH)
+                    .map(|node| node.id.clone())
+                    .collect()
             };
-            for batch in ids.chunks(BATCH) {
-                tokio::select! {
-                    biased;
-                    _ = connection.changed() => break,
-                    _ = self.probe_flow(batch) => {}
-                }
+            if ids.len() < BATCH {
+                next = 0;
+            }
+            tokio::select! {
+                biased;
+                // Stats updates in proxy mode leave the session unchanged.
+                _ = connection.wait_for(|v| v.stage != session.stage || v.datapath.pid != session.datapath.pid) => continue,
+                _ = self.probe_flow(&ids) => {}
             }
         }
     }

@@ -52,10 +52,6 @@ struct DaemonRequest: Encodable, Sendable {
         Self(id: 17, request: Body(op: "cached_probes", nodeIDs: ids))
     }
 
-    static func probe(_ ids: [String]) -> Self {
-        Self(id: 16, request: Body(op: "refresh_probes", nodeIDs: ids))
-    }
-
     static func portal(_ change: PortalChange) -> Self {
         switch change {
         case .importNode(let link):
@@ -92,7 +88,7 @@ struct DaemonRequest: Encodable, Sendable {
 }
 
 enum DaemonProtocol {
-    static let version: UInt32 = 5
+    static let version: UInt32 = 6
     static let maximumLength = 1_024 * 1_024
 
     static func payloadLength(_ prefix: Data) throws -> Int {

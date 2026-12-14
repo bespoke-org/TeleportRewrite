@@ -31,7 +31,6 @@ impl Shared {
                 Capability::TunMode,
                 Capability::Stats,
                 Capability::Probe,
-                Capability::ProbeRefresh,
                 Capability::ProbeCache,
                 Capability::Subscriptions,
                 // Advertise offline manual import so the UI can show its paste action even with an
@@ -175,19 +174,6 @@ async fn dispatch(
                     .filter_map(|id| catalog.probe(id).cloned())
                     .collect(),
             }
-        }
-        Request::RefreshProbes { mut node_ids } => {
-            // Only return the visible rows. The full catalog can already be near 1 MiB.
-            node_ids.truncate(16);
-            let mut seen = std::collections::HashSet::new();
-            node_ids.retain(|id| seen.insert(id.clone()));
-            let catalog = shared.catalog.lock().await;
-            let results = node_ids
-                .iter()
-                .filter_map(|id| catalog.probe(id).cloned())
-                .collect();
-            shared.visible.send_replace(node_ids);
-            Response::Probes { results }
         }
         Request::GetSettings => Response::Settings(shared.settings_view().await),
         Request::PatchSettings { patch } => {

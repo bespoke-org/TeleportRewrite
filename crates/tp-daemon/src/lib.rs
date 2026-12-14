@@ -111,7 +111,6 @@ struct Shared {
     logs: Mutex<VecDeque<LogLine>>,
     probe_lock: Mutex<()>,
     probe_interface: Mutex<Option<String>>,
-    visible: tokio::sync::watch::Sender<Vec<tp_contract::model::NodeId>>,
     subscriptions: Mutex<Vec<subs::SubscriptionRecord>>,
     started_at_ms: u64,
 }
@@ -195,7 +194,6 @@ impl Daemon {
             logs: Mutex::new(VecDeque::new()),
             probe_lock: Mutex::new(()),
             probe_interface: Mutex::new(None),
-            visible: tokio::sync::watch::channel(Vec::new()).0,
             subscriptions: Mutex::new(subscriptions),
             started_at_ms: now_ms(),
         });
@@ -279,7 +277,7 @@ impl BoundDaemon {
         let (session, mut task) = session::spawn(Arc::clone(&shared), tun, stopping);
         tokio::pin!(shutdown);
         let mut clients = tokio::task::JoinSet::new();
-        clients.spawn(shared.clone().schedule_probes(shared.visible.subscribe()));
+        clients.spawn(shared.clone().schedule_probes());
         let outcome = loop {
             tokio::select! {
                 result = &mut task => break Some(result),

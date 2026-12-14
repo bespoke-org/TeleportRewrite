@@ -50,6 +50,9 @@ struct ConnectionModelTests {
             #"{"event":"probe","result":{"node_id":"oslo","at_ms":3,"error":{"code":"datapath_unavailable","message":"No direct route for probes"}}}"#
         )
         daemon.emit(
+            #"{"event":"probe","result":{"node_id":"oslo","at_ms":4,"error":{"code":"conflict","message":"Portal changed during probe"}}}"#
+        )
+        daemon.emit(
             #"{"event":"probe","result":{"node_id":"warsaw","at_ms":2,"error":{"code":"io","message":"timeout"}}}"#
         )
         try await waitUntil { model.probes[warsaw.id]?.label == "Failed" }

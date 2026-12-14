@@ -11,7 +11,7 @@ For a standalone daemon, pass `--socket` before or after the command. The CLI on
 Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-endian payload length. The maximum payload is 1 MiB. The first request on every connection must be a hello.
 
 ```json
-{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":5}}
+{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":6}}
 ```
 
 1. Match each response to its request ID. A protocol version mismatch ends the connection. The hello response advertises capabilities. Clients should offer only supported operations.
@@ -26,11 +26,11 @@ Notices are broadcasts and omit the originating request ID. The Swift client che
 
 With `probe_cache`, send `{"op":"cached_probes","node_ids":["n1"]}` for up to 256 IDs per request while loading the picker. This returns measurements without changing the queue or contacting portals. Separate replies keep the catalog within the frame size limit.
 
-When the daemon advertises `probe_refresh`, subscribe to `probe` events and send `{"op":"refresh_probes","node_ids":["n1"]}` for visible rows. The reply contains cached results for up to 16 IDs. Each result includes the node ID, measurement time in Unix milliseconds and either HTTP time to first byte or an error. The daemon prioritizes visible rows that have no measurement or are due for their daily check.
+Subscribe to `probe` events before reading the cache to receive new measurements as they finish. Each result includes the node ID, measurement time in Unix milliseconds and either HTTP time to first byte or an error. If an event arrives before the cached reply, keep the newer measurement for that node.
 
 For an explicit measurement like `tp probe`, use the `probe` capability and `probe_nodes`. Events are shared and arrive in completion order. Match them by node ID.
 
-Every portal follows the same 24-hour interval, including failed probes. The background scheduler takes up to eight due portals per minute. It skips missed ticks after sleep. Opening the picker can bring due portals forward. Only an explicit probe can repeat a fresh measurement.
+Every portal follows the same 24-hour interval, including failed probes. The background scheduler takes up to eight due portals per minute. It skips missed ticks after sleep. Opening or scrolling the picker leaves the schedule unchanged. Only an explicit probe can repeat a fresh measurement.
 
 On clean shutdown the daemon saves a private `probes.json` cache of configuration fingerprints, timestamps and measurements. Failed checks store an error code. Older failures without a code are discarded because they may reflect a missing local route. On startup only unchanged configurations with a result under 24 hours old reuse that result. A crash or missing cache can cause an earlier check.
 

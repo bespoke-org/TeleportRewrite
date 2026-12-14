@@ -162,7 +162,6 @@ extension PortalSubscription {
 
 package enum PortalCapability: String, Sendable {
     case probeCache = "probe_cache"
-    case probeRefresh = "probe_refresh"
     case nodeImport = "node_import"
     case subscriptions
     case subscriptionFetch = "subscription_fetch"

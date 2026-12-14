@@ -110,7 +110,6 @@ extension Destination {
 
 private struct DestinationMenu: View {
     let model: ConnectionModel
-    @State private var visible: [String] = []
     var title: String?
     let nodes: [Destination]
     var subscriptions: [DestinationGroups.Subscription] = []
@@ -164,12 +163,7 @@ private struct DestinationMenu: View {
                             }
                         }
                     }
-                    .scrollTargetLayout()
                 }
-                .onScrollTargetVisibilityChange(idType: String.self) { ids in
-                    visible = ids.filter { id in nodes.contains { $0.id == id } }
-                }
-                .task(id: visible) { await model.refreshProbes(visible) }
                 // An odd row count keeps both edges on whole rows when centering the selection.
                 .frame(height: CGFloat(min(11, count)) * rowHeight)
                 .onScrollPhaseChange { _, phase in

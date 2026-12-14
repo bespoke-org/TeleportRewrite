@@ -390,20 +390,12 @@ final class ConnectionModel {
     }
 
     private func recordProbe(_ result: ProbeResult) {
-        guard result.error?.code != .datapathUnavailable else { return }
+        guard result.error?.code != .datapathUnavailable, result.error?.code != .conflict else {
+            return
+        }
         // A live measurement can arrive before the cached reply on the other socket.
         if let current = probe(for: result.nodeID), current.at >= result.at { return }
         probes[result.nodeID] = result
-    }
-
-    func refreshProbes(_ ids: [String]) async {
-        guard !ids.isEmpty, let client, catalog.list?.capabilities.contains(.probeRefresh) == true
-        else { return }
-        try? await Task.sleep(for: .milliseconds(120))
-        guard !Task.isCancelled, let cached = try? await client.refreshProbes(ids),
-            !Task.isCancelled
-        else { return }
-        for result in cached { recordProbe(result) }
     }
 
     func portalsChanged() {

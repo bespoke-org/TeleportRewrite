@@ -322,7 +322,6 @@ pub enum Capability {
     TunMode,
     Stats,
     Probe,
-    ProbeRefresh,
     ProbeCache,
     /// Parse subscription text from a local file and list its nodes.
     Subscriptions,

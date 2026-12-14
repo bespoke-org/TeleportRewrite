@@ -47,21 +47,6 @@ package struct DaemonClient: Sendable {
     }
 
     @concurrent
-    package func refreshProbes(_ ids: [String]) async throws -> [ProbeResult] {
-        let (_, cached) = try await open { connection, capabilities in
-            guard capabilities.contains(.probeRefresh) else {
-                throw DaemonProtocolError.unsupportedOperation
-            }
-            try Task.checkCancellation()
-            guard case .probes(let results) = try await request(.probe(ids), on: connection) else {
-                throw DaemonProtocolError.unexpectedFrame
-            }
-            return results
-        }
-        return cached
-    }
-
-    @concurrent
     package func destinationList(forManagement: Bool = false) async throws -> DestinationList {
         let (_, list) = try await open { connection, capabilities in
             // The picker merges duplicate IDs. Settings must still let the user delete a
@@ -76,7 +61,7 @@ package struct DaemonClient: Sendable {
             var list = DestinationList(
                 nodes: nodes, savedNodeID: savedID, capabilities: capabilities)
             // The picker opens with cached values for standalone and nested rows.
-            // Keep these reads separate from the near-1 MiB catalog and visibility hints.
+            // Keep these reads separate from the near-1 MiB catalog.
             if !forManagement && capabilities.contains(.probeCache) {
                 for start in stride(from: 0, to: nodes.count, by: 256) {
                     try Task.checkCancellation()
