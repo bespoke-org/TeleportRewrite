@@ -81,6 +81,8 @@ impl Shared {
         let mut specs = Vec::new();
         for id in ids {
             match self.outbound_spec(id).await {
+                // Each group owns its observer and tag namespace.
+                Ok(spec) if spec.is_group() => self.run_probes(&[spec]).await,
                 Ok(spec) => specs.push(spec),
                 Err(error) => {
                     let result = ProbeResult::failed(id.clone(), error, now_ms());
@@ -88,10 +90,13 @@ impl Shared {
                 }
             }
         }
-        if specs.is_empty() {
-            return;
+        if !specs.is_empty() {
+            self.run_probes(&specs).await;
         }
-        let Err(error) = self.probe_batch(&specs).await else {
+    }
+
+    async fn run_probes(&self, specs: &[OutboundSpec]) {
+        let Err(error) = self.probe_batch(specs).await else {
             return;
         };
         // A rejected configuration can contain one invalid outbound. Check its neighbors
@@ -101,7 +106,7 @@ impl Shared {
                 error.code,
                 ErrorCode::CoreExitedEarly | ErrorCode::Internal | ErrorCode::InvalidRequest
             );
-        for spec in &specs {
+        for spec in specs {
             let code = if retry {
                 match self.probe_batch(std::slice::from_ref(spec)).await {
                     Ok(()) => continue,
@@ -167,8 +172,16 @@ impl Shared {
                 check_ipv4_route(name, Ipv4Addr::new(192, 0, 2, 1))
             })
         });
+        // SOCKS may be ready before the first health report. If the fallback failed,
+        // give the same core one probe window to find a healthy member before caching.
+        let group = specs[0].is_group().then_some((&prober, &plan.targets[0]));
+        let retry_at = tokio::time::Instant::now() + tp_probe::PROBE_DEADLINE;
         prober
-            .run(&plan, |result| async move {
+            .run(&plan, |mut result| async move {
+                if let Some((prober, target)) = group.filter(|_| result.error.is_some()) {
+                    tokio::time::sleep_until(retry_at).await;
+                    result = prober.probe_one(target).await;
+                }
                 #[cfg(target_os = "macos")]
                 let result = if result.error.is_some() && route.is_err() {
                     let error = ErrorBody::new(

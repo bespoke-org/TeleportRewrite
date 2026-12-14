@@ -25,6 +25,7 @@
 //! verify the routing decision. autoOutboundsInterface and sockopt.interface on direct prevent route loops
 //! (see [`generate_tun`]).
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 use serde_json::{json, Map, Value};
@@ -47,12 +48,17 @@ pub const TUN_TAG: &str = "tun-in";
 /// connection. u16 supplies the upper bound of 65535.
 const MTU_MIN: u16 = 1200;
 
-/// Node outbound content (protocol, settings and streamSettings). This crate assigns each node its unique
-/// tag.
+/// A single proxy outbound or a complete group with profile-local member tags.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutboundSpec {
     pub node_id: NodeId,
     pub outbound: Value,
+}
+
+impl OutboundSpec {
+    pub fn is_group(&self) -> bool {
+        self.outbound.get("protocol").is_none() && self.outbound.get("outbounds").is_some()
+    }
 }
 
 /// All inputs for generate. The daemon derives api_listen as the SOCKS port plus one, so users cannot
@@ -74,8 +80,8 @@ pub struct TunConfigInputs {
     /// Loopback address for the API inbound used by StatsService.
     pub api_listen: SocketAddr,
     pub selected: OutboundSpec,
-    /// Session-local DNS answer for the proxy hostname. Literal IP endpoints need no lookup.
-    pub proxy_dns: Option<(String, Vec<IpAddr>)>,
+    /// Session-local DNS answers for proxy hostnames, resolved before changing routes.
+    pub proxy_dns: BTreeMap<String, Vec<IpAddr>>,
     pub log_level: LogLevel,
     /// TUN addresses such as ["198.18.0.1/15"], written to Xray's gateway field.
     pub addresses: Vec<String>,
@@ -92,7 +98,6 @@ pub struct TunConfigInputs {
 pub fn generate(input: &ConfigInputs) -> Result<String, ErrorBody> {
     let socks = validate_socks(input.listen_socks)?;
     let api = validate_api(input.listen_socks, input.api_listen)?;
-    let node_tag = node_tag(&input.selected.node_id);
 
     let mut root = Map::new();
     root.insert("log".into(), log_section(input.log_level));
@@ -120,26 +125,77 @@ pub fn generate(input: &ConfigInputs) -> Result<String, ErrorBody> {
             }
         ]),
     );
-    root.insert(
-        "outbounds".into(),
-        json!([
-            outbound_with_tag(&input.selected)?,
-            { "tag": DIRECT_TAG, "protocol": "freedom", "settings": {} }
-        ]),
-    );
-    root.insert(
-        "routing".into(),
-        json!({
-            "domainStrategy": "IPIfNonMatch",
-            "rules": [
-                // Route the API locally so stats queries neither traverse the tunnel nor inflate byte
-                // counts.
-                { "type": "field", "inboundTag": [API_TAG], "outboundTag": API_TAG },
-                { "type": "field", "inboundTag": [SOCKS_TAG], "outboundTag": node_tag }
-            ]
-        }),
-    );
+    finish_session(root, &input.selected, SOCKS_TAG, None)
+}
+
+fn finish_session(
+    mut root: Map<String, Value>,
+    selected: &OutboundSpec,
+    inbound: &str,
+    tun: Option<&TunConfigInputs>,
+) -> Result<String, ErrorBody> {
+    let mut outbounds = Vec::new();
+    let api = json!({"type":"field", "inboundTag":[API_TAG], "outboundTag":API_TAG});
+    let route = add_portal(&mut root, &mut outbounds, selected, inbound)?;
+    let mut direct = json!({"tag":DIRECT_TAG, "protocol":"freedom", "settings":{}});
+    if let Some(tun) = tun {
+        socket_options(&mut direct)?["interface"] = json!(tun.physical_interface);
+        if !tun.proxy_dns.is_empty() {
+            // Preserve the original transport and TLS names. Only the dialer uses the pinned IPs.
+            for proxy in &mut outbounds {
+                socket_options(proxy)?["domainStrategy"] = json!("ForceIP");
+            }
+            let hosts: Map<_, _> = tun
+                .proxy_dns
+                .iter()
+                .map(|(host, ips)| (format!("full:{host}"), json!(ips)))
+                .collect();
+            root.insert("dns".into(), json!({"hosts": hosts}));
+        }
+    }
+    outbounds.push(direct);
+    root.insert("outbounds".into(), Value::Array(outbounds));
+    root.entry("routing").or_insert_with(|| json!({}))["rules"] = json!([api, route]);
+    root["routing"]["domainStrategy"] = json!("IPIfNonMatch");
     serialize(root)
+}
+
+// Preserve member tags so prefix selectors, regular expressions and weights keep Xray semantics.
+// Only one group runs per core because the observatory is process-wide.
+fn add_portal(
+    root: &mut Map<String, Value>,
+    outbounds: &mut Vec<Value>,
+    spec: &OutboundSpec,
+    inbound: &str,
+) -> Result<Value, ErrorBody> {
+    let mut rule = json!({"type":"field","inboundTag":[inbound]});
+    if spec.is_group() {
+        let profile = &spec.outbound;
+        let members = profile["outbounds"]
+            .as_array()
+            .filter(|m| !m.is_empty())
+            .ok_or_else(|| bad_request("Missing balancer members"))?;
+        let balancers = &profile["routing"]["balancers"];
+        let tag = balancers[0]["tag"]
+            .as_str()
+            .ok_or_else(|| bad_request("Missing balancer tag"))?;
+        rule["balancerTag"] = json!(tag);
+        outbounds.extend_from_slice(members);
+        root.insert("routing".into(), json!({"balancers": balancers}));
+        if let Some(burst) = profile.get("burstObservatory") {
+            // Xray sends connectivity checks directly when a member fails. Preserve the
+            // provider setting in storage but never issue that request outside a proxy.
+            let mut observer = burst.clone();
+            observer["pingConfig"]["connectivity"] = json!("");
+            root.insert("burstObservatory".into(), observer);
+        } else if let Some(observer) = profile.get("observatory") {
+            root.insert("observatory".into(), observer.clone());
+        }
+    } else {
+        rule["outboundTag"] = json!(node_tag(&spec.node_id));
+        outbounds.push(outbound_with_tag(spec)?);
+    }
+    Ok(rule)
 }
 
 fn socket_options(proxy: &mut Value) -> Result<&mut Value, ErrorBody> {
@@ -187,6 +243,10 @@ pub fn generate_probe(
         ))
     })?;
 
+    if outbounds.len() > 1 && outbounds.iter().any(OutboundSpec::is_group) {
+        return Err(bad_request("Probe a balancer in its own core"));
+    }
+    let mut root = Map::new();
     let mut inbounds = Vec::with_capacity(outbounds.len());
     let mut rules = Vec::with_capacity(outbounds.len());
     let mut ports = Vec::with_capacity(outbounds.len());
@@ -203,20 +263,15 @@ pub fn generate_probe(
             "protocol": "socks",
             "settings": { "auth": "noauth", "udp": false, "userLevel": 0 }
         }));
-        rules.push(json!({
-            "type": "field",
-            "inboundTag": [inbound_tag],
-            "outboundTag": node_tag(&spec.node_id)
-        }));
-        let mut outbound = outbound_with_tag(spec)?;
-        if let Some(interface) = interface {
-            socket_options(&mut outbound)?["interface"] = json!(interface);
+        rules.push(add_portal(&mut root, &mut rendered, spec, &inbound_tag)?);
+    }
+    if let Some(interface) = interface {
+        for outbound in &mut rendered {
+            socket_options(outbound)?["interface"] = json!(interface);
         }
-        rendered.push(outbound);
     }
     rendered.push(json!({ "tag": DIRECT_TAG, "protocol": "freedom", "settings": {} }));
 
-    let mut root = Map::new();
     // Only TTFB is needed during probes; suppress extra logging.
     root.insert(
         "log".into(),
@@ -224,10 +279,8 @@ pub fn generate_probe(
     );
     root.insert("inbounds".into(), Value::Array(inbounds));
     root.insert("outbounds".into(), Value::Array(rendered));
-    root.insert(
-        "routing".into(),
-        json!({ "domainStrategy": "IPIfNonMatch", "rules": Value::Array(rules) }),
-    );
+    root.entry("routing").or_insert_with(|| json!({}))["rules"] = Value::Array(rules);
+    root["routing"]["domainStrategy"] = json!("IPIfNonMatch");
     Ok((serialize(root)?, ports))
 }
 
@@ -259,7 +312,6 @@ pub fn generate_tun(input: &TunConfigInputs) -> Result<String, ErrorBody> {
     validate_tun(input)?;
 
     let api = input.api_listen;
-    let node_tag = node_tag(&input.selected.node_id);
 
     // TUN inbound settings must match Xray's keys and types.
     let mut tun_settings = Map::new();
@@ -287,25 +339,7 @@ pub fn generate_tun(input: &TunConfigInputs) -> Result<String, ErrorBody> {
         Value::String(input.physical_interface.clone()),
     );
 
-    // Bind direct explicitly to the physical interface to prevent a loop.
-    let mut direct_sockopt = Map::new();
-    direct_sockopt.insert(
-        "interface".into(),
-        Value::String(input.physical_interface.clone()),
-    );
-
     let mut root = Map::new();
-    let mut proxy = outbound_with_tag(&input.selected)?;
-    if let Some((host, ips)) = &input.proxy_dns {
-        // Keep the original name for TLS, REALITY and HTTP transports. Make only the
-        // proxy dialer use the addresses resolved before system DNS moved into the TUN.
-        let sockopt = socket_options(&mut proxy)?;
-        sockopt["domainStrategy"] = json!("ForceIP");
-        root.insert(
-            "dns".into(),
-            json!({ "hosts": { (format!("full:{host}")): ips } }),
-        );
-    }
     root.insert("log".into(), log_section(input.log_level));
     root.insert("api".into(), api_section());
     root.insert("stats".into(), json!({}));
@@ -332,32 +366,7 @@ pub fn generate_tun(input: &TunConfigInputs) -> Result<String, ErrorBody> {
             }
         ]),
     );
-    root.insert(
-        "outbounds".into(),
-        json!([
-            proxy,
-            {
-                "tag": DIRECT_TAG,
-                "protocol": "freedom",
-                "settings": {},
-                "streamSettings": { "sockopt": Value::Object(direct_sockopt) }
-            }
-        ]),
-    );
-    root.insert(
-        "routing".into(),
-        json!({
-            "domainStrategy": "IPIfNonMatch",
-            "rules": [
-                // Keep API traffic off the proxy, as in proxy mode.
-                { "type": "field", "inboundTag": [API_TAG], "outboundTag": API_TAG },
-                // Route all tunnel traffic to the selected node. The direct outbound already binds to the
-                // physical interface.
-                { "type": "field", "inboundTag": [TUN_TAG], "outboundTag": node_tag }
-            ]
-        }),
-    );
-    serialize(root)
+    finish_session(root, &input.selected, TUN_TAG, Some(input))
 }
 
 /// Validate all TUN inputs before generation. Return InvalidRequest with the offending input instead of a
@@ -715,7 +724,7 @@ mod tests {
         TunConfigInputs {
             api_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1081),
             selected,
-            proxy_dns: None,
+            proxy_dns: BTreeMap::new(),
             log_level: LogLevel::Info,
             addresses: vec!["198.18.0.1/15".to_string()],
             gateway: "198.18.0.1".to_string(),
@@ -782,10 +791,10 @@ mod tests {
             "realitySettings": {"serverName": "cover.example.com"},
             "sockopt": {"tcpFastOpen": false}
         });
-        input.proxy_dns = Some((
+        input.proxy_dns.insert(
             "a.example.com".into(),
             vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()],
-        ));
+        );
         let config = tun_config(&input);
         assert_eq!(
             config["dns"]["hosts"],

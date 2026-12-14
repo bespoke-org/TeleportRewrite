@@ -34,10 +34,6 @@ const QUERY_STATS_PATH: &str = "/xray.app.stats.command.StatsService/QueryStats"
 /// Exclude counters for the API inbound so polling the dashboard cannot inflate its own totals.
 const API_INBOUND_TAG: &str = "api";
 
-/// tp-xrayconf generates node-<NodeId> outbound tags. Include only this prefix because direct and api
-/// traffic does not traverse the tunnel.
-const NODE_OUTBOUND_PREFIX: &str = "node-";
-
 /// Separate failure deadlines for the TCP/HTTP2 handshake and the query. Report timeouts without retrying.
 const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
 const SAMPLE_DEADLINE: Duration = Duration::from_secs(5);
@@ -182,8 +178,7 @@ impl StatsClient {
 
 /// Aggregate counters into uplink and downlink bytes.
 ///
-/// Include inbound counters except our own API ([`API_INBOUND_TAG`]) and outgoing node- tags. Exclude
-/// direct and api outbounds.
+/// Groups keep their own member tags. Count all proxies and exclude the local API and direct route.
 ///
 /// Discard unknown names or flow directions before creating entries so they cannot appear as zero-byte
 /// links.
@@ -196,7 +191,7 @@ fn fold_traffic(entries: &[StatEntry]) -> (u64, u64) {
         };
         let counted = match parts.direction {
             "inbound" => parts.tag != API_INBOUND_TAG,
-            "outbound" => parts.tag.starts_with(NODE_OUTBOUND_PREFIX),
+            "outbound" => !matches!(parts.tag, "direct" | "api"),
             _ => false,
         };
         if !counted {
@@ -278,12 +273,12 @@ mod tests {
         assert_eq!(up, 300);
     }
 
-    /// Sum inbound>>>socks and outbound>>>node-* as specified.
+    /// Include single-node and group member counters.
     #[test]
     fn sums_socks_inbound_and_node_outbound() {
         let (up, down) = fold_traffic(&[
             stat("inbound>>>socks>>>traffic>>>downlink", 100),
-            stat("outbound>>>node-abc>>>traffic>>>downlink", 100),
+            stat("outbound>>>pool-1>>>traffic>>>downlink", 100),
             stat("inbound>>>socks>>>traffic>>>uplink", 10),
             stat("outbound>>>node-abc>>>traffic>>>uplink", 12),
         ]);

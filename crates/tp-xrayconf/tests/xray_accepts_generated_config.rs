@@ -132,3 +132,198 @@ fn real_xray_accepts_a_reality_grpc_node() {
         "reality-grpc",
     );
 }
+
+fn group(index: usize, count: usize) -> serde_json::Value {
+    use serde_json::json;
+    let mut members = (0..count)
+        .map(|i| {
+            json!({
+                "protocol":"vless", "tag":format!("pool-{i}"),
+                "settings":{"vnext":[{"address":format!("s{i}.example.test"),"port":443,
+                    "users":[{"id":"11111111-1111-4111-8111-111111111111","encryption":"none"}]}]},
+                "streamSettings":{"network":"tcp"}
+            })
+        })
+        .collect::<Vec<_>>();
+    if count == 2 {
+        members[1]["streamSettings"] = if index.is_multiple_of(2) {
+            json!({"network":"xhttp", "xhttpSettings":{"path":"/upload","mode":"auto","extra":{"xPaddingBytes":"100-300"}}})
+        } else {
+            members[1]["mux"] = json!({"enabled":true,"concurrency":8,"xudpConcurrency":16});
+            json!({"network":"ws","wsSettings":{"path":"/ws","host":"cdn.example.test"},
+                "security":"tls","tlsSettings":{"serverName":"cdn.example.test","alpn":["http/1.1"]}})
+        };
+    }
+    members.push(json!({"tag":"direct","protocol":"freedom"}));
+    json!({
+        "remarks":format!("Group {index}"), "outbounds":members,
+        "inbounds":[{"tag":"untrusted"}],
+        "routing":{"rules":[
+            {"type":"field","domain":["domain:example.test"],"outboundTag":"direct"},
+            {"type":"field","network":"tcp,udp","balancerTag":"auto"}
+        ],"balancers":[{"tag":"auto","selector":["pool-"],"fallbackTag":"pool-1",
+            "strategy":{"type":"leastLoad","settings":{
+                "maxRTT":"3s","expected":1,"baselines":["200ms","700ms"],"tolerance":0.2,
+                "costs":[{"regexp":true,"match":"^pool-[12]$","value":4},{"match":"pool-0","value":1}]
+            }}
+        }]},
+        "burstObservatory":{"subjectSelector":["pool-"],"pingConfig":{
+            "destination":format!("https://probe-{index}.example.test/health"),
+            "connectivity":"https://check.example.test/","timeout":"4s","interval":"3m","sampling":2
+        }}
+    })
+}
+
+#[test]
+fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
+    use serde_json::{json, Value};
+    let profiles: Vec<_> = (0..6)
+        .map(|i| group(i, if i == 0 { 13 } else { 2 }))
+        .collect();
+    let parsed = tp_subs::parse(json!(profiles).to_string()).unwrap();
+    assert_eq!(parsed.warning, None);
+    assert_eq!(parsed.nodes.len(), 6);
+    for (node, profile) in parsed.nodes.into_iter().zip(profiles) {
+        // The saved fragment can be imported again without splitting the group.
+        let mut saved = node.outbound.clone();
+        saved["remarks"] = json!(node.name);
+        assert_eq!(
+            tp_subs::parse(saved.to_string()).unwrap().nodes,
+            std::slice::from_ref(&node)
+        );
+        let selected = OutboundSpec {
+            node_id: node.id,
+            outbound: node.outbound,
+        };
+        assert_eq!(
+            selected.outbound["burstObservatory"],
+            profile["burstObservatory"]
+        );
+        let mut observer = profile["burstObservatory"].clone();
+        observer["pingConfig"]["connectivity"] = json!("");
+        let input = ConfigInputs {
+            selected: selected.clone(),
+            listen_socks: "127.0.0.1:1090".parse().unwrap(),
+            api_listen: "127.0.0.1:1091".parse().unwrap(),
+            log_level: LogLevel::Info,
+        };
+        let proxy: Value = serde_json::from_str(&generate(&input).unwrap()).unwrap();
+        let tun: Value = serde_json::from_str(
+            &tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
+                api_listen: input.api_listen,
+                selected: selected.clone(),
+                proxy_dns: [(
+                    "s0.example.test".to_owned(),
+                    vec!["192.0.2.1".parse().unwrap()],
+                )]
+                .into(),
+                log_level: input.log_level,
+                addresses: vec!["198.18.0.1/15".into()],
+                gateway: "198.18.0.1".into(),
+                mtu: 1420,
+                dns_server_addr: "1.1.1.1".into(),
+                physical_interface: "en0".into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let (probe, _) =
+            generate_probe(std::slice::from_ref(&selected), 19000, Some("lo0")).unwrap();
+        let probe: Value = serde_json::from_str(&probe).unwrap();
+        for (config, inbound) in [(&proxy, "socks"), (&tun, "tun-in"), (&probe, "socks-0")] {
+            assert_eq!(
+                config["routing"]["balancers"],
+                profile["routing"]["balancers"]
+            );
+            let rules = config["routing"]["rules"].as_array().unwrap();
+            assert_eq!(rules.last().unwrap()["balancerTag"], "auto");
+            assert_eq!(rules.last().unwrap()["inboundTag"], json!([inbound]));
+            if inbound != "socks-0" {
+                assert_eq!(rules.len(), 2);
+                assert_eq!(rules[0]["outboundTag"], "api");
+            }
+            assert_eq!(config["burstObservatory"], observer);
+            let members = profile["outbounds"].as_array().unwrap();
+            assert_eq!(config["outbounds"].as_array().unwrap().len(), members.len());
+            for (i, member) in members[..members.len() - 1].iter().enumerate() {
+                let mut expected = member.clone();
+                if inbound == "socks-0" {
+                    expected["streamSettings"]["sockopt"]["interface"] = json!("lo0");
+                } else if inbound == "tun-in" {
+                    expected["streamSettings"]["sockopt"]["domainStrategy"] = json!("ForceIP");
+                }
+                assert_eq!(config["outbounds"][i], expected);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Xray, run just test-xray"]
+fn real_xray_accepts_balancer_strategies() {
+    for (index, strategy) in ["leastLoad", "leastPing", "roundRobin", "random"]
+        .iter()
+        .enumerate()
+    {
+        let mut profile = group(index, if index == 0 { 13 } else { 2 });
+        profile["routing"]["balancers"][0]["strategy"]["type"] = serde_json::json!(strategy);
+        let node = tp_subs::parse(profile.to_string()).unwrap().nodes.remove(0);
+        let config = generate(&ConfigInputs {
+            selected: OutboundSpec {
+                node_id: node.id,
+                outbound: node.outbound,
+            },
+            listen_socks: "127.0.0.1:1090".parse().unwrap(),
+            api_listen: "127.0.0.1:1091".parse().unwrap(),
+            log_level: LogLevel::Info,
+        })
+        .unwrap();
+        assert_xray_accepts(&config, strategy);
+    }
+}
+
+#[test]
+fn unsupported_groups_never_expose_their_members() {
+    use serde_json::json;
+    for (pointer, value) in [
+        ("/routing/rules/1/network", json!("tcp")),
+        ("/routing/rules/1/balancerTag", json!("absent")),
+        ("/routing/balancers/0/selector", json!(["direct"])),
+        ("/routing/balancers/0/selector", json!(["missing"])),
+        ("/routing/balancers/0/fallbackTag", json!("direct")),
+        ("/routing/balancers/0/fallbackTag", json!("missing")),
+        ("/routing/balancers/0/strategy/type", json!("unknown")),
+        ("/burstObservatory/subjectSelector", json!(["api"])),
+        ("/burstObservatory", json!(null)),
+        ("/outbounds/0/tag", json!("pool-1")),
+        (
+            "/outbounds/1/streamSettings",
+            json!({"Sockopt":{"DialerProxy":"direct"}}),
+        ),
+        (
+            "/outbounds/1/streamSettings",
+            json!({"xhttpSettings":{"extra":{"downloadSettings":{}}}}),
+        ),
+        (
+            "/outbounds/0/settings",
+            json!({"vnext":[{"address":"one.test","port":80}],"address":"other.test"}),
+        ),
+        (
+            "/outbounds/0/settings/vnext/0",
+            json!({"address":"one.test","Address":"two.test","port":80}),
+        ),
+        ("/outbounds/1/protocol", json!("unsupported")),
+        (
+            "/outbounds/1/streamSettings",
+            json!({"sockopt":{"dialerProxy":"direct"}}),
+        ),
+    ] {
+        let mut invalid = group(1, 2);
+        *invalid.pointer_mut(pointer).unwrap() = value;
+        assert!(tp_subs::parse(invalid.to_string()).is_err(), "{pointer}");
+        let parsed = tp_subs::parse(json!([invalid, group(2, 2)]).to_string()).unwrap();
+        assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.nodes[0].name, "Group 2");
+        assert!(parsed.warning.unwrap().contains("[1]"));
+    }
+}
