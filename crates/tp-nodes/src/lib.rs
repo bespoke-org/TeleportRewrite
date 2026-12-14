@@ -37,9 +37,8 @@ pub struct Catalog {
 }
 
 // Node IDs alone do not capture credentials and transport settings.
-fn probe_key(node: &ParsedNode) -> u64 {
+fn outbound_hash(node: &ParsedNode) -> u64 {
     let mut hash = DefaultHasher::new();
-    node.id.hash(&mut hash);
     node.outbound.hash(&mut hash);
     hash.finish()
 }
@@ -129,27 +128,17 @@ impl Catalog {
 
     // The first source containing an ID can change on refresh or removal.
     fn prune_probes(&mut self) {
-        if !self.probes.is_empty() {
-            let mut old = std::mem::take(&mut self.probes);
-            self.restore_probes(|key, id| {
-                let (previous, result) = old.remove(id)?;
-                (key == previous).then_some(result)
-            });
+        if self.probes.is_empty() {
+            return;
         }
-    }
-
-    pub fn restore_probes(&mut self, mut lookup: impl FnMut(u64, &NodeId) -> Option<ProbeResult>) {
+        let mut old = std::mem::take(&mut self.probes);
         self.probes = self
             .unique_nodes()
             .filter_map(|node| {
-                let key = probe_key(node);
-                lookup(key, &node.id).map(|result| (node.id.clone(), (key, result)))
+                let (key, result) = old.remove(&node.id)?;
+                (key == outbound_hash(node)).then(|| (node.id.clone(), (key, result)))
             })
             .collect();
-    }
-
-    pub fn probes(&self) -> impl Iterator<Item = &(u64, ProbeResult)> {
-        self.probes.values()
     }
 
     pub fn probe(&self, id: &NodeId) -> Option<&ProbeResult> {
@@ -165,7 +154,7 @@ impl Catalog {
             return false;
         };
         self.probes
-            .insert(spec.node_id.clone(), (probe_key(node), result.clone()));
+            .insert(spec.node_id.clone(), (outbound_hash(node), result.clone()));
         true
     }
 

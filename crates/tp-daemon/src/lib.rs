@@ -182,8 +182,7 @@ impl Daemon {
             settings.log_level = config.log_level;
         }
 
-        let (mut catalog, subscriptions) = catalog::load(&config).await;
-        probe::restore(&mut catalog, &config.state_dir.join("probes.json")).await;
+        let (catalog, subscriptions) = catalog::load(&config).await;
         let node_count = catalog.list().len();
         let shared = Arc::new(Shared {
             _state_dir_lock: directory,
@@ -301,11 +300,6 @@ impl BoundDaemon {
             None => task.await,
         };
         result.map_err(|error| internal(format!("Session task failed: {error}")))??;
-        probe::save(
-            &*shared.catalog.lock().await,
-            &shared.config.state_dir.join("probes.json"),
-        )
-        .await;
         shared.log_daemon(LogLevel::Info, "Daemon stopped").await;
         Ok(())
     }

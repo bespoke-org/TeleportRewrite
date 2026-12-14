@@ -19,7 +19,6 @@ package struct DaemonFailure: Equatable, Decodable, LocalizedError, Sendable {
     package enum Code: String, Sendable {
         case conflict
         case notFound = "not_found"
-        case datapathUnavailable = "datapath_unavailable"
         case permissionDenied = "permission_denied"
         case coreExitedEarly = "core_exited_early"
         case helperUnavailable = "helper_unavailable"
@@ -115,14 +114,10 @@ package struct Destination: Identifiable, Equatable, Decodable, Sendable {
 package struct ProbeResult: Equatable, Decodable, Sendable {
     package let nodeID: String
     package let milliseconds: UInt32?
-    package let error: DaemonFailure?
-    package let at: UInt64
 
     private enum CodingKeys: String, CodingKey {
         case nodeID = "node_id"
         case milliseconds = "ttfb_ms"
-        case error
-        case at = "at_ms"
     }
 }
 

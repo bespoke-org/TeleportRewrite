@@ -26,13 +26,11 @@ Notices are broadcasts and omit the originating request ID. The Swift client che
 
 With `probe_cache`, send `{"op":"cached_probes","node_ids":["n1"]}` for up to 256 IDs per request while loading the picker. This returns measurements without changing the queue or contacting portals. Separate replies keep the catalog within the frame size limit.
 
-Subscribe to `probe` events before reading the cache to receive new measurements as they finish. Each result includes the node ID, measurement time in Unix milliseconds and either HTTP time to first byte or an error. If an event arrives before the cached reply, keep the newer measurement for that node.
-
-For an explicit measurement like `tp probe`, use the `probe` capability and `probe_nodes`. Events are shared and arrive in completion order. Match them by node ID.
+The macOS menu reads a snapshot when the panel opens. To request a measurement explicitly, as `tp probe` does, subscribe to `probe` events and use `probe_nodes` with the `probe` capability. Events are shared and arrive in completion order. Match them by node ID.
 
 Every portal follows the same 24-hour interval, including failed probes. The background scheduler takes up to eight due portals per minute. It skips missed ticks after sleep. Opening or scrolling the picker leaves the schedule unchanged. Only an explicit probe can repeat a fresh measurement.
 
-On clean shutdown the daemon saves a private `probes.json` cache of configuration fingerprints, timestamps and measurements. Failed checks store an error code. Older failures without a code are discarded because they may reflect a missing local route. On startup only unchanged configurations with a result under 24 hours old reuse that result. A crash or missing cache can cause an earlier check.
+The daemon keeps results in memory. Restarting it clears all measurements. Changing a portal’s configuration clears its previous result.
 
 Automatic probes pause during connection changes. While connected, Teleport binds the temporary Xray process’s portal connections to the physical interface selected during tunnel setup. This measures the direct path and exposes the uplink’s public IP to each portal provider, including providers you haven’t selected. Hostname resolution still uses the current resolver. During tunnel setup the helper adds one default route scoped to that physical interface. Other apps explicitly binding to that interface can also use it. Ordinary IPv4 traffic continues through the tunnel. If the bound route is unavailable, the daemon returns a local error without caching a portal failure, and the picker keeps the previous measurement.
 

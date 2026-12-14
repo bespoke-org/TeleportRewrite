@@ -57,7 +57,8 @@ struct DestinationPicker: View {
             if let list = model.catalog.list {
                 let groups = DestinationGroups(list, names: model.portals.names)
                 DestinationMenu(
-                    model: model, nodes: groups.standalone, subscriptions: groups.subscriptions,
+                    probes: list.probes, nodes: groups.standalone,
+                    subscriptions: groups.subscriptions,
                     selectedID: selectedID, dismiss: { browsing = false }
                 ) { id in
                     browsing = false
@@ -109,7 +110,7 @@ extension Destination {
 }
 
 private struct DestinationMenu: View {
-    let model: ConnectionModel
+    let probes: [String: ProbeResult]
     var title: String?
     let nodes: [Destination]
     var subscriptions: [DestinationGroups.Subscription] = []
@@ -145,7 +146,7 @@ private struct DestinationMenu: View {
                                 row(
                                     duplicate ? node.detailedName : node.name,
                                     selected: node.id == selectedID,
-                                    probe: model.probe(for: node.id)
+                                    probe: probes[node.id]
                                 )
                                 .truncationMode(duplicate ? .middle : .tail)
                             }
@@ -176,7 +177,7 @@ private struct DestinationMenu: View {
                 ) {
                     if let source = expanded {
                         DestinationMenu(
-                            model: model, title: source.name, nodes: source.nodes,
+                            probes: probes, title: source.name, nodes: source.nodes,
                             selectedID: selectedID,
                             dismiss: { expanded = nil }, choose: selectFromSubscription
                         ).id(source.id)

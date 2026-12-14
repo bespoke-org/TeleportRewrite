@@ -5,59 +5,22 @@ import Testing
 
 @MainActor
 struct ConnectionModelTests {
-    @Test func cachedProbesAreReadyBeforeThePickerCanOpen() async throws {
+    @Test func pickerReadsCachedMeasurementsOnEachOpen() async throws {
         let daemon = TestDaemon()
-        daemon.cachedProbes =
-            #"[{"node_id":"oslo","ttfb_ms":42,"at_ms":2},{"node_id":"warsaw","at_ms":2,"error":{"code":"io","message":"timeout"}}]"#
-        try await daemon.start(snapshot: #""stage":"disconnected""#)
-        let model = ConnectionModel(client: daemon.client)
-        for attempt in 0..<2 {
-            let previousReads = daemon.statusReads
-            model.panelOpened()
-            if attempt == 1 {
-                try await waitUntil { daemon.statusReads > previousReads }
-                daemon.emit(
-                    #"{"event":"probe","result":{"node_id":"oslo","ttfb_ms":30,"at_ms":3}}"#)
-                try await waitUntil { model.probe(for: "oslo")?.label == "30 ms" }
-            }
-            daemon.savedDestination("oslo")
-            try await waitUntil { if case .loaded = model.catalog { true } else { false } }
-            #expect(model.probe(for: "oslo")?.label == (attempt == 0 ? "42 ms" : "30 ms"))
-            #expect(model.probe(for: "warsaw")?.label == "Failed")
-            daemon.emit(#"{"event":"probe","result":{"node_id":"oslo","ttfb_ms":20,"at_ms":4}}"#)
-            try await waitUntil { model.probe(for: "oslo")?.label == "20 ms" }
-            model.panelClosed()
-        }
-        #expect(daemon.commands.isEmpty)
-    }
-
-    @Test func probeEventsLeaveUnmeasuredRowsBlankAndPreserveSelection() async throws {
-        let daemon = TestDaemon()
+        daemon.cachedProbes = #"[{"node_id":"oslo","ttfb_ms":42}]"#
         try await daemon.start(snapshot: #""stage":"disconnected""#)
         let model = ConnectionModel(client: daemon.client)
         model.panelOpened()
         daemon.savedDestination("oslo")
         try await waitUntil { model.catalog.list?.savedNodeID == "oslo" }
-        let list = try #require(model.catalog.list)
-        let oslo = try #require(list.nodes.first)
-        let warsaw = try #require(list.nodes.last)
-        #expect(model.probes[oslo.id] == nil)
-        daemon.emit(#"{"event":"probe","result":{"node_id":"oslo","ttfb_ms":42,"at_ms":1}}"#)
-        try await waitUntil { model.probes[oslo.id]?.label == "42 ms" }
-        #expect(model.probes[warsaw.id] == nil)
-        daemon.emit(#"{"event":"probe","result":{"node_id":"oslo","ttfb_ms":100,"at_ms":0}}"#)
-        daemon.emit(
-            #"{"event":"probe","result":{"node_id":"oslo","at_ms":3,"error":{"code":"datapath_unavailable","message":"No direct route for probes"}}}"#
-        )
-        daemon.emit(
-            #"{"event":"probe","result":{"node_id":"oslo","at_ms":4,"error":{"code":"conflict","message":"Portal changed during probe"}}}"#
-        )
-        daemon.emit(
-            #"{"event":"probe","result":{"node_id":"warsaw","at_ms":2,"error":{"code":"io","message":"timeout"}}}"#
-        )
-        try await waitUntil { model.probes[warsaw.id]?.label == "Failed" }
-        #expect(model.probes[oslo.id]?.label == "42 ms")
-        #expect(model.catalog.list == list)
+        daemon.cachedProbes = #"[{"node_id":"oslo","error":{"code":"io","message":"timeout"}}]"#
+        #expect(model.catalog.list?.probes["oslo"]?.label == "42 ms")
+        #expect(model.catalog.list?.probes["warsaw"] == nil)
+        model.panelClosed()
+        model.panelOpened()
+        daemon.savedDestination("oslo")
+        try await waitUntil { if case .loaded = model.catalog { true } else { false } }
+        #expect(model.catalog.list?.probes["oslo"]?.label == "Failed")
         #expect(daemon.commands.isEmpty)
     }
 

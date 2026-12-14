@@ -7,7 +7,7 @@ final class DestinationStore {
     private(set) var catalog = DestinationCatalog.loading(nil)
     private let client: DaemonClient?
     @ObservationIgnored private var request: Task<Void, Never>?
-    @ObservationIgnored private(set) var isOpen = false
+    @ObservationIgnored private var isOpen = false
     @ObservationIgnored var onInitialLoad: (() -> Void)?
 
     init(client: DaemonClient?) {

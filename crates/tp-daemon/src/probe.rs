@@ -1,14 +1,11 @@
 //! Probes use an independent Xray process and never change the active session.
-use crate::{now_ms, storage, Shared};
-use std::collections::HashMap;
+use crate::{now_ms, Shared};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::{NodeId, ProbeResult, Stage};
 use tp_contract::protocol::Event;
-use tp_nodes::Catalog;
 use tp_probe::{ProbePlan, ProbeTarget, Prober};
 use tp_xrayconf::OutboundSpec;
 
@@ -17,65 +14,6 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 fn due(last: Option<&ProbeResult>, now: u64) -> bool {
     last.is_none_or(|sample| now.saturating_sub(sample.at_ms) >= DAY_MS)
-}
-
-// A disposable cache across clean restarts. Never store the portal, credentials or
-// diagnostic text. A changed configuration (or a different hash implementation) misses.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Sample {
-    key: u64,
-    at_ms: u64,
-    ttfb_ms: Option<u32>,
-    error_code: Option<ErrorCode>,
-}
-
-pub(super) async fn restore(catalog: &mut Catalog, path: &Path) {
-    let Ok(samples) = storage::read_records::<Sample>(path).await else {
-        return;
-    };
-    let now = now_ms();
-    let samples: HashMap<_, _> = samples
-        .into_iter()
-        .filter(|s| s.at_ms <= now && now - s.at_ms < DAY_MS)
-        .map(|s| (s.key, s))
-        .collect();
-    if samples.is_empty() {
-        return;
-    }
-    catalog.restore_probes(|key, id| {
-        let sample = samples.get(&key)?;
-        let id = id.clone();
-        Some(match sample.ttfb_ms {
-            Some(ms) => ProbeResult::measured(id, ms, sample.at_ms),
-            // Older caches could not distinguish a missing uplink route from a failed portal.
-            None => ProbeResult::failed(
-                id,
-                ErrorBody::new(sample.error_code?, "Probe failed"),
-                sample.at_ms,
-            ),
-        })
-    });
-}
-
-pub(super) async fn save(catalog: &Catalog, path: &Path) {
-    // A custom subscription file may already occupy either path.
-    if path.with_extension("json.tmp").exists()
-        || storage::read_records::<Sample>(path).await.is_err()
-    {
-        return;
-    }
-    let samples: Vec<_> = catalog
-        .probes()
-        .map(|(key, result)| Sample {
-            key: *key,
-            at_ms: result.at_ms,
-            ttfb_ms: result.ttfb_ms,
-            error_code: result.error.as_ref().map(|e| e.code),
-        })
-        .collect();
-    if !samples.is_empty() && storage::write_json(path, &samples).is_err() {
-        tracing::warn!("Could not save probe cache");
-    }
 }
 
 // A stale or missing uplink route makes Xray close the local SOCKS stream,
@@ -214,7 +152,7 @@ impl Shared {
                 (0..specs.len())
                     .all(|i| TcpListener::bind((Ipv4Addr::LOCALHOST, *base + i as u16)).is_ok())
             })
-            .ok_or_else(|| ErrorBody::new(ErrorCode::Io, "No free probe ports"))?;
+            .ok_or_else(|| ErrorBody::new(ErrorCode::DatapathUnavailable, "No free probe ports"))?;
         let interface = self.probe_interface.lock().await.clone();
         let interface = interface.as_deref();
         let (config_json, ports) = tp_xrayconf::generate_probe(specs, base, interface)?;
@@ -259,67 +197,6 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn restart_reuses_only_current_samples_for_unchanged_portals() {
-        use tp_contract::model::NodeSource;
-        let config = crate::helper::tests::daemon_config("probe-cache");
-        let path = config.state_dir.join("probes.json");
-        let mut catalog = Catalog::new();
-        let mut nodes = tp_subs::parse_links(
-            "trojan://secret@127.0.0.1:1#one\ntrojan://secret@127.0.0.1:2#two",
-        )
-        .unwrap();
-        catalog.replace_source(NodeSource::Manual, nodes.clone());
-        let now = now_ms();
-        catalog.restore_probes(|_, id| Some(ProbeResult::measured(id.clone(), 42, now)));
-        save(&catalog, &path).await;
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("secret") && !text.contains(nodes[0].id.as_str()));
-        nodes[1].outbound["settings"] = serde_json::json!({});
-        let mut restarted = Catalog::new();
-        restarted.replace_source(NodeSource::Manual, nodes.clone());
-        restore(&mut restarted, &path).await;
-        assert_eq!(restarted.probe(&nodes[0].id).unwrap().ttfb_ms, Some(42));
-        assert!(restarted.probe(&nodes[1].id).is_none());
-        std::fs::write(&path, "existing subscription").unwrap();
-        save(&catalog, &path).await;
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "existing subscription"
-        );
-        std::fs::remove_dir_all(config.state_dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn restart_drops_old_routing_failures_but_keeps_measured_and_classified_results() {
-        let config = crate::helper::tests::daemon_config("probe-failures");
-        let path = config.state_dir.join("probes.json");
-        let mut catalog = Catalog::new();
-        let nodes = tp_subs::parse_links(
-            "trojan://test@127.0.0.1:1#one\ntrojan://test@127.0.0.1:2#two\ntrojan://test@127.0.0.1:3#three",
-        ).unwrap();
-        catalog.replace_source(tp_contract::model::NodeSource::Manual, nodes.clone());
-        let now = now_ms();
-        let mut samples = Vec::new();
-        catalog.restore_probes(|key, id| {
-            let mut sample = serde_json::json!({"key": key, "at_ms": now, "ttfb_ms": null});
-            if *id == nodes[0].id {
-                sample["ttfb_ms"] = 42.into();
-            }
-            if *id == nodes[2].id {
-                sample["error_code"] = "io".into();
-            }
-            samples.push(sample);
-            None
-        });
-        storage::write_json(&path, &samples).unwrap();
-        restore(&mut catalog, &path).await;
-        assert_eq!(catalog.probe(&nodes[0].id).unwrap().ttfb_ms, Some(42));
-        assert!(catalog.probe(&nodes[1].id).is_none());
-        assert!(catalog.probe(&nodes[2].id).unwrap().error.is_some());
-        std::fs::remove_dir_all(config.state_dir).unwrap();
-    }
 
     #[test]
     fn successes_and_failures_are_due_after_one_day() {

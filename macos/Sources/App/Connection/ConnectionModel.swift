@@ -5,7 +5,6 @@ import Observation
 @Observable
 final class ConnectionModel {
     private(set) var status = DaemonStatus.checking
-    private(set) var probes: [String: ProbeResult] = [:]
     private var command = ConnectionCommand.idle
     private(set) var lastMessage: ConnectionMessage?
     let services: BackgroundServices
@@ -111,10 +110,7 @@ final class ConnectionModel {
         guard observation == nil, let client else { return }
         if !status.isAvailable { receive(.checking) }
         observation = Task { [weak self] in
-            await client.observe(onProbe: { @MainActor [weak self] result in
-                guard !Task.isCancelled, self?.destinations.isOpen == true else { return }
-                self?.recordProbe(result)
-            }) { @MainActor [weak self] status in
+            await client.observe { @MainActor [weak self] status in
                 guard !Task.isCancelled else { return }
                 self?.receive(status)
             }
@@ -378,28 +374,9 @@ final class ConnectionModel {
         if status.isAvailable { startObservation(refresh: true) }
     }
 
-    func panelClosed() {
-        probes.removeAll()
-        destinations.close()
-    }
-
-    func probe(for id: String) -> ProbeResult? {
-        let cached = catalog.list?.probes[id]
-        guard let live = probes[id], live.at >= (cached?.at ?? 0) else { return cached }
-        return live
-    }
-
-    private func recordProbe(_ result: ProbeResult) {
-        guard result.error?.code != .datapathUnavailable, result.error?.code != .conflict else {
-            return
-        }
-        // A live measurement can arrive before the cached reply on the other socket.
-        if let current = probe(for: result.nodeID), current.at >= result.at { return }
-        probes[result.nodeID] = result
-    }
+    func panelClosed() { destinations.close() }
 
     func portalsChanged() {
-        probes.removeAll()
         if case .save = pendingChange {
             reloadAfterSave = true
         } else {

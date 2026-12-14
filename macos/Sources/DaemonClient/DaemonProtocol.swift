@@ -38,8 +38,7 @@ struct DaemonRequest: Encodable, Sendable {
             request: Body(
                 op: "hello", clientVersion: version, protocolVersion: DaemonProtocol.version))
     }
-    static let subscribe = Self(
-        id: 2, request: Body(op: "subscribe", topics: ["state", "notice", "probe"]))
+    static let subscribe = Self(id: 2, request: Body(op: "subscribe", topics: ["state", "notice"]))
     static let status = Self(id: 3, request: Body(op: "status"))
     static let getSettings = Self(id: 5, request: Body(op: "get_settings"))
     static let listSubscriptions = Self(id: 10, request: Body(op: "list_subscriptions"))
@@ -167,18 +166,16 @@ struct IncomingFrame: Decodable {
 
     enum Event: Decodable {
         case state(ConnectionSnapshot)
-        case probe(ProbeResult)
         case errorNotice
         case other
 
-        private enum Keys: CodingKey { case event, view, notice, severity, result }
+        private enum Keys: CodingKey { case event, view, notice, severity }
 
         init(from decoder: Decoder) throws {
             let fields = try decoder.container(keyedBy: Keys.self)
             switch try fields.decode(String.self, forKey: .event) {
             case "state":
                 self = .state(try fields.decode(ConnectionSnapshot.self, forKey: .view))
-            case "probe": self = .probe(try fields.decode(ProbeResult.self, forKey: .result))
             case "notice":
                 let notice = try fields.nestedContainer(keyedBy: Keys.self, forKey: .notice)
                 self =
