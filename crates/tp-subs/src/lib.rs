@@ -66,6 +66,9 @@ pub struct Subscription {
     pub format: SubscriptionFormat,
     pub nodes: Vec<ParsedNode>,
     pub announcement: Option<String>,
+    pub profile_title: Option<String>,
+    pub support_url: Option<String>,
+    pub profile_web_page_url: Option<String>,
     pub usage: Option<SubscriptionUsage>,
 }
 
@@ -112,6 +115,9 @@ pub fn parse(body: impl AsRef<[u8]>) -> Result<Subscription, ErrorBody> {
         format,
         nodes,
         announcement,
+        profile_title: None,
+        support_url: None,
+        profile_web_page_url: None,
         usage: None,
     })
 }
@@ -214,6 +220,29 @@ fn take_announcement(line: &[u8], announcement: &mut Option<String>) -> bool {
             .and_then(parse_announcement);
     }
     true
+}
+
+/// Titles share the notice encoding but must fit on one line in the picker.
+pub fn parse_profile_title(value: &str) -> Option<String> {
+    parse_announcement(value).filter(|title| {
+        title.len() <= 512 && !title.contains(['\n', '\r', '\t', '\u{2028}', '\u{2029}'])
+    })
+}
+
+/// Reject syntax violations (including embedded credentials) instead of repairing provider links.
+pub fn parse_provider_url(value: &str) -> Option<String> {
+    // Bound each serialized link within the shared list_subscriptions frame.
+    const MAX_LINK_BYTES: usize = 8192;
+    let invalid = std::cell::Cell::new(false);
+    let url = url::Url::options()
+        .syntax_violation_callback(Some(&|_| invalid.set(true)))
+        .parse(value.trim())
+        .ok()?;
+    (!invalid.get()
+        && matches!(url.scheme(), "https" | "http")
+        && url.has_host()
+        && url.as_str().len() <= MAX_LINK_BYTES)
+        .then(|| url.into())
 }
 
 /// Provider notices are optional plain text, even when received as Base64.
@@ -414,6 +443,59 @@ mod tests {
         let parsed = parse(URL_SAFE_NO_PAD.encode(list)).unwrap();
         assert_eq!(parsed.announcement.as_deref(), Some("Hello"));
         assert_eq!(parsed.nodes.len(), 1);
+    }
+
+    #[test]
+    fn profile_titles_are_single_line_text() {
+        assert_eq!(parse_profile_title(" North ").as_deref(), Some("North"));
+        assert_eq!(
+            parse_profile_title("BASE64:8J+MjQ==").as_deref(),
+            Some("🌍")
+        );
+        for title in [
+            " ",
+            "base64:!!!",
+            "base64:/w==",
+            "base64:QQpC",
+            "a\tb",
+            "a\u{2028}b",
+            "\u{202e}abc",
+            &"x".repeat(513),
+        ] {
+            assert_eq!(parse_profile_title(title), None);
+        }
+    }
+
+    #[test]
+    fn provider_links_require_unambiguous_web_urls() {
+        let oversized = format!("https://example.org/{}", "🌍".repeat(1024));
+        assert_eq!(parse_provider_url(&oversized), None);
+        for link in [
+            "https://help.example/path?key=a%2Bb#faq",
+            "http://[::1]:8080/",
+        ] {
+            assert_eq!(parse_provider_url(link).as_deref(), Some(link));
+        }
+        for link in [
+            "",
+            "/path",
+            "//example.org",
+            "file:///tmp/x",
+            "javascript:alert(1)",
+            "mailto:help@example.org",
+            "https:",
+            "https:site.example",
+            "https:///site.example",
+            "https://site.example:99999/",
+            "https://a@site.example",
+            "https://user:pass@site.example",
+            "https://site.example/a b",
+            "https://site.example/%xx",
+            "https://a\\b",
+            "https://a\nb",
+        ] {
+            assert_eq!(parse_provider_url(link), None, "{link:?}");
+        }
     }
 
     #[test]

@@ -102,6 +102,55 @@ struct DestinationGroupsTests {
         #expect(manual.displayName(restored.names) == "Original")
     }
 
+    @Test func providerTitlesFollowRefreshUntilOverridden() throws {
+        let suite = "PortalNamesTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = PortalStore(client: nil, defaults: defaults)
+        var source = try JSONDecoder().decode(
+            PortalSubscription.self,
+            from: Data(
+                #"{"id":"a","url":"https://north.example/feed","node_count":1,"profile_title":"North"}"#
+                    .utf8))
+        func group() throws -> DestinationGroups.Subscription {
+            let list = DestinationList(
+                nodes: [Destination(id: "1", name: "Relay", source: .subscription(source.id))],
+                subscriptions: [source])
+            return try #require(DestinationGroups(list, names: store.names).subscriptions.first)
+        }
+        #expect(try group().name == "North")
+        store.rename(source.nameKey, to: "Work")
+        source.profileTitle = "South"
+        #expect(try group().name == "Work")
+        store.rename(source.nameKey, to: "")
+        #expect(try group().name == "South")
+        #expect(try group().nodes.first?.name == "Relay")
+        source.profileTitle = nil
+        #expect(try group().name == "north.example")
+    }
+
+    @Test func providerActionsStayWithTheirSubscription() throws {
+        let sources = try JSONDecoder().decode(
+            [PortalSubscription].self,
+            from: Data(
+                #"""
+                [
+                    {"id":"a","url":"https://north.example/a","node_count":1,
+                     "support_url":"https://help.example/faq","profile_web_page_url":"https://account.example/a?key=test"},
+                    {"id":"b","url":"https://north.example/b","node_count":2,
+                     "support_url":"file:///tmp/test","profile_web_page_url":"http://account.example/b"},
+                    {"id":"c","url":"https://north.example/c","node_count":3,
+                     "support_url":"https://user:pass@help.example","profile_web_page_url":"https:///missing-host"}
+                ]
+                """#.utf8))
+        #expect(sources[0].supportURL?.host == "help.example")
+        #expect(sources[0].accountURL?.absoluteString == "https://account.example/a?key=test")
+        #expect(sources[1].supportURL == nil)
+        #expect(sources[1].accountURL?.path == "/b")
+        #expect(sources[2].supportURL == nil)
+        #expect(sources[2].accountURL == nil)
+    }
+
     @Test func failedReloadKeepsPortalRowsAvailable() async throws {
         let daemon = TestDaemon()
         try await daemon.start(snapshot: #""stage":"disconnected""#)

@@ -52,8 +52,7 @@ struct PortalsSettings: View {
                         add: list.capabilities.contains(.subscriptionFetch)
                             ? .subscription(nil) : nil
                     ) { source in
-                        let name = PortalSubscription.displayName(
-                            id: source.id, host: source.host, names: store.names)
+                        let name = store.names[source.nameKey] ?? source.defaultName
                         return PortalButton(
                             store: store, target: .subscription(source), name: name,
                             reserveUsageColumn: reserveUsageColumn)
@@ -142,21 +141,6 @@ private enum PortalTarget {
         case .subscription: key == nil ? "Add Subscription" : "Edit Subscription"
         }
     }
-
-    func details(for name: String) -> String {
-        let parts: [String?]
-        switch self {
-        case .portal(let node?):
-            parts = [node.protocol?.uppercased(), node.endpoint]
-        case .subscription(let source?):
-            let updated = source.updated.map {
-                "Updated \($0.formatted(.relative(presentation: .named)))"
-            }
-            parts = [source.host == name ? nil : source.host, updated]
-        default: return ""
-        }
-        return parts.compactMap { $0 }.joined(separator: " · ")
-    }
 }
 
 private struct PortalButton: View {
@@ -220,7 +204,7 @@ private struct PortalButton: View {
         .accessibilityLabel(target.key == nil ? target.title : "Edit \(name)")
         .disabled(store.busy && !editing)
         .popover(isPresented: $editing) {
-            PortalEditor(store: store, target: target, originalName: name)
+            PortalEditor(store: store, target: target)
         }
     }
 }
@@ -264,23 +248,29 @@ private struct PortalEditor: View {
     @State private var name: String
     @State private var link = ""
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
 
-    init(store: PortalStore, target: PortalTarget, originalName: String) {
+    init(store: PortalStore, target: PortalTarget) {
         self.store = store
         self.target = target
-        self.originalName = originalName
+        switch target {
+        case .subscription(let source?): originalName = store.names[source.nameKey] ?? ""
+        case .portal(let node?): originalName = node.displayName(store.names)
+        default: originalName = ""
+        }
         _name = State(initialValue: originalName)
     }
 
     private var trimmedLink: String { link.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
+        let subscription = currentSubscription
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 8) {
                 Text(target.title).font(.headline)
                 Spacer()
                 if store.busy, target.key == nil { ProgressView().controlSize(.small) }
-                if case .subscription(let source?) = target, source.id != "local",
+                if let source = subscription, source.id != "local",
                     store.list?.capabilities.contains(.subscriptionFetch) == true
                 {
                     Button("Refresh", systemImage: "arrow.clockwise") {
@@ -303,8 +293,9 @@ private struct PortalEditor: View {
                         .accessibilityLabel("Subscription URL")
                 default: EmptyView()
                 }
-                TextField("Name (optional)", text: $name).accessibilityLabel("Name")
-                let details = target.details(for: name)
+                TextField(subscription?.defaultName ?? "Name (optional)", text: $name)
+                    .accessibilityLabel("Name")
+                let details = details(for: subscription)
                 if !details.isEmpty {
                     Text(verbatim: details)
                         .font(.callout)
@@ -315,6 +306,13 @@ private struct PortalEditor: View {
             }
             .textFieldStyle(.roundedBorder)
             .controlSize(.large)
+            if let subscription, subscription.supportURL != nil || subscription.accountURL != nil {
+                HStack(spacing: 16) {
+                    if let url = subscription.supportURL { providerLink("Support", url: url) }
+                    if let url = subscription.accountURL { providerLink("Account", url: url) }
+                }
+                .disabled(store.busy)
+            }
             HStack(spacing: 8) {
                 if let deletion = target.deletion,
                     store.list?.capabilities.contains(.portalDeletion) == true
@@ -340,6 +338,40 @@ private struct PortalEditor: View {
         .interactiveDismissDisabled(store.busy && target.key == nil)
         .padding(20)
         .frame(width: 320)
+    }
+
+    private var currentSubscription: PortalSubscription? {
+        guard case .subscription(let source?) = target else { return nil }
+        return store.list?.subscriptions.first { $0.id == source.id }
+    }
+
+    private func details(for subscription: PortalSubscription?) -> String {
+        let parts: [String?]
+        if let source = subscription {
+            let updated = source.updated.map {
+                "Updated \($0.formatted(.relative(presentation: .named)))"
+            }
+            let displayName = name.isEmpty ? source.defaultName : name
+            parts = [source.host == displayName ? nil : source.host, updated]
+        } else if case .portal(let node?) = target {
+            parts = [node.protocol?.uppercased(), node.endpoint]
+        } else {
+            return ""
+        }
+        return parts.compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func providerLink(_ title: LocalizedStringKey, url: URL) -> some View {
+        Button {
+            openURL(url)
+        } label: {
+            HStack(spacing: 4) {
+                Text(title)
+                Image(systemName: "arrow.up.right").imageScale(.small)
+            }
+        }
+        .buttonStyle(.link)
+        .help(url.host ?? "")
     }
 
     private func save() {
