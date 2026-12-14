@@ -54,7 +54,9 @@ pub(super) fn apply_options(query: &Query, outbound: &mut Value) -> Result<(), &
             (Some("tcp" | "grpc" | "xhttp"), Some("tls" | "reality"))
                 | (Some("ws" | "httpupgrade"), Some("tls"))
         );
-        if !tcp_tls || !valid_fragment(&mask) {
+        // An h3-only XHTTP client dials UDP, bypassing TCP masks.
+        let http3 = stream["network"] == "xhttp" && stream["tlsSettings"]["alpn"] == json!(["h3"]);
+        if !tcp_tls || http3 || !valid_fragment(&mask) {
             return Err("expected one tlshello fragment on a TCP transport with TLS or REALITY");
         }
         stream["finalmask"] = mask;
@@ -131,37 +133,34 @@ fn valid_fragment(mask: &Value) -> bool {
 }
 
 fn parse_mux(query: &Query) -> Result<Option<Value>, &'static str> {
-    let mut mux = match query.get("mux").map(String::as_str) {
-        Some("1" | "true") => json!({"enabled": true}),
-        Some("0" | "false") => json!({"enabled": false}),
-        Some(raw) => serde_json::from_str(raw).map_err(|_| "invalid Mux JSON")?,
-        None => json!({}),
+    let enabled = match query.get("mux").map(String::as_str) {
+        Some("1" | "true") => true,
+        Some("0" | "false") => false,
+        Some(_) => return Err("expected mux=1 or mux=0"),
+        None if ["concurrency", "xudpconcurrency", "xudpproxyudp443"]
+            .iter()
+            .any(|key| query.contains_key(*key)) =>
+        {
+            return Err("Mux and XUDP options require an explicit mux flag");
+        }
+        None => return Ok(None),
     };
-    let fields = mux
-        .as_object_mut()
-        .ok_or("expected a Mux object or boolean")?;
-    for name in ["concurrency", "xudpConcurrency", "xudpProxyUDP443"] {
-        if let Some(raw) = query.get(&name.to_ascii_lowercase()) {
-            let value = if name == "xudpProxyUDP443" {
-                json!(raw)
-            } else {
-                json!(raw.parse::<i16>().map_err(|_| "invalid Mux concurrency")?)
-            };
-            if fields.insert(name.into(), value).is_some() {
-                return Err("duplicate Mux setting");
-            }
+    let mut mux = json!({"enabled":enabled});
+    for (key, field) in [
+        ("concurrency", "concurrency"),
+        ("xudpconcurrency", "xudpConcurrency"),
+    ] {
+        if let Some(raw) = query.get(key) {
+            mux[field] = json!(raw.parse::<i16>().map_err(|_| "invalid Mux concurrency")?);
         }
     }
-    for (name, v) in fields.iter() {
-        match name.as_str() {
-            "enabled" if v.is_boolean() => {}
-            "concurrency" | "xudpConcurrency"
-                if v.as_i64().is_some_and(|n| i16::try_from(n).is_ok()) => {}
-            "xudpProxyUDP443" if matches!(v.as_str(), Some("reject" | "allow" | "skip")) => {}
-            _ => return Err("invalid or unsupported Mux setting"),
+    if let Some(policy) = query.get("xudpproxyudp443") {
+        if !matches!(policy.as_str(), "reject" | "allow" | "skip") {
+            return Err("invalid XUDP policy for UDP/443");
         }
+        mux["xudpProxyUDP443"] = json!(policy);
     }
-    Ok((!fields.is_empty() || query.contains_key("mux")).then_some(mux))
+    Ok(Some(mux))
 }
 
 #[cfg(test)]
@@ -187,7 +186,10 @@ mod tests {
         let mut ws = Url::parse(&format!("{LINK}?type=ws&host=cdn.test&path=%2Fws&security=tls&sni=front.test&fp=firefox&alpn=http%2F1.1&vcn=server.test&pcs={pin}#WS")).unwrap();
         ws.query_pairs_mut()
             .append_pair("fm", &mask.to_string())
-            .append_pair("mux", &mux.to_string());
+            .append_pair("mux", "1")
+            .append_pair("concurrency", "8")
+            .append_pair("xudpConcurrency", "16")
+            .append_pair("xudpProxyUDP443", "reject");
 
         let links = crate::parse(STANDARD.encode(format!("{xhttp}\n{ws}"))).unwrap();
         let settings = json!({"vnext":[{"address":"proxy.test","port":443,
@@ -230,9 +232,11 @@ mod tests {
             "mux=1&Mux=0",
             "mux=bad",
             "mux=1&concurrency=32768",
-            "xudpProxyUDP443=direct",
-            r#"mux={"enabled":"false"}"#,
-            r#"mux={"concurrency":8}&concurrency=4"#,
+            "mux=1&xudpProxyUDP443=direct",
+            "xudpProxyUDP443=reject",
+            "xudpConcurrency=16",
+            "concurrency=8",
+            r#"type=xhttp&security=tls&alpn=h3&fm={"tcp":[{"type":"fragment","settings":{"packets":"tlshello","length":10}}]}"#,
             "type=xhttp&mode=bogus",
             "type=xhttp&xmux=%7B%7D",
             r#"type=xhttp&extra={"xPaddingBytes":"1-2147483647"}"#,
