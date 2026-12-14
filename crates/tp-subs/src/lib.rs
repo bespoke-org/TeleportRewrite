@@ -83,12 +83,10 @@ pub fn parse(body: impl AsRef<[u8]>) -> Result<Subscription, ErrorBody> {
     let mut lines = feed_lines(body).filter_map(|line| std::str::from_utf8(line).ok());
     let mut announcement = None;
     let mut warning = None;
-    let (format, nodes) = if body.starts_with(b"[") {
-        let (nodes, skipped) = xray_json::parse_array(utf8(body)?)?;
-        warning = skipped;
+    let (format, nodes) = if body.starts_with(b"[") || body.starts_with(b"{") {
+        let (nodes, notice) = xray_json::parse(utf8(body)?)?;
+        warning = notice;
         (SubscriptionFormat::XrayJson, nodes)
-    } else if body.starts_with(b"{") {
-        (SubscriptionFormat::XrayJson, xray_json::parse(utf8(body)?)?)
     } else if lines.clone().any(|line| {
         !line.trim_start().starts_with('#')
             && (line.contains("proxies:") || line.contains("proxy-groups:"))

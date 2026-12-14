@@ -6,58 +6,59 @@
 //! Skip freedom, blackhole and dns infrastructure outbounds; they cannot be selected as servers. Reject
 //! an unsupported profile as a unit so the picker never exposes individual balancer members.
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 
 use tp_contract::error::{bad_request, ErrorBody};
 
 use crate::{endpoint_of, node_id, snippet, ParsedNode, Where};
 
-pub(crate) fn parse_array(body: &str) -> Result<(Vec<ParsedNode>, Option<String>), ErrorBody> {
-    let profiles: Vec<Value> = serde_json::from_str(body).map_err(|err| {
+pub(crate) fn parse(body: &str) -> Result<(Vec<ParsedNode>, Option<String>), ErrorBody> {
+    let document: Value = serde_json::from_str(body).map_err(|err| {
         bad_request(format!(
-            "Invalid Xray profile array at line {}, column {}",
+            "Invalid Xray JSON at line {}, column {}",
             err.line(),
             err.column()
         ))
     })?;
-    // Two different configurations with the same ID would silently trade places on reorder.
-    // Keep exact duplicates once and skip ambiguous IDs rather than choosing by array order.
+    match document {
+        Value::Array(profiles) => parse_array(&profiles),
+        object => Ok((parse_object(&object)?, None)),
+    }
+}
+
+fn parse_array(profiles: &[Value]) -> Result<(Vec<ParsedNode>, Option<String>), ErrorBody> {
+    // A later conflict invalidates the first occurrence too. Resolve IDs before emitting nodes
+    // so reordering a subscription can never change which of two conflicting proxies is selected.
+    let mut candidates: Vec<(usize, ParsedNode)> = Vec::new();
     let mut first_by_id = HashMap::new();
-    let candidates: Vec<_> = profiles.iter().map(single_proxy).collect();
-    for (index, candidate) in candidates.iter().enumerate() {
-        if let Some(node) = candidate {
-            let first = first_by_id.entry(node.id.clone()).or_insert(Some(index));
-            if first.is_some_and(|i| candidates[i] != *candidate) {
-                *first = None;
-            }
+    let mut skipped = Vec::new();
+    for (index, profile) in profiles.iter().enumerate() {
+        let Some(node) = single_proxy(profile) else {
+            skipped.push(index + 1);
+            continue;
+        };
+        let current = candidates.len();
+        let first = first_by_id.entry(node.id.clone()).or_insert(Some(current));
+        if first.is_some_and(|i| i != current && candidates[i].1 != node) {
+            *first = None;
         }
+        candidates.push((index + 1, node));
     }
 
     let mut nodes = Vec::new();
-    let mut skipped = Vec::new();
-    for (index, candidate) in candidates.into_iter().enumerate() {
-        match candidate {
-            Some(node) => match first_by_id[&node.id] {
-                Some(first) if first == index => nodes.push(node),
-                Some(_) => continue,
-                None => skipped.push(index + 1),
-            },
-            None => skipped.push(index + 1),
+    for (index, (position, node)) in candidates.into_iter().enumerate() {
+        match first_by_id[&node.id] {
+            None => skipped.push(position),
+            Some(first) if first == index => nodes.push(node),
+            Some(_) => continue, // Exact duplicate.
         }
     }
-    // Bound the notice even when a large subscription contains mostly unsupported profiles.
     let warning = (!skipped.is_empty()).then(|| {
-        let positions = &skipped[..skipped.len().min(20)];
-        let more = if skipped.len() > positions.len() {
-            " …"
-        } else {
-            ""
-        };
-        format!(
-            "Skipped Xray profiles (unsupported, invalid or ambiguous) at positions {positions:?}{more} ({} total)",
-            skipped.len()
-        )
+        let count = skipped.len();
+        skipped.sort_unstable();
+        skipped.truncate(20);
+        format!("Skipped unsupported, invalid or ambiguous Xray profiles at positions {skipped:?} ({count} total)")
     });
     if nodes.is_empty() {
         return Err(bad_request(
@@ -74,42 +75,31 @@ fn single_proxy(profile: &Value) -> Option<ParsedNode> {
     {
         return None;
     }
+    let remarks = display_name(profile.get("remarks"));
     let mut proxy = None;
     for outbound in profile.get("outbounds")?.as_array()? {
-        let protocol = outbound.get("protocol")?.as_str()?.to_ascii_lowercase();
-        if is_infrastructure(&protocol) {
-            continue;
-        }
-        if proxy.is_some() {
-            return None;
-        }
-        let name = display_name(profile.get("remarks")).or_else(|| {
+        let name = remarks.or_else(|| {
             display_name(outbound.get("tag")).filter(|s| !s.eq_ignore_ascii_case("proxy"))
         });
-        let node = convert(outbound, &protocol, name.unwrap_or_default()).ok()?;
-        if node.endpoint.len() > 512 || node.endpoint.chars().any(char::is_control) {
-            return None;
+        if let Some(node) = convert(outbound, name.unwrap_or_default()).ok()? {
+            if proxy.is_some() || !valid_label(&node.endpoint) {
+                return None;
+            }
+            proxy = Some(node);
         }
-        proxy = Some(node);
     }
     proxy
 }
 
 fn display_name(value: Option<&Value>) -> Option<&str> {
-    let name = value?.as_str()?.trim();
-    (!name.is_empty() && name.len() <= 512 && !name.chars().any(char::is_control)).then_some(name)
+    value?.as_str().map(str::trim).filter(|s| valid_label(s))
 }
 
-fn is_infrastructure(protocol: &str) -> bool {
-    matches!(protocol, "freedom" | "blackhole" | "dns")
+fn valid_label(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 512 && !text.chars().any(char::is_control)
 }
 
-pub(crate) fn parse(body: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
-    let document: Value = serde_json::from_str(body).map_err(|err| {
-        bad_request(format!("Xray subscription contains invalid JSON: {err}"))
-            .with_detail(json!({ "reason": err.to_string() }))
-    })?;
-
+fn parse_object(document: &Value) -> Result<Vec<ParsedNode>, ErrorBody> {
     let outbounds = document
         .get("outbounds")
         .and_then(Value::as_array)
@@ -122,30 +112,18 @@ pub(crate) fn parse(body: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
 
     let mut nodes = Vec::new();
     for (index, outbound) in outbounds.iter().enumerate() {
-        let protocol = outbound
-            .get("protocol")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                crate::entry_error(
-                    Where::Index(index + 1, &snippet(&outbound.to_string(), 160)),
-                    "outbound is missing protocol",
-                )
-            })?
-            .to_ascii_lowercase();
-
-        if is_infrastructure(&protocol) {
-            continue;
-        }
         let name = outbound
             .get("tag")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        nodes.push(convert(outbound, &protocol, name).map_err(|reason| {
+        if let Some(node) = convert(outbound, name).map_err(|reason| {
             crate::entry_error(
                 Where::Index(index + 1, &snippet(&outbound.to_string(), 160)),
                 reason,
             )
-        })?);
+        })? {
+            nodes.push(node);
+        }
     }
 
     if nodes.is_empty() {
@@ -156,8 +134,16 @@ pub(crate) fn parse(body: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
     Ok(nodes)
 }
 
-fn convert(outbound: &Value, protocol: &str, name: &str) -> Result<ParsedNode, String> {
-    let (address, port) = endpoint_from_settings(outbound, protocol)?;
+fn convert(outbound: &Value, name: &str) -> Result<Option<ParsedNode>, String> {
+    let protocol = outbound
+        .get("protocol")
+        .and_then(Value::as_str)
+        .ok_or("outbound is missing protocol")?
+        .to_ascii_lowercase();
+    if matches!(protocol.as_str(), "freedom" | "blackhole" | "dns") {
+        return Ok(None);
+    }
+    let (address, port) = endpoint_from_settings(outbound, &protocol)?;
     let port = u16::try_from(port).map_err(|_| format!("port out of range: {port}"))?;
     if port == 0 || address.trim().is_empty() {
         return Err("invalid server address or port".to_string());
@@ -174,13 +160,13 @@ fn convert(outbound: &Value, protocol: &str, name: &str) -> Result<ParsedNode, S
         object.remove("tag");
     }
 
-    Ok(ParsedNode {
-        id: node_id(protocol, &address, port, &name),
+    Ok(Some(ParsedNode {
+        id: node_id(&protocol, &address, port, &name),
         name,
-        protocol: protocol.to_string(),
+        protocol,
         endpoint: endpoint_of(&address, port),
         outbound: content,
-    })
+    }))
 }
 
 /// Read the first server's address and port from settings. VMess and VLESS use vnext; Trojan, Shadowsocks,
@@ -218,6 +204,7 @@ fn endpoint_from_settings(outbound: &Value, protocol: &str) -> Result<(String, u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn arrays_keep_single_proxies_and_report_skipped_positions() {
@@ -261,11 +248,14 @@ mod tests {
         let b = profile(443, "two");
         let mut other = profile(8443, "three");
         other["remarks"] = json!("x".repeat(513));
-        for body in [json!([a, other, b, other]), json!([b, other, a, other])] {
+        for body in [
+            json!([a, null, other, b, other]),
+            json!([b, null, other, a, other]),
+        ] {
             let parsed = crate::parse(body.to_string()).unwrap();
             assert_eq!(parsed.nodes.len(), 1);
             assert_eq!(parsed.nodes[0].name, "localhost:8443");
-            assert!(parsed.warning.unwrap().contains("[1, 3]"));
+            assert!(parsed.warning.unwrap().contains("[1, 2, 4]"));
         }
     }
 
@@ -291,7 +281,7 @@ mod tests {
             ]
         })
         .to_string();
-        let nodes = parse(&body).expect("parse");
+        let (nodes, _) = parse(&body).expect("parse");
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].name, "proxy-a");
         assert_eq!(nodes[0].endpoint, "a.example.com:443");
