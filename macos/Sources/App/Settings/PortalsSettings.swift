@@ -46,7 +46,7 @@ struct PortalsSettings: View {
                         store: store, target: .portal(node), name: node.displayName(store.names))
                 }
                 if list.capabilities.contains(.subscriptions) {
-                    let hasUsage = list.subscriptions.contains { $0.usage != nil }
+                    let reserveUsageColumn = list.subscriptions.contains { $0.usage != nil }
                     group(
                         "Subscriptions", items: list.subscriptions,
                         add: list.capabilities.contains(.subscriptionFetch)
@@ -56,7 +56,7 @@ struct PortalsSettings: View {
                             id: source.id, host: source.host, names: store.names)
                         return PortalButton(
                             store: store, target: .subscription(source), name: name,
-                            hasUsage: hasUsage)
+                            reserveUsageColumn: reserveUsageColumn)
                     }
                 }
             }
@@ -163,7 +163,7 @@ private struct PortalButton: View {
     let store: PortalStore
     let target: PortalTarget
     var name = ""
-    var hasUsage = false
+    var reserveUsageColumn = false
     @State private var editing = false
 
     var body: some View {
@@ -184,13 +184,10 @@ private struct PortalButton: View {
                             ProviderAnnouncement(name: name, message: announcement)
                                 .frame(width: 20)
                         }
-                        if hasUsage {
-                            ZStack {
-                                if let usage = source.usage {
-                                    SubscriptionUsageButton(usage: usage)
-                                }
-                            }
-                            .frame(width: 20)
+                        if let usage = source.usage {
+                            SubscriptionUsageButton(name: name, usage: usage)
+                        } else if reserveUsageColumn && source.announcement != nil {
+                            Color.clear.frame(width: 20, height: 24).accessibilityHidden(true)
                         }
                     }
                     editorButton

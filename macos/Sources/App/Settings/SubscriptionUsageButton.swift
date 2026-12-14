@@ -25,6 +25,7 @@ extension SubscriptionUsage {
 }
 
 struct SubscriptionUsageButton: View {
+    let name: String
     let usage: SubscriptionUsage
     @State private var showsDetails = false
 
@@ -56,7 +57,7 @@ struct SubscriptionUsageButton: View {
             .contentShape(Rectangle())
         }
         .help(summary)
-        .accessibilityLabel("Subscription traffic usage")
+        .accessibilityLabel("Usage and expiration for \(name)")
         .accessibilityValue(summary)
         .popover(isPresented: $showsDetails) {
             Text(verbatim: summary)
