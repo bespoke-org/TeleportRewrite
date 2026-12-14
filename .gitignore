@@ -2,3 +2,18 @@
 **/target
 *.log
 .DS_Store
+
+# Local credentials and daemon state
+.env
+.env.*
+!.env.example
+*.p12
+*.p8
+subscription.txt
+subscriptions.json
+imported-nodes.json
+xray.json
+tun-session.json
+helper-session.json
+/settings.json
+/links.txt

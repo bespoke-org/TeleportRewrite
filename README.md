@@ -4,11 +4,13 @@ Teleport is a native macOS menu bar app for connecting to a VPN through Xray. A 
 
 ## Quick start
 
-Use macOS 26+, Swift 6.2+, Rust 1.89+ with Cargo, and [just](https://just.systems/). The workspace uses the stable Rust toolchain. Install Xray separately before connecting. The background daemon searches Homebrew and system directories.
+Use macOS 26+, Swift 6.2+, Rust 1.89+ with Cargo, and [just](https://just.systems/). The workspace uses the stable Rust toolchain. Install [Xray-core](https://github.com/XTLS/Xray-core) separately before connecting. The background daemon searches Homebrew and system directories.
 
 ```sh
 just run
 ```
+
+To build without opening the app or registering services, use `just build`. Local builds use ad-hoc signing by default.
 
 On first launch, click the permission message if macOS asks for approval. Enable Teleport under **System Settings → General → Login Items & Extensions → Background App Activity**. On the first connection, macOS may also ask for administrator approval for the network helper.
 
@@ -28,9 +30,15 @@ After sleep or a network change, Teleport waits for a network and reconnects to 
 
 To run `tp status` and `tp nodes` directly in Terminal, open the copy of Teleport in Applications, go to **Settings → General → Command Line** and click **Install**. The [bundled CLI](docs/macos.md#command-line-tool) automatically uses the menu bar app’s daemon. For a standalone daemon, pass [`--socket <path>`](docs/ipc.md#standalone-mode).
 
+## Privacy and security
+
+Teleport saves subscription URLs, imported credentials and generated Xray configurations in [local files](docs/macos.md#local-files). Uninstalling the app keeps your data. Use only providers you trust. Keep links, configs and logs private.
+
+The [network helper](docs/macos.md#tunnel-setup-and-recovery) runs as root to change routes and DNS. [Portal checks](docs/ipc.md#portal-latency) send an HTTP request through each tested portal to Cloudflare by default. [Report security issues privately](SECURITY.md).
+
 ## Development
 
-Work on a branch and open a pull request against `main`. [CI](.github/workflows/ci.yml) runs `just lint`, `just test`, `just test-xray` and `just build` on macOS. A separate Linux job tests the Rust workspace with the minimum supported Rust version.
+See [Contributing](CONTRIBUTING.md) for isolated testing and pull requests. [CI](.github/workflows/ci.yml) runs `just lint`, `just test`, `just test-xray` and `just build` on macOS. A separate Linux job tests the Rust workspace with the minimum supported Rust version.
 
 The daemon uses `/usr/bin/curl` 7.84 or later to read subscription headers from the final HTTP response.
 
@@ -39,8 +47,8 @@ Run `just` to list the commands. Run them from the checkout or any subdirectory.
 | Command | Purpose |
 | --- | --- |
 | `just build` / `just run` | Build the signed development bundle at `macos/.build/Teleport.app`, optionally opening it. |
-| `just install` / `just reinstall` | Install or replace `/Applications/TeleportRewrite.app`. See [service lifecycle](docs/macos.md). |
-| `just uninstall` | Unregister both services and remove Teleport Rewrite. Keep settings, subscriptions and destinations for the next install. |
+| `just install` / `just reinstall` | Install `/Applications/Teleport.app` or update an [existing installation](docs/macos.md#existing-installations) in place. |
+| `just uninstall` | Unregister both services and remove Teleport. Keep settings, subscriptions and destinations for the next install. |
 | `just cli <command>` | Run a command against the user daemon. See [IPC](docs/ipc.md) for socket options. |
 | `just logs [lines]` | Show the most recent daemon logs. Defaults to 100 lines. |
 | `just test` | Run the Rust workspace, Swift tests and a Swift-to-Rust integration test without Xray. |
@@ -60,4 +68,8 @@ The tests use temporary state and local sockets. They do not establish a system 
 - [IPC](docs/ipc.md) describes the protocol used by the [Swift client](macos/Sources/DaemonClient/) and [CLI](crates/tp-cli/).
 - [macOS](docs/macos.md) covers service registration, signing, versioning, networking and recovery.
 
-The Rust workspace originated in [XrayTun Next v1.2.5](https://github.com/harodggg/xrayTun/tree/2e990323f1badc9b2c43a6a90bf7f7ebe2faf158/xraytun-next). See the [MIT license](LICENSE) and [third-party notices](THIRD-PARTY.md).
+## License
+
+Teleport is free software. You can redistribute it and modify it under the [GNU General Public License](LICENSE) as published by the Free Software Foundation, either version 3 or, at your option, any later version (`GPL-3.0-or-later`). It comes without warranty, including any implied warranty of merchantability or fitness for a particular purpose.
+
+The Rust workspace is based on [XrayTun Next v1.2.5](https://github.com/harodggg/xrayTun/tree/2e990323f1badc9b2c43a6a90bf7f7ebe2faf158/xraytun-next). Its original code remains available under the [upstream MIT license](LICENSES/XrayTun-MIT.txt). See [third-party notices](THIRD-PARTY.md).

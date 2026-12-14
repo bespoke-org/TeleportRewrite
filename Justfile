@@ -14,7 +14,7 @@ build:
 run: build
     open macos/.build/Teleport.app
 
-# Install a new copy in /Applications/TeleportRewrite.app.
+# Install a new copy in /Applications/Teleport.app.
 [group('Installation')]
 install:
     ./macos/install.sh install
@@ -24,7 +24,7 @@ install:
 reinstall:
     ./macos/install.sh reinstall
 
-# Remove Rewrite and its services. Keep settings and destinations.
+# Remove Teleport and its services. Keep settings and destinations.
 [group('Installation')]
 uninstall:
     ./macos/install.sh uninstall

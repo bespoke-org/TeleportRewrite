@@ -2,19 +2,33 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Keep development installs separate from the original Teleport.app.
-app=/Applications/TeleportRewrite.app
+app=/Applications/Teleport.app
+legacy_app=/Applications/TeleportRewrite.app
+# Keep the preference domain and registered service owner across the rename.
 bundle_id=dev.bespoke.teleport.rewrite.menubar
 agent="gui/$(id -u)/dev.bespoke.teleport.daemon"
 helper=system/dev.bespoke.teleport.helper
 helper_dir="/Library/Application Support/Teleport"
 helper_socket=/var/run/teleport-helper.sock
 socket="$(getconf DARWIN_USER_TEMP_DIR)dev.bespoke.teleport.sock"
-menu="$app/Contents/MacOS/TeleportMenuBar"
 data_home=$(launchctl getenv XDG_DATA_HOME 2>/dev/null || true)
 data_dir="${data_home:-$HOME/.local/share}/teleport"
 
 fail() { echo "$*" >&2; exit 1; }
+
+is_teleport() {
+    [[ -d "$1" && ! -L "$1" ]] &&
+        [[ $(plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist" 2>/dev/null) == "$bundle_id" ]]
+}
+
+# Existing service registrations and the CLI link refer to the installed path.
+if is_teleport "$legacy_app"; then
+    if is_teleport "$app"; then
+        fail "Found two Teleport installations. Check $app and $legacy_app before continuing."
+    fi
+    app=$legacy_app
+fi
+menu="$app/Contents/MacOS/TeleportMenuBar"
 
 signing_team() {
     codesign -dv "$1" 2>&1 | sed -nE 's/^TeamIdentifier=([[:alnum:]]+)$/\1/p'
@@ -29,8 +43,7 @@ failed_to_launch() {
 inspect_installation() {
     local job required
     [[ -d "$app" && ! -L "$app" ]] || fail "No installed app. Use just install."
-    [[ $(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist") == "$bundle_id" ]] ||
-        fail "Unexpected app at $app"
+    is_teleport "$app" || fail "Unexpected app at $app"
 
     # A broken reinstall can leave an ad-hoc app on disk while launchd still requires
     # the original team. Check both jobs before selecting a development identity.
@@ -63,7 +76,7 @@ check_disconnected() {
             -p tp-cli -- --socket "$socket" --json status) ||
             fail "Could not verify the connection. For a protocol upgrade, see docs/macos.md."
         [[ $(plutil -extract stage raw -o - -- - <<<"$status") == disconnected ]] ||
-            fail "Disconnect Teleport Rewrite first."
+            fail "Disconnect Teleport first."
     fi
     check_recovery
 }
@@ -95,7 +108,7 @@ stage_build() {
     if [[ -n "$team" && -z "$identity" ]]; then identity="Apple Development"; fi
     CODE_SIGN_IDENTITY="$identity" ./macos/build.sh
 
-    stage=$(mktemp -d /Applications/.TeleportRewrite.XXXXXXXX)
+    stage=$(mktemp -d /Applications/.Teleport.XXXXXXXX)
     trap cleanup_stage EXIT
     ditto macos/.build/Teleport.app "$stage/new.app"
     codesign --verify --deep --strict "$stage/new.app"
@@ -136,13 +149,19 @@ clean_runtime_files() {
     done
 }
 
+check_install_path() {
+    if is_teleport "$app"; then fail "Already installed at $app. Use just reinstall."; fi
+    [[ ! -e "$app" && ! -L "$app" ]] || fail "Another app or file already exists at $app."
+}
+
 install_app() {
     local team=
-    [[ ! -e "$app" && ! -L "$app" ]] || fail "Already installed. Use just reinstall."
+    check_install_path
     if [[ -z "${CODE_SIGN_IDENTITY:-}" ]]; then
         team=$(defaults read "$bundle_id" InstallerSigningTeam 2>/dev/null || true)
     fi
     stage_build "$team"
+    check_install_path
     mv "$stage/new.app" "$app"
     open "$app"
 }
@@ -178,7 +197,7 @@ reinstall_app() {
 uninstall_app() {
     local job
     if [[ ! -e "$app" && ! -L "$app" ]]; then
-        echo "Teleport Rewrite is already uninstalled."
+        echo "Teleport is already uninstalled."
         return
     fi
     prepare_change
@@ -197,7 +216,7 @@ uninstall_app() {
     clean_runtime_files
     defaults write "$bundle_id" InstallerSigningTeam -string "$team"
     trash -s "$app"
-    echo "Removed Teleport Rewrite. Kept settings and destinations in $data_dir."
+    echo "Removed Teleport. Kept settings and destinations in $data_dir."
 }
 
 case "${1:-}" in

@@ -5,20 +5,26 @@
 [build.sh](../macos/build.sh) builds the Swift executable, `tp`, `tp-daemon` and `tp-helperd`. It signs the daemon first and embeds its designated requirement in the helper. Keep the four components together when updating, especially with ad-hoc signatures.
 
 - `just build` creates `macos/.build/Teleport.app`. `just run` opens that development bundle.
-- `just install` installs and opens `/Applications/TeleportRewrite.app`. It refuses to overwrite an existing app. This path keeps a separate `/Applications/Teleport.app` untouched.
-- `just reinstall` replaces the installed copy, restarts registered jobs and opens the updated menu. Disconnect Rewrite first. The installer checks the connection again after any sudo prompt and after quitting the menu. If a service restart fails, it still attempts the other service and opens the menu before returning an error.
-- `just uninstall` quits the menu, unregisters the agent and helper, and moves Teleport Rewrite to the Trash. It removes stale sockets, the generated `xray.json`, app caches and the empty helper directory. Disconnect Rewrite first. Uninstall stops if tunnel recovery is pending. It can ask for sudo to clean up the system helper's files.
+- `just install` installs and opens `/Applications/Teleport.app`. It refuses to overwrite an existing app.
+- `just reinstall` replaces the installed copy, restarts registered jobs and opens the updated menu. Disconnect Teleport first. The installer checks the connection again after any sudo prompt and after quitting the menu. If a service restart fails, it still attempts the other service and opens the menu before returning an error.
+- `just uninstall` quits the menu, unregisters the agent and helper, and moves Teleport to the Trash. It removes stale sockets, the generated `xray.json`, app caches and the empty helper directory. Disconnect Teleport first. Uninstall stops if tunnel recovery is pending. It can ask for sudo to clean up the system helper's files.
 - Pick one location for registration. If you have been running the installed copy, use `just reinstall` to test an update. Opening a second development bundle does not replace running services.
 
 The short version comes from `workspace.package.version` in [Cargo.toml](../Cargo.toml). Regenerate Cargo.lock after a version bump. The build number defaults to the current Git commit count, or 1 outside Git. Set `BUILD_NUMBER` to supply a specific number, especially with shallow history.
 
 New builds default to ad-hoc signing. For local Apple Development signing use `CODE_SIGN_IDENTITY="Apple Development" just install`. When the installed app or its registered services specify a signing team, `just reinstall` defaults to Apple Development and verifies that the app, CLI, daemon and helper match that team before replacing anything. Set `CODE_SIGN_IDENTITY` explicitly to select a particular certificate. For distribution, use a Developer ID Application identity and notarize and staple separately.
 
-If an earlier reinstall left the menu on **Checking connection…** because macOS rejected the services at launch, run `just reinstall` again. For a job that failed to spawn with exit 78 and has no process, the installer checks for outstanding tunnel cleanup and asks the newly installed app to renew that registration. If macOS removes the old job but rejects the replacement, the installer retries once. The menu can still open while the helper needs approval. In **System Settings → General → Login Items**, enable **TeleportRewrite.app** under Background Activity. If helper setup is still incomplete, open the Teleport menu and try connecting again.
+If an earlier reinstall left the menu on **Checking connection…** because macOS rejected the services at launch, run `just reinstall` again. For a job that failed to spawn with exit 78 and has no process, the installer checks for outstanding tunnel cleanup and asks the newly installed app to renew that registration. If macOS removes the old job but rejects the replacement, the installer retries once. The menu can still open while the helper needs approval. In **System Settings → General → Login Items**, enable **Teleport.app** under Background Activity. If helper setup is still incomplete, open the Teleport menu and try connecting again.
+
+### Existing installations
+
+If you already have `/Applications/TeleportRewrite.app`, `just reinstall` updates it at its current path and `just uninstall` removes it. This keeps registered services and the CLI link pointing to the right bundle during updates. A different app named `Teleport.app` is left alone.
+
+To switch to the new filename, first make sure `/Applications/Teleport.app` is free. Disconnect, run `just uninstall`, then `just install`. Your preferences, subscriptions and destinations carry over. If you linked `tp` from Settings, [install the link again](#command-line-tool). Avoid renaming a registered app in Finder.
 
 ### Upgrading to IPC v7
 
-The installer checks that the running daemon is disconnected before replacing it. If you see `Protocol version 7 does not match daemon version 6`, disconnect Rewrite and run the following from the current checkout.
+The installer checks that the running daemon is disconnected before replacing it. If you see `Protocol version 7 does not match daemon version 6`, disconnect Teleport and run the following from the current checkout.
 
 ```sh
 previous=$(mktemp -d)

@@ -52,7 +52,9 @@ pub async fn connect(path: &Path) -> std::io::Result<UnixStream> {
     match UnixStream::connect(path).await {
         // The helper binds before granting the admin group access.
         Err(e) if matches!(e.kind(), NotFound | ConnectionRefused | PermissionDenied) => {
-            let ready = AsyncFd::new(fd)?;
+            // SAFETY: libnotify keeps fd open until _registration cancels the token.
+            // This inner scope drops ready first, including on future cancellation.
+            let ready = unsafe { AsyncFd::register(fd) }?;
             // A helper from an older installation may never post. Check once at the deadline.
             let _ = tokio::time::timeout(Duration::from_secs(10), ready.readable()).await;
             UnixStream::connect(path).await

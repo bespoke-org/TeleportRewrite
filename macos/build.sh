@@ -25,6 +25,9 @@ mkdir -p "$contents/Resources" "$contents/MacOS" \
 cp LaunchAgents/*.plist "$contents/Library/LaunchAgents/"
 cp LaunchDaemons/*.plist "$contents/Library/LaunchDaemons/"
 cp ../LICENSE "$contents/Resources/LICENSE"
+mkdir -p "$contents/Resources/LICENSES"
+cp ../LICENSES/XrayTun-MIT.txt "$contents/Resources/LICENSES/"
+cp ../THIRD-PARTY.md "$contents/Resources/"
 
 package_id=$(cargo pkgid --locked -p tp-daemon)
 version=${package_id##*#}
