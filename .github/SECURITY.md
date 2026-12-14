@@ -6,4 +6,4 @@ Please include the affected commit or app version, macOS and Xray versions, the 
 
 Even in a private report, omit real subscription URLs, share links, credentials, generated configurations and raw logs. If a credential was exposed, revoke or rotate it with the provider.
 
-See [local files](docs/macos.md#local-files) for sensitive data locations and [tunnel recovery](docs/macos.md#tunnel-setup-and-recovery) for how Teleport restores network settings.
+See [local files](../docs/macos.md#local-files) for sensitive data locations and [tunnel recovery](../docs/macos.md#tunnel-setup-and-recovery) for how Teleport restores network settings.
