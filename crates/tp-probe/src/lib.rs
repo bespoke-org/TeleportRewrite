@@ -146,7 +146,7 @@ impl Prober {
             .await
             .map_err(|e| {
                 ErrorBody::new(
-                    ErrorCode::Io,
+                    ErrorCode::DatapathUnavailable,
                     format!(
                         "Cannot create probe working directory {}: {e}",
                         plan.working_dir.display()
@@ -444,7 +444,7 @@ async fn wait_until_ready(
                 return None;
             }
             return Some(Err(ErrorBody::new(
-                ErrorCode::Io,
+                ErrorCode::DatapathUnavailable,
                 format!("Failed to send probe configuration: {error}"),
             )));
         }
@@ -460,7 +460,7 @@ async fn wait_until_ready(
     tokio::select! {
         biased;
         status = child.wait() => {
-            let status = status.map_err(|e| ErrorBody::new(ErrorCode::Io, format!("Could not wait for probe core: {e}")))?;
+            let status = status.map_err(|e| ErrorBody::new(ErrorCode::DatapathUnavailable, format!("Could not wait for probe core: {e}")))?;
             let output = drain_recent(ticks, recent, deadline).await;
             Err(early_exit_error(status.code(), &output))
         }
@@ -601,16 +601,16 @@ mod tests {
         assert_eq!(error.detail.as_ref().unwrap()["exit_code"], 1);
     }
 
-    /// A missing executable fails at spawn, before any probe results are produced.
     #[tokio::test]
-    async fn missing_probe_core_reports_datapath_unavailable() {
-        let plan = probe_plan("/dev/null/missing-xray".into());
-        let error = Prober::new("http://127.0.0.1/")
-            .unwrap()
-            .run(&plan, |_| async {})
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::DatapathUnavailable);
+    async fn local_setup_failures_report_datapath_unavailable() {
+        let prober = Prober::new("http://127.0.0.1/").unwrap();
+        let missing = probe_plan("/dev/null/missing-xray".into());
+        let mut bad_dir = probe_plan("/usr/bin/false".into());
+        bad_dir.working_dir = "/dev/null".into();
+        for plan in [missing, bad_dir] {
+            let error = prober.run(&plan, |_| async {}).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::DatapathUnavailable);
+        }
     }
 
     /// A process that stays alive without opening its listener should report a readiness timeout.

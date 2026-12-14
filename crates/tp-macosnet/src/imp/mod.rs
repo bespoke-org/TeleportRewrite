@@ -231,11 +231,13 @@ fn install_routes(
     mut add: impl FnMut(&Cidr, &RouteVia) -> Result<(), ErrorBody>,
 ) -> Result<(), ErrorBody> {
     for route in std::mem::take(&mut snap.pending_routes) {
-        match existing(&route.destination, &route.via)? {
-            None => snap.installed_routes.push(route),
-            Some(via) if via == route.via => {} // Already usable and owned by someone else.
-            Some(_) if matches!(route.via, RouteVia::ScopedGateway { .. }) => {}
-            Some(_) => {
+        match existing(&route.destination, &route.via) {
+            Ok(None) => snap.installed_routes.push(route),
+            Ok(Some(via)) if via == route.via => {} // Already usable and owned by someone else.
+            // Leave an optional probe route alone if its ownership is uncertain.
+            _ if matches!(route.via, RouteVia::ScopedGateway { .. }) => {}
+            Err(error) => return Err(error),
+            Ok(Some(_)) => {
                 // TODO: Support automatic handoff from another VPN or proxy on Connect.
                 // Account for the previous client's route and DNS cleanup when it disconnects.
                 return Err(conflict(format!(

@@ -175,7 +175,12 @@ mod tests {
             },
             replaced: None,
         };
-        for (exists, fails) in [(true, false), (false, true), (false, false)] {
+        for (lookup, fails) in [
+            (Ok(Some(probe.via.clone())), false),
+            (Err(tp_contract::error::internal("lookup failed")), false),
+            (Ok(None), true),
+            (Ok(None), false),
+        ] {
             let mut snap = sample();
             snap.installed_routes.clear();
             snap.pending_routes.push(probe.clone());
@@ -183,7 +188,13 @@ mod tests {
             super::super::install_routes(
                 &mut snap,
                 &dir,
-                |_, via| Ok((exists && via == &probe.via).then(|| via.clone())),
+                |_, via| {
+                    if via == &probe.via {
+                        lookup.clone()
+                    } else {
+                        Ok(None)
+                    }
+                },
                 |_, via| {
                     if via == &probe.via {
                         attempted = true;
@@ -200,10 +211,10 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(attempted, !exists);
+            assert_eq!(attempted, matches!(lookup, Ok(None)));
             let recorded = load(&dir).unwrap().unwrap().installed_routes;
-            assert_eq!(recorded.len(), if exists || fails { 1 } else { 2 });
-            assert_eq!(recorded.contains(&probe), !exists && !fails);
+            assert_eq!(recorded.len(), if attempted && !fails { 2 } else { 1 });
+            assert_eq!(recorded.contains(&probe), attempted && !fails);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
