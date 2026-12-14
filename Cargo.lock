@@ -741,6 +741,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "tp-bus",
  "tp-contract",

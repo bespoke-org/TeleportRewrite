@@ -16,24 +16,17 @@ fn due(last: Option<&ProbeResult>, now: u64) -> bool {
     last.is_none_or(|sample| now.saturating_sub(sample.at_ms) >= DAY_MS)
 }
 
-// A stale or missing uplink route makes Xray close the local SOCKS stream,
-// indistinguishable from a portal failure. Ask the kernel without sending traffic.
-// route(8) can exit successfully with "not in table", so check the interface too.
+// UDP connect asks macOS to pick a route on Xray's interface without sending a datagram.
+// A local routing failure can otherwise look like a portal closing the SOCKS stream.
 #[cfg(target_os = "macos")]
-async fn has_uplink(interface: &str) -> bool {
-    let Ok(output) = tokio::process::Command::new("/sbin/route")
-        .args(["-n", "get", "-ifscope", interface, "192.0.2.1"])
-        .output()
-        .await
-    else {
-        return false;
-    };
-    output.status.success()
-        && String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-            line.trim()
-                .strip_prefix("interface:")
-                .is_some_and(|name| name.trim() == interface)
-        })
+fn check_ipv4_route(interface: &str, target: Ipv4Addr) -> std::io::Result<()> {
+    let name = std::ffi::CString::new(interface)?;
+    // SAFETY: name is NUL-terminated and lives through the call.
+    let index = std::num::NonZeroU32::new(unsafe { libc::if_nametoindex(name.as_ptr()) })
+        .ok_or_else(std::io::Error::last_os_error)?;
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    socket2::SockRef::from(&socket).bind_device_by_index_v4(Some(index))?;
+    socket.connect((target, 9))
 }
 
 impl Shared {
@@ -172,19 +165,22 @@ impl Shared {
             targets,
         };
         #[cfg(target_os = "macos")]
-        let reachable = &tokio::sync::OnceCell::new();
+        let route = &std::sync::LazyLock::new(|| {
+            interface.map_or(Ok(()), |name| {
+                check_ipv4_route(name, Ipv4Addr::new(192, 0, 2, 1))
+            })
+        });
         prober
             .run(&plan, |result| async move {
                 #[cfg(target_os = "macos")]
-                let result = match (interface, &result.error) {
-                    (Some(name), Some(_)) if !*reachable.get_or_init(|| has_uplink(name)).await => {
-                        let error = ErrorBody::new(
-                            ErrorCode::DatapathUnavailable,
-                            "No direct route for probes",
-                        );
-                        ProbeResult::failed(result.node_id, error, now_ms())
-                    }
-                    _ => result,
+                let result = if result.error.is_some() && route.is_err() {
+                    let error = ErrorBody::new(
+                        ErrorCode::DatapathUnavailable,
+                        "Could not verify a direct IPv4 route for probes",
+                    );
+                    ProbeResult::failed(result.node_id, error, now_ms())
+                } else {
+                    result
                 };
                 if let Some(spec) = specs.iter().find(|s| s.node_id == result.node_id) {
                     self.report_probe(spec, result).await;
@@ -197,6 +193,13 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn route_check_requires_the_requested_interface() {
+        check_ipv4_route("lo0", Ipv4Addr::LOCALHOST).unwrap();
+        assert!(check_ipv4_route("missing-iface", Ipv4Addr::LOCALHOST).is_err());
+    }
 
     #[test]
     fn successes_and_failures_are_due_after_one_day() {

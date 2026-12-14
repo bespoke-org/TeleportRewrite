@@ -29,3 +29,7 @@ serde.workspace = true
 serde_json.workspace = true
 # Receive the utun descriptor via libc recvmsg and SCM_RIGHTS ancillary data.
 libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Bind the UDP route check to Xray's physical interface with IP_BOUND_IF.
+socket2.workspace = true
