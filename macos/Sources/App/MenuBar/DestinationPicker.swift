@@ -259,7 +259,7 @@ private struct MenuDetail: View {
         Text(verbatim: text)
             .font(.system(size: 11))
             .monospacedDigit()
-            .opacity(contrast == .increased ? 1 : 0.38)
+            .opacity(contrast == .increased ? 1 : 0.5)
     }
 }
 
