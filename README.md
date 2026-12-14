@@ -47,8 +47,8 @@ Run `just` to list the commands. Run them from the checkout or any subdirectory.
 | Command | Purpose |
 | --- | --- |
 | `just build` / `just run` | Build the signed development bundle at `macos/.build/Teleport.app`, optionally opening it. |
-| `just install` / `just reinstall` | Install or replace `/Applications/TeleportRewrite.app`. See [service lifecycle](docs/macos.md). |
-| `just uninstall` | Unregister both services and remove Teleport Rewrite. Keep settings, subscriptions and destinations for the next install. |
+| `just install` / `just reinstall` | Install `/Applications/Teleport.app` or update an [existing installation](docs/macos.md#existing-installations) in place. |
+| `just uninstall` | Unregister both services and remove Teleport. Keep settings, subscriptions and destinations for the next install. |
 | `just cli <command>` | Run a command against the user daemon. See [IPC](docs/ipc.md) for socket options. |
 | `just logs [lines]` | Show the most recent daemon logs. Defaults to 100 lines. |
 | `just test` | Run the Rust workspace, Swift tests and a Swift-to-Rust integration test without Xray. |
