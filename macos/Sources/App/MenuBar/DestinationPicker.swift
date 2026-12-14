@@ -118,6 +118,7 @@ private struct DestinationMenu: View {
     let dismiss: () -> Void
     let choose: (String) -> Void
 
+    @Environment(\.colorSchemeContrast) private var contrast
     @FocusState private var focused: Bool
     @State private var expanded: DestinationGroups.Subscription?
     @State private var anchor = CGRect.zero
@@ -238,9 +239,10 @@ private struct DestinationMenu: View {
             }
             Spacer(minLength: 0)
             Text(verbatim: probe?.label ?? "")
+                .font(.system(size: 11))
                 .monospacedDigit()
-                .foregroundStyle(.tertiary)
-                .frame(width: 58, alignment: .trailing)
+                .opacity(contrast == .increased ? 1 : 0.32)
+                .frame(width: 48, alignment: .trailing)
         }
         .padding(.horizontal, 12)
         .accessibilityAddTraits(selected ? .isSelected : [])
