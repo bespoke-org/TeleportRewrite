@@ -94,7 +94,7 @@ impl Handle {
 struct Session {
     shared: Arc<Shared>,
     state: State,
-    progress: Progress,
+    recovering: bool,
     tun: TunCleanup,
     core: Option<Core>,
     stopping: watch::Receiver<bool>,
@@ -114,7 +114,7 @@ pub(super) fn spawn(
     shared: Arc<Shared>,
     tun: TunCleanup,
     stopping: watch::Receiver<bool>,
-    network: Network,
+    observe: impl Fn() -> Network + Send + 'static,
 ) -> (Handle, JoinHandle<Result<(), ErrorBody>>) {
     let (commands, rx) = mpsc::channel(16);
     let handle = Handle {
@@ -124,21 +124,21 @@ pub(super) fn spawn(
     let session = Session {
         shared,
         state: State::disconnected(),
-        progress: Progress::AllStages,
+        recovering: false,
         tun,
         core: None,
         stopping,
     };
-    (handle, tokio::spawn(session.run(rx, network)))
+    (handle, tokio::spawn(session.run(rx, observe)))
 }
 
 impl Session {
     async fn run(
         mut self,
         mut commands: mpsc::Receiver<Command>,
-        mut network: Network,
+        observe: impl Fn() -> Network + Send,
     ) -> Result<(), ErrorBody> {
-        let result = self.serve(&mut commands, &mut network).await;
+        let result = self.serve(&mut commands, observe).await;
         let stopped = self.stop_core().await;
         // Even an unconfirmed process exit must not block the final rollback attempt.
         // If the helper fails, release leaves the record for the next bootstrap.
@@ -149,27 +149,24 @@ impl Session {
     async fn serve(
         &mut self,
         commands: &mut mpsc::Receiver<Command>,
-        network: &mut Network,
+        observe: impl Fn() -> Network + Send,
     ) -> Result<(), ErrorBody> {
+        let idle = watch::channel(None).1;
+        let mut network = idle.clone();
         let mut recovery: Option<Recovery> = None;
         while !*self.stopping.borrow() {
-            let active = match &self.state {
-                State::Connected {
-                    mode: RunMode::Tun,
-                    node_id,
-                    ..
-                } => Some(node_id),
-                _ => None,
-            };
+            if recovery.is_none() && self.state.stage() == Stage::Disconnected {
+                network = idle.clone();
+            }
             let command = tokio::select! {
                 biased;
                 _ = self.stopping.changed() => break,
-                Ok(()) = network.changed(), if active.is_some() || recovery.is_some() => {
-                    if let Some(node) = active {
-                        recovery.get_or_insert_with(|| Recovery { node: node.clone(), ready: None, limit: None });
+                Ok(()) = network.changed() => {
+                    if let State::Connected { mode: RunMode::Tun, node_id, .. } = &self.state {
+                        recovery.get_or_insert_with(|| Recovery::new(node_id.clone()));
                     }
                     if let Some(pending) = &mut recovery {
-                        pending.network_changed(network, &self.shared);
+                        pending.network_changed(&mut network, &self.shared);
                     }
                     continue;
                 }
@@ -178,31 +175,24 @@ impl Session {
                     continue;
                 }
                 command = commands.recv() => command,
-                _ = Recovery::ready(recovery.as_ref()) => {
-                    // Keep the old tunnel until the path settles. After cleanup, check
-                    // commands and the latest path again before starting a replacement.
-                    if self.core.is_some() {
-                        self.teardown(None, commands, &mut recovery).await?;
-                    } else if let Some(pending) = &mut recovery {
-                        pending.limit = None;
-                        let next = begin_connect(&self.state, RunMode::Tun, pending.node.clone())?;
-                        self.start(next, commands, network, &mut recovery).await?;
-                    }
+                Some(node) = Recovery::ready(recovery.as_ref()) => {
+                    let next = match self.state {
+                        State::Connected { .. } => begin_switch(&self.state, node),
+                        _ => begin_connect(&self.state, RunMode::Tun, node),
+                    }?;
+                    self.start(next, commands, &mut network, &mut recovery).await?;
                     continue;
                 }
             };
             match command {
                 None => break,
                 Some(command) if recovery.is_some() => {
-                    let effect = command.interrupt(&self.shared, &mut recovery).await;
-                    if effect == CommandEffect::Continue {
-                        continue;
-                    }
-                    if self.core.is_some() {
-                        self.teardown(None, commands, &mut recovery).await?;
-                    } else if effect == CommandEffect::Disconnect {
-                        // The old tunnel was already released while waiting for a path.
-                        self.publish();
+                    if command.interrupt(&self.shared, &mut recovery).await {
+                        if self.core.is_some() {
+                            self.teardown(None, commands, &mut recovery).await?;
+                        } else if recovery.is_none() {
+                            self.publish();
+                        }
                     }
                 }
                 Some(Command::Sample(reply)) => {
@@ -233,7 +223,11 @@ impl Session {
                 }) => match self.accept(&node, intent).await {
                     Ok(next) => {
                         let _ = accepted.send(Ok(()));
-                        self.start(next, commands, network, &mut recovery).await?;
+                        if matches!(intent, Intent::Connect(RunMode::Tun)) {
+                            network = observe();
+                        }
+                        self.start(next, commands, &mut network, &mut recovery)
+                            .await?;
                     }
                     Err(error) => {
                         let _ = accepted.send(Err(error));
@@ -251,15 +245,22 @@ impl Session {
         network: &mut Network,
         recovery: &mut Option<Recovery>,
     ) -> Result<(), ErrorBody> {
+        let mut needs_baseline = recovery.is_none()
+            && self.state.stage() == Stage::Disconnected
+            && network.has_changed().is_ok();
         if self.state.stage() == Stage::Connected {
-            // A disconnect during a switch makes the old core's teardown final.
-            let cancelled = self.teardown(None, commands, recovery).await?;
-            if cancelled || *self.stopping.borrow() {
+            // A new destination or a disconnect during rollback supersedes this switch.
+            if self.teardown(None, commands, recovery).await? || *self.stopping.borrow() {
                 return Ok(());
             }
         }
-        self.progress = Progress::for_operation(recovery.as_ref());
-        if recovery.is_none() {
+        self.recovering = recovery.is_some();
+        if let Some(pending) = recovery {
+            pending.limit = None;
+            if network.has_changed().unwrap_or(false) {
+                return Ok(());
+            }
+        } else if !needs_baseline {
             network.mark_unchanged();
         }
         self.commit(next);
@@ -270,23 +271,28 @@ impl Session {
         let cause = {
             let expected = recovery.as_ref().and_then(|_| network.borrow().clone());
             let startup = self.connect(expected.as_ref());
+            let deadline = Instant::now() + Duration::from_secs(2);
             tokio::pin!(startup);
             loop {
                 tokio::select! {
                     biased;
                     _ = stopping.changed() => return Ok(()),
                     Some(command) = commands.recv() => {
-                        if command.interrupt(&shared, recovery).await != CommandEffect::Continue {
+                        if command.interrupt(&shared, recovery).await {
                             break None;
                         }
                     }
-                    Ok(()) = network.changed(), if recovery.is_some() => {
+                    // Start observing before discovery. A stalled observer must never
+                    // prevent an explicit connection.
+                    _ = sleep_until(deadline), if needs_baseline => needs_baseline = false,
+                    Ok(()) = network.changed(), if needs_baseline || recovery.is_some() => {
+                        needs_baseline = false;
                         if let Some(pending) = recovery {
                             pending.network_changed(network, &shared);
+                            break None;
                         }
-                        break None;
                     }
-                    result = &mut startup => {
+                    result = &mut startup, if !needs_baseline => {
                         *recovery = None;
                         match result {
                             Ok(()) => return Ok(()),
@@ -300,7 +306,7 @@ impl Session {
         Ok(())
     }
 
-    /// Return `true` if a disconnect cancelled the pending switch during cleanup.
+    /// Finish rollback even when a command supersedes the pending switch.
     async fn teardown(
         &mut self,
         cause: Option<ErrorBody>,
@@ -311,9 +317,9 @@ impl Session {
         if let Some(pending) = recovery {
             pending.limit = None;
         }
-        self.progress = Progress::for_operation(recovery.as_ref());
+        self.recovering = recovery.is_some();
         let shared = Arc::clone(&self.shared);
-        let mut cancelled = false;
+        let mut superseded = false;
         {
             let operation = self.disconnect(cause);
             tokio::pin!(operation);
@@ -321,18 +327,16 @@ impl Session {
                 tokio::select! {
                     biased;
                     Some(command) = commands.recv() => {
-                        if command.interrupt(&shared, recovery).await == CommandEffect::Disconnect {
-                            cancelled = true;
-                        }
+                        superseded |= command.interrupt(&shared, recovery).await;
                     }
                     result = &mut operation => break result?,
                 }
             }
         }
-        if cancelled && self.progress == Progress::ConnectedOnly {
+        if self.recovering && recovery.is_none() {
             self.publish();
         }
-        Ok(cancelled)
+        Ok(superseded)
     }
 
     /// Check the current state and persist the selection before acknowledging an intent.
@@ -352,7 +356,7 @@ impl Session {
 
     fn commit(&mut self, state: State) {
         self.state = state;
-        if self.progress == Progress::AllStages || self.state.stage() == Stage::Connected {
+        if !self.recovering || self.state.stage() == Stage::Connected {
             self.publish();
         }
     }
@@ -401,22 +405,6 @@ impl Core {
     }
 }
 
-/// Keep the recovery target visible until the replacement commits its routes.
-#[derive(PartialEq)]
-enum Progress {
-    AllStages,
-    ConnectedOnly,
-}
-
-impl Progress {
-    fn for_operation(recovery: Option<&Recovery>) -> Self {
-        match recovery {
-            Some(_) => Self::ConnectedOnly,
-            None => Self::AllStages,
-        }
-    }
-}
-
 /// Outlives the old core so users can still switch targets or cancel
 /// recovery while offline or during rollback.
 struct Recovery {
@@ -426,6 +414,14 @@ struct Recovery {
 }
 
 impl Recovery {
+    fn new(node: NodeId) -> Self {
+        Self {
+            node,
+            ready: None,
+            limit: None,
+        }
+    }
+
     fn network_changed(&mut self, network: &mut Network, shared: &Shared) {
         self.schedule(network.borrow_and_update().is_some(), Instant::now());
         self.publish(shared);
@@ -443,11 +439,10 @@ impl Recovery {
         }
     }
 
-    async fn ready(pending: Option<&Self>) {
-        match pending.and_then(|p| p.ready) {
-            Some(at) => sleep_until(at).await,
-            None => std::future::pending().await,
-        }
+    async fn ready(pending: Option<&Self>) -> Option<NodeId> {
+        let pending = pending?;
+        sleep_until(pending.ready?).await;
+        Some(pending.node.clone())
     }
 
     fn publish(&self, shared: &Shared) {
@@ -464,16 +459,9 @@ impl Recovery {
     }
 }
 
-#[derive(PartialEq, Eq)]
-enum CommandEffect {
-    Continue,
-    Disconnect,
-    Switch,
-}
-
 impl Command {
     /// A disconnect or new target can interrupt startup, but rollback must always finish.
-    async fn interrupt(self, shared: &Shared, recovery: &mut Option<Recovery>) -> CommandEffect {
+    async fn interrupt(self, shared: &Shared, recovery: &mut Option<Recovery>) -> bool {
         match (self, recovery) {
             (Command::Disconnect, pending) => {
                 if pending.take().is_some() {
@@ -482,7 +470,7 @@ impl Command {
                         ..shared.bus.connection()
                     });
                 }
-                return CommandEffect::Disconnect;
+                return true;
             }
             (
                 Command::Start {
@@ -493,15 +481,13 @@ impl Command {
                 Some(pending),
             ) => {
                 let result = shared.select_node(&node).await;
-                let effect = if result.is_ok() && node != pending.node {
+                let changed = result.is_ok() && node != pending.node;
+                if changed {
                     pending.node = node;
                     pending.publish(shared);
-                    CommandEffect::Switch
-                } else {
-                    CommandEffect::Continue
-                };
+                }
                 let _ = accepted.send(result);
-                return effect;
+                return changed;
             }
             (Command::Start { accepted, .. } | Command::Delete(_, accepted), _) => {
                 let _ = accepted.send(Err(conflict("A connection change is already in progress")));
@@ -510,7 +496,7 @@ impl Command {
                 let _ = reply.send(shared.bus.connection());
             }
         }
-        CommandEffect::Continue
+        false
     }
 }
 

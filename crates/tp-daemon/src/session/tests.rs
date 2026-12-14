@@ -114,7 +114,11 @@ sys.exit(1)
         let bound = daemon.bind().await.unwrap();
         let (stop, stopping) = oneshot::channel();
         let (network, rx) = watch::channel(Some(wifi()));
-        let task = tokio::spawn(bound.serve_with_network(stopping, rx));
+        let task = tokio::spawn(bound.serve_with_network(stopping, move || {
+            let mut initial = rx.clone();
+            initial.mark_changed();
+            initial
+        }));
         let client = Client::connect(&config.socket_path, "test").await.unwrap();
         let request = Request::Connect {
             node_id: nodes[0].clone(),
@@ -131,6 +135,33 @@ sys.exit(1)
             stop,
             task,
         }
+    }
+
+    async fn connected(tag: &str) -> (Self, SessionRef, Tunnel) {
+        let mut f = Self::start(tag).await;
+        let old = session("old");
+        let child = f.connect(&old).await;
+        (f, old, child)
+    }
+
+    async fn switch(&self, node: &NodeId) {
+        let switch = Request::SwitchNode {
+            node_id: node.clone(),
+        };
+        assert_eq!(
+            self.client.request(switch).await.unwrap(),
+            Response::Accepted
+        );
+    }
+
+    async fn reject_route(&self, reply: Reply) {
+        let mut helper = accept_status(&self.listener, None).await;
+        assert_eq!(
+            read_request_frame(&mut helper).await,
+            Call::DiscoverPhysical
+        );
+        write_response_frame(&mut helper, &reply).await;
+        assert_eq!(helper.read(&mut [0]).await.unwrap(), 0, "unexpected TunUp");
     }
 
     fn recorded(&self) -> bool {
@@ -634,11 +665,7 @@ fn only_a_changed_uplink_advances_the_network_revision() {
 
 #[test]
 fn continuous_changes_cannot_delay_recovery_beyond_four_seconds() {
-    let mut recovery = super::Recovery {
-        node: NodeId::new("test"),
-        ready: None,
-        limit: None,
-    };
+    let mut recovery = super::Recovery::new(NodeId::new("test"));
     let start = Instant::now();
     for millis in [0, 750, 1500, 2250, 3000, 3750] {
         recovery.schedule(true, start + Duration::from_millis(millis));
@@ -651,15 +678,16 @@ fn continuous_changes_cannot_delay_recovery_beyond_four_seconds() {
 }
 
 #[tokio::test]
-async fn sleep_and_wake_between_reads_recovers_once_on_the_same_network() {
+async fn brief_outage_during_startup_recovers_once_on_the_same_network() {
     timeout(DEADLINE, async {
-        let mut f = Fixture::start("wake").await;
+        let mut f = Fixture::start("brief-loss").await;
         let old = session("old");
         let new = session("new");
-        let _old = f.connect(&old).await;
+        let (mut commit, _old) = f.prepare(&old).await;
         let before = f.status().await;
         update(&f.network, None);
         update(&f.network, Some(wifi()));
+        write_response_frame(&mut commit, &Reply::Ok).await;
         let mut down = f.down(&old, false).await;
         assert_eq!(f.status().await.stage, Stage::Reconnecting);
         write_response_frame(&mut down, &Reply::Ok).await;
@@ -681,19 +709,15 @@ async fn sleep_and_wake_between_reads_recovers_once_on_the_same_network() {
 #[tokio::test]
 async fn offline_switch_waits_for_one_settled_path_and_uses_the_new_portal() {
     timeout(DEADLINE, async {
-        let mut f = Fixture::start("offline-switch").await;
-        let old = session("old");
+        let (mut f, old, _old) = Fixture::connected("offline-switch").await;
         let new = session("new");
-        let _old = f.connect(&old).await;
+
         update(&f.network, None);
         let waiting = f.wait_for(Stage::WaitingForNetwork).await;
         assert_eq!(waiting.node_id, Some(f.nodes[0].clone()));
         let target = f.nodes[1].clone();
         for (index, node) in [&target, &f.nodes[0], &target].into_iter().enumerate() {
-            let switch = Request::SwitchNode {
-                node_id: node.clone(),
-            };
-            assert_eq!(f.client.request(switch).await.unwrap(), Response::Accepted);
+            f.switch(node).await;
             if index == 0 {
                 write_response_frame(&mut f.down(&old, false).await, &Reply::Ok).await;
             }
@@ -726,9 +750,8 @@ async fn offline_switch_waits_for_one_settled_path_and_uses_the_new_portal() {
 #[tokio::test]
 async fn disconnect_offline_prevents_revival() {
     timeout(DEADLINE, async {
-        let mut f = Fixture::start("offline-stop").await;
-        let old = session("old");
-        let _old = f.connect(&old).await;
+        let (mut f, old, _old) = Fixture::connected("offline-stop").await;
+
         update(&f.network, None);
         f.wait_for(Stage::WaitingForNetwork).await;
         f.disconnect(&old).await;
@@ -746,15 +769,11 @@ async fn disconnect_offline_prevents_revival() {
 #[tokio::test]
 async fn cancelling_an_offline_switch_restores_manual_connection_progress() {
     timeout(DEADLINE, async {
-        let mut f = Fixture::start("offline-cancel").await;
-        let old = session("old");
-        let _old = f.connect(&old).await;
+        let (mut f, old, _old) = Fixture::connected("offline-cancel").await;
+
         update(&f.network, None);
         f.wait_for(Stage::WaitingForNetwork).await;
-        let switch = Request::SwitchNode {
-            node_id: f.nodes[1].clone(),
-        };
-        assert_eq!(f.client.request(switch).await.unwrap(), Response::Accepted);
+        f.switch(&f.nodes[1]).await;
         write_response_frame(&mut f.down(&old, false).await, &Reply::Ok).await;
         while f.recorded() {
             tokio::task::yield_now().await;
@@ -782,10 +801,9 @@ async fn cancelling_an_offline_switch_restores_manual_connection_progress() {
 #[tokio::test]
 async fn loss_during_commit_rolls_back_before_replacing_and_disconnect_wins() {
     timeout(DEADLINE, async {
-        let mut f = Fixture::start("recovery-race").await;
-        let old = session("old");
+        let (mut f, old, _old) = Fixture::connected("recovery-race").await;
         let interrupted = session("interrupted");
-        let _old = f.connect(&old).await;
+
         update(&f.network, Some(ethernet()));
         write_response_frame(&mut f.down(&old, false).await, &Reply::Ok).await;
         let (_pending, _child) = f.prepare(&interrupted).await;
@@ -793,15 +811,7 @@ async fn loss_during_commit_rolls_back_before_replacing_and_disconnect_wins() {
         update(&f.network, None);
         let mut cleanup = f.down(&interrupted, false).await;
         let target = f.nodes[1].clone();
-        assert_eq!(
-            f.client
-                .request(Request::SwitchNode {
-                    node_id: target.clone()
-                })
-                .await
-                .unwrap(),
-            Response::Accepted
-        );
+        f.switch(&target).await;
         update(&f.network, Some(wifi()));
         f.client.request(Request::Disconnect).await.unwrap();
         assert_eq!(f.wait_for(Stage::Disconnecting).await.node_id, Some(target));
@@ -816,9 +826,8 @@ async fn loss_during_commit_rolls_back_before_replacing_and_disconnect_wins() {
 #[tokio::test]
 async fn route_discovery_retries_are_bounded_and_leave_the_actual_error() {
     timeout(Duration::from_secs(15), async {
-        let mut f = Fixture::start("retry-route").await;
-        let old = session("old");
-        let _old = f.connect(&old).await;
+        let (mut f, old, _old) = Fixture::connected("retry-route").await;
+
         update(
             &f.network,
             Some(Uplink {
@@ -828,11 +837,6 @@ async fn route_discovery_retries_are_bounded_and_leave_the_actual_error() {
         );
         write_response_frame(&mut f.down(&old, false).await, &Reply::Ok).await;
         for attempt in 0..3 {
-            let mut helper = accept_status(&f.listener, None).await;
-            assert_eq!(
-                read_request_frame(&mut helper).await,
-                Call::DiscoverPhysical
-            );
             let reply = if attempt == 0 {
                 // Same interface, but the kernel still has the previous gateway.
                 Reply::PhysicalUplink {
@@ -845,8 +849,7 @@ async fn route_discovery_retries_are_bounded_and_leave_the_actual_error() {
                         .with_detail(serde_json::json!({"reason":"route_unavailable"})),
                 }
             };
-            write_response_frame(&mut helper, &reply).await;
-            assert_eq!(helper.read(&mut [0]).await.unwrap(), 0, "unexpected TunUp");
+            f.reject_route(reply).await;
         }
         let error = f.wait_for(Stage::Disconnected).await.last_error.unwrap();
         assert_eq!(error.message, "Missing default route");
@@ -860,10 +863,9 @@ async fn route_discovery_retries_are_bounded_and_leave_the_actual_error() {
 #[tokio::test]
 async fn offline_core_exit_releases_the_old_session_and_waits_for_network() {
     timeout(DEADLINE, async {
-        let mut f = Fixture::start("offline-exit").await;
-        let old = session("old");
+        let (mut f, old, child) = Fixture::connected("offline-exit").await;
         let new = session("new");
-        let child = f.connect(&old).await;
+
         update(&f.network, None);
         f.wait_for(Stage::WaitingForNetwork).await;
         drop(child);
@@ -881,27 +883,17 @@ async fn offline_core_exit_releases_the_old_session_and_waits_for_network() {
 #[tokio::test]
 async fn stale_or_incomplete_default_route_never_reaches_tun_up() {
     timeout(Duration::from_secs(15), async {
-        let mut f = Fixture::start("route-settle").await;
-        let old = session("old");
+        let (mut f, old, _old) = Fixture::connected("route-settle").await;
         let new = session("new");
-        let _old = f.connect(&old).await;
+
         update(&f.network, Some(ethernet()));
         write_response_frame(&mut f.down(&old, false).await, &Reply::Ok).await;
         for (interface, gateway) in [("en0", Some(wifi().router.into())), ("en1", None)] {
-            let mut helper = accept_status(&f.listener, None).await;
-            assert_eq!(
-                read_request_frame(&mut helper).await,
-                Call::DiscoverPhysical
-            );
-            write_response_frame(
-                &mut helper,
-                &Reply::PhysicalUplink {
-                    interface: interface.into(),
-                    gateway,
-                },
-            )
+            f.reject_route(Reply::PhysicalUplink {
+                interface: interface.into(),
+                gateway,
+            })
             .await;
-            assert_eq!(helper.read(&mut [0]).await.unwrap(), 0, "unexpected TunUp");
         }
         let _new = f.connect(&new).await;
         f.disconnect(&new).await;

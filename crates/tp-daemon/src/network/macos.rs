@@ -1,19 +1,15 @@
-//! All three sources run on one dedicated thread, including shutdown on socket EOF.
-use super::{update, Uplink};
+use super::{update, Network, Uplink};
 use core_foundation::{
     array::CFArray,
-    base::{CFOptionFlags, CFType, TCFType},
+    base::{CFType, TCFType},
     dictionary::CFDictionary,
-    filedescriptor::{kCFFileDescriptorReadCallBack, CFFileDescriptor, CFFileDescriptorRef},
     propertylist::CFPropertyList,
-    runloop::{kCFRunLoopDefaultMode, CFRunLoop},
+    runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopRunResult},
     string::CFString,
 };
-use std::{cell::Cell, ffi::c_void, os::fd::AsRawFd, os::unix::net::UnixStream, rc::Rc};
+use std::time::Duration;
 use system_configuration::dynamic_store::{SCDynamicStoreBuilder, SCDynamicStoreCallBackContext};
 use tokio::sync::watch;
-
-mod power;
 
 const GLOBAL: &str = "State:/Network/Global/IPv4";
 
@@ -46,20 +42,49 @@ fn sample(read: impl Fn(&str) -> Option<CFPropertyList>) -> Option<Uplink> {
     (!uplink.router.is_unspecified() && !uplink.address.is_unspecified()).then_some(uplink)
 }
 
-extern "C" fn stop(_: CFFileDescriptorRef, _: CFOptionFlags, _: *mut c_void) {
-    CFRunLoop::get_current().stop();
+pub(crate) fn observe() -> Network {
+    let (tx, rx) = watch::channel(None);
+    tokio::task::spawn_blocking(move || {
+        while !tx.is_closed() {
+            if let Err(reason) = run(&tx, wake_time()) {
+                tracing::warn!(reason, "Retrying network observation");
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+    });
+    rx
 }
 
-pub(super) fn run(read: UnixStream, tx: watch::Sender<Option<Uplink>>) -> Result<(), &'static str> {
-    let sleeping = Rc::new(Cell::new(false));
+fn wake_time() -> Option<(i64, i32)> {
+    let mut time = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut len = std::mem::size_of_val(&time);
+    // SAFETY: the kernel may write at most one timeval. No new value is supplied.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"kern.waketime".as_ptr(),
+            std::ptr::from_mut(&mut time).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (result == 0 && len == std::mem::size_of_val(&time)).then_some((time.tv_sec, time.tv_usec))
+}
+
+fn run(
+    tx: &watch::Sender<Option<Uplink>>,
+    mut wake: Option<(i64, i32)>,
+) -> Result<(), &'static str> {
+    if wake.is_none() {
+        tracing::warn!("Could not read the last wake time for tunnel recovery");
+    }
     let store = SCDynamicStoreBuilder::new("Teleport")
         .callback_context(SCDynamicStoreCallBackContext {
-            info: (tx.clone(), sleeping.clone()),
-            callout: |store, _, (tx, sleeping)| {
-                if !sleeping.get() {
-                    update(tx, sample(|key| store.get(key)));
-                }
-            },
+            info: (),
+            callout: |_, _, _| {},
         })
         .build()
         .ok_or("could not open the SystemConfiguration store")?;
@@ -72,41 +97,46 @@ pub(super) fn run(read: UnixStream, tx: watch::Sender<Option<Uplink>>) -> Result
     let network = store
         .create_run_loop_source()
         .ok_or("could not create the network event source")?;
-    // Socket EOF stays readable even if shutdown happens before the loop starts.
-    let shutdown = CFFileDescriptor::new(read.as_raw_fd(), false, stop, None)
-        .ok_or("could not monitor the shutdown socket")?;
-    let shutdown_source = shutdown
-        .to_run_loop_source(0)
-        .ok_or("could not create the shutdown event source")?;
-
-    let on_power = |event| match event {
-        power::Event::Sleep => {
-            // Invalidate even when the same interface, router and IP return on wake.
-            sleeping.set(true);
-            update(&tx, None);
-        }
-        power::Event::Wake if sleeping.replace(false) => {
-            update(&tx, sample(|key| store.get(key)));
-        }
-        power::Event::Wake => {}
-    };
-
     let run_loop = CFRunLoop::get_current();
     let mode = unsafe { kCFRunLoopDefaultMode };
-    let sources = [&network, &shutdown_source];
-    for source in sources {
-        run_loop.add_source(source, mode);
+    run_loop.add_source(&network, mode);
+    // Send a fresh snapshot after re-registration, even if the same path returned.
+    tx.send_replace(sample(|key| store.get(key)));
+    while !tx.is_closed() {
+        // Network changes wake us immediately. Check for same-network wake even when
+        // SystemConfiguration has nothing to report.
+        let result = CFRunLoop::run_in_mode(mode, Duration::from_secs(1), true);
+        if matches!(
+            result,
+            CFRunLoopRunResult::Finished | CFRunLoopRunResult::Stopped
+        ) {
+            run_loop.remove_source(&network, mode);
+            return Err("network event loop stopped");
+        }
+        let current = wake_time().or(wake);
+        if current != wake {
+            wake = current;
+            tx.send_replace(sample(|key| store.get(key)));
+        } else if result == CFRunLoopRunResult::HandledSource {
+            update(tx, sample(|key| store.get(key)));
+        }
     }
-    shutdown.enable_callbacks(kCFFileDescriptorReadCallBack);
-    let result = power::with_notifications(on_power, || {
-        tx.send_replace(sample(|key| store.get(key)));
-        CFRunLoop::run_current();
-    });
-    for source in sources {
-        run_loop.remove_source(source, mode);
-    }
-    shutdown.invalidate();
-    result
+    run_loop.remove_source(&network, mode);
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_observer_reports_a_new_wake_time_and_stops() {
+    let (tx, mut rx) = watch::channel(None);
+    let task = tokio::task::spawn_blocking(move || run(&tx, Some((-1, 0))));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        rx.changed().await.unwrap();
+        rx.changed().await.unwrap();
+        drop(rx);
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[test]
