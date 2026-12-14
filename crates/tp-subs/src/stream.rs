@@ -118,7 +118,7 @@ pub(crate) fn render(stream: &Stream, raw: &str) -> Result<Value, ErrorBody> {
             ws.insert("path".into(), Value::String(if stream.path.is_empty() { "/".into() } else { stream.path.clone() }));
             if !stream.host.is_empty() {
                 // Omit an empty Host header so Xray can use SNI.
-                ws.insert("headers".into(), json!({ "Host": stream.host }));
+                ws.insert("host".into(), json!(stream.host));
             }
             out.insert("wsSettings".into(), Value::Object(ws));
         }

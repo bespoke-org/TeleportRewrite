@@ -3,7 +3,7 @@
 //! Real links vary: VMess ports can be strings, SS supports SIP002 and full-payload base64, query keys vary
 //! in case and fragment names need percent decoding. Accept flexible optional field types.
 //!
-//! Hysteria 2 errors include only a line number and a reason because links contain authentication data.
+//! VLESS, Trojan and Hysteria 2 link errors include only a line number and a reason because links contain authentication data.
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -41,10 +41,7 @@ pub(crate) fn scheme(line: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn parse_share_link(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
-    let bad = |reason: &str| {
-        crate::bad_request(format!("Failed to parse line {line_no}: {reason}"))
-            .with_detail(json!({"line": line_no, "reason": reason}))
-    };
+    let bad = |reason: &str| link_error(line_no, reason);
     match scheme(line) {
         Some("hy2" | "hysteria2") => crate::hysteria::parse_link(line).map_err(bad),
         Some("vmess") => parse_vmess(line, line_no),
@@ -193,21 +190,39 @@ fn parse_ss(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
     ))
 }
 
-fn parse_standard(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
-    let bad = |reason: String| entry_error(Where::LineRaw(line_no, &snippet(line, 120)), reason);
+fn link_error(line_no: usize, reason: &str) -> ErrorBody {
+    crate::bad_request(format!("Failed to parse line {line_no}: {reason}"))
+        .with_detail(json!({"line": line_no, "reason": reason}))
+}
 
-    let url = Url::parse(line).map_err(|err| bad(format!("Invalid link URL: {err}")))?;
+fn parse_standard(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
+    let bad = |reason: &str| link_error(line_no, reason);
+    let url = Url::parse(line).map_err(|err| bad(&format!("Invalid link URL: {err}")))?;
     let scheme = url.scheme().to_ascii_lowercase();
     let address = url
         .host_str()
-        .ok_or_else(|| bad("missing hostname".into()))?
+        .ok_or_else(|| bad("missing hostname"))?
         // url returns bracketed IPv6 hosts. Strip brackets to match NodeId and Clash normalization, keeping
         // IDs stable across formats.
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
-    let port = url.port().ok_or_else(|| bad("missing port".into()))?;
-    let query = query_map(&url);
+    let port = url.port().ok_or_else(|| bad("missing port"))?;
+    let mut query = std::collections::HashMap::new();
+    for (key, value) in url.query_pairs() {
+        let key = key.to_ascii_lowercase();
+        let unique = match key.as_str() {
+            "mux" | "concurrency" | "xudpconcurrency" | "xudpproxyudp443" if scheme == "vless" => {
+                return Err(bad("use an Xray JSON profile for outbound Mux and XUDP"));
+            }
+            "fm" | "extra" | "pcs" | "vcn" | "security" | "type" | "mode" | "allowinsecure"
+            | "insecure" => scheme == "vless",
+            _ => false,
+        };
+        if query.insert(key, value.into_owned()).is_some() && unique {
+            return Err(bad("duplicate VLESS transport option"));
+        }
+    }
     let user = percent_decode(url.username());
 
     let mut s = Stream::with_network(qget(&query, &["type", "net"]).unwrap_or("tcp"));
@@ -236,7 +251,7 @@ fn parse_standard(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
     let (protocol, settings) = match scheme.as_str() {
         "vless" => {
             if user.is_empty() {
-                return Err(bad("vless is missing uuid".into()));
+                return Err(bad("vless is missing uuid"));
             }
             let mut account = json!({
                 "id": user,
@@ -256,7 +271,7 @@ fn parse_standard(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
         }
         "trojan" => {
             if user.is_empty() {
-                return Err(bad("trojan is missing its password".into()));
+                return Err(bad("trojan is missing its password"));
             }
             (
                 "trojan",
@@ -264,13 +279,16 @@ fn parse_standard(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
             )
         }
         other => {
-            return Err(bad(format!(
+            return Err(bad(&format!(
                 "unsupported scheme: {other} (expected vless/trojan)"
             )))
         }
     };
 
-    let stream_json = stream::render(&s, line)?;
+    let mut stream_json = stream::render(&s, &format!("line {line_no}"))?;
+    if protocol == "vless" {
+        crate::vless::apply_options(&query, &mut stream_json).map_err(bad)?;
+    }
     let name = url.fragment().map(percent_decode).unwrap_or_default();
     Ok(assemble(
         protocol,
@@ -321,12 +339,6 @@ fn split_host_port(text: &str) -> Result<(String, u16), String> {
         return Err("missing hostname".into());
     }
     Ok((host.to_string(), port))
-}
-
-fn query_map(url: &Url) -> std::collections::HashMap<String, String> {
-    url.query_pairs()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
-        .collect()
 }
 
 fn qget<'a>(
@@ -501,7 +513,7 @@ mod tests {
             json!(["h2", "http/1.1"])
         );
         assert_eq!(
-            node.outbound["streamSettings"]["wsSettings"]["headers"]["Host"],
+            node.outbound["streamSettings"]["wsSettings"]["host"],
             json!("t.example.com")
         );
     }

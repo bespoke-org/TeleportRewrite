@@ -27,6 +27,7 @@ mod clash;
 mod hysteria;
 mod stream;
 mod uri;
+mod vless;
 mod xray_json;
 
 pub use xray_json::member_host;
@@ -287,6 +288,16 @@ fn parse_link_list(
         return Err(bad_request("Subscription contains no nodes"));
     }
     Ok(nodes)
+}
+
+fn validate_pins(pins: &str) -> Result<(), &'static str> {
+    for hash in pins.split(',') {
+        let hash = hash.trim().replace(':', "");
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid SHA-256 certificate pin");
+        }
+    }
+    Ok(())
 }
 
 /// All parsers derive NodeId here so importing the same server in a different format preserves selection.

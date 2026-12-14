@@ -125,12 +125,7 @@ fn validate_tls(tls: &Value) -> Result<(), &'static str> {
                 }
             }
             "pinnedpeercertsha256" => {
-                for hash in value.as_str().ok_or("invalid certificate pin")?.split(',') {
-                    let hash = hash.trim().replace(':', "");
-                    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Err("invalid SHA-256 certificate pin");
-                    }
-                }
+                crate::validate_pins(value.as_str().ok_or("invalid certificate pin")?)?;
             }
             _ => {}
         }

@@ -51,7 +51,8 @@ test: test-rust test-swift test-integration
 [group('Quality')]
 test-xray:
     cargo test --locked -p tp-xrayconf --test xray_accepts_generated_config -- --ignored
-    cargo test --locked -p tp-daemon --test e2e_real_xray -- --ignored
+    # Both daemons select probe ports from the same loopback range.
+    cargo test --locked -p tp-daemon --test e2e_real_xray -- --ignored --test-threads=1
 
 # Format the Rust workspace and the macOS package.
 [group('Quality')]

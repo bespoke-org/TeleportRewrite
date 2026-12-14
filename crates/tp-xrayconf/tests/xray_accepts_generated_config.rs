@@ -147,11 +147,20 @@ fn group(index: usize, count: usize) -> serde_json::Value {
         .collect::<Vec<_>>();
     if count == 2 {
         members[1]["streamSettings"] = if index.is_multiple_of(2) {
-            json!({"network":"xhttp", "xhttpSettings":{"path":"/upload","mode":"auto","extra":{"xPaddingBytes":"100-300"}}})
+            json!({"network":"xhttp","security":"reality",
+                "realitySettings":{"fingerprint":"chrome","serverName":"server.test",
+                    "publicKey":"Uw4mTN7wER_VmM82incilBTPZWpIAlswL3L2DPtle00","shortId":"abcd"},
+                "xhttpSettings":{"path":"/upload","host":"cdn.test","mode":"stream-one",
+                    "extra":{"xPaddingBytes":"50-150","xmux":{"maxConcurrency":"4-8",
+                        "maxConnections":0,"cMaxReuseTimes":0,"hKeepAlivePeriod":0,
+                        "hMaxReusableSecs":"60-120"}}}})
         } else {
-            members[1]["mux"] = json!({"enabled":true,"concurrency":8,"xudpConcurrency":16});
+            members[1]["mux"] = json!({"enabled":true,"concurrency":8,"xudpConcurrency":16,"xudpProxyUDP443":"reject"});
             json!({"network":"ws","wsSettings":{"path":"/ws","host":"cdn.example.test"},
-                "security":"tls","tlsSettings":{"serverName":"cdn.example.test","alpn":["http/1.1"]}})
+                "security":"tls","tlsSettings":{"serverName":"cdn.example.test","fingerprint":"chrome",
+                    "alpn":["http/1.1"],"verifyPeerCertByName":"server.test"},
+                "finalmask":{"tcp":[{"type":"fragment","settings":{"packets":"tlshello",
+                    "length":"10-20","delay":0}}]}})
         };
     }
     members.push(json!({"tag":"direct","protocol":"freedom"}));
