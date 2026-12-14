@@ -34,7 +34,7 @@ impl Shared {
         let mut connection = self.bus.watch_connection();
         let mut timer = tokio::time::interval(Duration::from_secs(60));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        timer.tick().await; // Skip the immediate tick at startup.
+        timer.tick().await;
         let mut next = 0;
         loop {
             timer.tick().await;
@@ -61,7 +61,6 @@ impl Shared {
             }
             tokio::select! {
                 biased;
-                // Stats updates in proxy mode leave the session unchanged.
                 _ = connection.wait_for(|v| v.stage != session.stage || v.datapath.pid != session.datapath.pid) => continue,
                 _ = self.probe_flow(&ids) => {}
             }
@@ -121,8 +120,7 @@ impl Shared {
     }
 
     async fn report_probe(&self, spec: &OutboundSpec, mut result: ProbeResult) {
-        // CLI requests need a terminal event even when the local probe could not run.
-        // Leave the previous measurement and its timestamp alone in that case.
+        // Report local failures to the CLI without caching them.
         let unavailable = result
             .error
             .as_ref()
@@ -138,7 +136,6 @@ impl Shared {
     }
 
     async fn probe_batch(&self, specs: &[OutboundSpec]) -> Result<(), ErrorBody> {
-        // Don't mistake an existing SOCKS listener for our temporary core.
         let base = (21000..22000)
             .step_by(BATCH)
             .find(|base| {

@@ -56,7 +56,6 @@ package struct DaemonClient: Sendable {
             }
             var list = DestinationList(
                 nodes: nodes, savedNodeID: savedID, capabilities: capabilities)
-            // The picker opens with cached values for standalone and nested rows.
             // Keep these reads separate from the near-1 MiB catalog.
             if !forManagement && capabilities.contains(.probeCache) {
                 for start in stride(from: 0, to: nodes.count, by: 256) {
