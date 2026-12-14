@@ -7,7 +7,7 @@
 //!
 //! | Format | Contents |
 //! |---|---|
-//! | [`SubscriptionFormat::UriList`] | One VMess/SS/Trojan/VLESS share link per line |
+//! | [`SubscriptionFormat::UriList`] | One VMess/SS/Trojan/VLESS/Hysteria 2 share link per line |
 //! | [`SubscriptionFormat::Base64UriList`] | Base64-encoded share link list |
 //! | [`SubscriptionFormat::ClashYaml`] | Clash/Mihomo proxies list |
 //! | [`SubscriptionFormat::XrayJson`] | Xray object or array of profiles |
@@ -24,6 +24,7 @@
 //! passwords, and remains stable across refreshes when its fields are unchanged.
 
 mod clash;
+mod hysteria;
 mod stream;
 mod uri;
 mod xray_json;
@@ -46,10 +47,8 @@ pub enum SubscriptionFormat {
 
 /// Parsed subscription node.
 ///
-/// id uses the stable derivation above; protocol names the upstream
-/// VMess/VLESS/Trojan/Shadowsocks/SOCKS/HTTP protocol. endpoint is a host:port pair with brackets around
-/// IPv6. outbound contains Xray protocol, settings and streamSettings; tp-xrayconf alone assigns its
-/// `node-<id>` tag.
+/// The ID uses the stable derivation above. The endpoint brackets IPv6 hosts. The outbound
+/// contains the Xray protocol, settings and streamSettings. tp-xrayconf assigns its `node-<id>` tag.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ParsedNode {
     pub id: NodeId,
@@ -89,11 +88,12 @@ pub fn parse(body: impl AsRef<[u8]>) -> Result<Subscription, ErrorBody> {
         (SubscriptionFormat::XrayJson, nodes)
     } else if lines.clone().any(|line| {
         !line.trim_start().starts_with('#')
+            && uri::scheme(line).is_none()
             && (line.contains("proxies:") || line.contains("proxy-groups:"))
     }) {
         let yaml = yaml_after_comments(body, &mut announcement)?;
         (SubscriptionFormat::ClashYaml, clash::parse(yaml)?)
-    } else if lines.any(uri::looks_like_link) {
+    } else if lines.any(|line| uri::scheme(line).is_some()) {
         (
             SubscriptionFormat::UriList,
             parse_link_list(body, &mut announcement)?,
@@ -258,7 +258,7 @@ pub fn parse_announcement(value: &str) -> Option<String> {
     Some(text.to_owned())
 }
 
-/// Parse a list containing VMess, SS, Trojan or VLESS share links.
+/// Parse a list containing VMess, SS, Trojan, Hysteria 2 or VLESS share links.
 ///
 /// Manual imports, single test nodes and decoded base64 subscriptions can call this directly without format
 /// detection.
@@ -282,9 +282,7 @@ fn parse_link_list(
         nodes.push(uri::parse_share_link(line, idx + 1)?);
     }
     if nodes.is_empty() {
-        return Err(bad_request(
-            "Subscription contains no nodes (no vmess/ss/trojan/vless links)",
-        ));
+        return Err(bad_request("Subscription contains no nodes"));
     }
     Ok(nodes)
 }
