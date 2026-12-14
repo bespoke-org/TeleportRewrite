@@ -4,10 +4,13 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-type Query = HashMap<String, String>;
+// Bound the allocation Xray makes per request, independently of server header limits.
+const MAX_PADDING: i32 = 64 * 1024;
 
-pub(super) fn apply_options(query: &Query, outbound: &mut Value) -> Result<(), &'static str> {
-    let stream = &mut outbound["streamSettings"];
+pub(super) fn apply_options(
+    query: &HashMap<String, String>,
+    stream: &mut Value,
+) -> Result<(), &'static str> {
     if stream["tlsSettings"]["allowInsecure"] == true {
         return Err("VLESS requires certificate verification");
     }
@@ -43,8 +46,19 @@ pub(super) fn apply_options(query: &Query, outbound: &mut Value) -> Result<(), &
         if stream["network"] != "xhttp" {
             return Err("extra requires XHTTP");
         }
-        let extra = serde_json::from_str(raw).map_err(|_| "invalid XHTTP extra JSON")?;
-        validate_extra(&extra)?;
+        let extra: Value = serde_json::from_str(raw).map_err(|_| "invalid XHTTP extra JSON")?;
+        for (key, value) in extra.as_object().ok_or("expected XHTTP extra object")? {
+            match key.as_str() {
+                "xPaddingBytes" => {
+                    if !matches!(range(value), Some((1.., ..=MAX_PADDING) | (0, 0))) {
+                        return Err("invalid XHTTP padding (maximum 64 KiB)");
+                    }
+                }
+                // Preserve XMUX verbatim. Xray validates its ranges and combinations.
+                "xmux" if value.is_object() => {}
+                _ => return Err("invalid or unsupported XHTTP extra setting"),
+            }
+        }
         stream["xhttpSettings"]["extra"] = extra;
     }
     if let Some(raw) = query.get("fm") {
@@ -61,9 +75,6 @@ pub(super) fn apply_options(query: &Query, outbound: &mut Value) -> Result<(), &
         }
         stream["finalmask"] = mask;
     }
-    if let Some(mux) = parse_mux(query)? {
-        outbound["mux"] = mux;
-    }
     Ok(())
 }
 
@@ -77,40 +88,6 @@ fn range(value: &Value) -> Option<(i32, i32)> {
         (n, n)
     };
     (min >= 0 && min <= max).then_some((min, max))
-}
-
-fn validate_extra(extra: &Value) -> Result<(), &'static str> {
-    for (key, value) in extra.as_object().ok_or("expected XHTTP extra object")? {
-        match key.as_str() {
-            // Xray allocates the padding on each request. Bound link values by
-            // XHTTP's default server header limit, including during probes.
-            "xPaddingBytes" => {
-                if !matches!(range(value), Some((1.., ..=8192) | (0, 0))) {
-                    return Err("invalid XHTTP padding (maximum 8192 bytes)");
-                }
-            }
-            "xmux" => {
-                let mut limits = 0;
-                for (name, v) in value.as_object().ok_or("expected XMUX object")? {
-                    match name.as_str() {
-                        "maxConcurrency" | "maxConnections" => {
-                            let (_, max) = range(v).ok_or("invalid XMUX limit")?;
-                            limits += usize::from(max > 0);
-                        }
-                        "cMaxReuseTimes" | "hMaxRequestTimes" | "hMaxReusableSecs"
-                            if range(v).is_some() => {}
-                        "hKeepAlivePeriod" if v.is_i64() => {}
-                        _ => return Err("invalid or unsupported XMUX setting"),
-                    }
-                }
-                if limits > 1 {
-                    return Err("XMUX cannot set both maxConcurrency and maxConnections");
-                }
-            }
-            _ => return Err("invalid or unsupported XHTTP extra setting"),
-        }
-    }
-    Ok(())
 }
 
 fn valid_fragment(mask: &Value) -> bool {
@@ -132,37 +109,6 @@ fn valid_fragment(mask: &Value) -> bool {
             .all(|k| settings.get(k).is_none_or(|v| range(v).is_some()))
 }
 
-fn parse_mux(query: &Query) -> Result<Option<Value>, &'static str> {
-    let enabled = match query.get("mux").map(String::as_str) {
-        Some("1" | "true") => true,
-        Some("0" | "false") => false,
-        Some(_) => return Err("expected mux=1 or mux=0"),
-        None if ["concurrency", "xudpconcurrency", "xudpproxyudp443"]
-            .iter()
-            .any(|key| query.contains_key(*key)) =>
-        {
-            return Err("Mux and XUDP options require an explicit mux flag");
-        }
-        None => return Ok(None),
-    };
-    let mut mux = json!({"enabled":enabled});
-    for (key, field) in [
-        ("concurrency", "concurrency"),
-        ("xudpconcurrency", "xudpConcurrency"),
-    ] {
-        if let Some(raw) = query.get(key) {
-            mux[field] = json!(raw.parse::<i16>().map_err(|_| "invalid Mux concurrency")?);
-        }
-    }
-    if let Some(policy) = query.get("xudpproxyudp443") {
-        if !matches!(policy.as_str(), "reject" | "allow" | "skip") {
-            return Err("invalid XUDP policy for UDP/443");
-        }
-        mux["xudpProxyUDP443"] = json!(policy);
-    }
-    Ok(Some(mux))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,20 +122,13 @@ mod tests {
         let extra = json!({"xPaddingBytes":"50-150","xmux":{"maxConcurrency":"4-8",
             "maxConnections":0,"cMaxReuseTimes":0,"hKeepAlivePeriod":0,"hMaxReusableSecs":"60-120"}});
         let mask = json!({"tcp":[{"type":"fragment","settings":{"packets":"tlshello","length":"10-20","delay":0}}]});
-        let mux =
-            json!({"enabled":true,"concurrency":8,"xudpConcurrency":16,"xudpProxyUDP443":"reject"});
         let pin = "ab".repeat(32);
         let mut xhttp = Url::parse(&format!("{LINK}?type=xhttp&security=reality&host=cdn.test&path=%2Fup&mode=stream-one&sni=server.test&pbk=key&sid=abcd#XHTTP")).unwrap();
         xhttp
             .query_pairs_mut()
             .append_pair("extra", &extra.to_string());
         let mut ws = Url::parse(&format!("{LINK}?type=ws&host=cdn.test&path=%2Fws&security=tls&sni=front.test&fp=firefox&alpn=http%2F1.1&vcn=server.test&pcs={pin}#WS")).unwrap();
-        ws.query_pairs_mut()
-            .append_pair("fm", &mask.to_string())
-            .append_pair("mux", "1")
-            .append_pair("concurrency", "8")
-            .append_pair("xudpConcurrency", "16")
-            .append_pair("xudpProxyUDP443", "reject");
+        ws.query_pairs_mut().append_pair("fm", &mask.to_string());
 
         let links = crate::parse(STANDARD.encode(format!("{xhttp}\n{ws}"))).unwrap();
         let settings = json!({"vnext":[{"address":"proxy.test","port":443,
@@ -200,7 +139,7 @@ mod tests {
                     "realitySettings":{"publicKey":"key","shortId":"abcd","serverName":"server.test",
                         "fingerprint":"chrome","spiderX":"/","show":false},
                     "xhttpSettings":{"host":"cdn.test","path":"/up","mode":"stream-one","extra":extra}}}]},
-            {"remarks":"WS","outbounds":[{"protocol":"vless","settings":settings,"mux":mux,
+            {"remarks":"WS","outbounds":[{"protocol":"vless","settings":settings,
                 "streamSettings":{"network":"ws","security":"tls","finalmask":mask,
                     "wsSettings":{"host":"cdn.test","path":"/ws"},
                     "tlsSettings":{"serverName":"front.test","fingerprint":"firefox","alpn":["http/1.1"],
@@ -213,29 +152,22 @@ mod tests {
     }
 
     #[test]
-    fn omitted_and_disabled_mux_are_distinct() {
-        let links = crate::parse_links(&format!("{LINK}?meta=one&meta=two\n{LINK}?mux=0&concurrency=-1&xudpConcurrency=0\n{LINK}?mux=true&xudpProxyUDP443=skip")).unwrap();
-        assert!(links[0].outbound.get("mux").is_none());
+    fn padding_can_exceed_the_default_server_header_limit() {
+        let link =
+            format!(r#"{LINK}?type=xhttp&extra={{"xPaddingBytes":"9000-12000"}}&meta=a&meta=b"#);
+        let node = crate::parse_links(&link).unwrap().remove(0);
         assert_eq!(
-            links[1].outbound["mux"],
-            json!({"enabled":false,"concurrency":-1,"xudpConcurrency":0})
-        );
-        assert_eq!(
-            links[2].outbound["mux"],
-            json!({"enabled":true,"xudpProxyUDP443":"skip"})
+            node.outbound["streamSettings"]["xhttpSettings"]["extra"]["xPaddingBytes"],
+            "9000-12000"
         );
     }
 
     #[test]
     fn malformed_options_fail_without_echoing_the_link() {
         for query in [
-            "mux=1&Mux=0",
-            "mux=bad",
-            "mux=1&concurrency=32768",
-            "mux=1&xudpProxyUDP443=direct",
+            "mux=1",
             "xudpProxyUDP443=reject",
-            "xudpConcurrency=16",
-            "concurrency=8",
+            "security=tls&vcn=a&VCN=b",
             r#"type=xhttp&security=tls&alpn=h3&fm={"tcp":[{"type":"fragment","settings":{"packets":"tlshello","length":10}}]}"#,
             "type=xhttp&mode=bogus",
             "type=xhttp&xmux=%7B%7D",
@@ -245,8 +177,7 @@ mod tests {
             "type=ws&extra=%7B%7D",
             "type=xhttp&extra=%7B",
             r#"type=xhttp&extra={"xPaddingBytes":"0-10"}"#,
-            r#"type=xhttp&extra={"xmux":{"maxConcurrency":1,"maxConnections":"1-2"}}"#,
-            r#"type=xhttp&extra={"xmux":{"hMaxReusableSecs":"8-3"}}"#,
+            r#"type=xhttp&extra={"xmux":[]}"#,
             r#"type=xhttp&extra={"downloadSettings":{}}"#,
             "security=tls&pcs=short",
             "security=tls&allowInsecure=1",

@@ -211,23 +211,14 @@ fn parse_standard(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
     let mut query = std::collections::HashMap::new();
     for (key, value) in url.query_pairs() {
         let key = key.to_ascii_lowercase();
-        let unique = scheme == "vless"
-            && matches!(
-                key.as_str(),
-                "mux"
-                    | "concurrency"
-                    | "xudpconcurrency"
-                    | "xudpproxyudp443"
-                    | "fm"
-                    | "extra"
-                    | "pcs"
-                    | "vcn"
-                    | "allowinsecure"
-                    | "insecure"
-                    | "security"
-                    | "type"
-                    | "mode"
-            );
+        let unique = match key.as_str() {
+            "mux" | "concurrency" | "xudpconcurrency" | "xudpproxyudp443" if scheme == "vless" => {
+                return Err(bad("use an Xray JSON profile for outbound Mux and XUDP"));
+            }
+            "fm" | "extra" | "pcs" | "vcn" | "security" | "type" | "mode" | "allowinsecure"
+            | "insecure" => scheme == "vless",
+            _ => false,
+        };
         if query.insert(key, value.into_owned()).is_some() && unique {
             return Err(bad("duplicate VLESS transport option"));
         }
@@ -294,13 +285,19 @@ fn parse_standard(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
         }
     };
 
-    let stream_json = stream::render(&s, &format!("line {line_no}"))?;
-    let name = url.fragment().map(percent_decode).unwrap_or_default();
-    let mut node = assemble(protocol, &address, port, name, settings, stream_json);
+    let mut stream_json = stream::render(&s, &format!("line {line_no}"))?;
     if protocol == "vless" {
-        crate::vless::apply_options(&query, &mut node.outbound).map_err(bad)?;
+        crate::vless::apply_options(&query, &mut stream_json).map_err(bad)?;
     }
-    Ok(node)
+    let name = url.fragment().map(percent_decode).unwrap_or_default();
+    Ok(assemble(
+        protocol,
+        &address,
+        port,
+        name,
+        settings,
+        stream_json,
+    ))
 }
 
 // ---------------------------------------------------------------------------
