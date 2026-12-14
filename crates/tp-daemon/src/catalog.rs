@@ -295,7 +295,7 @@ async fn load_subscription(
     let url = config.subscription_file.display().to_string();
     subscriptions.retain(|record| record.id != id);
 
-    let body = match tokio::fs::read_to_string(&config.subscription_file).await {
+    let body = match tokio::fs::read(&config.subscription_file).await {
         Ok(body) => body,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
         Err(err) => {

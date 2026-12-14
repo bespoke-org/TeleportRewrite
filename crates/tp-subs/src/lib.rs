@@ -1,6 +1,6 @@
 //! tp-subs: pure parser for four subscription formats, returning a node list.
 //!
-//! Parse a subscription body (&str) into nodes without I/O. The daemon fetches URLs so the parser can be
+//! Parse a subscription body into nodes without I/O. The daemon fetches URLs so the parser can be
 //! tested independently of the network.
 //!
 //! Accepted formats:
@@ -70,50 +70,80 @@ pub struct Subscription {
 }
 
 /// Detect the format and parse the subscription body.
-pub fn parse(body: &str) -> Result<Subscription, ErrorBody> {
-    let trimmed = body.trim_start_matches('\u{feff}').trim();
-    if trimmed.is_empty() {
+pub fn parse(body: impl AsRef<[u8]>) -> Result<Subscription, ErrorBody> {
+    let body = trim_body(body.as_ref());
+    if body.is_empty() {
         return Err(bad_request(
             "Subscription body is empty; there are no nodes to parse",
         ));
     }
 
-    let format = detect(trimmed)?;
-    let decoded;
-    let text = if format == SubscriptionFormat::Base64UriList {
-        let bytes = uri::decode_base64(trimmed).map_err(|reason| {
-            bad_request("Subscription is not valid base64")
-                .with_detail(serde_json::json!({ "reason": reason }))
-        })?;
-        decoded = String::from_utf8(bytes).map_err(|err| {
-            bad_request("Decoded base64 subscription is not UTF-8")
-                .with_detail(serde_json::json!({ "reason": err.to_string() }))
-        })?;
-        &decoded
+    // Inspect valid lines for format detection. Each parser validates all non-notice bytes.
+    let mut lines = body
+        .split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok());
+    let mut announcement = None;
+    let (format, nodes) = if body.starts_with(b"{") {
+        (SubscriptionFormat::XrayJson, xray_json::parse(utf8(body)?)?)
+    } else if lines.clone().any(|line| {
+        !line.trim_start().starts_with('#')
+            && (line.contains("proxies:") || line.contains("proxy-groups:"))
+    }) {
+        let yaml = yaml_after_comments(body, &mut announcement)?;
+        (SubscriptionFormat::ClashYaml, clash::parse(yaml)?)
+    } else if lines.any(uri::looks_like_link) {
+        (
+            SubscriptionFormat::UriList,
+            parse_link_list(body, &mut announcement)?,
+        )
     } else {
-        trimmed
+        let text = utf8(body)?;
+        let decoded = uri::decode_base64(text).map_err(|_| {
+            bad_request(
+                "Unrecognized subscription format: expected share links, base64 subscription, Clash YAML or Xray JSON",
+            )
+            .with_detail(serde_json::json!({ "head": snippet(text, 120) }))
+        })?;
+        (
+            SubscriptionFormat::Base64UriList,
+            parse_link_list(trim_body(&decoded), &mut announcement)?,
+        )
     };
-    let nodes = match format {
-        SubscriptionFormat::UriList | SubscriptionFormat::Base64UriList => parse_links(text)?,
-        SubscriptionFormat::ClashYaml => clash::parse(text)?,
-        SubscriptionFormat::XrayJson => xray_json::parse(text)?,
-    };
-    let announcement = text
-        .lines()
-        // In YAML a later indented line can be part of a multiline password.
-        .take_while(|line| {
-            format != SubscriptionFormat::ClashYaml
-                || line.trim().is_empty()
-                || line.trim_start().starts_with('#')
-        })
-        .filter_map(announce_line)
-        .find_map(parse_announcement);
+
     Ok(Subscription {
         format,
         nodes,
         announcement,
         usage: None,
     })
+}
+
+fn trim_body(body: &[u8]) -> &[u8] {
+    body.strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(body)
+        .trim_ascii()
+}
+
+fn utf8(bytes: &[u8]) -> Result<&str, ErrorBody> {
+    std::str::from_utf8(bytes).map_err(|_| bad_request("Subscription body is not valid UTF-8"))
+}
+
+// A later indented line can be part of a multiline password.
+fn yaml_after_comments<'a>(
+    mut body: &'a [u8],
+    announcement: &mut Option<String>,
+) -> Result<&'a str, ErrorBody> {
+    for line in body.split_inclusive(|&b| b == b'\n') {
+        let trimmed = line.trim_ascii_start();
+        if !trimmed.is_empty() && !trimmed.starts_with(b"#") {
+            break;
+        }
+        if !take_announcement(line, announcement) {
+            utf8(line)?;
+        }
+        body = &body[line.len()..];
+    }
+    utf8(body)
 }
 
 /// Parse the final response's subscription-userinfo header independently of its portals.
@@ -148,10 +178,23 @@ pub fn parse_userinfo(header: &str) -> Option<SubscriptionUsage> {
     })
 }
 
-fn announce_line(line: &str) -> Option<&str> {
-    let field = line.trim_start().strip_prefix('#')?;
-    let (key, value) = field.split_once(':').unwrap_or((field, ""));
-    key.trim().eq_ignore_ascii_case("announce").then_some(value)
+// Recognize the key before validating the value so malformed notice bytes cannot reject portals.
+fn take_announcement(line: &[u8], announcement: &mut Option<String>) -> bool {
+    let Some(field) = line.trim_ascii_start().strip_prefix(b"#") else {
+        return false;
+    };
+    let mut parts = field.splitn(2, |&b| b == b':');
+    let key = parts.next().unwrap_or_default().trim_ascii();
+    if !key.eq_ignore_ascii_case(b"announce") {
+        return false;
+    }
+    if announcement.is_none() {
+        *announcement = parts
+            .next()
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(parse_announcement);
+    }
+    true
 }
 
 /// Provider notices are optional plain text, even when received as Base64.
@@ -162,7 +205,10 @@ pub fn parse_announcement(value: &str) -> Option<String> {
         return None;
     }
     let decoded;
-    let text = if let Some(encoded) = value.strip_prefix("base64:") {
+    let text = if let Some((_, encoded)) = value
+        .split_once(':')
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("base64"))
+    {
         decoded = String::from_utf8(uri::decode_base64(encoded).ok()?).ok()?;
         decoded.trim()
     } else {
@@ -185,10 +231,20 @@ pub fn parse_announcement(value: &str) -> Option<String> {
 /// Manual imports, single test nodes and decoded base64 subscriptions can call this directly without format
 /// detection.
 pub fn parse_links(text: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
+    parse_link_list(text.as_bytes(), &mut None)
+}
+
+fn parse_link_list(
+    body: &[u8],
+    announcement: &mut Option<String>,
+) -> Result<Vec<ParsedNode>, ErrorBody> {
     let mut nodes = Vec::new();
-    for (idx, raw) in text.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || announce_line(line).is_some() {
+    for (idx, raw) in body.split(|&b| b == b'\n').enumerate() {
+        if take_announcement(raw, announcement) {
+            continue;
+        }
+        let line = utf8(raw)?.trim();
+        if line.is_empty() {
             continue;
         }
         nodes.push(uri::parse_share_link(line, idx + 1)?);
@@ -199,35 +255,6 @@ pub fn parse_links(text: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
         ));
     }
     Ok(nodes)
-}
-
-/// Detect a format or return a readable error. Do not try another parser after a failure.
-fn detect(body: &str) -> Result<SubscriptionFormat, ErrorBody> {
-    if body.starts_with('{') {
-        // Input identified as JSON must parse as JSON. A shape error does not turn it into base64.
-        return Ok(SubscriptionFormat::XrayJson);
-    }
-    if body.lines().any(|line| {
-        announce_line(line).is_none()
-            && (line.contains("proxies:") || line.contains("proxy-groups:"))
-    }) {
-        return Ok(SubscriptionFormat::ClashYaml);
-    }
-    if uri::looks_like_link_list(body) {
-        return Ok(SubscriptionFormat::UriList);
-    }
-    if let Ok(decoded) = uri::decode_base64(body) {
-        if let Ok(text) = String::from_utf8(decoded) {
-            let text_trimmed = text.trim();
-            if uri::looks_like_link_list(text_trimmed) || text_trimmed.starts_with('{') {
-                return Ok(SubscriptionFormat::Base64UriList);
-            }
-        }
-    }
-    Err(bad_request(
-        "Unrecognized subscription format: expected share links, base64 subscription, Clash YAML or Xray JSON",
-    )
-    .with_detail(serde_json::json!({ "head": snippet(body, 120) })))
 }
 
 /// All parsers derive NodeId here so importing the same server in a different format preserves selection.
@@ -349,7 +376,37 @@ mod tests {
             parse(&feed).unwrap().announcement.as_deref(),
             Some("proxies: maintenance")
         );
-        assert!(parse(&format!("#announce: Test\n{link}\ninvalid")).is_err());
+        assert!(parse(format!("#announce: Test\n{link}\ninvalid")).is_err());
+    }
+
+    #[test]
+    fn encoded_lists_accept_a_bom_before_the_notice() {
+        let list = "\u{feff}#announce: Hello\ntrojan://fake@node.example:443#Portal";
+        let parsed = parse(URL_SAFE_NO_PAD.encode(list)).unwrap();
+        assert_eq!(parsed.announcement.as_deref(), Some("Hello"));
+        assert_eq!(parsed.nodes.len(), 1);
+    }
+
+    #[test]
+    fn announcement_encoding_is_case_insensitive() {
+        assert_eq!(
+            parse_announcement("Base64:SGVsbG8=").as_deref(),
+            Some("Hello")
+        );
+        assert_eq!(parse_announcement("BASE64:!!!"), None);
+    }
+
+    #[test]
+    fn invalid_utf8_is_ignored_only_in_notices() {
+        let list = b"#announce: hi\xff\ntrojan://fake@node.example:443#Portal";
+        for parsed in [parse(list), parse(URL_SAFE_NO_PAD.encode(list))] {
+            let parsed = parsed.unwrap();
+            assert_eq!(parsed.announcement, None);
+            assert_eq!(parsed.nodes.len(), 1);
+        }
+        let invalid = b"#announce: Hello\ntrojan://fake@node.example:443#Portal\xff";
+        assert!(parse(invalid).is_err());
+        assert!(parse(URL_SAFE_NO_PAD.encode(invalid)).is_err());
     }
 
     #[test]
@@ -363,6 +420,8 @@ mod tests {
     password: |-
       #announce: private";
         assert_eq!(parse(yaml).unwrap().announcement, None);
+        let malformed = format!("#announce: a\x01b\n{yaml}");
+        assert_eq!(parse(&malformed).unwrap(), parse(yaml).unwrap());
         let feed = format!("#announce: Public\n{yaml}");
         assert_eq!(
             parse(&feed).unwrap().announcement.as_deref(),

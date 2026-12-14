@@ -1138,10 +1138,10 @@ async fn provider_metadata_follows_the_last_successful_subscription() {
     let (origin, _) = subscription_responses(|index| match index {
         0 => "302 Found\r\nLocation: /feed\r\nannounce: Ignore redirect\r\n\r\n".into(),
         1 => format!("200 OK\r\nAnnounce: Tonight\r\n{CAPPED}\r\n\r\n#announce: Fallback\n{LINK}"),
-        2 => format!("200 OK\r\nannounce: base64:VG9tb3Jyb3c=\r\n{UNLIMITED}\r\n\r\n{LINK}"),
+        2 => format!("200 OK\r\nannounce: Base64:VG9tb3Jyb3c=\r\n{UNLIMITED}\r\n\r\n{LINK}"),
         3 => "503 Unavailable\r\nannounce: Not saved\r\n\r\n".into(),
         4 => "200 OK\r\nannounce: Not saved\r\n\r\ninvalid feed".into(),
-        5 => format!("200 OK\r\nannounce: base64:!!!\r\n{INVALID}\r\n\r\n{LINK}"),
+        5 => format!("200 OK\r\nannounce: BASE64:!!!\r\n{INVALID}\r\n\r\n{LINK}"),
         6 => format!("200 OK\r\n{CAPPED}\r\n\r\n#announce: In feed\n{LINK}"),
         _ => format!("200 OK\r\n\r\n{LINK}"),
     });

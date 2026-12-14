@@ -172,12 +172,12 @@ pub(crate) async fn fetch(url: &str) -> Result<tp_subs::Subscription, ErrorBody>
             "--disable",
             "--globoff",
             "--silent",
-            // curl selects the final response after redirects. A header value cannot contain LF.
+            // curl 7.84+ extracts headers from the final response after redirects. A header value cannot contain LF.
             "--write-out",
             "\n%header{announce}\n%header{subscription-userinfo}",
             "--show-error",
             // Make curl report HTTP 4xx and 5xx failures directly so an error page cannot
-            // masquerade as an invalid subscription. --fail also works before curl 7.76.
+            // masquerade as an invalid subscription.
             "--fail",
             // Follow redirects only to HTTP(S), excluding schemes such as file://.
             "--location",
@@ -235,8 +235,6 @@ pub(crate) async fn fetch(url: &str) -> Result<tp_subs::Subscription, ErrorBody>
             ),
         ));
     }
-    let body = std::str::from_utf8(body)
-        .map_err(|_| ErrorBody::new(ErrorCode::Io, "Subscription body is not valid UTF-8"))?;
     let mut parsed = tp_subs::parse(body)?;
     if let Some(notice) = std::str::from_utf8(header)
         .ok()

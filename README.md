@@ -32,6 +32,8 @@ To run `tp status` and `tp nodes` directly in Terminal, open the copy of Telepor
 
 Work on a branch and open a pull request against `main`. [CI](.github/workflows/ci.yml) runs `just lint`, `just test`, `just test-xray` and `just build` on macOS. A separate Linux job tests the Rust workspace with the minimum supported Rust version.
 
+The daemon uses `/usr/bin/curl` 7.84 or later to read subscription headers from the final HTTP response.
+
 Run `just` to list the commands. Run them from the checkout or any subdirectory.
 
 | Command | Purpose |
