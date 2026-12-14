@@ -37,16 +37,15 @@ struct SubscriptionUsageButton: View {
             showsDetails.toggle()
         } label: {
             ZStack {
-                Circle().stroke(.secondary.opacity(0.2), lineWidth: 2)
+                Circle().stroke(.foreground.opacity(0.4), lineWidth: 2)
                 if let fraction = usage.fractionUsed {
                     Circle()
                         .trim(from: 0, to: fraction)
-                        .stroke(.secondary, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                 } else {
                     Image(systemName: usage.totalBytes == 0 ? "infinity" : "questionmark")
                         .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(.secondary)
                 }
             }
             .frame(width: 16, height: 16)
@@ -54,6 +53,7 @@ struct SubscriptionUsageButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
+        .foregroundStyle(Color.primary.opacity(0.8))
         .help(summary)
         .accessibilityLabel("Subscription traffic usage")
         .accessibilityValue(summary)

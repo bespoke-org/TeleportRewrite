@@ -212,6 +212,7 @@ private struct PortalButton: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
+                    .foregroundStyle(Color.primary.opacity(0.8))
                 }
             }
             .help(target.title)
@@ -235,6 +236,7 @@ private struct ProviderAnnouncement: View {
         }
         .labelStyle(.iconOnly)
         .buttonStyle(.borderless)
+        .foregroundStyle(Color.primary.opacity(0.8))
         .help("Show Provider Announcement")
         .accessibilityLabel("Announcement from \(name)")
         .popover(isPresented: $showing) {
