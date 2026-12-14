@@ -33,49 +33,25 @@ pub(crate) fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
     ))
 }
 
-pub(crate) fn looks_like_link(line: &str) -> bool {
-    const SCHEMES: [&str; 7] = [
-        "hysteria2://",
-        "hy2://",
-        "vmess://",
-        "vless://",
-        "trojan://",
-        "ss://",
-        "ssr://",
-    ];
-    let line = line.trim_start();
-    SCHEMES.iter().any(|scheme| {
-        // Use str::get because a byte offset may fall inside a multibyte character in pasted text.
-        line.get(..scheme.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
-    })
+pub(crate) fn scheme(line: &str) -> Option<&'static str> {
+    let (scheme, _) = line.trim_start().split_once("://")?;
+    ["hy2", "hysteria2", "vmess", "vless", "trojan", "ss", "ssr"]
+        .into_iter()
+        .find(|name| scheme.eq_ignore_ascii_case(name))
 }
 
-/// Parse one share link and include the original one-based line_no in any error.
 pub(crate) fn parse_share_link(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
-    let lower = line.to_ascii_lowercase();
-    if lower.starts_with("hy2://") || lower.starts_with("hysteria2://") {
-        crate::hysteria::parse_link(line).map_err(|reason| {
-            crate::bad_request(format!("Failed to parse line {line_no}: {reason}"))
-                .with_detail(json!({"line": line_no, "reason":reason}))
-        })
-    } else if lower.starts_with("vmess://") {
-        parse_vmess(line, line_no)
-    } else if lower.starts_with("ss://") {
-        parse_ss(line, line_no)
-    } else if lower.starts_with("ssr://") {
-        // Xray does not support ShadowsocksR natively; reject it explicitly.
-        Err(entry_error(
-            Where::LineRaw(line_no, &snippet(line, 120)),
-            "Xray does not support ShadowsocksR; use ss/vless/trojan instead",
-        ))
-    } else if lower.starts_with("vless://") || lower.starts_with("trojan://") {
-        parse_standard(line, line_no)
-    } else {
-        Err(entry_error(
-            Where::LineRaw(line_no, &snippet(line, 120)),
-            "Unrecognized share link (supported: vmess://, ss://, vless://, trojan://, hysteria2://, hy2://)",
-        ))
+    let bad = |reason: &str| {
+        crate::bad_request(format!("Failed to parse line {line_no}: {reason}"))
+            .with_detail(json!({"line": line_no, "reason": reason}))
+    };
+    match scheme(line) {
+        Some("hy2" | "hysteria2") => crate::hysteria::parse_link(line).map_err(bad),
+        Some("vmess") => parse_vmess(line, line_no),
+        Some("ss") => parse_ss(line, line_no),
+        Some("vless" | "trojan") => parse_standard(line, line_no),
+        Some("ssr") => Err(bad("Xray does not support ShadowsocksR")),
+        _ => Err(bad("Unrecognized share link")),
     }
 }
 

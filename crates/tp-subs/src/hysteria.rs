@@ -32,10 +32,10 @@ pub(super) fn parse_link(line: &str) -> Result<ParsedNode, &'static str> {
             "pinsha256" => tls["pinnedPeerCertSha256"] = json!(value),
             "fp" => tls["fingerprint"] = json!(value),
             "alpn" if value == "h3" => {}
-            "insecure" | "allowinsecure" if value == "0" || value.eq_ignore_ascii_case("false") => {
-            }
             "insecure" | "allowinsecure" => {
-                return Err("Hysteria 2 requires certificate verification")
+                if value != "0" && !value.eq_ignore_ascii_case("false") {
+                    return Err("Hysteria 2 requires certificate verification");
+                }
             }
             "obfs" => obfs = Some(value),
             "obfs-password" => password = Some(value),
@@ -54,23 +54,42 @@ pub(super) fn parse_link(line: &str) -> Result<ParsedNode, &'static str> {
         }
         _ => return Err("expected Salamander with an obfuscation password"),
     }
-    validate_stream(&stream)?;
     let name = url
         .fragment()
         .map(|s| percent_decode_str(s).decode_utf8_lossy().into_owned())
         .unwrap_or_default();
-    Ok(assemble(
+    let node = assemble(
         "hysteria",
         host,
         port,
         name,
         json!({"version":2, "address":host, "port":port}),
         stream,
-    ))
+    );
+    validate(&node.outbound)?;
+    Ok(node)
 }
 
-pub(super) fn validate_stream(stream: &Value) -> Result<(), &'static str> {
-    let transport = &stream["hysteriaSettings"];
+// Xray folds JSON key case. Reject ambiguous settings instead of validating one and using another.
+fn field<'a>(object: &'a Value, name: &str) -> Result<&'a Value, &'static str> {
+    let mut matching = object
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name));
+    match (matching.next(), matching.next()) {
+        (None, _) => Ok(&Value::Null),
+        (Some((_, value)), None) => Ok(value),
+        _ => Err("duplicate Hysteria 2 settings"),
+    }
+}
+
+pub(super) fn validate(outbound: &Value) -> Result<(), &'static str> {
+    if outbound["settings"]["version"] != 2 {
+        return Err("only Hysteria version 2 is supported");
+    }
+    let stream = field(outbound, "streamSettings")?;
+    let transport = field(stream, "hysteriaSettings")?;
     if stream["network"] != "hysteria" || stream["security"] != "tls" || transport["version"] != 2 {
         return Err("Hysteria 2 requires the version 2 Hysteria transport with TLS");
     }
@@ -85,40 +104,36 @@ pub(super) fn validate_stream(stream: &Value) -> Result<(), &'static str> {
             return Err("invalid Hysteria 2 UDP idle timeout");
         }
     }
-    // Xray's JSON decoder also accepts differently capitalized field names.
-    for (key, settings) in stream.as_object().into_iter().flatten() {
-        if key.eq_ignore_ascii_case("tlsSettings")
-            && settings.as_object().is_some_and(|fields| {
-                fields
-                    .iter()
-                    .any(|(key, value)| key.eq_ignore_ascii_case("masterKeyLog") && value != "")
-            })
-        {
-            return Err("TLS key logging is unsupported");
-        }
-    }
-    let tls = &stream["tlsSettings"];
-    if tls["allowInsecure"] == true || tls["insecure"] == true {
-        return Err("Hysteria 2 requires certificate verification");
-    }
-    if let Some(alpn) = tls.get("alpn") {
-        if !alpn
-            .as_array()
-            .is_some_and(|list| list.iter().any(|a| a == "h3"))
-        {
-            return Err("Hysteria 2 requires h3 ALPN");
-        }
-    }
-    if let Some(pin) = tls.get("pinnedPeerCertSha256") {
-        for hash in pin.as_str().ok_or("invalid certificate pin")?.split(',') {
-            let hash = hash.trim().replace(':', "");
-            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err("invalid SHA-256 certificate pin");
-            }
-        }
-    }
-    if stream["finalmask"]["quicParams"]["debug"] == true {
+    let quic = field(field(stream, "finalmask")?, "quicParams")?;
+    if field(quic, "debug")? == true {
         return Err("QUIC debug logging is unsupported");
+    }
+    validate_tls(field(stream, "tlsSettings")?)
+}
+
+fn validate_tls(tls: &Value) -> Result<(), &'static str> {
+    for (key, value) in tls.as_object().into_iter().flatten() {
+        match key.to_ascii_lowercase().as_str() {
+            "masterkeylog" if value != "" => return Err("TLS key logging is unsupported"),
+            "allowinsecure" | "insecure" if value != false => {
+                return Err("Hysteria 2 requires certificate verification");
+            }
+            "alpn" => {
+                let protocols = value.as_array().ok_or("invalid ALPN list")?;
+                if !protocols.iter().any(|a| a == "h3") {
+                    return Err("Hysteria 2 requires h3 ALPN");
+                }
+            }
+            "pinnedpeercertsha256" => {
+                for hash in value.as_str().ok_or("invalid certificate pin")?.split(',') {
+                    let hash = hash.trim().replace(':', "");
+                    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err("invalid SHA-256 certificate pin");
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -133,7 +148,7 @@ mod tests {
         let pin = "ab".repeat(32);
         let link = format!("hy2://user:p%40ss%3Aword@[::1]:9443/?sni=server.test&insecure=0&pinSHA256={pin}&obfs=salamander&obfs-password=a%26b#Home%202");
         let node = crate::parse(&link).unwrap().nodes.remove(0);
-        let long = link.replacen("hy2://", "hysteria2://", 1);
+        let long = link.replacen("hy2://", "Hysteria2://", 1);
         assert_eq!(
             crate::parse(STANDARD.encode(long)).unwrap().nodes,
             std::slice::from_ref(&node)
@@ -189,6 +204,15 @@ mod tests {
     }
 
     #[test]
+    fn null_tls_uses_defaults_but_duplicate_stream_settings_are_ambiguous() {
+        let mut outbound = parse_link("hy2://test@server.test").unwrap().outbound;
+        outbound["streamSettings"]["tlsSettings"] = Value::Null;
+        validate(&outbound).unwrap();
+        outbound["streamsettings"] = json!({"tlsSettings":{"masterKeyLog":"secret"}});
+        assert!(validate(&outbound).is_err());
+    }
+
+    #[test]
     fn invalid_outbounds_are_redacted_and_skipped_in_arrays() {
         let good = parse_link("hy2://secret@server.test").unwrap().outbound;
         for (key, value) in [
@@ -209,6 +233,10 @@ mod tests {
             (
                 "/streamSettings/tlsSettings",
                 json!({"MasterKeyLog": "secret"}),
+            ),
+            (
+                "/streamSettings/tlsSettings",
+                json!({"AllowInsecure": true}),
             ),
             (
                 "/streamSettings/hysteriaSettings",

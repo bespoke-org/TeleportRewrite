@@ -175,10 +175,7 @@ fn endpoint_from_settings(outbound: &Value, protocol: &str) -> Result<(String, u
         .ok_or("outbound is missing settings")?;
     let first = match protocol {
         "hysteria" => {
-            if settings["version"] != 2 {
-                return Err("only Hysteria version 2 is supported".into());
-            }
-            crate::hysteria::validate_stream(&outbound["streamSettings"])?;
+            crate::hysteria::validate(outbound)?;
             settings
         }
         "vmess" | "vless" => settings["vnext"]

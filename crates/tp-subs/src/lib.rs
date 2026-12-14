@@ -88,12 +88,12 @@ pub fn parse(body: impl AsRef<[u8]>) -> Result<Subscription, ErrorBody> {
         (SubscriptionFormat::XrayJson, nodes)
     } else if lines.clone().any(|line| {
         !line.trim_start().starts_with('#')
-            && !uri::looks_like_link(line)
+            && uri::scheme(line).is_none()
             && (line.contains("proxies:") || line.contains("proxy-groups:"))
     }) {
         let yaml = yaml_after_comments(body, &mut announcement)?;
         (SubscriptionFormat::ClashYaml, clash::parse(yaml)?)
-    } else if lines.any(uri::looks_like_link) {
+    } else if lines.any(|line| uri::scheme(line).is_some()) {
         (
             SubscriptionFormat::UriList,
             parse_link_list(body, &mut announcement)?,
