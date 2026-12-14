@@ -390,7 +390,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                 Response::Accepted => {}
                 other => return Err(unexpected("probe", &other)),
             }
-            let results = wait_for_probes(events, cli.timeout_ms, node_ids.len()).await?;
+            let results = wait_for_probes(events, cli.timeout_ms, node_ids).await?;
             if cli.json {
                 print_json(&results)?;
             } else {
@@ -619,17 +619,23 @@ async fn wait_for_state(
         })?
 }
 
-/// Wait for `expected` Probe events. Missing samples cannot count as success.
+/// Other clients and the scheduler share the event stream. Count each requested ID once.
 async fn wait_for_probes(
     mut events: broadcast::Receiver<Event>,
     timeout_ms: u64,
-    expected: usize,
+    mut pending: Vec<NodeId>,
 ) -> Result<Vec<ProbeResult>, ErrorBody> {
+    let expected = pending.len();
     let waiting = async {
         let mut results = Vec::with_capacity(expected);
         while results.len() < expected {
             match events.recv().await {
-                Ok(Event::Probe { result }) => results.push(result),
+                Ok(Event::Probe { result }) => {
+                    if let Some(index) = pending.iter().position(|id| id == &result.node_id) {
+                        pending.swap_remove(index);
+                        results.push(result);
+                    }
+                }
                 Ok(_) => continue,
                 Err(broadcast::error::RecvError::Closed) => {
                     return Err(ErrorBody::new(
@@ -756,6 +762,7 @@ fn capability_str(capability: Capability) -> &'static str {
         Capability::TunMode => "tun_mode",
         Capability::Stats => "stats",
         Capability::Probe => "probe",
+        Capability::ProbeCache => "probe_cache",
         Capability::Subscriptions => "subscriptions",
         Capability::SubscriptionFetch => "subscription_fetch",
         Capability::NodeImport => "node_import",
@@ -822,6 +829,22 @@ fn print_event(event: &Event, json: bool) -> Result<(), ErrorBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn probe_ignores_unrelated_and_repeated_samples() {
+        let (tx, rx) = broadcast::channel(8);
+        for id in ["other", "b", "b", "a"] {
+            tx.send(Event::Probe {
+                result: ProbeResult::measured(NodeId::new(id), 10, 1),
+            })
+            .unwrap();
+        }
+        let results = wait_for_probes(rx, 100, vec![NodeId::new("a"), NodeId::new("b")])
+            .await
+            .unwrap();
+        assert_eq!(results[0].node_id.as_str(), "b");
+        assert_eq!(results[1].node_id.as_str(), "a");
+    }
 
     fn parse(args: &[&str]) -> Cli {
         Cli::try_parse_from(args).expect("valid arguments")

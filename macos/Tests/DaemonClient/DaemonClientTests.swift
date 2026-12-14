@@ -81,7 +81,7 @@ struct DaemonClientTests {
         var replies = [
             (
                 1, "hello",
-                #"{"result":"hello","protocol_version":2,"capabilities":["subscriptions"]}"#
+                #"{"result":"hello","protocol_version":6,"capabilities":["subscriptions"]}"#
             )
         ]
         if catalogOnly {

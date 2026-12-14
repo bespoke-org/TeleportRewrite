@@ -143,6 +143,8 @@ fn build_args(action: &str, destination: &Cidr, via: &RouteVia) -> Result<Vec<St
         // -host accepts bare addresses only, without /32 or /128.
         v.push("-host".into());
         v.push(dest.to_string());
+    } else if dest.is_ipv4() && destination.prefix == 0 {
+        v.extend(["-net".into(), "default".into()]);
     } else {
         v.push("-net".into());
         v.push(format!("{dest}/{}", destination.prefix));
@@ -155,7 +157,11 @@ fn build_args(action: &str, destination: &Cidr, via: &RouteVia) -> Result<Vec<St
             v.push("-interface".into());
             v.push(name.clone());
         }
-        RouteVia::Gateway { addr } => {
+        RouteVia::Gateway { addr } | RouteVia::ScopedGateway { addr, .. } => {
+            if let RouteVia::ScopedGateway { interface, .. } = via {
+                validate_interface_name(interface)?;
+                v.extend(["-ifscope".into(), interface.clone()]);
+            }
             if addr.is_ipv4() != dest.is_ipv4() {
                 return Err(bad_request(format!(
                     "Destination {destination} and gateway {addr} have different address families"
@@ -194,21 +200,32 @@ fn build_args(action: &str, destination: &Cidr, via: &RouteVia) -> Result<Vec<St
 /// using [`parse_netstat_destination`]. Neither IPv4 /1 can match the /0 default or the other /1.
 ///
 /// Propagate a failed lookup so setup and rollback only act on a known route table.
-pub(crate) fn existing_route(destination: &Cidr) -> Result<Option<RouteVia>, ErrorBody> {
+pub(crate) fn existing_route(
+    destination: &Cidr,
+    via: &RouteVia,
+) -> Result<Option<RouteVia>, ErrorBody> {
+    let scope = match via {
+        RouteVia::ScopedGateway { interface, .. } => Some(interface.as_str()),
+        _ => None,
+    };
     let family = if destination.addr.is_ipv6() {
         "inet6"
     } else {
         "inet"
     };
     let table = run(tools::NETSTAT, &args(&["-rn", "-f", family]))?;
-    Ok(existing_route_in_netstat(&table, destination))
+    Ok(existing_route_in_netstat(&table, destination, scope))
 }
 
 /// Find an exact network and prefix in netstat -rn -f <family> output.
 ///
 /// Pure function accepting captured netstat output. When multiple rows have the same prefix, use the first
 /// because the text does not identify which one route add replaced.
-fn existing_route_in_netstat(table: &str, destination: &Cidr) -> Option<RouteVia> {
+fn existing_route_in_netstat(
+    table: &str,
+    destination: &Cidr,
+    scope: Option<&str>,
+) -> Option<RouteVia> {
     let want_addr = destination.network();
     let want_prefix = destination.prefix;
 
@@ -219,9 +236,8 @@ fn existing_route_in_netstat(table: &str, destination: &Cidr) -> Option<RouteVia
         }
         let (dest, gateway, flags, netif) = (f[0], f[1], f[2], f[3]);
 
-        // Our route commands use the unscoped table. Neighbor-cache and interface-scoped rows
-        // can share the destination of a route we added.
-        if flags.contains('L') || flags.contains('I') {
+        // The same prefix can appear in the tunnel and on several physical interfaces.
+        if flags.contains('L') || flags.contains('I').then_some(netif) != scope {
             continue;
         }
 
@@ -238,7 +254,13 @@ fn existing_route_in_netstat(table: &str, destination: &Cidr) -> Option<RouteVia
         if net == want_addr && prefix == want_prefix {
             if flags.contains('G') {
                 if let Ok(addr) = gateway.parse::<IpAddr>() {
-                    return Some(RouteVia::Gateway { addr });
+                    return Some(match scope {
+                        Some(interface) => RouteVia::ScopedGateway {
+                            addr,
+                            interface: interface.into(),
+                        },
+                        None => RouteVia::Gateway { addr },
+                    });
                 }
             }
             return Some(RouteVia::Interface {
@@ -640,6 +662,41 @@ destination: default
     // Exact prefix matching (task-85 regression)
     // -----------------------------------------------------------------------
 
+    #[test]
+    fn scoped_gateway_is_distinct_from_the_default_and_other_uplinks() {
+        let table = "default 192.0.2.2 UGScg en0\ndefault 192.0.2.1 UGScI en1\ndefault 192.0.2.2 UGScI en0\n";
+        let dest = cidr("0.0.0.0/0");
+        assert_eq!(
+            existing_route_in_netstat(table, &dest, None),
+            Some(RouteVia::Gateway {
+                addr: "192.0.2.2".parse().unwrap()
+            })
+        );
+        let scoped = RouteVia::ScopedGateway {
+            addr: "192.0.2.2".parse().unwrap(),
+            interface: "en0".into(),
+        };
+        assert_eq!(
+            existing_route_in_netstat(table, &dest, Some("en0")),
+            Some(scoped.clone())
+        );
+        assert_eq!(existing_route_in_netstat(table, &dest, Some("en2")), None);
+        for action in ["add", "delete"] {
+            assert_eq!(
+                build_args(action, &dest, &scoped).unwrap(),
+                [
+                    "-n",
+                    action,
+                    "-net",
+                    "default",
+                    "-ifscope",
+                    "en0",
+                    "192.0.2.2"
+                ]
+            );
+        }
+    }
+
     /// Restore the identical prefix: 0.0.0.0/1 matches 0/1; 0.0.0.0/0 matches default.
     #[test]
     fn existing_route_matches_only_the_exact_prefix() {
@@ -654,28 +711,31 @@ default            192.168.0.1        UGScg                 en0
 192.168.0/16       192.168.0.1        UGSc                  en0
 ";
         assert_eq!(
-            existing_route_in_netstat(table, &cidr("0.0.0.0/1")),
+            existing_route_in_netstat(table, &cidr("0.0.0.0/1"), None),
             Some(RouteVia::Interface {
                 name: "utun6".into()
             }),
             "0.0.0.0/1 must match 0/1 as an interface route",
         );
         assert_eq!(
-            existing_route_in_netstat(table, &cidr("128.0.0.0/1")),
+            existing_route_in_netstat(table, &cidr("128.0.0.0/1"), None),
             Some(RouteVia::Interface {
                 name: "utun6".into()
             }),
             "128.0.0.0/1 must match netstat's 128.0/1 spelling",
         );
         assert_eq!(
-            existing_route_in_netstat(table, &cidr("0.0.0.0/0")),
+            existing_route_in_netstat(table, &cidr("0.0.0.0/0"), None),
             Some(RouteVia::Gateway {
                 addr: "192.168.0.1".parse().unwrap()
             }),
             "only 0.0.0.0/0 matches default, which cannot be the previous route for 0.0.0.0/1",
         );
         // A different network must not match just because its prefix length is also /1.
-        assert_eq!(existing_route_in_netstat(table, &cidr("64.0.0.0/2")), None);
+        assert_eq!(
+            existing_route_in_netstat(table, &cidr("64.0.0.0/2"), None),
+            None
+        );
     }
 
     /// For host routes, an IP gateway yields Gateway, and link#/MAC entries yield Interface.
@@ -690,12 +750,12 @@ default            192.168.0.1        UGScg                 en0
 192.168.0.1        f8:ce:21:e5:36:2a  UHLWI                 en0   1194
 ";
         assert_eq!(
-            existing_route_in_netstat(table, &cidr("192.168.0.1/32")),
+            existing_route_in_netstat(table, &cidr("192.168.0.1/32"), None),
             Some(RouteVia::Interface { name: "en0".into() }),
             "link# denotes an interface route",
         );
         assert_eq!(
-            existing_route_in_netstat(table, &cidr("34.135.247.136/32")),
+            existing_route_in_netstat(table, &cidr("34.135.247.136/32"), None),
             Some(RouteVia::Gateway {
                 addr: "192.168.0.1".parse().unwrap()
             }),
@@ -711,7 +771,7 @@ Destination        Gateway            Flags        Netif Expire
 192.168.0.77       f8:ce:21:e5:36:2a  UHLWI                 en0   1194
 ";
         assert_eq!(
-            existing_route_in_netstat(table, &cidr("192.168.0.77/32")),
+            existing_route_in_netstat(table, &cidr("192.168.0.77/32"), None),
             None
         );
     }
@@ -725,12 +785,15 @@ Destination        Gateway            Flags        Netif Expire
 127                127.0.0.1          UCS                   lo0
 ";
         assert_eq!(
-            existing_route_in_netstat(table, &cidr("192.168.0.0/16")),
+            existing_route_in_netstat(table, &cidr("192.168.0.0/16"), None),
             None
         );
-        assert_eq!(existing_route_in_netstat("", &cidr("0.0.0.0/1")), None);
         assert_eq!(
-            existing_route_in_netstat("Routing tables\n\nInternet:\n", &cidr("0.0.0.0/1")),
+            existing_route_in_netstat("", &cidr("0.0.0.0/1"), None),
+            None
+        );
+        assert_eq!(
+            existing_route_in_netstat("Routing tables\n\nInternet:\n", &cidr("0.0.0.0/1"), None),
             None
         );
     }
@@ -750,14 +813,14 @@ default                                 fe80::1                         UGc     
 fe80::%en0/64                           link#4                          UCS               en0
 ";
         assert_eq!(
-            existing_route_in_netstat(table, &cidr("::/0")),
+            existing_route_in_netstat(table, &cidr("::/0"), None),
             Some(RouteVia::Gateway {
                 addr: "fe80::1".parse().unwrap()
             }),
         );
         // The fe80::%en0/64 interface route must not be replaced by ::/0.
         assert_eq!(
-            existing_route_in_netstat(table, &cidr("fe80::/10")),
+            existing_route_in_netstat(table, &cidr("fe80::/10"), None),
             None,
             "a /10 query must miss when only /64 exists",
         );
@@ -771,7 +834,7 @@ Destination        Gateway            Flags        Netif Expire
 198.18.0.0/15      utun6              USc                 utun6
 ";
         assert_eq!(
-            existing_route_in_netstat(table, &cidr("198.18.0.0/15")),
+            existing_route_in_netstat(table, &cidr("198.18.0.0/15"), None),
             Some(RouteVia::Interface {
                 name: "utun6".into()
             }),

@@ -18,7 +18,7 @@
 //!
 //! Try the listener after each line of core output and once more when both streams close.
 //! A core exit or startup timeout produces one failure per target.
-//! Probe nodes sequentially so simultaneous tests do not compete for CPU and uplink bandwidth.
+//! The caller bounds the number of simultaneous targets by limiting the batch size.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -68,7 +68,7 @@ pub struct ProbePlan {
 }
 
 /// Measures time to first byte through a node.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Prober {
     host: String,
     port: u16,
@@ -133,9 +133,12 @@ impl Prober {
         &self.url
     }
 
-    /// Launch a temporary core and probe each node. Return one measured or failed result with its timestamp
-    /// per target, in plan.targets order.
-    pub async fn run(&self, plan: &ProbePlan) -> Result<Vec<ProbeResult>, ErrorBody> {
+    /// Report each measurement as it finishes. Setup errors apply to the entire batch.
+    pub async fn run<F: std::future::Future<Output = ()>>(
+        &self,
+        plan: &ProbePlan,
+        mut report: impl FnMut(ProbeResult) -> F,
+    ) -> Result<(), ErrorBody> {
         if plan.targets.is_empty() {
             return Err(bad_request("No nodes to probe"));
         }
@@ -143,7 +146,7 @@ impl Prober {
             .await
             .map_err(|e| {
                 ErrorBody::new(
-                    ErrorCode::Io,
+                    ErrorCode::DatapathUnavailable,
                     format!(
                         "Cannot create probe working directory {}: {e}",
                         plan.working_dir.display()
@@ -164,16 +167,18 @@ impl Prober {
         }
         drop(tick_tx);
 
-        let results = match wait_until_ready(&mut child, plan, &mut ticks, &recent, READY_DEADLINE)
-            .await
-        {
-            Ok(()) => self.probe_targets(&plan.targets).await,
-            Err(error) => plan
-                .targets
-                .iter()
-                .map(|target| ProbeResult::failed(target.node_id.clone(), error.clone(), now_ms()))
-                .collect(),
-        };
+        let ready = wait_until_ready(&mut child, plan, &mut ticks, &recent, READY_DEADLINE).await;
+        if ready.is_ok() {
+            let mut tasks = tokio::task::JoinSet::new();
+            for target in &plan.targets {
+                let target = target.clone();
+                let prober = self.clone();
+                tasks.spawn(async move { prober.probe_one(&target).await });
+            }
+            while let Some(result) = tasks.join_next().await {
+                report(result.expect("probe task panicked")).await;
+            }
+        }
 
         // Terminate the temporary instance with SIGKILL. It has no state to flush; sending SIGTERM would
         // require a libc dependency.
@@ -182,16 +187,7 @@ impl Prober {
         for reader in readers {
             reader.abort();
         }
-        Ok(results)
-    }
-
-    async fn probe_targets(&self, targets: &[ProbeTarget]) -> Vec<ProbeResult> {
-        let mut results = Vec::with_capacity(targets.len());
-        // Probe one target at a time so contention on the shared uplink doesn't skew latency measurements.
-        for target in targets {
-            results.push(self.probe_one(target).await);
-        }
-        results
+        ready
     }
 
     /// Return one result per node. Preserve failures instead of reporting zero milliseconds.
@@ -424,7 +420,7 @@ fn spawn_core(plan: &ProbePlan) -> Result<Child, ErrorBody> {
 }
 
 /// Send the probe config to Xray on stdin and close the pipe. The batch is ready to start
-/// probing once a TCP connection to the first target's local SOCKS port succeeds.
+/// probing once a TCP connection to each local SOCKS port succeeds.
 ///
 /// Check the port after sending the config, on each output line, and once when both streams close.
 /// A single deadline covers startup and diagnostic collection.
@@ -448,21 +444,23 @@ async fn wait_until_ready(
                 return None;
             }
             return Some(Err(ErrorBody::new(
-                ErrorCode::Io,
+                ErrorCode::DatapathUnavailable,
                 format!("Failed to send probe configuration: {error}"),
             )));
         }
-        let addr = plan.targets[0].socks_addr;
-        if socks_is_connectable(addr).await || listener_ready_on_output(addr, ticks).await {
-            return Some(Ok(()));
+        for target in &plan.targets {
+            let addr = target.socks_addr;
+            if !socks_is_connectable(addr).await && !listener_ready_on_output(addr, ticks).await {
+                return None;
+            }
         }
-        None
+        Some(Ok(()))
     };
 
     tokio::select! {
         biased;
         status = child.wait() => {
-            let status = status.map_err(|e| ErrorBody::new(ErrorCode::Io, format!("Could not wait for probe core: {e}")))?;
+            let status = status.map_err(|e| ErrorBody::new(ErrorCode::DatapathUnavailable, format!("Could not wait for probe core: {e}")))?;
             let output = drain_recent(ticks, recent, deadline).await;
             Err(early_exit_error(status.code(), &output))
         }
@@ -588,40 +586,31 @@ mod tests {
         }
     }
 
-    /// Every target gets the core's exit status in request order, even if the config write fails.
     #[tokio::test]
-    async fn early_exit_reaches_every_target() {
+    async fn early_exit_reports_the_core_error_even_if_the_config_write_fails() {
         let mut plan = probe_plan("/usr/bin/false".into());
-        plan.targets.push(ProbeTarget {
-            node_id: NodeId::new("second"),
-            socks_addr: "127.0.0.1:0".parse().unwrap(),
-        });
-        // Exceed the pipe buffer so the early exit also interrupts the config write.
         plan.config_json = " ".repeat(1024 * 1024);
-        let results = Prober::new("http://127.0.0.1/")
-            .unwrap()
-            .run(&plan)
-            .await
-            .expect("launch the probe core");
-        assert_eq!(results.len(), plan.targets.len());
-        for (result, target) in results.iter().zip(&plan.targets) {
-            assert_eq!(result.node_id, target.node_id);
-            let error = result.error.as_ref().expect("false exits before readiness");
-            assert_eq!(error.code, ErrorCode::CoreExitedEarly);
-            assert_eq!(error.detail.as_ref().unwrap()["exit_code"], 1);
-        }
-    }
-
-    /// A missing executable fails at spawn, before any probe results are produced.
-    #[tokio::test]
-    async fn missing_probe_core_reports_datapath_unavailable() {
-        let plan = probe_plan("/dev/null/missing-xray".into());
         let error = Prober::new("http://127.0.0.1/")
             .unwrap()
-            .run(&plan)
+            .run(&plan, |_| async {
+                panic!("no measurements before readiness")
+            })
             .await
             .unwrap_err();
-        assert_eq!(error.code, ErrorCode::DatapathUnavailable);
+        assert_eq!(error.code, ErrorCode::CoreExitedEarly);
+        assert_eq!(error.detail.as_ref().unwrap()["exit_code"], 1);
+    }
+
+    #[tokio::test]
+    async fn local_setup_failures_report_datapath_unavailable() {
+        let prober = Prober::new("http://127.0.0.1/").unwrap();
+        let missing = probe_plan("/dev/null/missing-xray".into());
+        let mut bad_dir = probe_plan("/usr/bin/false".into());
+        bad_dir.working_dir = "/dev/null".into();
+        for plan in [missing, bad_dir] {
+            let error = prober.run(&plan, |_| async {}).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::DatapathUnavailable);
+        }
     }
 
     /// A process that stays alive without opening its listener should report a readiness timeout.

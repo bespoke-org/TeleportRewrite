@@ -5,6 +5,25 @@ import Testing
 
 @MainActor
 struct ConnectionModelTests {
+    @Test func pickerReadsCachedMeasurementsOnEachOpen() async throws {
+        let daemon = TestDaemon()
+        daemon.cachedProbes = #"[{"node_id":"oslo","ttfb_ms":42}]"#
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let model = ConnectionModel(client: daemon.client)
+        model.panelOpened()
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.catalog.list?.savedNodeID == "oslo" }
+        daemon.cachedProbes = #"[{"node_id":"oslo","error":{"code":"io","message":"timeout"}}]"#
+        #expect(model.catalog.list?.probes["oslo"]?.label == "42 ms")
+        #expect(model.catalog.list?.probes["warsaw"] == nil)
+        model.panelClosed()
+        model.panelOpened()
+        daemon.savedDestination("oslo")
+        try await waitUntil { if case .loaded = model.catalog { true } else { false } }
+        #expect(model.catalog.list?.probes["oslo"]?.label == "Failed")
+        #expect(daemon.commands.isEmpty)
+    }
+
     @Test(arguments: [false, true])
     func launchConnectsOnceWithTheMenuClosed(openBriefly: Bool) async throws {
         let daemon = TestDaemon()

@@ -20,6 +20,7 @@ pub(super) fn interrupted(code: Option<i32>) -> ErrorBody {
 
 impl Session {
     pub(super) async fn stop_core(&mut self) -> Result<(), ErrorBody> {
+        *self.shared.probe_interface.lock().await = None;
         let Some(core) = self.core.take() else {
             return Ok(());
         };

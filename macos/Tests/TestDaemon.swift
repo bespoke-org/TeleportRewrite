@@ -17,6 +17,7 @@ final class TestDaemon {
     private var server: Task<Void, Never>?
     private(set) var commands: [String] = []
     var dropNextHello = false
+    var cachedProbes: String?
 
     func listen(_ respond: @escaping @Sendable (NetworkConnection<TCP>) async throws -> Void)
         async throws
@@ -49,7 +50,11 @@ final class TestDaemon {
                 switch op {
                 case "hello":
                     if await self?.shouldDropHello() == true { return }
-                    payload = #"{"result":"hello","protocol_version":2,"capabilities":[]}"#
+                    let capabilities = await self?.cachedProbes == nil ? "[]" : #"["probe_cache"]"#
+                    payload =
+                        #"{"result":"hello","protocol_version":6,"capabilities":\#(capabilities)}"#
+                case "cached_probes":
+                    payload = #"{"result":"probes","results":\#(await self?.cachedProbes ?? "[]")}"#
                 case "subscribe": payload = #"{"result":"subscribed","topics":["state","notice"]}"#
                 case "status":
                     guard let (status, stream) = await self?.beginObservation() else { return }
@@ -70,7 +75,7 @@ final class TestDaemon {
                 case "get_settings":
                     var iterator = settings.stream.makeAsyncIterator()
                     if let outcome = await iterator.next() { try await reply(id, outcome: outcome) }
-                    return
+                    continue
                 case "patch_settings": payload = #"{"result":"ok"}"#
                 case "disconnect", "connect", "switch_node":
                     await self?.record(op)
@@ -96,7 +101,7 @@ final class TestDaemon {
                 }
                 try await reply(id, outcome: #"{"status":"ok","response":\#(payload)}"#)
                 switch op {
-                case "hello", "subscribe", "list_nodes": continue
+                case "hello", "subscribe", "list_nodes", "cached_probes": continue
                 default: return
                 }
             }

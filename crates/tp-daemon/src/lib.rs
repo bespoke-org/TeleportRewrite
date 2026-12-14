@@ -110,6 +110,7 @@ struct Shared {
     settings: Mutex<Settings>,
     logs: Mutex<VecDeque<LogLine>>,
     probe_lock: Mutex<()>,
+    probe_interface: Mutex<Option<String>>,
     subscriptions: Mutex<Vec<subs::SubscriptionRecord>>,
     started_at_ms: u64,
 }
@@ -191,6 +192,7 @@ impl Daemon {
             settings: Mutex::new(settings),
             logs: Mutex::new(VecDeque::new()),
             probe_lock: Mutex::new(()),
+            probe_interface: Mutex::new(None),
             subscriptions: Mutex::new(subscriptions),
             started_at_ms: now_ms(),
         });
@@ -274,6 +276,7 @@ impl BoundDaemon {
         let (session, mut task) = session::spawn(Arc::clone(&shared), tun, stopping);
         tokio::pin!(shutdown);
         let mut clients = tokio::task::JoinSet::new();
+        clients.spawn(shared.clone().schedule_probes());
         let outcome = loop {
             tokio::select! {
                 result = &mut task => break Some(result),

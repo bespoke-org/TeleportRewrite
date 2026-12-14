@@ -142,6 +142,18 @@ pub fn generate(input: &ConfigInputs) -> Result<String, ErrorBody> {
     serialize(root)
 }
 
+fn socket_options(proxy: &mut Value) -> Result<&mut Value, ErrorBody> {
+    let stream = &mut proxy["streamSettings"];
+    if !stream.is_null() && !stream.is_object() {
+        return Err(bad_request("Expected a streamSettings object"));
+    }
+    let sockopt = &mut stream["sockopt"];
+    if !sockopt.is_null() && !sockopt.is_object() {
+        return Err(bad_request("Expected a sockopt object"));
+    }
+    Ok(sockopt)
+}
+
 /// Generate a temporary probe config with one SOCKS inbound per node. Each inbound tag routes to one
 /// outbound, allowing independent probes without reconfiguration or restarts.
 ///
@@ -149,6 +161,7 @@ pub fn generate(input: &ConfigInputs) -> Result<String, ErrorBody> {
 pub fn generate_probe(
     outbounds: &[OutboundSpec],
     base_port: u16,
+    interface: Option<&str>,
 ) -> Result<(String, Vec<u16>), ErrorBody> {
     if outbounds.is_empty() {
         return Err(bad_request(
@@ -195,7 +208,11 @@ pub fn generate_probe(
             "inboundTag": [inbound_tag],
             "outboundTag": node_tag(&spec.node_id)
         }));
-        rendered.push(outbound_with_tag(spec)?);
+        let mut outbound = outbound_with_tag(spec)?;
+        if let Some(interface) = interface {
+            socket_options(&mut outbound)?["interface"] = json!(interface);
+        }
+        rendered.push(outbound);
     }
     rendered.push(json!({ "tag": DIRECT_TAG, "protocol": "freedom", "settings": {} }));
 
@@ -282,14 +299,7 @@ pub fn generate_tun(input: &TunConfigInputs) -> Result<String, ErrorBody> {
     if let Some((host, ips)) = &input.proxy_dns {
         // Keep the original name for TLS, REALITY and HTTP transports. Make only the
         // proxy dialer use the addresses resolved before system DNS moved into the TUN.
-        let stream = &mut proxy["streamSettings"];
-        if !stream.is_null() && !stream.is_object() {
-            return Err(bad_request("Expected a streamSettings object"));
-        }
-        let sockopt = &mut stream["sockopt"];
-        if !sockopt.is_null() && !sockopt.is_object() {
-            return Err(bad_request("Expected a sockopt object"));
-        }
+        let sockopt = socket_options(&mut proxy)?;
         sockopt["domainStrategy"] = json!("ForceIP");
         root.insert(
             "dns".into(),
@@ -660,10 +670,15 @@ mod tests {
     #[test]
     fn probe_gives_one_port_per_node_routed_to_its_own_tag() {
         let specs = vec![spec("a", "vless"), spec("b", "trojan")];
-        let (text, ports) = generate_probe(&specs, 21000).expect("generate probe configuration");
+        let (text, ports) =
+            generate_probe(&specs, 21000, Some("lo0")).expect("generate probe configuration");
         assert_eq!(ports, vec![21000, 21001]);
         let config: Value = serde_json::from_str(&text).expect("JSON");
 
+        for outbound in &config["outbounds"].as_array().unwrap()[..2] {
+            assert_eq!(outbound["streamSettings"]["sockopt"]["interface"], "lo0");
+        }
+        assert!(specs[0].outbound["streamSettings"]["sockopt"]["interface"].is_null());
         let inbounds = config["inbounds"].as_array().expect("inbounds");
         assert_eq!(inbounds.len(), 2);
         assert_eq!(inbounds[0]["port"], json!(21000));
@@ -679,9 +694,9 @@ mod tests {
 
     #[test]
     fn probe_refuses_overflow_and_empty_input() {
-        assert!(generate_probe(&[], 20000).is_err());
+        assert!(generate_probe(&[], 20000, None).is_err());
         let specs = vec![spec("a", "vless"), spec("b", "trojan")];
-        let err = generate_probe(&specs, 65535).expect_err("port overflow must fail");
+        let err = generate_probe(&specs, 65535, None).expect_err("port overflow must fail");
         assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
     }
 

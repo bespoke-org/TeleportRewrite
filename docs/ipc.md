@@ -11,7 +11,7 @@ For a standalone daemon, pass `--socket` before or after the command. The CLI on
 Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-endian payload length. The maximum payload is 1 MiB. The first request on every connection must be a hello.
 
 ```json
-{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":2}}
+{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":6}}
 ```
 
 1. Match each response to its request ID. A protocol version mismatch ends the connection. The hello response advertises capabilities. Clients should offer only supported operations.
@@ -21,6 +21,20 @@ Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-
 5. After losing the observation socket, reconnect, subscribe and fetch a fresh snapshot. Never replay a command merely because its reply was lost.
 
 Notices are broadcasts and omit the originating request ID. The Swift client checks the capabilities required for portal changes. It does not check sequence gaps. The [Rust client](../crates/tp-ipc/src/lib.rs) checks event sequences.
+
+## Portal latency
+
+With `probe_cache`, send `{"op":"cached_probes","node_ids":["n1"]}` for up to 256 IDs per request while loading the picker. This returns measurements without changing the queue or contacting portals. Separate replies keep the catalog within the frame size limit.
+
+The macOS menu reads a snapshot when the panel opens. To request a measurement explicitly, as `tp probe` does, subscribe to `probe` events and use `probe_nodes` with the `probe` capability. Events are shared and arrive in completion order. Match them by node ID.
+
+Every portal follows the same 24-hour interval, including failed probes. The background scheduler takes up to eight due portals per minute. It skips missed ticks after sleep. Opening or scrolling the picker leaves the schedule unchanged. Only an explicit probe can repeat a fresh measurement.
+
+The daemon keeps results in memory. Restarting it clears all measurements. Changing a portal’s configuration clears its previous result.
+
+Automatic probes pause during connection changes. While connected, Teleport binds the temporary Xray process’s portal connections to the physical interface selected during tunnel setup. This measures the direct path and exposes the uplink’s public IP to each portal provider, including providers you haven’t selected. Hostname resolution still uses the current resolver. During tunnel setup the helper adds one default route scoped to that physical interface. Other apps explicitly binding to that interface can also use it. Ordinary IPv4 traffic continues through the tunnel. If the bound route is unavailable, the daemon returns a local error without caching a portal failure, and the picker keeps the previous measurement.
+
+Checks send an HTTP request through each portal to `http://cp.cloudflare.com/generate_204` by default. For offline tests use synthetic loopback portals and a local target such as `--probe-url http://127.0.0.1:8080/`.
 
 ## Portal management
 

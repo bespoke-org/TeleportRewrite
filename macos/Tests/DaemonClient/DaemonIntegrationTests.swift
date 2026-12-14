@@ -30,7 +30,9 @@ struct DaemonIntegrationTests {
         let daemon = Process()
         let binary = try #require(ProcessInfo.processInfo.environment["TP_TEST_DAEMON"])
         daemon.executableURL = URL(filePath: binary)
-        daemon.arguments = ["--socket", socket, "--state-dir", directory.path]
+        daemon.arguments = [
+            "--socket", socket, "--state-dir", directory.path, "--probe-url", "http://127.0.0.1:1/",
+        ]
         try daemon.run()
         defer {
             if daemon.isRunning { daemon.terminate() }
@@ -48,6 +50,8 @@ struct DaemonIntegrationTests {
 
         let list = try await client.destinationList()
         #expect(list.savedNodeID == nil)
+        #expect(list.capabilities.contains(.probeCache))
+        #expect(list.probes.isEmpty)
         #expect(list.nodes.map(\.name) == ["Local"])
         let node = try #require(list.nodes.first)
         #expect(node.source?.id == "local")

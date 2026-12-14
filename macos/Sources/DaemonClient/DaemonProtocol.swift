@@ -14,6 +14,7 @@ struct DaemonRequest: Encodable, Sendable {
         var clientVersion: String?
         var protocolVersion: UInt32?
         var topics: [String]?
+        var nodeIDs: [String]?
         var source: Destination.Source?
         var patch: [String: String]?
         var nodeID: String?
@@ -27,6 +28,7 @@ struct DaemonRequest: Encodable, Sendable {
             case clientVersion = "client_version"
             case protocolVersion = "protocol_version"
             case nodeID = "node_id"
+            case nodeIDs = "node_ids"
         }
     }
 
@@ -43,6 +45,10 @@ struct DaemonRequest: Encodable, Sendable {
 
     static func listNodes(source: Destination.Source? = nil) -> Self {
         Self(id: 4, request: Body(op: "list_nodes", source: source))
+    }
+
+    static func cachedProbes(_ ids: [String]) -> Self {
+        Self(id: 17, request: Body(op: "cached_probes", nodeIDs: ids))
     }
 
     static func portal(_ change: PortalChange) -> Self {
@@ -81,7 +87,7 @@ struct DaemonRequest: Encodable, Sendable {
 }
 
 enum DaemonProtocol {
-    static let version: UInt32 = 2
+    static let version: UInt32 = 6
     static let maximumLength = 1_024 * 1_024
 
     static func payloadLength(_ prefix: Data) throws -> Int {
@@ -113,6 +119,7 @@ struct IncomingFrame: Decodable {
         case subscribed
         case status(ConnectionSnapshot)
         case nodes([Destination])
+        case probes([ProbeResult])
         case subscriptions([PortalSubscription])
         case settings(String?)
         case nodesImported([String])
@@ -120,7 +127,7 @@ struct IncomingFrame: Decodable {
         case ok, accepted
 
         private enum CodingKeys: String, CodingKey {
-            case result, topics, nodes, subscriptions, capabilities, ids, id
+            case result, results, topics, nodes, subscriptions, capabilities, ids, id
             case protocolVersion = "protocol_version"
             case selectedNode = "selected_node"
         }
@@ -137,6 +144,7 @@ struct IncomingFrame: Decodable {
                 self = .subscribed
             case "status":
                 self = .status(try ConnectionSnapshot(from: decoder))
+            case "probes": self = .probes(try values.decode([ProbeResult].self, forKey: .results))
             case "nodes":
                 self = .nodes(try values.decode([Destination].self, forKey: .nodes))
             case "subscriptions":

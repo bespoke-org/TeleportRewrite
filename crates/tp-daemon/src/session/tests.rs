@@ -41,6 +41,7 @@ impl Fixture {
         let mut config = daemon_config(tag);
         let socket = config.state_dir.join("h");
         config.xray_bin = config.state_dir.join("fake-xray");
+        config.probe_url = "http://127.0.0.1:1/".into();
         std::fs::write(
             &config.subscription_file,
             format!("trojan://test@{host}:443#first\ntrojan://test@127.0.0.1:444#second"),
@@ -50,6 +51,7 @@ impl Fixture {
             &config.xray_bin,
             r#"#!/bin/sh
 if [ "$1" = version ]; then echo fake-xray; exit 0; fi
+if [ "$5" = stdin: ]; then cat > probe-input.json; exit 1; fi
 exec python3 -c '
 import json, os, socket, sys
 api = next(i for i in json.load(open(sys.argv[1]))["inbounds"] if i["tag"] == "api")
@@ -223,6 +225,44 @@ fn failed_dns() -> Reply {
     Reply::Error {
         error: ErrorBody::new(ErrorCode::Io, "DNS restore failed"),
     }
+}
+
+#[tokio::test]
+async fn probe_another_portal_on_the_physical_uplink_while_connected() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("probe-uplink").await;
+        let owned = session("first");
+        let _child = f.connect(&owned).await;
+        let mut events = f.client.events();
+        let other = f.nodes[1].clone();
+        f.client
+            .request(Request::ProbeNodes {
+                node_ids: vec![other.clone()],
+            })
+            .await
+            .unwrap();
+        loop {
+            if let tp_contract::protocol::Event::Probe { result } = events.recv().await.unwrap() {
+                assert_eq!(result.node_id, other);
+                break;
+            }
+        }
+        let config: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(f.config.state_dir.join("probe-input.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config["outbounds"][0]["streamSettings"]["sockopt"]["interface"],
+            "en0"
+        );
+        assert_eq!(f.status().await.stage, Stage::Connected);
+        f.client.request(Request::Disconnect).await.unwrap();
+        write_response_frame(&mut f.down(&owned, false).await, &Reply::Ok).await;
+        f.wait_for(Stage::Disconnected).await;
+        f.finish().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

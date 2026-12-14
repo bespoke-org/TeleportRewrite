@@ -105,7 +105,8 @@ fn real_xray_accepts_the_probe_config() {
             outbound: outbound_b,
         },
     ];
-    let (config, ports) = generate_probe(&specs, 17600).expect("generate probe configuration");
+    let (config, ports) =
+        generate_probe(&specs, 17600, Some("lo0")).expect("generate probe configuration");
     assert_eq!(ports, vec![17600, 17601]);
     assert_xray_accepts(&config, "probe");
 }

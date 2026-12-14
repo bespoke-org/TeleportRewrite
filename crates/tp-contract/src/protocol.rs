@@ -52,6 +52,10 @@ pub enum Request {
     ProbeNodes {
         node_ids: Vec<NodeId>,
     },
+    /// Read cached measurements without scheduling work.
+    CachedProbes {
+        node_ids: Vec<NodeId>,
+    },
     GetSettings,
     PatchSettings {
         patch: SettingsPatch,
@@ -100,6 +104,9 @@ pub enum Response {
     Status(ConnectionView),
     Nodes {
         nodes: Vec<NodeView>,
+    },
+    Probes {
+        results: Vec<ProbeResult>,
     },
     Settings(SettingsView),
     Subscriptions {

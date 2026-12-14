@@ -56,6 +56,18 @@ package struct DaemonClient: Sendable {
             }
             var list = DestinationList(
                 nodes: nodes, savedNodeID: savedID, capabilities: capabilities)
+            // Keep these reads separate from the near-1 MiB catalog.
+            if !forManagement && capabilities.contains(.probeCache) {
+                for start in stride(from: 0, to: nodes.count, by: 256) {
+                    try Task.checkCancellation()
+                    let ids = nodes[start...].prefix(256).map(\.id)
+                    guard
+                        case .probes(let results) = try? await request(
+                            .cachedProbes(ids), on: connection)
+                    else { break }
+                    for result in results { list.probes[result.nodeID] = result }
+                }
+            }
             let needsHosts = nodes.contains { node in
                 guard let id = node.source?.id else { return false }
                 return id != "local"

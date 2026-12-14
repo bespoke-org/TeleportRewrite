@@ -152,7 +152,7 @@ mod tests {
         let error = super::super::install_routes(
             &mut sample(),
             &temp_state_dir("occupied-route"),
-            |_| {
+            |_, _| {
                 Ok(Some(RouteVia::Interface {
                     name: "utun5".into(),
                 }))
@@ -162,6 +162,61 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, tp_contract::error::ErrorCode::Conflict);
         assert_eq!(error.detail.unwrap()["reason"], "route_conflict");
+    }
+
+    #[test]
+    fn scoped_default_is_only_owned_when_added_and_is_optional() {
+        let dir = temp_state_dir("scoped-default");
+        let probe = InstalledRoute {
+            destination: Cidr::parse("0.0.0.0/0").unwrap(),
+            via: RouteVia::ScopedGateway {
+                addr: "192.0.2.1".parse().unwrap(),
+                interface: "en0".into(),
+            },
+            replaced: None,
+        };
+        for (lookup, fails) in [
+            (Ok(Some(probe.via.clone())), false),
+            (Err(tp_contract::error::internal("lookup failed")), false),
+            (Ok(None), true),
+            (Ok(None), false),
+        ] {
+            let mut snap = sample();
+            snap.installed_routes.clear();
+            snap.pending_routes.push(probe.clone());
+            let mut attempted = false;
+            super::super::install_routes(
+                &mut snap,
+                &dir,
+                |_, via| {
+                    if via == &probe.via {
+                        lookup.clone()
+                    } else {
+                        Ok(None)
+                    }
+                },
+                |_, via| {
+                    if via == &probe.via {
+                        attempted = true;
+                        assert!(load(&dir)
+                            .unwrap()
+                            .unwrap()
+                            .installed_routes
+                            .contains(&probe));
+                        if fails {
+                            return Err(tp_contract::error::internal("route unavailable"));
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(attempted, matches!(lookup, Ok(None)));
+            let recorded = load(&dir).unwrap().unwrap().installed_routes;
+            assert_eq!(recorded.len(), if attempted && !fails { 2 } else { 1 });
+            assert_eq!(recorded.contains(&probe), attempted && !fails);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// If the second add fails, recovery knows about the first and leaves a pre-existing route alone.
@@ -183,7 +238,8 @@ mod tests {
             dns: None,
             ..sample()
         };
-        let existing = |dest: &Cidr| Ok((*dest == routes[0].destination).then(|| via.clone()));
+        let existing =
+            |dest: &Cidr, _: &RouteVia| Ok((*dest == routes[0].destination).then(|| via.clone()));
         let mut attempted = Vec::new();
         let result = super::super::install_routes(&mut snap, &dir, existing, |dest, _| {
             assert_eq!(load(&dir).unwrap().unwrap().installed_routes, routes[1..]);

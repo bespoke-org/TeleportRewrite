@@ -510,15 +510,13 @@ async fn probe_reports_xray_diagnostic_for_config_on_stdin() {
             socks_addr: "127.0.0.1:0".parse().unwrap(),
         }],
     };
-    let results = tp_probe::Prober::new("http://127.0.0.1/")
+    let error = tp_probe::Prober::new("http://127.0.0.1/")
         .unwrap()
-        .run(&plan)
+        .run(&plan, |_| async {
+            panic!("invalid core produced a result")
+        })
         .await
-        .unwrap();
-    let error = results[0]
-        .error
-        .as_ref()
-        .expect("Xray must reject the unknown protocol");
+        .unwrap_err();
     assert_eq!(error.code, ErrorCode::CoreExitedEarly);
     let detail = error.detail.as_ref().expect("Xray exit details");
     let lines = detail["recent_output"].as_array().expect("Xray output");
@@ -637,6 +635,7 @@ async fn real_xray_end_to_end() {
         Capability::TunMode,
         Capability::Stats,
         Capability::Probe,
+        Capability::ProbeCache,
         Capability::Subscriptions,
         Capability::NodeImport,
         Capability::SubscriptionFetch,
@@ -871,6 +870,18 @@ async fn real_xray_end_to_end() {
             result.ttfb_ms.unwrap_or(0)
         );
     }
+
+    let Response::Probes { results: cached } = client
+        .request(Request::CachedProbes {
+            node_ids: vec![node1.clone(), node2.clone()],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected cached results")
+    };
+    assert_eq!(cached.len(), 2);
+    assert!(results.iter().all(|result| cached.contains(result)));
 
     // 12. Run three connect/disconnect cycles with a measured sample in each.
     // Regression test for independent API and SOCKS listener readiness. Waiting only for SOCKS

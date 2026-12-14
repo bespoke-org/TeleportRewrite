@@ -57,7 +57,8 @@ struct DestinationPicker: View {
             if let list = model.catalog.list {
                 let groups = DestinationGroups(list, names: model.portals.names)
                 DestinationMenu(
-                    nodes: groups.standalone, subscriptions: groups.subscriptions,
+                    probes: list.probes, nodes: groups.standalone,
+                    subscriptions: groups.subscriptions,
                     selectedID: selectedID, dismiss: { browsing = false }
                 ) { id in
                     browsing = false
@@ -109,6 +110,7 @@ extension Destination {
 }
 
 private struct DestinationMenu: View {
+    let probes: [String: ProbeResult]
     var title: String?
     let nodes: [Destination]
     var subscriptions: [DestinationGroups.Subscription] = []
@@ -143,7 +145,8 @@ private struct DestinationMenu: View {
                             } label: {
                                 row(
                                     duplicate ? node.detailedName : node.name,
-                                    selected: node.id == selectedID
+                                    selected: node.id == selectedID,
+                                    probe: probes[node.id]
                                 )
                                 .truncationMode(duplicate ? .middle : .tail)
                             }
@@ -174,7 +177,8 @@ private struct DestinationMenu: View {
                 ) {
                     if let source = expanded {
                         DestinationMenu(
-                            title: source.name, nodes: source.nodes, selectedID: selectedID,
+                            probes: probes, title: source.name, nodes: source.nodes,
+                            selectedID: selectedID,
                             dismiss: { expanded = nil }, choose: selectFromSubscription
                         ).id(source.id)
                     }
@@ -219,7 +223,7 @@ private struct DestinationMenu: View {
             .padding(.horizontal, 12)
     }
 
-    private func row(_ label: String, selected: Bool) -> some View {
+    private func row(_ label: String, selected: Bool, probe: ProbeResult?) -> some View {
         HStack(spacing: 8) {
             Text(verbatim: label).lineLimit(1)
             if selected {
@@ -228,9 +232,29 @@ private struct DestinationMenu: View {
                     .accessibilityHidden(true)
             }
             Spacer(minLength: 0)
+            MenuDetail(text: probe?.label ?? "")
+                .frame(width: 48, alignment: .trailing)
         }
         .padding(.horizontal, 12)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+extension ProbeResult {
+    var label: String {
+        milliseconds.map { "\($0) ms" } ?? "Failed"
+    }
+}
+
+private struct MenuDetail: View {
+    let text: String
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        Text(verbatim: text)
+            .font(.system(size: 11))
+            .monospacedDigit()
+            .opacity(contrast == .increased ? 1 : 0.5)
     }
 }
 
@@ -254,7 +278,7 @@ private struct SubscriptionButton: View {
                 Text(verbatim: source.name).lineLimit(1)
                 if selected { Image(systemName: "checkmark").font(.caption.weight(.semibold)) }
                 Spacer(minLength: 0)
-                Text("\(source.nodes.count)").monospacedDigit().foregroundStyle(.secondary)
+                MenuDetail(text: "\(source.nodes.count)")
             }.padding(.horizontal, 12)
         }
         .buttonStyle(.menuRow(height: height, active: active))
