@@ -1,13 +1,13 @@
 //! Parse Xray JSON subscriptions exported by self-hosted panels.
 //!
 //! Read Xray configuration JSON with a top-level outbounds list. These outbound objects already use Xray's
-//! field names. Preserve them as supplied except for tag, which tp-xrayconf assigns.
+//! field names. Single proxies get a generated tag. Groups keep their local tags and selectors.
 //!
 //! Skip freedom, blackhole and dns infrastructure outbounds; they cannot be selected as servers. Reject
 //! an unsupported profile as a unit so the picker never exposes individual balancer members.
 
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 
 use tp_contract::error::{bad_request, ErrorBody};
 
@@ -23,6 +23,11 @@ pub(crate) fn parse(body: &str) -> Result<(Vec<ParsedNode>, Option<String>), Err
     })?;
     match document {
         Value::Array(profiles) => parse_array(&profiles),
+        object if has_balancer(&object) => {
+            let node =
+                group(&object).ok_or_else(|| bad_request("Unsupported Xray balancer profile"))?;
+            Ok((vec![node], None))
+        }
         object => Ok((parse_object(&object)?, None)),
     }
 }
@@ -34,7 +39,7 @@ fn parse_array(profiles: &[Value]) -> Result<(Vec<ParsedNode>, Option<String>), 
     let mut first_by_id = HashMap::new();
     let mut skipped = Vec::new();
     for (index, profile) in profiles.iter().enumerate() {
-        let Some(node) = single_proxy(profile) else {
+        let Some(node) = parse_profile(profile) else {
             skipped.push(index + 1);
             continue;
         };
@@ -68,12 +73,19 @@ fn parse_array(profiles: &[Value]) -> Result<(Vec<ParsedNode>, Option<String>), 
     Ok((nodes, warning))
 }
 
-fn single_proxy(profile: &Value) -> Option<ParsedNode> {
-    if profile
+fn has_balancer(profile: &Value) -> bool {
+    profile
         .pointer("/routing/balancers")
         .is_some_and(|b| b.as_array().is_none_or(|a| !a.is_empty()))
-    {
-        return None;
+        || profile
+            .pointer("/routing/rules")
+            .and_then(Value::as_array)
+            .is_some_and(|rules| rules.iter().any(|rule| rule.get("balancerTag").is_some()))
+}
+
+fn parse_profile(profile: &Value) -> Option<ParsedNode> {
+    if has_balancer(profile) {
+        return group(profile);
     }
     let remarks = display_name(profile.get("remarks"));
     let mut proxy = None;
@@ -89,6 +101,218 @@ fn single_proxy(profile: &Value) -> Option<ParsedNode> {
         }
     }
     proxy
+}
+
+fn prefixes(value: &Value) -> Option<Vec<&str>> {
+    let selectors: Vec<_> = value
+        .as_array()?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<_>>()?;
+    // Xray matches prefixes against every outbound in the process, including the local API.
+    if selectors.is_empty()
+        || selectors
+            .iter()
+            .any(|s| "api".starts_with(s) || "direct".starts_with(s))
+    {
+        return None;
+    }
+    Some(selectors)
+}
+
+// Xray matches JSON keys without regard to case. Do not let a second spelling override
+// a validated selector, fallback, protocol or probe destination.
+fn canonical_keys(value: &Value, names: &[&str]) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields.keys().all(|key| {
+            names
+                .iter()
+                .all(|name| key == name || !key.eq_ignore_ascii_case(name))
+        })
+    })
+}
+
+fn group(profile: &Value) -> Option<ParsedNode> {
+    let routing = &profile["routing"];
+    let [balancer] = routing["balancers"].as_array()?.as_slice() else {
+        return None;
+    };
+    let tag = balancer["tag"].as_str().filter(|s| valid_label(s))?;
+    let rules = routing["rules"].as_array()?;
+    let (last, earlier) = rules.split_last()?;
+    if !canonical_keys(balancer, &["tag", "selector", "strategy", "fallbackTag"])
+        || balancer
+            .get("strategy")
+            .is_some_and(|s| !canonical_keys(s, &["type", "settings"]))
+        || last["balancerTag"] != tag
+        || !matches!(last["network"].as_str(), Some("tcp,udp" | "udp,tcp"))
+        || !last
+            .as_object()?
+            .keys()
+            .all(|k| matches!(k.as_str(), "type" | "network" | "balancerTag" | "ruleTag"))
+        || earlier.iter().any(|r| r.get("balancerTag").is_some())
+    {
+        return None;
+    }
+    let selectors = prefixes(&balancer["selector"])?;
+    let fallback = balancer
+        .get("fallbackTag")
+        .map_or(Some(""), Value::as_str)?;
+    let strategy = balancer
+        .pointer("/strategy/type")
+        .map_or(Some("random"), Value::as_str)?;
+    let needs_health = match strategy.to_ascii_lowercase().as_str() {
+        "leastload" | "leastping" => true,
+        "roundrobin" | "random" => !fallback.is_empty(),
+        _ => return None,
+    };
+
+    let mut members = Vec::new();
+    let mut tags = HashSet::new();
+    let mut endpoints = Vec::new();
+    let mut selected = false;
+    for outbound in profile["outbounds"].as_array()? {
+        let name = outbound["tag"].as_str().unwrap_or_default();
+        if !name.is_empty() && !tags.insert(name) {
+            return None;
+        }
+        let matches = selectors.iter().any(|s| name.starts_with(s));
+        let protocol = outbound["protocol"].as_str()?.to_ascii_lowercase();
+        if infrastructure(&protocol) {
+            if matches || (!fallback.is_empty() && name == fallback) {
+                return None;
+            }
+            continue;
+        }
+        if !valid_label(name)
+            || matches!(name, "api" | "direct")
+            || earlier.iter().any(|rule| rule["outboundTag"] == name)
+        {
+            return None;
+        }
+        let endpoint = member_endpoint(outbound, &protocol)?;
+        // Xray defaults to its first outbound when no fallback is configured.
+        if matches || name == fallback || (fallback.is_empty() && members.is_empty()) {
+            selected |= matches;
+            endpoints.push(endpoint);
+            members.push(outbound);
+        }
+    }
+    if !selected || members.len() > 64 || (!fallback.is_empty() && !tags.contains(fallback)) {
+        return None;
+    }
+
+    // Store a portable Xray fragment. Listeners, API, DNS and ordinary routing remain local.
+    let mut outbound =
+        json!({"outbounds": members, "routing": {"balancers": [balancer], "rules": [last]}});
+    add_observer(profile, &members, needs_health, &mut outbound)?;
+    let name = display_name(profile.get("remarks")).unwrap_or(tag);
+    endpoints.sort_unstable();
+    Some(ParsedNode {
+        id: node_id("balancer", &endpoints.join(","), 0, name),
+        name: name.to_owned(),
+        protocol: "balancer".into(),
+        endpoint: if members.len() == 1 {
+            "1 server".into()
+        } else {
+            format!("{} servers", members.len())
+        },
+        outbound,
+    })
+}
+
+fn add_observer(
+    profile: &Value,
+    members: &[&Value],
+    needs_health: bool,
+    outbound: &mut Value,
+) -> Option<()> {
+    let observer = match (profile.get("burstObservatory"), profile.get("observatory")) {
+        (Some(burst), None) => {
+            let ping = &burst["pingConfig"];
+            if !canonical_keys(burst, &["pingConfig", "subjectSelector"])
+                || !canonical_keys(
+                    ping,
+                    &["sampling", "httpMethod", "destination", "connectivity"],
+                )
+                || ping
+                    .get("sampling")
+                    .is_some_and(|n| n.as_u64().is_none_or(|n| n > 64))
+                || ping
+                    .get("httpMethod")
+                    .is_some_and(|m| m != "HEAD" && m != "GET")
+            {
+                return None;
+            }
+            Some(("burstObservatory", burst))
+        }
+        (None, Some(observer)) if canonical_keys(observer, &["subjectSelector", "probeURL"]) => {
+            Some(("observatory", observer))
+        }
+        (None, None) if !needs_health => None,
+        _ => return None,
+    };
+    if let Some((key, observer)) = observer {
+        let subjects = prefixes(&observer["subjectSelector"])?;
+        if !members
+            .iter()
+            .filter_map(|m| m["tag"].as_str())
+            .any(|tag| subjects.iter().any(|s| tag.starts_with(s)))
+        {
+            return None;
+        }
+        outbound[key] = observer.clone();
+    }
+    Some(())
+}
+
+// A member must have one independent dial destination. Xray accepts alternate key
+// casing and gives a flat settings.address precedence over vnext/servers.
+fn member_endpoint(member: &Value, protocol: &str) -> Option<String> {
+    let settings = &member["settings"];
+    if !canonical_keys(member, &["tag", "protocol", "settings", "streamSettings"])
+        || !canonical_keys(settings, &["address", "port", "vnext", "servers"])
+        || forbidden_dial_options(member)
+    {
+        return None;
+    }
+    if protocol != "hysteria" {
+        let list = if matches!(protocol, "vless" | "vmess") {
+            "vnext"
+        } else {
+            "servers"
+        };
+        let [server] = settings[list].as_array()?.as_slice() else {
+            return None;
+        };
+        if settings.get("address").is_some() || !canonical_keys(server, &["address", "port"]) {
+            return None;
+        }
+    }
+    let (host, port) = endpoint_from_settings(member, protocol).ok()?;
+    let endpoint = endpoint_of(host, port);
+    valid_label(&endpoint).then_some(endpoint)
+}
+
+fn forbidden_dial_options(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields.iter().any(|(k, v)| {
+            if v.is_null() || v == "" {
+                return false;
+            }
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "proxysettings" | "dialerproxy" | "downloadsettings" | "masterkeylog"
+            ) || forbidden_dial_options(v)
+        })
+    })
+}
+
+/// Resolve a group member using the same endpoint rules as subscription import.
+pub fn member_host(member: &Value) -> Option<&str> {
+    let protocol = member["protocol"].as_str()?.to_ascii_lowercase();
+    let (host, _) = endpoint_from_settings(member, &protocol).ok()?;
+    Some(host.trim_matches(['[', ']']))
 }
 
 fn display_name(value: Option<&Value>) -> Option<&str> {
@@ -133,20 +357,20 @@ fn parse_object(document: &Value) -> Result<Vec<ParsedNode>, ErrorBody> {
     Ok(nodes)
 }
 
+fn infrastructure(protocol: &str) -> bool {
+    matches!(protocol, "freedom" | "blackhole" | "dns")
+}
+
 fn convert(outbound: &Value, name: &str) -> Result<Option<ParsedNode>, String> {
     let protocol = outbound
         .get("protocol")
         .and_then(Value::as_str)
         .ok_or("outbound is missing protocol")?
         .to_ascii_lowercase();
-    if matches!(protocol.as_str(), "freedom" | "blackhole" | "dns") {
+    if infrastructure(&protocol) {
         return Ok(None);
     }
     let (address, port) = endpoint_from_settings(outbound, &protocol)?;
-    let port = u16::try_from(port).map_err(|_| format!("port out of range: {port}"))?;
-    if port == 0 || address.trim().is_empty() {
-        return Err("invalid server address or port".to_string());
-    }
     let name = if name.trim().is_empty() {
         format!("{address}:{port}")
     } else {
@@ -160,16 +384,19 @@ fn convert(outbound: &Value, name: &str) -> Result<Option<ParsedNode>, String> {
     }
 
     Ok(Some(ParsedNode {
-        id: node_id(&protocol, &address, port, &name),
+        id: node_id(&protocol, address, port, &name),
         name,
         protocol,
-        endpoint: endpoint_of(&address, port),
+        endpoint: endpoint_of(address, port),
         outbound: content,
     }))
 }
 
 /// Hysteria has one flat endpoint. Other protocols use the first vnext or servers entry.
-fn endpoint_from_settings(outbound: &Value, protocol: &str) -> Result<(String, u64), String> {
+fn endpoint_from_settings<'a>(
+    outbound: &'a Value,
+    protocol: &str,
+) -> Result<(&'a str, u16), String> {
     let settings = outbound
         .get("settings")
         .ok_or("outbound is missing settings")?;
@@ -189,12 +416,15 @@ fn endpoint_from_settings(outbound: &Value, protocol: &str) -> Result<(String, u
     let address = first
         .get("address")
         .and_then(Value::as_str)
-        .ok_or("server is missing address")?
-        .to_string();
+        .ok_or("server is missing address")?;
     let port = first
         .get("port")
         .and_then(Value::as_u64)
         .ok_or("server is missing port")?;
+    let port = u16::try_from(port).map_err(|_| format!("port out of range: {port}"))?;
+    if port == 0 || address.trim().is_empty() {
+        return Err("invalid server address or port".to_string());
+    }
     Ok((address, port))
 }
 

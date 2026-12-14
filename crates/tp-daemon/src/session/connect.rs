@@ -3,6 +3,7 @@
 use super::{Core, Session};
 use crate::network::Uplink;
 use crate::{catalog::PortalSource, helper::HelperClient, logs, now_ms};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
@@ -30,48 +31,86 @@ const TUN_DNS_SERVER: &str = "1.1.1.1";
 // TODO: Decide whether to tunnel or block IPv6. These routes leave IPv6 on the uplink.
 const TUN_DEFAULT_ROUTES: &[&str] = &["0.0.0.0/1", "128.0.0.0/1"];
 
+#[derive(Default)]
 struct ProxyRoutes {
     bypass: Vec<String>,
-    dns: Option<(String, Vec<IpAddr>)>,
+    dns: BTreeMap<String, Vec<IpAddr>>,
 }
 
-/// Resolve once on the physical uplink. After route commit, even resolving the server name
-/// through system DNS would require a working connection to that same server.
-async fn proxy_routes(endpoint: &str) -> Result<ProxyRoutes, ErrorBody> {
-    let addresses = tokio::net::lookup_host(endpoint).await.map_err(|error| {
-        ErrorBody::new(
-            ErrorCode::DatapathUnavailable,
-            format!("Could not resolve the proxy endpoint: {error}"),
-        )
-    })?;
-    let mut ips: Vec<_> = addresses.map(|a| a.ip()).collect();
-    ips.sort_unstable();
-    ips.dedup();
-    if ips.is_empty() {
-        return Err(ErrorBody::new(
-            ErrorCode::DatapathUnavailable,
-            "The proxy hostname resolved to no addresses",
-        ));
-    }
-
-    // IPv6 traffic is already outside the two IPv4 half-default routes.
-    let mut bypass = Vec::new();
-    for address in &ips {
-        if let IpAddr::V4(ip) = address {
-            if !ip.is_loopback() && !ip.is_link_local() {
-                bypass.push(format!("{ip}/32"));
-            }
-        }
-    }
-    let dns = if endpoint.parse::<SocketAddr>().is_ok() {
-        None
+/// Resolve each distinct host once, before system DNS moves into the tunnel. Lookups run
+/// together so a group of unreachable servers costs one resolver timeout.
+async fn proxy_routes(
+    spec: &OutboundSpec,
+    endpoint: &str,
+) -> Result<(OutboundSpec, ProxyRoutes), ErrorBody> {
+    let mut selected = spec.clone();
+    let mut routes = ProxyRoutes::default();
+    let hosts = if spec.is_group() {
+        spec.outbound["outbounds"]
+            .as_array()
+            .ok_or_else(|| bad_request("Missing balancer members"))?
+            .iter()
+            .map(tp_subs::member_host)
+            .collect::<Option<BTreeSet<_>>>()
+            .ok_or_else(|| bad_request("Missing member address"))?
     } else {
         let (host, _) = endpoint
             .rsplit_once(':')
             .ok_or_else(|| bad_request("Missing proxy port"))?;
-        Some((host.to_owned(), ips))
+        BTreeSet::from([host.trim_matches(['[', ']'])])
     };
-    Ok(ProxyRoutes { bypass, dns })
+    let mut lookups = tokio::task::JoinSet::new();
+    for host in hosts {
+        let host = host.to_owned();
+        lookups.spawn(async move {
+            let ips = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map(|addresses| addresses.map(|a| a.ip()).collect::<Vec<_>>());
+            (host, ips)
+        });
+    }
+    while let Some(result) = lookups.join_next().await {
+        let (host, Ok(mut ips)) = result.map_err(|_| internal("Proxy DNS task failed"))? else {
+            continue;
+        };
+        ips.sort_unstable();
+        ips.dedup();
+        if !ips.is_empty() {
+            routes.dns.insert(host, ips);
+        }
+    }
+    if routes.dns.is_empty() {
+        return Err(ErrorBody::new(
+            ErrorCode::DatapathUnavailable,
+            "Could not resolve any proxy endpoint",
+        ));
+    }
+    if selected.is_group() {
+        // Prune only this attempt. Recovery and reconnect must retry every saved member.
+        let profile = &mut selected.outbound;
+        let fallback = profile["routing"]["balancers"][0]["fallbackTag"].clone();
+        let members = profile["outbounds"].as_array_mut().unwrap();
+        members.retain(|member| {
+            tp_subs::member_host(member).is_some_and(|h| routes.dns.contains_key(h))
+        });
+        if fallback.as_str().is_some_and(|tag| !tag.is_empty())
+            && !members.iter().any(|m| m["tag"] == fallback)
+        {
+            profile["routing"]["balancers"][0]["fallbackTag"] = members[0]["tag"].clone();
+        }
+    }
+    // IPv6 is already outside the two IPv4 half-default routes.
+    for address in routes.dns.values().flatten() {
+        if let IpAddr::V4(ip) = address {
+            if !ip.is_loopback() && !ip.is_link_local() {
+                routes.bypass.push(format!("{ip}/32"));
+            }
+        }
+    }
+    routes.bypass.sort_unstable();
+    routes.bypass.dedup();
+    routes.dns.retain(|host, _| host.parse::<IpAddr>().is_err());
+    Ok((selected, routes))
 }
 
 struct Tunnel {
@@ -90,10 +129,7 @@ impl Session {
         let started = now_ms();
         let node_id = node_id.clone();
         self.shared
-            .log_daemon(
-                LogLevel::Info,
-                format!("Connecting to node {node_id} ({mode:?})"),
-            )
+            .log_daemon(LogLevel::Info, format!("Connecting ({mode:?})"))
             .await;
         let settings = self.shared.settings_view().await;
         let socks_addr = parse_loopback_addr(&settings.socks_listen, "SOCKS listen address")?;
@@ -193,7 +229,7 @@ impl Session {
             .log_daemon(
                 LogLevel::Info,
                 format!(
-                    "Connected to {node_id} (PID {pid}, ready in {}ms)",
+                    "Connected (PID {pid}, ready in {}ms)",
                     ready.ready_at_ms.saturating_sub(started)
                 ),
             )
@@ -218,9 +254,9 @@ impl Session {
         expected: Option<&Uplink>,
     ) -> Result<(Tunnel, OwnedFd), ErrorBody> {
         let mut delays = [2, 5].into_iter();
-        let (proxy, mut helper, physical_interface, gateway) = loop {
+        let ((selected, proxy), mut helper, physical_interface, gateway) = loop {
             let discovery = async {
-                let proxy = proxy_routes(endpoint).await?;
+                let proxy = proxy_routes(&selected, endpoint).await?;
                 let mut helper = HelperClient::connect_for_tun(&self.tun.socket).await?;
                 let (interface, gateway) = helper.discover_physical().await?;
                 if expected.is_some_and(|path| {
@@ -334,4 +370,46 @@ fn api_addr_for(socks: SocketAddr) -> Result<SocketAddr, ErrorBody> {
         .checked_add(1)
         .ok_or_else(|| bad_request("SOCKS port + 1 overflows. Choose a lower port."))?;
     Ok(SocketAddr::new(socks.ip(), port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tp_contract::model::NodeId;
+
+    #[tokio::test]
+    async fn group_routes_are_unique_and_pruning_only_affects_this_connection() {
+        let member = |tag: &str, host: &str| {
+            json!({
+                "tag":tag, "protocol":"trojan", "settings":{"servers":[{"address":host,"port":443}]}
+            })
+        };
+        // Embedded NUL fails locally without sending a DNS query.
+        let bad = member("pool-4", "bad\0name");
+        let mut spec = OutboundSpec {
+            node_id: NodeId::new("test"),
+            outbound: json!({
+                "outbounds":[member("pool-0","192.0.2.1"), member("pool-1","192.0.2.1"),
+                    member("pool-2","192.0.2.2"),member("pool-3","localhost"),bad],
+                "routing":{"balancers":[{"tag":"auto","selector":["pool-"],"fallbackTag":"pool-4"}]}
+            }),
+        };
+        let (live, routes) = proxy_routes(&spec, "5 servers").await.unwrap();
+        assert_eq!(routes.bypass, ["192.0.2.1/32", "192.0.2.2/32"]);
+        assert_eq!(routes.dns.len(), 1);
+        assert!(routes.dns["localhost"].iter().all(IpAddr::is_loopback));
+        assert_eq!(live.outbound["outbounds"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            live.outbound["routing"]["balancers"][0]["fallbackTag"],
+            "pool-0"
+        );
+        assert_eq!(
+            spec.outbound["routing"]["balancers"][0]["fallbackTag"],
+            "pool-4"
+        );
+        assert_eq!(spec.outbound["outbounds"].as_array().unwrap().len(), 5);
+        spec.outbound["outbounds"] = json!([bad]);
+        assert!(proxy_routes(&spec, "1 server").await.is_err());
+    }
 }

@@ -1,7 +1,6 @@
 //! End-to-end test with an HTTP origin, Xray server, daemon and SOCKS5 request.
 //! The origin uses a real socket, VLESS and Hysteria 2 run over loopback, the daemon speaks AF_UNIX IPC, and
-//! StatsService provides the byte counts. All waits use events and deadlines without polling or
-//! sleeps.
+//! StatsService provides the byte counts. Xray health transitions are observed over SOCKS.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -9,7 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::broadcast::error::RecvError;
 use tp_contract::error::{ErrorBody, ErrorCode};
@@ -365,6 +365,64 @@ fn profile(name: &str, user: &str, port: u16) -> serde_json::Value {
             }]}
         }]
     })
+}
+
+fn balanced_profile(member_port: u16, fallback_port: u16, origin: SocketAddr) -> serde_json::Value {
+    let mut fallback = profile("Backup", UUID_1, fallback_port)["outbounds"][0].take();
+    fallback["tag"] = json!("backup");
+    json!({
+        "remarks": "Automatic", "outbounds": [
+            {"protocol":"http", "tag":"pool-1", "settings":{"servers":[{"address":"127.0.0.1", "port":member_port}]}},
+            fallback
+        ],
+        "routing": {
+            "rules":[{"type":"field", "network":"tcp,udp", "balancerTag":"auto"}],
+            "balancers":[{"tag":"auto","selector":["pool-"],"fallbackTag":"backup",
+                "strategy":{"type":"leastLoad","settings":{"expected":1,"maxRTT":"150ms"}}}]
+        },
+        "observatory":{"subjectSelector":["pool-"],"probeURL":format!("http://{origin}/health"),"probeInterval":"100ms"}
+    })
+}
+
+// This HTTP CONNECT member returns a distinct body. Delay only its health checks,
+// so a slow member remains reachable and choosing it by mistake is observable.
+async fn controlled_member() -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let delay = Arc::new(AtomicUsize::new(0));
+    let latency = delay.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let delay = latency.load(Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                for connect in [true, false] {
+                    let mut line = String::new();
+                    while let Ok(n) = stream.read_line(&mut line).await {
+                        if n == 0 {
+                            return;
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if line.starts_with("GET /health") || line.starts_with("HEAD /health") {
+                            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+                        }
+                        line.clear();
+                    }
+                    if connect {
+                        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                    }
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npool",
+                    )
+                    .await;
+            });
+        }
+    });
+    (port, delay, task)
 }
 
 /// Control-plane daemon fixture. It never connects, so no Xray binary is required.
@@ -1003,6 +1061,90 @@ async fn real_xray_end_to_end() {
         assert_eq!(result.error.as_ref().unwrap().code, ErrorCode::Io);
     }
 
+    // Exercise Xray's actual health selection and fallback on new connections in one session.
+    let (port, delay, member) = controlled_member().await;
+    let group = balanced_profile(port, server_port, origin_addr);
+    let Response::NodesImported { ids } = client
+        .request(Request::ImportNodes {
+            payload: json!([group]).to_string(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected group")
+    };
+    assert_eq!(ids.len(), 1);
+    client
+        .request(Request::Connect {
+            node_id: ids[0].clone(),
+            mode: RunMode::Proxy,
+        })
+        .await
+        .unwrap();
+    wait_for_stage(&mut events, Stage::Connected, CONNECT_DEADLINE).await;
+    for (latency, expected) in [
+        (0, b"pool".to_vec()),
+        (350, expected_payload()),
+        (0, b"pool".to_vec()),
+    ] {
+        delay.store(latency, Ordering::Relaxed);
+        tokio::time::timeout(CONNECT_DEADLINE, async {
+            let mut interval = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                if socks5_get(socks_addr, "127.0.0.1", origin_addr.port(), "/data").await
+                    == expected
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Xray did not switch to the expected member");
+        if latency != 0 {
+            tokio::time::timeout(CONNECT_DEADLINE, udp_round_trip(socks_addr, &udp_origin))
+                .await
+                .expect("UDP fallback");
+        }
+    }
+    client.request(Request::Disconnect).await.unwrap();
+    wait_for_stage(&mut events, Stage::Disconnected, STOP_DEADLINE).await;
+    // The listener can become ready before the first burst observation. A dead
+    // fallback must not poison the cache while a healthy member is warming up.
+    delay.store(300, Ordering::Relaxed);
+    let mut cold = balanced_profile(port, free_port_pair(), origin_addr);
+    cold.as_object_mut().unwrap().remove("observatory");
+    cold["remarks"] = json!("Cold start");
+    cold["routing"]["balancers"][0]["strategy"]["settings"]["maxRTT"] = json!("2s");
+    cold["burstObservatory"] = json!({"subjectSelector":["pool-"],"pingConfig":{
+        "destination":format!("http://{origin_addr}/health"), "timeout":"2s","sampling":1
+    }});
+    let Response::NodesImported { ids: cold_ids } = client
+        .request(Request::ImportNodes {
+            payload: cold.to_string(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected group")
+    };
+    client
+        .request(Request::ProbeNodes { node_ids: cold_ids })
+        .await
+        .unwrap();
+    let results = wait_for_probes(&mut events, 1, PROBE_DEADLINE).await;
+    assert!(results[0].ttfb_ms.is_some(), "{results:?}");
+    member.abort();
+    // With the member offline, the separate probe process should still reach the fallback.
+    client
+        .request(Request::ProbeNodes {
+            node_ids: vec![ids[0].clone(), node1.clone()],
+        })
+        .await
+        .unwrap();
+    let results = wait_for_probes(&mut events, 2, PROBE_DEADLINE).await;
+    assert!(results.iter().all(|r| r.ttfb_ms.is_some()), "{results:?}");
+
     // 12. Run three connect/disconnect cycles with a measured sample in each.
     // Regression test for independent API and SOCKS listener readiness. Waiting only for SOCKS
     // allowed a refused stats connection to leave an entire session without measurements.
@@ -1243,7 +1385,7 @@ async fn remote_subscription_add_list_and_refresh() {
 async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
     let (origin, _) = subscription_responses(|index| {
         let first = profile("First", UUID_1, 443);
-        let second = profile("Second", UUID_2, 443);
+        let second = balanced_profile(8443, 443, "127.0.0.1:80".parse().unwrap());
         let unsupported = serde_json::json!({"outbounds":[{"protocol":"secret"}]});
         let body = match index {
             0 => serde_json::json!([first, unsupported, second]),
@@ -1259,7 +1401,7 @@ async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
     assert_eq!(nodes.len(), 2);
     let selected = nodes
         .iter()
-        .find(|n| n.name == "Second")
+        .find(|n| n.name == "Automatic")
         .unwrap()
         .id
         .clone();
@@ -1268,7 +1410,7 @@ async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
     client.request(refresh()).await.unwrap();
     let refreshed = list_nodes(client).await;
     assert_eq!(refreshed.len(), 2);
-    assert_eq!(refreshed[0].name, "Second");
+    assert_eq!(refreshed[0].name, "Automatic");
     assert_eq!(refreshed[0].id, selected);
     let view = &list_subscriptions(client).await[0];
     assert_eq!(view.node_count, 2);

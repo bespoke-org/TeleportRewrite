@@ -29,6 +29,8 @@ mod stream;
 mod uri;
 mod xray_json;
 
+pub use xray_json::member_host;
+
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::Serialize;
@@ -48,7 +50,7 @@ pub enum SubscriptionFormat {
 /// Parsed subscription node.
 ///
 /// The ID uses the stable derivation above. The endpoint brackets IPv6 hosts. The outbound
-/// contains the Xray protocol, settings and streamSettings. tp-xrayconf assigns its `node-<id>` tag.
+/// holds a single proxy or a self-contained Xray balancer profile with tagged members.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ParsedNode {
     pub id: NodeId,
