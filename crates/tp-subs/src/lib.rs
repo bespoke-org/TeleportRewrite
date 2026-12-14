@@ -10,13 +10,12 @@
 //! | [`SubscriptionFormat::UriList`] | One VMess/SS/Trojan/VLESS share link per line |
 //! | [`SubscriptionFormat::Base64UriList`] | Base64-encoded share link list |
 //! | [`SubscriptionFormat::ClashYaml`] | Clash/Mihomo proxies list |
-//! | [`SubscriptionFormat::XrayJson`] | Top-level JSON with outbounds |
+//! | [`SubscriptionFormat::XrayJson`] | Xray object or array of profiles |
 //!
 //! ## Rejecting malformed entries (I2)
 //!
-//! The old parser warned and skipped invalid lines, making missing nodes hard to identify. Return
-//! InvalidRequest with a line number or entry index and the original fragment. The caller can reject the
-//! import or ask the user to fix the subscription.
+//! Xray arrays contain independent profiles. Report skipped positions without including provider
+//! data. Other formats remain strict and fail on the first invalid entry.
 //!
 //! ## Stable NodeId derivation
 //!
@@ -65,6 +64,7 @@ pub struct ParsedNode {
 pub struct Subscription {
     pub format: SubscriptionFormat,
     pub nodes: Vec<ParsedNode>,
+    pub warning: Option<String>,
     pub announcement: Option<String>,
     pub profile_title: Option<String>,
     pub usage: Option<SubscriptionUsage>,
@@ -82,7 +82,12 @@ pub fn parse(body: impl AsRef<[u8]>) -> Result<Subscription, ErrorBody> {
     // Inspect valid lines for format detection. Each parser validates all non-notice bytes.
     let mut lines = feed_lines(body).filter_map(|line| std::str::from_utf8(line).ok());
     let mut announcement = None;
-    let (format, nodes) = if body.starts_with(b"{") {
+    let mut warning = None;
+    let (format, nodes) = if body.starts_with(b"[") {
+        let (nodes, skipped) = xray_json::parse_array(utf8(body)?)?;
+        warning = skipped;
+        (SubscriptionFormat::XrayJson, nodes)
+    } else if body.starts_with(b"{") {
         (SubscriptionFormat::XrayJson, xray_json::parse(utf8(body)?)?)
     } else if lines.clone().any(|line| {
         !line.trim_start().starts_with('#')
@@ -112,6 +117,7 @@ pub fn parse(body: impl AsRef<[u8]>) -> Result<Subscription, ErrorBody> {
     Ok(Subscription {
         format,
         nodes,
+        warning,
         announcement,
         profile_title: None,
         usage: None,

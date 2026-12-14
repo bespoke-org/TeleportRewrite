@@ -4,7 +4,7 @@ use crate::{subs, DaemonConfig, Shared};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 use tp_contract::error::{bad_request, not_found, ErrorBody, ErrorCode};
-use tp_contract::model::{LogLevel, NodeId, NodeSource, SubscriptionId};
+use tp_contract::model::{LogLevel, NodeId, NodeSource, NoticeSeverity, SubscriptionId};
 use tp_nodes::Catalog;
 
 pub(super) async fn load(config: &DaemonConfig) -> (Catalog, Vec<subs::SubscriptionRecord>) {
@@ -63,6 +63,13 @@ impl PortalSource {
 }
 
 impl Shared {
+    async fn report_skipped_profiles(&self, warning: Option<String>) {
+        if let Some(message) = warning {
+            self.emit_notice(NoticeSeverity::Warning, ErrorCode::Unsupported, message)
+                .await;
+        }
+    }
+
     pub(crate) async fn outbound_spec(
         &self,
         id: &NodeId,
@@ -93,6 +100,7 @@ impl Shared {
         let total = merged.len();
         self.save_manual_nodes(&mut catalog, merged)?;
         drop(catalog);
+        self.report_skipped_profiles(parsed.warning).await;
         self.log_daemon(
             LogLevel::Info,
             format!(
@@ -213,6 +221,7 @@ impl Shared {
             records.push(record);
             catalog.replace_source(NodeSource::Subscription { id: id.clone() }, parsed.nodes);
         }
+        self.report_skipped_profiles(parsed.warning).await;
         self.log_daemon(
             LogLevel::Info,
             // Log only the host because subscription URLs can contain access tokens.
@@ -247,6 +256,7 @@ impl Shared {
         let result = subs::fetch(&url).await;
         let path = self.config.subscriptions_path();
         let node_count;
+        let warning;
         {
             let mut records = self.subscriptions.lock().await;
             let Some(index) = records.iter().position(|record| record.id == id.as_str()) else {
@@ -265,6 +275,7 @@ impl Shared {
             };
             node_count = parsed.nodes.len();
             let refreshed = subs::SubscriptionRecord::fetched(&id, &url, &parsed);
+            warning = parsed.warning;
             let mut next: Vec<_> = records.iter().collect();
             next[index] = &refreshed;
             let mut catalog = self.catalog.lock().await;
@@ -272,6 +283,7 @@ impl Shared {
             records[index] = refreshed;
             catalog.replace_source(NodeSource::Subscription { id }, parsed.nodes);
         }
+        self.report_skipped_profiles(warning).await;
         self.log_daemon(
             LogLevel::Info,
             format!(
@@ -318,6 +330,9 @@ async fn load_subscription(
 
     match tp_subs::parse(&body) {
         Ok(parsed) => {
+            if let Some(message) = parsed.warning {
+                tracing::warn!("{message}");
+            }
             let fetched_at_ms = file_mtime_ms(&config.subscription_file);
             subscriptions.push(subs::SubscriptionRecord {
                 id,

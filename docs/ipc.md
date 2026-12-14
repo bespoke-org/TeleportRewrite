@@ -44,6 +44,10 @@ During a TUN session the daemon listens for changes to the primary interface, ro
 
 ## Portal management
 
+Teleport accepts an Xray JSON object with an outbound list or an array of independent profiles. Each array entry must have one supported proxy alongside any `freedom`, `blackhole` or `dns` outbounds. Teleport uses `remarks` for the portal name, falling back to a useful tag or the endpoint. Only the proxy outbound is imported. Teleport supplies its own listeners, DNS and routing.
+
+An array import skips unsupported profiles, including groups. Identical portals appear once. If different configurations share a protocol, endpoint and name, Teleport skips the conflicting entries to keep selection independent of array order. A successful partial import or refresh emits a warning notice with the count and first 20 skipped positions (one-based), also available through `tail_logs`. An invalid document or an array with no usable portals fails and leaves the previous subscription intact.
+
 The `import_nodes` reply is `{"result":"nodes_imported","ids":["n1","n2"]}`. It lists only newly added standalone IDs in input order. A duplicate-only import returns an empty array. The app applies a custom name when there is exactly one new ID.
 
 The `add_subscription` reply is `{"result":"subscription_added","id":"1ac6d581-4eed-478a-983a-94b2666dd89d"}`, regardless of how many nodes it contains. The daemon generates a fresh UUID for each new subscription. Use the returned ID for refresh and deletion. Refreshing a subscription returns `ok`.
