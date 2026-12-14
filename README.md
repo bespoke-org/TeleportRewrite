@@ -60,4 +60,8 @@ The tests use temporary state and local sockets. They do not establish a system 
 - [IPC](docs/ipc.md) describes the protocol used by the [Swift client](macos/Sources/DaemonClient/) and [CLI](crates/tp-cli/).
 - [macOS](docs/macos.md) covers service registration, signing, versioning, networking and recovery.
 
-The Rust workspace originated in [XrayTun Next v1.2.5](https://github.com/harodggg/xrayTun/tree/2e990323f1badc9b2c43a6a90bf7f7ebe2faf158/xraytun-next). See the [MIT license](LICENSE) and [third-party notices](THIRD-PARTY.md).
+## License
+
+Teleport is free software. You can redistribute it and modify it under the [GNU General Public License](LICENSE) as published by the Free Software Foundation, either version 3 or, at your option, any later version (`GPL-3.0-or-later`). It comes without warranty, including any implied warranty of merchantability or fitness for a particular purpose.
+
+The Rust workspace is based on [XrayTun Next v1.2.5](https://github.com/harodggg/xrayTun/tree/2e990323f1badc9b2c43a6a90bf7f7ebe2faf158/xraytun-next). Its original code remains available under the [upstream MIT license](LICENSES/XrayTun-MIT.txt). See [third-party notices](THIRD-PARTY.md).
