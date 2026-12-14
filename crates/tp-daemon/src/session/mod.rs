@@ -11,7 +11,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
 use tp_contract::error::{conflict, internal, ErrorBody};
-use tp_contract::model::{ConnectionView, NodeId, RunMode, SettingsPatch, Stage, StatsView};
+use tp_contract::model::{
+    ConnectionView, NodeId, NoticeSeverity, RunMode, SettingsPatch, Stage, StatsView,
+};
 use tp_contract::protocol::Event;
 use tp_datapath::RunningDatapath;
 use tp_state::{apply, begin_connect, begin_switch, Signal, State};
@@ -94,7 +96,6 @@ impl Handle {
 struct Session {
     shared: Arc<Shared>,
     state: State,
-    recovering: bool,
     tun: TunCleanup,
     core: Option<Core>,
     stopping: watch::Receiver<bool>,
@@ -124,7 +125,6 @@ pub(super) fn spawn(
     let session = Session {
         shared,
         state: State::disconnected(),
-        recovering: false,
         tun,
         core: None,
         stopping,
@@ -151,22 +151,21 @@ impl Session {
         commands: &mut mpsc::Receiver<Command>,
         observe: impl Fn() -> Network + Send,
     ) -> Result<(), ErrorBody> {
-        let idle = watch::channel(None).1;
-        let mut network = idle.clone();
+        let mut network = Network::default();
         let mut recovery: Option<Recovery> = None;
         while !*self.stopping.borrow() {
             if recovery.is_none() && self.state.stage() == Stage::Disconnected {
-                network = idle.clone();
+                network = Network::default();
             }
             let command = tokio::select! {
                 biased;
                 _ = self.stopping.changed() => break,
-                Ok(()) = network.changed() => {
+                Some(online) = network.changed() => {
                     if let State::Connected { mode: RunMode::Tun, node_id, .. } = &self.state {
                         recovery.get_or_insert_with(|| Recovery::new(node_id.clone()));
                     }
                     if let Some(pending) = &mut recovery {
-                        pending.network_changed(&mut network, &self.shared);
+                        pending.network_changed(online, &self.shared);
                     }
                     continue;
                 }
@@ -245,33 +244,30 @@ impl Session {
         network: &mut Network,
         recovery: &mut Option<Recovery>,
     ) -> Result<(), ErrorBody> {
-        let mut needs_baseline = recovery.is_none()
-            && self.state.stage() == Stage::Disconnected
-            && network.has_changed().is_ok();
         if self.state.stage() == Stage::Connected {
             // A new destination or a disconnect during rollback supersedes this switch.
             if self.teardown(None, commands, recovery).await? || *self.stopping.borrow() {
                 return Ok(());
             }
         }
-        self.recovering = recovery.is_some();
+        self.state = next;
         if let Some(pending) = recovery {
             pending.limit = None;
-            if network.has_changed().unwrap_or(false) {
-                return Ok(());
-            }
-        } else if !needs_baseline {
-            network.mark_unchanged();
+        } else {
+            self.publish();
         }
-        self.commit(next);
         let mut stopping = self.stopping.clone();
         let shared = self.shared.clone();
         // Hold the startup future across rejected commands. A replacement target or
         // a new path cancels this attempt and leaves recovery pending after rollback.
         let cause = {
-            let expected = recovery.as_ref().and_then(|_| network.borrow().clone());
-            let startup = self.connect(expected.as_ref());
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut attempt = network.clone();
+            let recovering = recovery.is_some();
+            let startup = async {
+                let expected = attempt.prepare(recovering).await;
+                self.connect(expected.as_ref()).await?;
+                Ok(attempt)
+            };
             tokio::pin!(startup);
             loop {
                 tokio::select! {
@@ -282,20 +278,19 @@ impl Session {
                             break None;
                         }
                     }
-                    // Start observing before discovery. A stalled observer must never
-                    // prevent an explicit connection.
-                    _ = sleep_until(deadline), if needs_baseline => needs_baseline = false,
-                    Ok(()) = network.changed(), if needs_baseline || recovery.is_some() => {
-                        needs_baseline = false;
+                    Some(online) = network.changed(), if recovery.is_some() => {
                         if let Some(pending) = recovery {
-                            pending.network_changed(network, &shared);
-                            break None;
+                            pending.network_changed(online, &shared);
                         }
+                        break None;
                     }
-                    result = &mut startup, if !needs_baseline => {
+                    result = &mut startup => {
                         *recovery = None;
                         match result {
-                            Ok(()) => return Ok(()),
+                            Ok(observed) => {
+                                *network = observed;
+                                return Ok(());
+                            }
                             Err(error) => break Some(error),
                         }
                     }
@@ -313,15 +308,20 @@ impl Session {
         commands: &mut mpsc::Receiver<Command>,
         recovery: &mut Option<Recovery>,
     ) -> Result<bool, ErrorBody> {
+        if matches!(self.state.stage(), Stage::Connected | Stage::Connecting) {
+            self.transition(Signal::Disconnected)?;
+            if recovery.is_none() {
+                self.publish();
+            }
+        }
         // A path change during a long rollback starts a new burst.
         if let Some(pending) = recovery {
             pending.limit = None;
         }
-        self.recovering = recovery.is_some();
         let shared = Arc::clone(&self.shared);
         let mut superseded = false;
         {
-            let operation = self.disconnect(cause);
+            let operation = self.disconnect(cause.as_ref());
             tokio::pin!(operation);
             loop {
                 tokio::select! {
@@ -333,8 +333,13 @@ impl Session {
                 }
             }
         }
-        if self.recovering && recovery.is_none() {
+        if recovery.is_none() && self.state.stage() == Stage::Disconnected {
             self.publish();
+            if let Some(error) = cause {
+                self.shared
+                    .emit_notice(NoticeSeverity::Error, error.code, error.message)
+                    .await;
+            }
         }
         Ok(superseded)
     }
@@ -349,16 +354,20 @@ impl Session {
         Ok(next)
     }
 
-    fn advance(&mut self, signal: Signal) -> Result<(), ErrorBody> {
-        self.commit(apply(&self.state, signal, now_ms())?);
+    fn transition(&mut self, signal: Signal) -> Result<(), ErrorBody> {
+        self.state = apply(&self.state, signal, now_ms())?;
         Ok(())
     }
 
-    fn commit(&mut self, state: State) {
-        self.state = state;
-        if !self.recovering || self.state.stage() == Stage::Connected {
+    fn advance(&mut self, signal: Signal) -> Result<(), ErrorBody> {
+        self.transition(signal)?;
+        // Connection phases belong to manual startup. Keep recovery visible until commit.
+        if self.state.stage() == Stage::Connected
+            || self.shared.bus.connection().stage == Stage::Connecting
+        {
             self.publish();
         }
+        Ok(())
     }
 
     fn publish(&self) -> ConnectionView {
@@ -422,8 +431,8 @@ impl Recovery {
         }
     }
 
-    fn network_changed(&mut self, network: &mut Network, shared: &Shared) {
-        self.schedule(network.borrow_and_update().is_some(), Instant::now());
+    fn network_changed(&mut self, online: bool, shared: &Shared) {
+        self.schedule(online, Instant::now());
         self.publish(shared);
     }
 

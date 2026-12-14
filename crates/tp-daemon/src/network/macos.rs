@@ -52,7 +52,7 @@ pub(crate) fn observe() -> Network {
             }
         }
     });
-    rx
+    Network::new(rx)
 }
 
 fn wake_time() -> Option<(i64, i32)> {
