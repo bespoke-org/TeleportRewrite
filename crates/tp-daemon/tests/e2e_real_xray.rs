@@ -325,6 +325,19 @@ fn process_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
+fn profile(name: &str, user: &str, port: u16) -> serde_json::Value {
+    serde_json::json!({
+        "remarks": name,
+        "outbounds": [{
+            "tag": "proxy", "protocol": "vless",
+            "settings": {"vnext": [{
+                "address": "127.0.0.1", "port": port,
+                "users": [{"id": user, "encryption": "none"}]
+            }]}
+        }]
+    })
+}
+
 /// Control-plane daemon fixture. It never connects, so no Xray binary is required.
 /// Keep curl subscription tests independent of the real-Xray datapath test so a missing engine
 /// cannot mask a subscription regression.
@@ -590,10 +603,12 @@ async fn real_xray_end_to_end() {
         format!(r#"{{"socks_listen":"127.0.0.1:{socks_port}","log_level":"info"}}"#),
     )
     .expect("write settings.json");
-    let subscription = format!(
-        "vless://{UUID_1}@127.0.0.1:{server_port}?encryption=none&type=tcp&security=none#n1\n\
-         vless://{UUID_2}@127.0.0.1:{server_port}?encryption=none&type=tcp&security=none#n2\n"
-    );
+    let subscription = serde_json::json!([
+        profile("n1", UUID_1, server_port),
+        {"outbounds":[{"protocol":"unsupported"}]},
+        profile("n2", UUID_2, server_port)
+    ])
+    .to_string();
     let subscription_path = dir.join("subscription.txt");
     std::fs::write(&subscription_path, subscription).expect("write subscription body");
 
@@ -1116,6 +1131,75 @@ async fn remote_subscription_add_list_and_refresh() {
     );
 
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
+    let (origin, _) = subscription_responses(|index| {
+        let first = profile("First", UUID_1, 443);
+        let second = profile("Second", UUID_2, 443);
+        let unsupported = serde_json::json!({"outbounds":[{"protocol":"secret"}]});
+        let body = match index {
+            0 => serde_json::json!([first, unsupported, second]),
+            1 => serde_json::json!([second, first, unsupported]),
+            _ => serde_json::json!([unsupported]),
+        };
+        format!("200 OK\r\n\r\n{body}")
+    });
+    let harness = ControlHarness::start("arrays", None).await;
+    let client = &harness.client;
+    let id = add_subscription(client, &format!("http://{origin}/sub")).await;
+    let nodes = list_nodes(client).await;
+    assert_eq!(nodes.len(), 2);
+    let selected = nodes
+        .iter()
+        .find(|n| n.name == "Second")
+        .unwrap()
+        .id
+        .clone();
+    client.request(select_node(&selected)).await.unwrap();
+    let refresh = || Request::RefreshSubscription { id: id.clone() };
+    client.request(refresh()).await.unwrap();
+    let refreshed = list_nodes(client).await;
+    assert_eq!(refreshed.len(), 2);
+    assert_eq!(refreshed[0].name, "Second");
+    assert_eq!(refreshed[0].id, selected);
+    let view = &list_subscriptions(client).await[0];
+    assert_eq!(view.node_count, 2);
+    assert!(view.last_error.is_none());
+    let Response::Logs { logs } = client
+        .request(Request::TailLogs { lines: 20 })
+        .await
+        .unwrap()
+    else {
+        panic!("expected logs")
+    };
+    for pos in ["[2]", "[3]"] {
+        assert!(logs
+            .iter()
+            .any(|l| l.level == LogLevel::Warn && l.message.contains(pos)));
+    }
+    assert!(!format!("{logs:?}").contains("secret"));
+    let error = client.request(refresh()).await.unwrap_err();
+    assert!(!format!("{error:?}").contains("secret"));
+    assert_eq!(list_nodes(client).await, refreshed);
+    let saved = temp_dir("saved-arrays");
+    for file in ["subscriptions.json", "settings.json"] {
+        std::fs::copy(harness.dir.join(file), saved.join(file)).unwrap();
+    }
+    harness.shutdown().await;
+    let restarted = ControlHarness::start_in(saved).await;
+    assert_eq!(list_nodes(&restarted.client).await, refreshed);
+    let Response::Settings(settings) = restarted
+        .client
+        .request(Request::GetSettings)
+        .await
+        .unwrap()
+    else {
+        panic!("expected settings")
+    };
+    assert_eq!(settings.selected_node, Some(selected));
+    restarted.shutdown().await;
 }
 
 #[tokio::test]
