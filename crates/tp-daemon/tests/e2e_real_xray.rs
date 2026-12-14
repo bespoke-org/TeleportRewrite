@@ -162,6 +162,10 @@ fn subscription_responses(
 
 // Keep the SOCKS association open while using the UDP relay it assigned.
 async fn udp_round_trip(socks: SocketAddr, origin: &UdpSocket) {
+    udp_round_trip_to(socks, origin, origin.local_addr().unwrap().port()).await;
+}
+
+async fn send_udp(socks: SocketAddr, port: u16) -> (TcpStream, UdpSocket) {
     let mut control = socks_session(socks).await;
     control
         .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
@@ -173,9 +177,14 @@ async fn udp_round_trip(socks: SocketAddr, origin: &UdpSocket) {
     let relay = (socks.ip(), u16::from_be_bytes([reply[8], reply[9]]));
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
-    packet.extend_from_slice(&origin.local_addr().unwrap().port().to_be_bytes());
+    packet.extend_from_slice(&port.to_be_bytes());
     packet.extend_from_slice(b"ping");
     client.send_to(&packet, relay).await.unwrap();
+    (control, client)
+}
+
+async fn udp_round_trip_to(socks: SocketAddr, origin: &UdpSocket, port: u16) {
+    let (_control, client) = send_udp(socks, port).await;
     let mut buf = [0; 128];
     let (len, peer) = origin.recv_from(&mut buf).await.unwrap();
     assert_eq!(&buf[..len], b"ping");
@@ -447,17 +456,24 @@ impl ControlHarness {
     }
 
     async fn start_in(dir: PathBuf) -> ControlHarness {
+        Self::start_with_core(
+            dir.clone(),
+            dir.join("xray-not-installed"),
+            "http://127.0.0.1:1/generate_204".into(),
+        )
+        .await
+    }
+
+    async fn start_with_core(dir: PathBuf, xray_bin: PathBuf, probe_url: String) -> ControlHarness {
         let subscription_file = dir.join("subscription.txt");
         let socket_path = dir.join("daemon.sock");
         let daemon = Daemon::bootstrap(DaemonConfig {
             socket_path: socket_path.clone(),
             state_dir: dir.clone(),
-            // This fixture never starts the core, so the binary path is unused.
-            xray_bin: dir.join("xray-not-installed"),
+            xray_bin,
             log_level: LogLevel::Info,
             subscription_file,
-            // This fixture never probes nodes. Supply an unused loopback address.
-            probe_url: "http://127.0.0.1:1/generate_204".to_string(),
+            probe_url,
         })
         .await
         .expect("bootstrap daemon");
@@ -1243,6 +1259,207 @@ async fn real_xray_end_to_end() {
     server.stop().await.expect("stop Xray server");
     origin_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Xray, run just test-xray"]
+async fn advanced_vless_subscription() {
+    let (origin, http) = start_origin().await;
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_addr = udp.local_addr().unwrap();
+    let ws = free_port_pair();
+    let xhttp = free_port_pair();
+    let target = free_port_pair();
+    let bin = which::which(xray_bin()).unwrap();
+    let cert = std::process::Command::new(&bin)
+        .args(["tls", "cert", "-domain=server.test", "-json"])
+        .output()
+        .unwrap();
+    let cert: serde_json::Value = serde_json::from_slice(&cert.stdout).unwrap();
+    let inbound = |port: u16, stream: serde_json::Value| {
+        json!({
+            "listen":"127.0.0.1", "port":port, "protocol":"vless",
+            "settings":{"clients":[{"id":UUID_1}], "decryption":"none"},
+            "streamSettings":stream
+        })
+    };
+    // Use a local TLS target for REALITY and a disposable key pair.
+    let config = json!({
+        "inbounds":[
+            inbound(target, json!({"network":"tcp","security":"tls",
+                "tlsSettings":{"certificates":[cert],"alpn":["h2"]}})),
+            inbound(ws, json!({"network":"ws","wsSettings":{"path":"/ws","host":"cdn.test"},
+                "security":"tls","tlsSettings":{"certificates":[cert],"alpn":["http/1.1"]}})),
+            inbound(xhttp, json!({"network":"xhttp",
+                "xhttpSettings":{"mode":"stream-one","path":"/upload","host":"cdn.test",
+                    "extra":{"xPaddingBytes":"50-150"}},
+                "security":"reality","realitySettings":{"target":format!("127.0.0.1:{target}"),
+                    "serverNames":["server.test"],"shortIds":["abcd"],
+                    "privateKey":"aEOW_fFN3IQa5ncI_KvGEA2H3vHD2g5hlzb9tNsColE"}}))
+        ],
+        // Redirect only on the server so the client sees UDP/443 without a privileged bind.
+        "routing":{"rules":[{"type":"field","network":"udp","port":443,"outboundTag":"udp443"}]},
+        "outbounds":[
+            {"protocol":"freedom","settings":{"finalRules":[
+                {"action":"allow","ip":["127.0.0.1"],"port":origin.port()},
+                {"action":"allow","ip":["127.0.0.1"],"port":udp_addr.port()}]}},
+            {"protocol":"freedom","tag":"udp443","settings":{"redirect":udp_addr.to_string(),
+                "finalRules":[{"action":"allow","ip":["127.0.0.1"]}]}}
+        ]
+    });
+    let dir = temp_dir("vless");
+    let config_path = dir.join("server.json");
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    let mut server = tp_datapath::start(&DatapathSpec {
+        xray_bin: bin,
+        config_path,
+        socks_addr: ([127, 0, 0, 1], ws).into(),
+        required_addrs: vec![
+            ([127, 0, 0, 1], xhttp).into(),
+            ([127, 0, 0, 1], target).into(),
+        ],
+        log_level: LogLevel::Info,
+        tun_fd: None,
+    })
+    .await
+    .unwrap();
+    server.wait_ready().await.unwrap();
+
+    let extra = json!({"xPaddingBytes":"50-150","xmux":{"maxConcurrency":"4-8","maxConnections":0,
+        "cMaxReuseTimes":0,"hKeepAlivePeriod":0,"hMaxReusableSecs":"60-120"}});
+    let fm = json!({"tcp":[{"type":"fragment","settings":{"packets":"tlshello","length":"10-20","delay":0}}]});
+    let links = format!("vless://{UUID_1}@127.0.0.1:{xhttp}?type=xhttp&mode=stream-one&host=cdn.test&path=/upload&security=reality&sni=server.test&fp=chrome&sid=abcd&pbk=Uw4mTN7wER_VmM82incilBTPZWpIAlswL3L2DPtle00&extra={extra}#XHTTP\n\
+        vless://{UUID_1}@127.0.0.1:{ws}?type=ws&host=cdn.test&path=/ws&security=tls&sni=front.test&fp=chrome&alpn=http%2F1.1&vcn=server.test&fm={fm}&mux=1&concurrency=8&xudpConcurrency=16&xudpProxyUDP443=reject#WS");
+    let nodes = tp_subs::parse_links(&links).unwrap();
+    let mut ws_out = nodes[1].outbound.clone();
+    // Trust the synthetic root only in this subscription. A leaf pin would bypass name checks.
+    let tls = &mut ws_out["streamSettings"]["tlsSettings"];
+    tls["disableSystemRoot"] = json!(true);
+    tls["certificates"] = json!([{"usage":"verify","certificate":cert["certificate"]}]);
+    let mut mismatch = ws_out.clone();
+    mismatch["streamSettings"]["tlsSettings"]["verifyPeerCertByName"] = json!("wrong.test");
+    let mut allow = ws_out.clone();
+    allow["mux"]["xudpProxyUDP443"] = json!("allow");
+    let profiles = json!([
+        {"remarks":"WS","outbounds":[ws_out]},
+        {"remarks":"XHTTP","outbounds":[nodes[0].outbound]},
+        {"remarks":"Allow","outbounds":[allow]},
+        {"remarks":"Mismatch","outbounds":[mismatch]}
+    ]);
+    let refreshed = profiles.to_string();
+    let (feed, _) = subscription_responses(move |index| {
+        let body = if index == 0 {
+            links.clone()
+        } else {
+            refreshed.clone()
+        };
+        format!("200 OK\r\n\r\n{body}")
+    });
+    let initial = ControlHarness::start("vless-add", None).await;
+    let id = add_subscription(&initial.client, &format!("http://{feed}/sub")).await;
+    let records: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(initial.dir.join("subscriptions.json")).unwrap())
+            .unwrap();
+    assert_eq!(records[0]["nodes"], json!(nodes));
+    initial
+        .client
+        .request(Request::RefreshSubscription { id })
+        .await
+        .unwrap();
+    std::fs::copy(
+        initial.dir.join("subscriptions.json"),
+        dir.join("subscriptions.json"),
+    )
+    .unwrap();
+    initial.shutdown().await;
+
+    let socks: SocketAddr = ([127, 0, 0, 1], free_port_pair()).into();
+    std::fs::write(
+        dir.join("settings.json"),
+        json!({"socks_listen":socks,"log_level":"info"}).to_string(),
+    )
+    .unwrap();
+    let harness =
+        ControlHarness::start_with_core(dir, xray_bin(), format!("http://{origin}/generate_204"))
+            .await;
+    let client = &harness.client;
+    let mut events = client.events();
+    let saved = list_nodes(client).await;
+    assert_eq!(saved.len(), 4);
+    assert_eq!(saved[0].id, nodes[1].id);
+    assert_eq!(saved[1].id, nodes[0].id);
+    client
+        .request(Request::ProbeNodes {
+            node_ids: saved.iter().map(|n| n.id.clone()).collect(),
+        })
+        .await
+        .unwrap();
+    let results = wait_for_probes(&mut events, 4, PROBE_DEADLINE).await;
+    for node in &saved {
+        let result = results.iter().find(|r| r.node_id == node.id).unwrap();
+        assert_eq!(
+            result.ttfb_ms.is_some(),
+            node.name != "Mismatch",
+            "{result:?}"
+        );
+    }
+
+    for (index, node) in saved[..3].iter().enumerate() {
+        client
+            .request(Request::Connect {
+                node_id: node.id.clone(),
+                mode: RunMode::Proxy,
+            })
+            .await
+            .unwrap();
+        wait_for_stage(&mut events, Stage::Connected, CONNECT_DEADLINE).await;
+        let active: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(harness.dir.join("xray.json")).unwrap()).unwrap();
+        let mut expected = profiles[index]["outbounds"][0].clone();
+        expected["tag"] = json!(tp_xrayconf::node_tag(&node.id));
+        assert_eq!(active["outbounds"][0], expected);
+        assert_eq!(
+            active["routing"]["rules"][1]["outboundTag"],
+            expected["tag"]
+        );
+        let body = tokio::time::timeout(
+            CONNECT_DEADLINE,
+            socks5_get(socks, "127.0.0.1", origin.port(), "/data"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body, expected_payload());
+        if node.name == "WS" {
+            tokio::time::timeout(CONNECT_DEADLINE, udp_round_trip(socks, &udp))
+                .await
+                .unwrap();
+            let (_control, _client) = send_udp(socks, 443).await;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), udp.recv(&mut [0; 128]))
+                    .await
+                    .is_err()
+            );
+            let Response::Logs { logs } = client
+                .request(Request::TailLogs { lines: 200 })
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert!(logs
+                .iter()
+                .any(|l| l.message.contains("XUDP rejected UDP/443")));
+        } else if node.name == "Allow" {
+            tokio::time::timeout(CONNECT_DEADLINE, udp_round_trip_to(socks, &udp, 443))
+                .await
+                .unwrap();
+        }
+        client.request(Request::Disconnect).await.unwrap();
+        wait_for_stage(&mut events, Stage::Disconnected, STOP_DEADLINE).await;
+    }
+    server.stop().await.unwrap();
+    harness.shutdown().await;
+    http.abort();
 }
 
 /// Exercise AddSubscription, ListSubscriptions and RefreshSubscription.
