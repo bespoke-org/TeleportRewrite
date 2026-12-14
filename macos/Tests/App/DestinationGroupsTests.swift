@@ -102,6 +102,33 @@ struct DestinationGroupsTests {
         #expect(manual.displayName(restored.names) == "Original")
     }
 
+    @Test func providerTitlesFollowRefreshUntilOverridden() throws {
+        let suite = "PortalNamesTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = PortalStore(client: nil, defaults: defaults)
+        var source = try JSONDecoder().decode(
+            PortalSubscription.self,
+            from: Data(
+                #"{"id":"a","url":"https://north.example/feed","node_count":1,"profile_title":"North"}"#
+                    .utf8))
+        func group() throws -> DestinationGroups.Subscription {
+            let list = DestinationList(
+                nodes: [Destination(id: "1", name: "Relay", source: .subscription(source.id))],
+                subscriptions: [source])
+            return try #require(DestinationGroups(list, names: store.names).subscriptions.first)
+        }
+        #expect(try group().name == "North")
+        store.rename(source.nameKey, to: "Work")
+        source.profileTitle = "South"
+        #expect(try group().name == "Work")
+        store.rename(source.nameKey, to: "")
+        #expect(try group().name == "South")
+        #expect(try group().nodes.first?.name == "Relay")
+        source.profileTitle = nil
+        #expect(try group().name == "north.example")
+    }
+
     @Test func failedReloadKeepsPortalRowsAvailable() async throws {
         let daemon = TestDaemon()
         try await daemon.start(snapshot: #""stage":"disconnected""#)

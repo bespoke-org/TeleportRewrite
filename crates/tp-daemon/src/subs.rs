@@ -51,6 +51,8 @@ pub(crate) struct SubscriptionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) announcement: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profile_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) usage: Option<SubscriptionUsage>,
     /// Last successful fetch timestamp, or None if a fetch has never succeeded.
     #[serde(default)]
@@ -70,6 +72,7 @@ impl SubscriptionRecord {
             url: url.to_owned(),
             fetched_at_ms: Some(crate::now_ms()),
             announcement: parsed.announcement.clone(),
+            profile_title: parsed.profile_title.clone(),
             usage: parsed.usage.clone(),
             nodes: parsed.nodes.iter().map(StoredNode::from).collect(),
             last_error: None,
@@ -83,6 +86,7 @@ pub(crate) fn view(record: &SubscriptionRecord) -> SubscriptionView {
         id: SubscriptionId::new(record.id.clone()),
         url: record.url.clone(),
         announcement: record.announcement.clone(),
+        profile_title: record.profile_title.clone(),
         usage: record.usage.clone(),
         node_count: record.nodes.len() as u32,
         fetched_at_ms: record.fetched_at_ms,
@@ -174,7 +178,7 @@ pub(crate) async fn fetch(url: &str) -> Result<tp_subs::Subscription, ErrorBody>
             "--silent",
             // curl 7.84+ extracts headers from the final response after redirects. A header value cannot contain LF.
             "--write-out",
-            "\n%header{announce}\n%header{subscription-userinfo}",
+            "\n%header{announce}\n%header{subscription-userinfo}\n%header{profile-title}",
             "--show-error",
             // Make curl report HTTP 4xx and 5xx failures directly so an error page cannot
             // masquerade as an invalid subscription.
@@ -222,9 +226,11 @@ pub(crate) async fn fetch(url: &str) -> Result<tp_subs::Subscription, ErrorBody>
             ),
         ));
     }
-    let mut parts = output.stdout.rsplitn(3, |byte| *byte == b'\n');
-    let userinfo = parts.next().unwrap_or_default();
-    let header = parts.next().unwrap_or_default();
+    let mut parts = output.stdout.rsplitn(4, |byte| *byte == b'\n');
+    let mut header = || std::str::from_utf8(parts.next()?).ok();
+    let title = header();
+    let userinfo = header();
+    let notice = header();
     let body = parts.next().unwrap_or_default();
     if body.len() > MAX_BODY_BYTES {
         return Err(ErrorBody::new(
@@ -236,15 +242,11 @@ pub(crate) async fn fetch(url: &str) -> Result<tp_subs::Subscription, ErrorBody>
         ));
     }
     let mut parsed = tp_subs::parse(body)?;
-    if let Some(notice) = std::str::from_utf8(header)
-        .ok()
-        .and_then(tp_subs::parse_announcement)
-    {
+    if let Some(notice) = notice.and_then(tp_subs::parse_announcement) {
         parsed.announcement = Some(notice);
     }
-    parsed.usage = std::str::from_utf8(userinfo)
-        .ok()
-        .and_then(tp_subs::parse_userinfo);
+    parsed.usage = userinfo.and_then(tp_subs::parse_userinfo);
+    parsed.profile_title = title.and_then(tp_subs::parse_profile_title);
     Ok(parsed)
 }
 
@@ -257,6 +259,7 @@ mod tests {
             id: id.to_string(),
             url: url.to_string(),
             announcement: None,
+            profile_title: None,
             usage: None,
             fetched_at_ms: None,
             nodes: Vec::new(),

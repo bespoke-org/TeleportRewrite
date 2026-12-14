@@ -113,11 +113,14 @@ extension PortalSubscription {
     static func nameKey(_ id: String) -> String { "subscription.\(id)" }
     var nameKey: String { Self.nameKey(id) }
 
-    static func displayName(id: String, host: String?, names: [String: String]) -> String {
-        if let name = names[nameKey(id)] { return name }
-        if id == "local" { return "Local File" }
-        guard let host, !host.isEmpty else { return "Subscription" }
-        return host
+    static func fallbackName(_ id: String) -> String {
+        id == "local" ? "Local File" : "Subscription"
+    }
+
+    var defaultName: String {
+        if let profileTitle { return profileTitle }
+        if id != "local", let host, !host.isEmpty { return host }
+        return Self.fallbackName(id)
     }
 }
 

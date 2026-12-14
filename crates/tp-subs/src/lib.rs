@@ -66,6 +66,7 @@ pub struct Subscription {
     pub format: SubscriptionFormat,
     pub nodes: Vec<ParsedNode>,
     pub announcement: Option<String>,
+    pub profile_title: Option<String>,
     pub usage: Option<SubscriptionUsage>,
 }
 
@@ -112,6 +113,7 @@ pub fn parse(body: impl AsRef<[u8]>) -> Result<Subscription, ErrorBody> {
         format,
         nodes,
         announcement,
+        profile_title: None,
         usage: None,
     })
 }
@@ -214,6 +216,13 @@ fn take_announcement(line: &[u8], announcement: &mut Option<String>) -> bool {
             .and_then(parse_announcement);
     }
     true
+}
+
+/// Titles share the notice encoding but must fit on one line in the picker.
+pub fn parse_profile_title(value: &str) -> Option<String> {
+    parse_announcement(value).filter(|title| {
+        title.len() <= 512 && !title.contains(['\n', '\r', '\t', '\u{2028}', '\u{2029}'])
+    })
 }
 
 /// Provider notices are optional plain text, even when received as Base64.
@@ -414,6 +423,27 @@ mod tests {
         let parsed = parse(URL_SAFE_NO_PAD.encode(list)).unwrap();
         assert_eq!(parsed.announcement.as_deref(), Some("Hello"));
         assert_eq!(parsed.nodes.len(), 1);
+    }
+
+    #[test]
+    fn profile_titles_are_single_line_text() {
+        assert_eq!(parse_profile_title(" North ").as_deref(), Some("North"));
+        assert_eq!(
+            parse_profile_title("BASE64:8J+MjQ==").as_deref(),
+            Some("🌍")
+        );
+        for title in [
+            " ",
+            "base64:!!!",
+            "base64:/w==",
+            "base64:QQpC",
+            "a\tb",
+            "a\u{2028}b",
+            "\u{202e}abc",
+            &"x".repeat(513),
+        ] {
+            assert_eq!(parse_profile_title(title), None);
+        }
     }
 
     #[test]

@@ -91,11 +91,13 @@ struct DestinationGroups {
             displayed.name = node.displayName(names)
             return displayed
         }
-        var hosts = [String: String]()
-        for source in list.subscriptions { hosts[source.id] = source.host }
+        var defaults = [String: String]()
+        for source in list.subscriptions { defaults[source.id] = source.defaultName }
         subscriptions = groups.compactMap { id, nodes -> Subscription? in
             guard let id else { return nil }
-            let name = PortalSubscription.displayName(id: id, host: hosts[id], names: names)
+            let name =
+                names[PortalSubscription.nameKey(id)] ?? defaults[id]
+                ?? PortalSubscription.fallbackName(id)
             return Subscription(id: id, name: name, nodes: nodes)
         }.sorted {
             let order = $0.name.localizedStandardCompare($1.name)

@@ -16,7 +16,7 @@ Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-
 
 1. Match each response to its request ID. A protocol version mismatch ends the connection. The hello response advertises capabilities. Clients should offer only supported operations.
 2. Subscribe to `state` and `notice` before requesting `status`. The initial snapshot supersedes earlier state frames. Event sequence numbers start at 1 per connection. A gap means the client should report missing events and refresh its snapshot.
-3. Read `list_nodes` and `get_settings` for the picker. Use node IDs because display names can repeat. For remote subscriptions, the picker also reads `list_subscriptions` and keeps only the host for display. Subscription URLs can contain credentials. A successful `patch_settings` confirms a saved selection immediately.
+3. Read `list_nodes` and `get_settings` for the picker. Use node IDs because display names can repeat. For remote subscriptions, the picker also reads `list_subscriptions` and uses the provider title or hostname unless the user chose a name. Subscription URLs can contain credentials. A successful `patch_settings` confirms a saved selection immediately.
 4. For `connect`, `switch_node` and `disconnect`, an `accepted` reply starts the wait for completion. Swift sends commands on separate connections, so the matching state can arrive first. Confirm the desired node and TUN mode for connect and switch.
 5. After losing the observation socket, reconnect, subscribe and fetch a fresh snapshot. Never replay a command merely because its reply was lost.
 
@@ -49,6 +49,8 @@ The `import_nodes` reply is `{"result":"nodes_imported","ids":["n1","n2"]}`. It 
 The `add_subscription` reply is `{"result":"subscription_added","id":"1ac6d581-4eed-478a-983a-94b2666dd89d"}`, regardless of how many nodes it contains. The daemon generates a fresh UUID for each new subscription. Use the returned ID for refresh and deletion. Refreshing a subscription returns `ok`.
 
 Each `list_subscriptions` entry can include an optional `announcement`. Display it as untrusted plain text. The daemon prefers the final response’s `announce` header and falls back to a `#announce:` line in a plain or Base64-encoded link list or a leading Clash YAML comment. Both accept UTF-8 text or a `base64:` value. A successful refresh replaces the message or clears it if no valid notice remains. A failed refresh keeps the previous message with the saved portals.
+
+The optional `profile_title` field names the subscription as a whole. The daemon reads the final response’s `profile-title` header as plain UTF-8 or `base64:` text. A successful refresh clears a missing or invalid title. Failed refreshes preserve the last valid title.
 
 The optional `usage` object reflects account-wide figures from the last successful fetch’s `subscription-userinfo` header. `used_bytes` sums upload and download when both are valid. A zero `total_bytes` means unlimited. A missing or null value means unknown. `expires_at_ms` converts positive Unix seconds to milliseconds. Invalid fields are ignored independently, and a successful refresh without data clears earlier figures.
 
