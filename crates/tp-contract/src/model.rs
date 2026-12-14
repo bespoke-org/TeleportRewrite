@@ -271,11 +271,23 @@ pub struct Notice {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionUsage {
+    pub used_bytes: Option<i64>,
+    /// An explicit zero means unlimited. An absent total means unknown.
+    pub total_bytes: Option<i64>,
+    pub expires_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionView {
     pub id: SubscriptionId,
     /// Keep the supplied URL, including its token, in the local file. Do not log it.
     pub url: String,
     pub node_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announcement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<SubscriptionUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

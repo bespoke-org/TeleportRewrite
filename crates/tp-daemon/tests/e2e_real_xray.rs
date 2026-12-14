@@ -15,7 +15,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::{
     Capability, ConnectionView, LogLevel, NodeId, NodeSource, NodeView, ProbeResult, RunMode,
-    SettingsPatch, Stage, SubscriptionId, SubscriptionView,
+    SettingsPatch, Stage, SubscriptionId, SubscriptionUsage, SubscriptionView,
 };
 use tp_contract::protocol::{Event, Request, Response};
 use tp_daemon::{Daemon, DaemonConfig};
@@ -122,6 +122,12 @@ async fn start_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 /// curl has no http_proxy configured, as in upstream CI, and exercises the production request
 /// without adding --noproxy.
 fn start_subscription_server(body: String) -> (SocketAddr, Arc<AtomicUsize>) {
+    subscription_responses(move |_| format!("200 OK\r\n\r\n{body}"))
+}
+
+fn subscription_responses(
+    response: impl Fn(usize) -> String + Send + 'static,
+) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind subscription origin");
     let addr = listener.local_addr().expect("subscription origin address");
     let hits = Arc::new(AtomicUsize::new(0));
@@ -146,15 +152,8 @@ fn start_subscription_server(body: String) -> (SocketAddr, Arc<AtomicUsize>) {
                     Err(_) => break,
                 }
             }
-            counter.fetch_add(1, Ordering::SeqCst);
-            // Content-Length is measured in bytes. Connection: close tells curl when the response
-            // ends.
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = socket.write_all(response.as_bytes());
+            let index = counter.fetch_add(1, Ordering::SeqCst);
+            let _ = write!(socket, "HTTP/1.1 {}", response(index));
             let _ = socket.flush();
         }
     });
@@ -1116,6 +1115,71 @@ async fn remote_subscription_add_list_and_refresh() {
         "rejected refresh must not issue an HTTP request"
     );
 
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_metadata_follows_the_last_successful_subscription() {
+    const LINK: &str = "trojan://fake@node.example:443#Portal";
+    let initial = SubscriptionUsage {
+        used_bytes: Some(12_000_000_000),
+        total_bytes: Some(100_000_000_000),
+        expires_at_ms: Some(1_800_000_000_000),
+    };
+    let refreshed = SubscriptionUsage {
+        used_bytes: Some(14_000_000_000),
+        total_bytes: Some(0),
+        expires_at_ms: None,
+    };
+    const CAPPED: &str = "Subscription-Userinfo: upload=2000000000; download=10000000000; total=100000000000; expire=1800000000";
+    const UNLIMITED: &str =
+        "subscription-userinfo: download=13000000000; upload=1000000000; total=0; expire=0";
+    const INVALID: &str = "subscription-userinfo: total=bad; expire=oops";
+    let (origin, _) = subscription_responses(|index| match index {
+        0 => "302 Found\r\nLocation: /feed\r\nannounce: Ignore redirect\r\n\r\n".into(),
+        1 => format!("200 OK\r\nAnnounce: Tonight\r\n{CAPPED}\r\n\r\n#announce: Fallback\n{LINK}"),
+        2 => format!("200 OK\r\nannounce: Base64:VG9tb3Jyb3c=\r\n{UNLIMITED}\r\n\r\n{LINK}"),
+        3 => "503 Unavailable\r\nannounce: Not saved\r\n\r\n".into(),
+        4 => "200 OK\r\nannounce: Not saved\r\n\r\ninvalid feed".into(),
+        5 => format!("200 OK\r\nannounce: BASE64:!!!\r\n{INVALID}\r\n\r\n{LINK}"),
+        6 => format!("200 OK\r\n{CAPPED}\r\n\r\n#announce: In feed\n{LINK}"),
+        _ => format!("200 OK\r\n\r\n{LINK}"),
+    });
+    let harness = ControlHarness::start("metadata", None).await;
+    let id = add_subscription(&harness.client, &format!("http://{origin}/sub")).await;
+    for (index, (notice, usage, failed)) in [
+        (Some("Tonight"), Some(&initial), false),
+        (Some("Tomorrow"), Some(&refreshed), false),
+        (Some("Tomorrow"), Some(&refreshed), true),
+        (Some("Tomorrow"), Some(&refreshed), true),
+        (None, None, false),
+        (Some("In feed"), Some(&initial), false),
+        (None, None, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index > 0 {
+            let result = harness
+                .client
+                .request(Request::RefreshSubscription { id: id.clone() })
+                .await;
+            assert_eq!(result.is_err(), failed, "step {index}: {result:?}");
+        }
+        let views = list_subscriptions(&harness.client).await;
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].id, id);
+        assert_eq!(views[0].announcement.as_deref(), notice, "step {index}");
+        assert_eq!(views[0].usage.as_ref(), usage, "step {index}");
+        assert_eq!(views[0].last_error.is_some(), failed);
+        assert_eq!(views[0].node_count, 1);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(harness.dir.join("subscriptions.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved[0]["announcement"].as_str(), notice);
+        assert_eq!(saved[0]["usage"], serde_json::json!(usage));
+        assert_eq!(saved[0]["nodes"].as_array().unwrap().len(), 1);
+    }
     harness.shutdown().await;
 }
 

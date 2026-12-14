@@ -50,11 +50,13 @@ In **Settings → General → Startup**, **Launch at login** opens the menu bar 
 
 ## Portals
 
-In **Settings → Portals**, use **+** to add a standalone share link or a subscription URL. Leave the name blank to use the imported name or provider host. Use **Edit** to rename an entry or clear its custom name. Display names are local to the Mac app and leave the daemon's node IDs, CLI names and connection selection intact.
+In **Settings → Portals**, use **+** to add a standalone share link or a subscription URL. Leave the name blank to use the imported name or provider host. Click the sliders at the end of a row to rename the entry or clear its custom name. Display names are local to the Mac app and leave the daemon's node IDs, CLI names and connection selection intact.
 
-Subscription rows show the provider's full portal count. The menu lists a shared destination only once. **Edit → Refresh** downloads the latest list for a remote subscription. A local subscription file reloads when the daemon starts.
+Each subscription shows its full portal count. The menu lists a shared destination only once. When the provider supplies more information, click the megaphone to read its announcement or the ring to see account usage, quota and expiration in local time. The ring shows the fraction used. **∞** means unlimited and **?** means the provider supplied only partial information.
 
-Choose **Edit → Delete** to remove a standalone portal or a remote subscription immediately. Deleting a subscription removes its cached portals. Shared destinations remain available through their other sources. If the last copy of your selected portal is removed, choose another in the menu before connecting. Switch destinations or disconnect before removing an active portal or its subscription.
+Click the sliders to see the last update. Choose **Refresh** to download the latest portals and provider information. A local subscription file reloads when the daemon starts.
+
+Click the sliders and choose **Delete** to remove a standalone portal or a remote subscription immediately. Deleting a subscription removes its cached portals. Shared destinations remain available through their other sources. If the last copy of your selected portal is removed, choose another in the menu before connecting. Switch destinations or disconnect before removing an active portal or its subscription.
 
 ## Service ownership
 

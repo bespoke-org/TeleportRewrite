@@ -135,16 +135,38 @@ package struct DestinationList: Equatable, Sendable {
     package var probes: [String: ProbeResult] = [:]
 }
 
+package struct SubscriptionUsage: Equatable, Decodable, Sendable {
+    package let usedBytes: Int64?
+    package let totalBytes: Int64?
+    package let expiresAt: Date?
+
+    private enum CodingKeys: String, CodingKey {
+        case usedBytes = "used_bytes"
+        case totalBytes = "total_bytes"
+        case expiresAt = "expires_at_ms"
+    }
+
+    package init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        usedBytes = try fields.decodeIfPresent(Int64.self, forKey: .usedBytes)
+        totalBytes = try fields.decodeIfPresent(Int64.self, forKey: .totalBytes)
+        expiresAt = try fields.decodeIfPresent(Double.self, forKey: .expiresAt)
+            .map { Date(timeIntervalSince1970: $0 / 1000) }
+    }
+}
+
 package struct PortalSubscription: Identifiable, Equatable, Decodable, Sendable {
     package let id: String
     package let host: String?
     package let nodeCount: Int
     package let updated: Date?
+    package let announcement: String?
+    package let usage: SubscriptionUsage?
 }
 
 extension PortalSubscription {
     private enum CodingKeys: String, CodingKey {
-        case id, url
+        case id, url, announcement, usage
         case nodeCount = "node_count"
         case fetchedAt = "fetched_at_ms"
     }
@@ -155,6 +177,8 @@ extension PortalSubscription {
         // The URL may contain credentials. Only the host belongs in the app's catalog.
         let url = try fields.decode(String.self, forKey: .url)
         host = URLComponents(string: url)?.host
+        usage = try fields.decodeIfPresent(SubscriptionUsage.self, forKey: .usage)
+        announcement = try fields.decodeIfPresent(String.self, forKey: .announcement)
         nodeCount = try fields.decode(Int.self, forKey: .nodeCount)
         updated = try fields.decodeIfPresent(Double.self, forKey: .fetchedAt)
             .map { Date(timeIntervalSince1970: $0 / 1000) }

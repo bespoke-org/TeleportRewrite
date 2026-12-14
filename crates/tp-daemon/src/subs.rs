@@ -22,12 +22,12 @@
 //!
 //! # Offline testing
 //!
-//! Unit tests check the arguments to `fetch_body`. The integration tests in
+//! The integration tests in
 //! `tests/e2e_real_xray.rs` exercise fetching, parsing and catalog updates against a local HTTP
 //! server, so CI can run them without public internet access.
 
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
-use tp_contract::model::{SubscriptionId, SubscriptionView};
+use tp_contract::model::{SubscriptionId, SubscriptionUsage, SubscriptionView};
 
 use crate::storage::StoredNode;
 
@@ -48,6 +48,10 @@ pub(crate) struct SubscriptionRecord {
     pub(crate) id: String,
     /// Original user-supplied URL, including any tokens.
     pub(crate) url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) announcement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) usage: Option<SubscriptionUsage>,
     /// Last successful fetch timestamp, or None if a fetch has never succeeded.
     #[serde(default)]
     pub(crate) fetched_at_ms: Option<u64>,
@@ -60,12 +64,14 @@ pub(crate) struct SubscriptionRecord {
 }
 
 impl SubscriptionRecord {
-    pub(super) fn fetched(id: &SubscriptionId, url: &str, nodes: &[tp_subs::ParsedNode]) -> Self {
+    pub(super) fn fetched(id: &SubscriptionId, url: &str, parsed: &tp_subs::Subscription) -> Self {
         Self {
             id: id.to_string(),
             url: url.to_owned(),
             fetched_at_ms: Some(crate::now_ms()),
-            nodes: nodes.iter().map(StoredNode::from).collect(),
+            announcement: parsed.announcement.clone(),
+            usage: parsed.usage.clone(),
+            nodes: parsed.nodes.iter().map(StoredNode::from).collect(),
             last_error: None,
         }
     }
@@ -76,6 +82,8 @@ pub(crate) fn view(record: &SubscriptionRecord) -> SubscriptionView {
     SubscriptionView {
         id: SubscriptionId::new(record.id.clone()),
         url: record.url.clone(),
+        announcement: record.announcement.clone(),
+        usage: record.usage.clone(),
         node_count: record.nodes.len() as u32,
         fetched_at_ms: record.fetched_at_ms,
         last_error: record.last_error.clone(),
@@ -153,18 +161,23 @@ fn network_hint(code: Option<i32>, url: &str) -> String {
     )
 }
 
-/// Fetch a subscription body. Redact its URL in every error.
-pub(crate) async fn fetch_body(url: &str) -> Result<String, ErrorBody> {
+/// Fetch and parse a subscription. Redact its URL in every error.
+pub(crate) async fn fetch(url: &str) -> Result<tp_subs::Subscription, ErrorBody> {
     // Convert all numeric arguments to strings before building a homogeneous array of string
     // slices.
     let max_time = FETCH_TIMEOUT_SECS.to_string();
     let max_filesize = MAX_BODY_BYTES.to_string();
     let output = tokio::process::Command::new(CURL_BIN)
         .args([
+            "--disable",
+            "--globoff",
             "--silent",
+            // curl 7.84+ extracts headers from the final response after redirects. A header value cannot contain LF.
+            "--write-out",
+            "\n%header{announce}\n%header{subscription-userinfo}",
             "--show-error",
             // Make curl report HTTP 4xx and 5xx failures directly so an error page cannot
-            // masquerade as an invalid subscription. --fail also works before curl 7.76.
+            // masquerade as an invalid subscription.
             "--fail",
             // Follow redirects only to HTTP(S), excluding schemes such as file://.
             "--location",
@@ -209,7 +222,11 @@ pub(crate) async fn fetch_body(url: &str) -> Result<String, ErrorBody> {
             ),
         ));
     }
-    if output.stdout.len() > MAX_BODY_BYTES {
+    let mut parts = output.stdout.rsplitn(3, |byte| *byte == b'\n');
+    let userinfo = parts.next().unwrap_or_default();
+    let header = parts.next().unwrap_or_default();
+    let body = parts.next().unwrap_or_default();
+    if body.len() > MAX_BODY_BYTES {
         return Err(ErrorBody::new(
             ErrorCode::Io,
             format!(
@@ -218,8 +235,17 @@ pub(crate) async fn fetch_body(url: &str) -> Result<String, ErrorBody> {
             ),
         ));
     }
-    String::from_utf8(output.stdout)
-        .map_err(|_| ErrorBody::new(ErrorCode::Io, "Subscription body is not valid UTF-8"))
+    let mut parsed = tp_subs::parse(body)?;
+    if let Some(notice) = std::str::from_utf8(header)
+        .ok()
+        .and_then(tp_subs::parse_announcement)
+    {
+        parsed.announcement = Some(notice);
+    }
+    parsed.usage = std::str::from_utf8(userinfo)
+        .ok()
+        .and_then(tp_subs::parse_userinfo);
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -230,6 +256,8 @@ mod tests {
         SubscriptionRecord {
             id: id.to_string(),
             url: url.to_string(),
+            announcement: None,
+            usage: None,
             fetched_at_ms: None,
             nodes: Vec::new(),
             last_error: None,

@@ -24,7 +24,7 @@ struct DaemonIntegrationTests {
 
         let fixture =
             "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?encryption=none#Local"
-        try fixture.write(
+        try ("#announce: Maintenance tonight\n" + fixture).write(
             to: directory.appending(path: "subscription.txt"), atomically: true, encoding: .utf8)
 
         let daemon = Process()
@@ -83,6 +83,7 @@ struct DaemonIntegrationTests {
         #expect(managed.capabilities.contains(.portalDeletion))
         #expect(managed.subscriptions.map(\.id) == ["local"])
         #expect(managed.subscriptions.first?.nodeCount == 1)
+        #expect(managed.subscriptions.first?.announcement == "Maintenance tonight")
         #expect(managed.nodes.filter { $0.source?.id == nil }.map(\.name) == ["Manual"])
         #expect(managed.savedNodeID == node.id)
         await #expect(throws: DaemonFailure.self) {

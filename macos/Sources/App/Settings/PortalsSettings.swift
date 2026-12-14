@@ -46,6 +46,7 @@ struct PortalsSettings: View {
                         store: store, target: .portal(node), name: node.displayName(store.names))
                 }
                 if list.capabilities.contains(.subscriptions) {
+                    let reserveUsageColumn = list.subscriptions.contains { $0.usage != nil }
                     group(
                         "Subscriptions", items: list.subscriptions,
                         add: list.capabilities.contains(.subscriptionFetch)
@@ -53,7 +54,9 @@ struct PortalsSettings: View {
                     ) { source in
                         let name = PortalSubscription.displayName(
                             id: source.id, host: source.host, names: store.names)
-                        return PortalButton(store: store, target: .subscription(source), name: name)
+                        return PortalButton(
+                            store: store, target: .subscription(source), name: name,
+                            reserveUsageColumn: reserveUsageColumn)
                     }
                 }
             }
@@ -160,35 +163,96 @@ private struct PortalButton: View {
     let store: PortalStore
     let target: PortalTarget
     var name = ""
+    var reserveUsageColumn = false
     @State private var editing = false
 
     var body: some View {
         HStack(spacing: 12) {
             if target.key != nil {
-                Text(verbatim: name).lineLimit(1).truncationMode(.middle)
+                HStack(spacing: 8) {
+                    Text(verbatim: name).lineLimit(1).truncationMode(.middle)
+                    if case .subscription(let source?) = target {
+                        Text(source.nodeCount == 1 ? "1 portal" : "\(source.nodeCount) portals")
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+                }
                 Spacer(minLength: 0)
-                if case .subscription(let source?) = target {
-                    Text(source.nodeCount == 1 ? "1 portal" : "\(source.nodeCount) portals")
-                        .foregroundStyle(.secondary).fixedSize()
+                HStack(spacing: 12) {
+                    if case .subscription(let source?) = target {
+                        if let announcement = source.announcement {
+                            ProviderAnnouncement(name: name, message: announcement)
+                                .frame(width: 20)
+                        }
+                        if let usage = source.usage {
+                            SubscriptionUsageButton(name: name, usage: usage)
+                        } else if reserveUsageColumn && source.announcement != nil {
+                            Color.clear.frame(width: 20, height: 24).accessibilityHidden(true)
+                        }
+                    }
+                    editorButton
                 }
+                .buttonStyle(.borderless)
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(.secondary, .tertiary)
+            } else {
+                editorButton
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.circle)
+                    .controlSize(.small)
             }
-            Button {
-                editing = true
-            } label: {
-                if target.key == nil {
-                    Image(systemName: "plus").help(target.title)
-                } else {
-                    Text("Edit")
+        }
+    }
+
+    private var editorButton: some View {
+        Button {
+            editing = true
+        } label: {
+            if target.key == nil {
+                Image(systemName: "plus")
+            } else {
+                Image(systemName: "slider.horizontal.3")
+                    .frame(width: 20, height: 24)
+                    .contentShape(Rectangle())
+            }
+        }
+        .help(target.title)
+        .accessibilityLabel(target.key == nil ? target.title : "Edit \(name)")
+        .disabled(store.busy && !editing)
+        .popover(isPresented: $editing) {
+            PortalEditor(store: store, target: target, originalName: name)
+        }
+    }
+}
+
+private struct ProviderAnnouncement: View {
+    let name: String
+    let message: String
+    @State private var showing = false
+
+    var body: some View {
+        Button("Provider Announcement", systemImage: "megaphone") {
+            showing.toggle()
+        }
+        .labelStyle(.iconOnly)
+        .help("Show Provider Announcement")
+        .accessibilityLabel("Announcement from \(name)")
+        .popover(isPresented: $showing) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Announcement from \(name)")
+                    .font(.headline)
+                    .lineLimit(2)
+                ScrollView {
+                    Text(verbatim: message)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight: 240)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .buttonStyle(.glass)
-            .buttonBorderShape(target.key == nil ? .circle : .capsule)
-            .controlSize(.small)
-            .accessibilityLabel(target.key == nil ? target.title : "Edit \(name)")
-            .disabled(store.busy && !editing)
-            .popover(isPresented: $editing) {
-                PortalEditor(store: store, target: target, originalName: name)
-            }
+            .padding(16)
+            .frame(width: 320)
         }
     }
 }

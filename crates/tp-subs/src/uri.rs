@@ -34,16 +34,13 @@ pub(crate) fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
     ))
 }
 
-/// Determine whether the body has one share link per line.
-pub(crate) fn looks_like_link_list(body: &str) -> bool {
+pub(crate) fn looks_like_link(line: &str) -> bool {
     const SCHEMES: [&str; 5] = ["vmess://", "vless://", "trojan://", "ss://", "ssr://"];
-    body.lines().any(|line| {
-        let line = line.trim();
-        SCHEMES.iter().any(|scheme| {
-            // Use str::get because a byte offset may fall inside a multibyte character in pasted text.
-            line.get(..scheme.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
-        })
+    let line = line.trim_start();
+    SCHEMES.iter().any(|scheme| {
+        // Use str::get because a byte offset may fall inside a multibyte character in pasted text.
+        line.get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
     })
 }
 
