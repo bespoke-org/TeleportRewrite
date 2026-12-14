@@ -6,6 +6,30 @@ import Testing
 
 @MainActor
 struct DestinationGroupsTests {
+    @Test func providerUsageSummary() throws {
+        func usage(_ json: String) throws -> SubscriptionUsage {
+            try JSONDecoder().decode(SubscriptionUsage.self, from: Data(json.utf8))
+        }
+        let bytes = Int64(1_073_741_824).formatted(.byteCount(style: .binary))
+        let quota = Int64(4_294_967_296).formatted(.byteCount(style: .binary))
+        let capped = try usage(#"{"used_bytes":1073741824,"total_bytes":4294967296}"#)
+        #expect(capped.trafficSummary == "Used \(bytes) / \(quota)")
+        #expect(capped.fractionUsed == 0.25)
+        #expect(capped.expirationSummary() == nil)
+        #expect(try usage(#"{"used_bytes":8,"total_bytes":4}"#).fractionUsed == 1)
+        let unlimited = try usage(#"{"used_bytes":1073741824,"total_bytes":0}"#)
+        #expect(unlimited.trafficSummary == "Used \(bytes) / Unlimited")
+        #expect(unlimited.fractionUsed == nil)
+        #expect(
+            try usage(#"{"used_bytes":1073741824}"#).trafficSummary == "Used \(bytes) / Unknown")
+        let expiry = try usage(#"{"expires_at_ms":1800000000000}"#)
+        let deadline = Date(timeIntervalSince1970: 1_800_000_000)
+        let date = deadline.formatted(date: .abbreviated, time: .shortened)
+        #expect(expiry.trafficSummary == nil)
+        #expect(expiry.expirationSummary(now: deadline.addingTimeInterval(-1)) == "Expires \(date)")
+        #expect(expiry.expirationSummary(now: deadline) == "Expired \(date)")
+    }
+
     @Test func separatesStandaloneAndPreservesOrderWithinEachSubscription() {
         let list = DestinationList(
             nodes: [
@@ -18,10 +42,10 @@ struct DestinationGroupsTests {
             subscriptions: [
                 .init(
                     id: "sub-1", host: "north.example", nodeCount: 2, updated: nil,
-                    announcement: nil),
+                    announcement: nil, usage: nil),
                 .init(
                     id: "sub-2", host: "atlas.example", nodeCount: 1, updated: nil,
-                    announcement: nil),
+                    announcement: nil, usage: nil),
             ])
         let groups = DestinationGroups(list)
         #expect(groups.standalone.map(\.id) == ["a", "d"])
@@ -36,11 +60,13 @@ struct DestinationGroupsTests {
             subscriptions: [
                 .init(
                     id: "sub-1", host: "atlas.example", nodeCount: 1, updated: nil,
-                    announcement: nil),
+                    announcement: nil, usage: nil),
                 .init(
                     id: "sub-2", host: "atlas.example", nodeCount: 1, updated: nil,
-                    announcement: nil),
-                .init(id: "sub-4", host: nil, nodeCount: 1, updated: nil, announcement: nil),
+                    announcement: nil, usage: nil),
+                .init(
+                    id: "sub-4", host: nil, nodeCount: 1, updated: nil, announcement: nil,
+                    usage: nil),
             ])
         let groups = DestinationGroups(list)
         #expect(groups.standalone.isEmpty)
@@ -59,7 +85,8 @@ struct DestinationGroupsTests {
         let store = PortalStore(client: nil, defaults: defaults)
         let manual = Destination(id: "a", name: "Original")
         let source = PortalSubscription(
-            id: "sub-1", host: "example.com", nodeCount: 2, updated: nil, announcement: nil)
+            id: "sub-1", host: "example.com", nodeCount: 2, updated: nil, announcement: nil,
+            usage: nil)
         let list = DestinationList(
             nodes: [manual, Destination(id: "b", name: "Relay", source: .subscription(source.id))],
             savedNodeID: manual.id, subscriptions: [source])

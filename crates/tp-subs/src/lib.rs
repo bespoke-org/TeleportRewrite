@@ -33,7 +33,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::Serialize;
 use tp_contract::error::{bad_request, ErrorBody};
-use tp_contract::model::NodeId;
+use tp_contract::model::{NodeId, SubscriptionUsage};
 
 /// Detected source format. Detection selects a parser without changing its output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -66,6 +66,7 @@ pub struct Subscription {
     pub format: SubscriptionFormat,
     pub nodes: Vec<ParsedNode>,
     pub announcement: Option<String>,
+    pub usage: Option<SubscriptionUsage>,
 }
 
 /// Detect the format and parse the subscription body.
@@ -111,6 +112,39 @@ pub fn parse(body: &str) -> Result<Subscription, ErrorBody> {
         format,
         nodes,
         announcement,
+        usage: None,
+    })
+}
+
+/// Parse the final response's subscription-userinfo header independently of its portals.
+pub fn parse_userinfo(header: &str) -> Option<SubscriptionUsage> {
+    let field = |key: &str| {
+        let mut values = header.split(';').filter_map(|part| {
+            let (name, value) = part.split_once('=')?;
+            name.trim().eq_ignore_ascii_case(key).then(|| value.trim())
+        });
+        let value = values.next()?;
+        if values.next().is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        value.parse::<i64>().ok()
+    };
+    // Foundation's byte count formatter requires a signed 64-bit count.
+    let used_bytes = field("upload")
+        .zip(field("download"))
+        .and_then(|(up, down)| up.checked_add(down));
+    let total_bytes = field("total");
+    // Unix seconds through the end of year 9999. Reject milliseconds and zero.
+    let expires_at_ms = field("expire")
+        .filter(|s| (1..=253_402_300_799).contains(s))
+        .map(|s| s as u64 * 1000);
+    if used_bytes.is_none() && total_bytes.is_none() && expires_at_ms.is_none() {
+        return None;
+    }
+    Some(SubscriptionUsage {
+        used_bytes,
+        total_bytes,
+        expires_at_ms,
     })
 }
 
@@ -275,6 +309,31 @@ pub(crate) fn snippet(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn userinfo_distinguishes_unlimited_missing_and_malformed_fields() {
+        let unlimited =
+            parse_userinfo("TOTAL = 0; upload=0; download=0; expire=0; other=1").unwrap();
+        assert_eq!(unlimited.used_bytes, Some(0));
+        assert_eq!(unlimited.total_bytes, Some(0));
+        assert_eq!(unlimited.expires_at_ms, None);
+        let partial = parse_userinfo("download=12; expire=1800000000").unwrap();
+        assert_eq!(partial.used_bytes, None);
+        assert_eq!(partial.total_bytes, None);
+        assert_eq!(partial.expires_at_ms, Some(1_800_000_000_000));
+        let malformed = parse_userinfo("upload=4; download=7; total=oops; expire=-1").unwrap();
+        assert_eq!(malformed.used_bytes, Some(11));
+        assert_eq!(malformed.total_bytes, None);
+        assert_eq!(malformed.expires_at_ms, None);
+        for header in [
+            "",
+            "upload=1; download=bad; total=-1; expire=never",
+            "upload=3; upload=1; download=2; total=0; total=4; expire=1800000000000",
+            "upload=9223372036854775807; download=1; total=18446744073709551615",
+        ] {
+            assert_eq!(parse_userinfo(header), None);
+        }
+    }
 
     #[test]
     fn notices_are_metadata_in_plain_and_encoded_lists() {

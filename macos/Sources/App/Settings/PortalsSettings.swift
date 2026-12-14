@@ -46,7 +46,7 @@ struct PortalsSettings: View {
                         store: store, target: .portal(node), name: node.displayName(store.names))
                 }
                 if list.capabilities.contains(.subscriptions) {
-                    let hasAnnouncements = list.subscriptions.contains { $0.announcement != nil }
+                    let hasUsage = list.subscriptions.contains { $0.usage != nil }
                     group(
                         "Subscriptions", items: list.subscriptions,
                         add: list.capabilities.contains(.subscriptionFetch)
@@ -56,7 +56,7 @@ struct PortalsSettings: View {
                             id: source.id, host: source.host, names: store.names)
                         return PortalButton(
                             store: store, target: .subscription(source), name: name,
-                            hasAnnouncements: hasAnnouncements)
+                            hasUsage: hasUsage)
                     }
                 }
             }
@@ -163,21 +163,30 @@ private struct PortalButton: View {
     let store: PortalStore
     let target: PortalTarget
     var name = ""
-    var hasAnnouncements = false
+    var hasUsage = false
     @State private var editing = false
 
     var body: some View {
         HStack(spacing: 12) {
             if target.key != nil {
-                Text(verbatim: name).lineLimit(1).truncationMode(.middle)
+                HStack(spacing: 8) {
+                    Text(verbatim: name).lineLimit(1).truncationMode(.middle)
+                    if case .subscription(let source?) = target {
+                        Text(source.nodeCount == 1 ? "1 portal" : "\(source.nodeCount) portals")
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+                }
                 Spacer(minLength: 0)
                 if case .subscription(let source?) = target {
-                    Text(source.nodeCount == 1 ? "1 portal" : "\(source.nodeCount) portals")
-                        .foregroundStyle(.secondary).fixedSize()
-                    if hasAnnouncements {
+                    if let announcement = source.announcement {
+                        ProviderAnnouncement(name: name, message: announcement)
+                            .frame(width: 20)
+                    }
+                    if hasUsage {
                         ZStack {
-                            if let announcement = source.announcement {
-                                ProviderAnnouncement(name: name, message: announcement)
+                            if let usage = source.usage {
+                                SubscriptionUsageButton(usage: usage)
                             }
                         }
                         .frame(width: 20)

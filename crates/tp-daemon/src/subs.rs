@@ -27,7 +27,7 @@
 //! server, so CI can run them without public internet access.
 
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
-use tp_contract::model::{SubscriptionId, SubscriptionView};
+use tp_contract::model::{SubscriptionId, SubscriptionUsage, SubscriptionView};
 
 use crate::storage::StoredNode;
 
@@ -50,6 +50,8 @@ pub(crate) struct SubscriptionRecord {
     pub(crate) url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) announcement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) usage: Option<SubscriptionUsage>,
     /// Last successful fetch timestamp, or None if a fetch has never succeeded.
     #[serde(default)]
     pub(crate) fetched_at_ms: Option<u64>,
@@ -68,6 +70,7 @@ impl SubscriptionRecord {
             url: url.to_owned(),
             fetched_at_ms: Some(crate::now_ms()),
             announcement: parsed.announcement.clone(),
+            usage: parsed.usage.clone(),
             nodes: parsed.nodes.iter().map(StoredNode::from).collect(),
             last_error: None,
         }
@@ -80,6 +83,7 @@ pub(crate) fn view(record: &SubscriptionRecord) -> SubscriptionView {
         id: SubscriptionId::new(record.id.clone()),
         url: record.url.clone(),
         announcement: record.announcement.clone(),
+        usage: record.usage.clone(),
         node_count: record.nodes.len() as u32,
         fetched_at_ms: record.fetched_at_ms,
         last_error: record.last_error.clone(),
@@ -170,7 +174,7 @@ pub(crate) async fn fetch(url: &str) -> Result<tp_subs::Subscription, ErrorBody>
             "--silent",
             // curl selects the final response after redirects. A header value cannot contain LF.
             "--write-out",
-            "\n%header{announce}",
+            "\n%header{announce}\n%header{subscription-userinfo}",
             "--show-error",
             // Make curl report HTTP 4xx and 5xx failures directly so an error page cannot
             // masquerade as an invalid subscription. --fail also works before curl 7.76.
@@ -218,7 +222,8 @@ pub(crate) async fn fetch(url: &str) -> Result<tp_subs::Subscription, ErrorBody>
             ),
         ));
     }
-    let mut parts = output.stdout.rsplitn(2, |byte| *byte == b'\n');
+    let mut parts = output.stdout.rsplitn(3, |byte| *byte == b'\n');
+    let userinfo = parts.next().unwrap_or_default();
     let header = parts.next().unwrap_or_default();
     let body = parts.next().unwrap_or_default();
     if body.len() > MAX_BODY_BYTES {
@@ -239,6 +244,9 @@ pub(crate) async fn fetch(url: &str) -> Result<tp_subs::Subscription, ErrorBody>
     {
         parsed.announcement = Some(notice);
     }
+    parsed.usage = std::str::from_utf8(userinfo)
+        .ok()
+        .and_then(tp_subs::parse_userinfo);
     Ok(parsed)
 }
 
@@ -251,6 +259,7 @@ mod tests {
             id: id.to_string(),
             url: url.to_string(),
             announcement: None,
+            usage: None,
             fetched_at_ms: None,
             nodes: Vec::new(),
             last_error: None,

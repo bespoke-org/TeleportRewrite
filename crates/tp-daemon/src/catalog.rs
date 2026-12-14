@@ -304,6 +304,7 @@ async fn load_subscription(
                 url,
                 fetched_at_ms: None,
                 announcement: None,
+                usage: None,
                 nodes: Vec::new(),
                 last_error: Some(ErrorBody::new(
                     ErrorCode::Io,
@@ -322,6 +323,7 @@ async fn load_subscription(
                 url,
                 fetched_at_ms,
                 announcement: parsed.announcement,
+                usage: parsed.usage,
                 nodes: parsed.nodes.iter().map(StoredNode::from).collect(),
                 last_error: None,
             });
@@ -332,6 +334,7 @@ async fn load_subscription(
                 url,
                 fetched_at_ms: file_mtime_ms(&config.subscription_file),
                 announcement: None,
+                usage: None,
                 nodes: Vec::new(),
                 last_error: Some(error),
             });
