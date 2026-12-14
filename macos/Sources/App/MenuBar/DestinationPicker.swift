@@ -239,7 +239,7 @@ private struct DestinationMenu: View {
             Spacer(minLength: 0)
             Text(verbatim: probe?.label ?? "")
                 .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.tertiary)
                 .frame(width: 58, alignment: .trailing)
         }
         .padding(.horizontal, 12)
