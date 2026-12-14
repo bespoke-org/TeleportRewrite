@@ -128,6 +128,18 @@ pub(crate) fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
         });
     }
 
+    // The two tunnel routes hide the physical default even from IP_BOUND_IF sockets.
+    // One interface-scoped default covers every probe without bypassing the tunnel for
+    // ordinary connections to those addresses.
+    pending_routes.push(InstalledRoute {
+        destination: Cidr::parse("0.0.0.0/0")?,
+        via: RouteVia::ScopedGateway {
+            addr: gateway,
+            interface: physical.interface.clone(),
+        },
+        replaced: None,
+    });
+
     let id = new_session_id();
     let snap = Snapshot {
         session_id: id.clone(),
@@ -215,13 +227,14 @@ pub(crate) fn commit_routes(session: &TunSession) -> Result<(), ErrorBody> {
 fn install_routes(
     snap: &mut Snapshot,
     dir: &Path,
-    existing: impl Fn(&Cidr) -> Result<Option<RouteVia>, ErrorBody>,
+    existing: impl Fn(&Cidr, &RouteVia) -> Result<Option<RouteVia>, ErrorBody>,
     mut add: impl FnMut(&Cidr, &RouteVia) -> Result<(), ErrorBody>,
 ) -> Result<(), ErrorBody> {
     for route in std::mem::take(&mut snap.pending_routes) {
-        match existing(&route.destination)? {
+        match existing(&route.destination, &route.via)? {
             None => snap.installed_routes.push(route),
             Some(via) if via == route.via => {} // Already usable and owned by someone else.
+            Some(_) if matches!(route.via, RouteVia::ScopedGateway { .. }) => {}
             Some(_) => {
                 // TODO: Support automatic handoff from another VPN or proxy on Connect.
                 // Account for the previous client's route and DNS cleanup when it disconnects.
@@ -234,8 +247,17 @@ fn install_routes(
         }
     }
     snapshot::save(snap, dir)?;
-    for route in &snap.installed_routes {
-        add(&route.destination, &route.via)?;
+    for (index, route) in snap.installed_routes.iter().enumerate() {
+        if let Err(error) = add(&route.destination, &route.via) {
+            if !matches!(route.via, RouteVia::ScopedGateway { .. }) {
+                return Err(error);
+            }
+            // The optional probe route is always last. Never tear down a working
+            // tunnel or claim a route installed by a concurrent network change.
+            snap.installed_routes.truncate(index);
+            snapshot::save(snap, dir)?;
+            break;
+        }
     }
     Ok(())
 }
@@ -315,7 +337,7 @@ fn rollback_with(
 }
 
 fn undo_route(route: &InstalledRoute) -> Result<(), ErrorBody> {
-    match route::existing_route(&route.destination)? {
+    match route::existing_route(&route.destination, &route.via)? {
         Some(via) if via == route.via => route::delete(&route.destination, &route.via)?,
         Some(_) => return Ok(()), // Another route now owns this prefix.
         None => {} // Setup never reached this route, or a previous cleanup removed it.

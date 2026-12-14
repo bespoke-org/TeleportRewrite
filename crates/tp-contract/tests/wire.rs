@@ -29,13 +29,14 @@ fn round_trip(wire: &str) {
 #[test]
 fn request_shapes() {
     for wire in [
-        r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":4}}"#,
+        r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":5}}"#,
         r#"{"kind":"request","id":2,"request":{"op":"subscribe","topics":["state","log","probe","notice"]}}"#,
         r#"{"kind":"request","id":3,"request":{"op":"status"}}"#,
         r#"{"kind":"request","id":4,"request":{"op":"connect","node_id":"n1","mode":"proxy"}}"#,
         r#"{"kind":"request","id":5,"request":{"op":"disconnect"}}"#,
         r#"{"kind":"request","id":6,"request":{"op":"switch_node","node_id":"n2"}}"#,
         r#"{"kind":"request","id":7,"request":{"op":"list_nodes"}}"#,
+        r#"{"kind":"request","id":19,"request":{"op":"cached_probes","node_ids":["n1"]}}"#,
         r#"{"kind":"request","id":8,"request":{"op":"refresh_probes","node_ids":["n1"]}}"#,
         r#"{"kind":"request","id":8,"request":{"op":"probe_nodes","node_ids":["n1","n2"]}}"#,
         r#"{"kind":"request","id":9,"request":{"op":"get_settings"}}"#,
@@ -96,7 +97,7 @@ fn response_shapes() {
         r#"{"kind":"response","id":12,"outcome":{"status":"ok","response":{"result":"subscription_added","id":"sub-2"}}}"#,
         r#"{"kind":"response","id":4,"outcome":{"status":"ok","response":{"result":"status","stage":"connected","datapath":{}}}}"#,
         r#"{"kind":"response","id":5,"outcome":{"status":"ok","response":{"result":"status","stage":"connecting","phase":"starting_core","datapath":{"pid":4242}}}}"#,
-        r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":4,"capabilities":["proxy_mode","stats"],"pid":1,"started_at_ms":1}}}"#,
+        r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":5,"capabilities":["proxy_mode","stats"],"pid":1,"started_at_ms":1}}}"#,
         r#"{"kind":"response","id":7,"outcome":{"status":"ok","response":{"result":"subscribed","topics":["state"]}}}"#,
         r#"{"kind":"response","id":8,"outcome":{"status":"ok","response":{"result":"settings","socks_listen":"127.0.0.1:1080","log_level":"info"}}}"#,
     ] {
@@ -190,7 +191,7 @@ fn serde_rejects_sequence_newtype_under_internal_tag() {
 #[test]
 fn protocol_version_is_declared() {
     assert_eq!(
-        PROTOCOL_VERSION, 4,
+        PROTOCOL_VERSION, 5,
         "update this test and the documentation when changing the protocol version"
     );
 }

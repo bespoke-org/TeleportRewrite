@@ -145,7 +145,8 @@ private struct DestinationMenu: View {
                             } label: {
                                 row(
                                     duplicate ? node.detailedName : node.name,
-                                    selected: node.id == selectedID, probe: model.probes[node.id]
+                                    selected: node.id == selectedID,
+                                    probe: model.probe(for: node.id)
                                 )
                                 .truncationMode(duplicate ? .middle : .tail)
                             }

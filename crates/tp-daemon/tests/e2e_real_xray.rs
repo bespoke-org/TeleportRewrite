@@ -636,6 +636,7 @@ async fn real_xray_end_to_end() {
         Capability::Stats,
         Capability::Probe,
         Capability::ProbeRefresh,
+        Capability::ProbeCache,
         Capability::Subscriptions,
         Capability::NodeImport,
         Capability::SubscriptionFetch,
@@ -882,6 +883,13 @@ async fn real_xray_end_to_end() {
     };
     assert_eq!(cached.len(), 2);
     assert!(results.iter().all(|result| cached.contains(result)));
+    let snapshot = client
+        .request(Request::CachedProbes {
+            node_ids: vec![node1.clone(), node2.clone()],
+        })
+        .await
+        .unwrap();
+    assert!(matches!(snapshot, Response::Probes { results } if results == cached));
 
     // 12. Run three connect/disconnect cycles with a measured sample in each.
     // Regression test for independent API and SOCKS listener readiness. Waiting only for SOCKS

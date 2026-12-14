@@ -26,6 +26,7 @@ struct Sample {
     key: u64,
     at_ms: u64,
     ttfb_ms: Option<u32>,
+    error_code: Option<ErrorCode>,
 }
 
 pub(super) async fn restore(catalog: &mut Catalog, path: &Path) {
@@ -46,9 +47,10 @@ pub(super) async fn restore(catalog: &mut Catalog, path: &Path) {
         let id = id.clone();
         Some(match sample.ttfb_ms {
             Some(ms) => ProbeResult::measured(id, ms, sample.at_ms),
+            // Older caches could not distinguish a missing uplink route from a failed portal.
             None => ProbeResult::failed(
                 id,
-                ErrorBody::new(ErrorCode::Io, "Probe failed"),
+                ErrorBody::new(sample.error_code?, "Probe failed"),
                 sample.at_ms,
             ),
         })
@@ -68,11 +70,32 @@ pub(super) async fn save(catalog: &Catalog, path: &Path) {
             key: *key,
             at_ms: result.at_ms,
             ttfb_ms: result.ttfb_ms,
+            error_code: result.error.as_ref().map(|e| e.code),
         })
         .collect();
     if !samples.is_empty() && storage::write_json(path, &samples).is_err() {
         tracing::warn!("Could not save probe cache");
     }
+}
+
+// A stale or missing uplink route makes Xray close the local SOCKS stream,
+// indistinguishable from a portal failure. Ask the kernel without sending traffic.
+// route(8) can exit successfully with "not in table", so check the interface too.
+#[cfg(target_os = "macos")]
+async fn has_uplink(interface: &str) -> bool {
+    let Ok(output) = tokio::process::Command::new("/sbin/route")
+        .args(["-n", "get", "-ifscope", interface, "192.0.2.1"])
+        .output()
+        .await
+    else {
+        return false;
+    };
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+            line.trim()
+                .strip_prefix("interface:")
+                .is_some_and(|name| name.trim() == interface)
+        })
 }
 
 impl Shared {
@@ -178,7 +201,13 @@ impl Shared {
     }
 
     async fn report_probe(&self, spec: &OutboundSpec, mut result: ProbeResult) {
-        if !self.catalog.lock().await.record_probe(spec, &result) {
+        // CLI requests need a terminal event even when the local probe could not run.
+        // Leave the previous measurement and its timestamp alone in that case.
+        let unavailable = result
+            .error
+            .as_ref()
+            .is_some_and(|e| e.code == ErrorCode::DatapathUnavailable);
+        if !unavailable && !self.catalog.lock().await.record_probe(spec, &result) {
             result = ProbeResult::failed(
                 spec.node_id.clone(),
                 ErrorBody::new(ErrorCode::Conflict, "Portal changed during probe"),
@@ -198,7 +227,8 @@ impl Shared {
             })
             .ok_or_else(|| ErrorBody::new(ErrorCode::Io, "No free probe ports"))?;
         let interface = self.probe_interface.lock().await.clone();
-        let (config_json, ports) = tp_xrayconf::generate_probe(specs, base, interface.as_deref())?;
+        let interface = interface.as_deref();
+        let (config_json, ports) = tp_xrayconf::generate_probe(specs, base, interface)?;
         let prober = Prober::new(&self.config.probe_url)?;
         let targets = specs
             .iter()
@@ -214,8 +244,21 @@ impl Shared {
             working_dir: self.config.state_dir.clone(),
             targets,
         };
+        #[cfg(target_os = "macos")]
+        let reachable = &tokio::sync::OnceCell::new();
         prober
             .run(&plan, |result| async move {
+                #[cfg(target_os = "macos")]
+                let result = match (interface, &result.error) {
+                    (Some(name), Some(_)) if !*reachable.get_or_init(|| has_uplink(name)).await => {
+                        let error = ErrorBody::new(
+                            ErrorCode::DatapathUnavailable,
+                            "No direct route for probes",
+                        );
+                        ProbeResult::failed(result.node_id, error, now_ms())
+                    }
+                    _ => result,
+                };
                 if let Some(spec) = specs.iter().find(|s| s.node_id == result.node_id) {
                     self.report_probe(spec, result).await;
                 }
@@ -256,6 +299,36 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "existing subscription"
         );
+        std::fs::remove_dir_all(config.state_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_drops_old_routing_failures_but_keeps_measured_and_classified_results() {
+        let config = crate::helper::tests::daemon_config("probe-failures");
+        let path = config.state_dir.join("probes.json");
+        let mut catalog = Catalog::new();
+        let nodes = tp_subs::parse_links(
+            "trojan://test@127.0.0.1:1#one\ntrojan://test@127.0.0.1:2#two\ntrojan://test@127.0.0.1:3#three",
+        ).unwrap();
+        catalog.replace_source(tp_contract::model::NodeSource::Manual, nodes.clone());
+        let now = now_ms();
+        let mut samples = Vec::new();
+        catalog.restore_probes(|key, id| {
+            let mut sample = serde_json::json!({"key": key, "at_ms": now, "ttfb_ms": null});
+            if *id == nodes[0].id {
+                sample["ttfb_ms"] = 42.into();
+            }
+            if *id == nodes[2].id {
+                sample["error_code"] = "io".into();
+            }
+            samples.push(sample);
+            None
+        });
+        storage::write_json(&path, &samples).unwrap();
+        restore(&mut catalog, &path).await;
+        assert_eq!(catalog.probe(&nodes[0].id).unwrap().ttfb_ms, Some(42));
+        assert!(catalog.probe(&nodes[1].id).is_none());
+        assert!(catalog.probe(&nodes[2].id).unwrap().error.is_some());
         std::fs::remove_dir_all(config.state_dir).unwrap();
     }
 

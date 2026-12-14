@@ -91,6 +91,8 @@ pub enum RouteVia {
     Interface { name: String },
     /// Gateway route: `route -n add <dest> <gateway>`.
     Gateway { addr: IpAddr },
+    /// A route for sockets explicitly bound to this interface.
+    ScopedGateway { addr: IpAddr, interface: String },
 }
 
 /// Installed route. The snapshot records installation order for rollback in reverse.

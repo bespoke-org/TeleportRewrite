@@ -112,7 +112,7 @@ final class ConnectionModel {
         if !status.isAvailable { receive(.checking) }
         observation = Task { [weak self] in
             await client.observe(onProbe: { @MainActor [weak self] result in
-                guard !Task.isCancelled, case .loaded = self?.catalog else { return }
+                guard !Task.isCancelled, self?.destinations.isOpen == true else { return }
                 self?.recordProbe(result)
             }) { @MainActor [weak self] status in
                 guard !Task.isCancelled else { return }
@@ -383,9 +383,17 @@ final class ConnectionModel {
         destinations.close()
     }
 
+    func probe(for id: String) -> ProbeResult? {
+        let cached = catalog.list?.probes[id]
+        guard let live = probes[id], live.at >= (cached?.at ?? 0) else { return cached }
+        return live
+    }
+
     private func recordProbe(_ result: ProbeResult) {
+        guard result.error?.code != .datapathUnavailable else { return }
         // A live measurement can arrive before the cached reply on the other socket.
-        if result.at >= (probes[result.nodeID]?.at ?? 0) { probes[result.nodeID] = result }
+        if let current = probe(for: result.nodeID), current.at >= result.at { return }
+        probes[result.nodeID] = result
     }
 
     func refreshProbes(_ ids: [String]) async {

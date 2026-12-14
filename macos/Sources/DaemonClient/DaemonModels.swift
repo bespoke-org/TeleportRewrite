@@ -19,6 +19,7 @@ package struct DaemonFailure: Equatable, Decodable, LocalizedError, Sendable {
     package enum Code: String, Sendable {
         case conflict
         case notFound = "not_found"
+        case datapathUnavailable = "datapath_unavailable"
         case permissionDenied = "permission_denied"
         case coreExitedEarly = "core_exited_early"
         case helperUnavailable = "helper_unavailable"
@@ -114,11 +115,13 @@ package struct Destination: Identifiable, Equatable, Decodable, Sendable {
 package struct ProbeResult: Equatable, Decodable, Sendable {
     package let nodeID: String
     package let milliseconds: UInt32?
+    package let error: DaemonFailure?
     package let at: UInt64
 
     private enum CodingKeys: String, CodingKey {
         case nodeID = "node_id"
         case milliseconds = "ttfb_ms"
+        case error
         case at = "at_ms"
     }
 }
@@ -128,6 +131,7 @@ package struct DestinationList: Equatable, Sendable {
     package var savedNodeID: String?
     package var subscriptions: [PortalSubscription] = []
     package var capabilities: Set<PortalCapability> = []
+    package var probes: [String: ProbeResult] = [:]
 }
 
 package struct PortalSubscription: Identifiable, Equatable, Decodable, Sendable {
@@ -157,6 +161,7 @@ extension PortalSubscription {
 }
 
 package enum PortalCapability: String, Sendable {
+    case probeCache = "probe_cache"
     case probeRefresh = "probe_refresh"
     case nodeImport = "node_import"
     case subscriptions

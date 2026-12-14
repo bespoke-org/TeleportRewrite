@@ -32,6 +32,7 @@ impl Shared {
                 Capability::Stats,
                 Capability::Probe,
                 Capability::ProbeRefresh,
+                Capability::ProbeCache,
                 Capability::Subscriptions,
                 // Advertise offline manual import so the UI can show its paste action even with an
                 // empty catalog.
@@ -162,6 +163,18 @@ async fn dispatch(
         Request::ProbeNodes { node_ids } => {
             shared.start_probe(node_ids);
             Response::Accepted
+        }
+        Request::CachedProbes { node_ids } => {
+            if node_ids.len() > 256 {
+                return Err(bad_request("Request at most 256 cached probes at a time"));
+            }
+            let catalog = shared.catalog.lock().await;
+            Response::Probes {
+                results: node_ids
+                    .iter()
+                    .filter_map(|id| catalog.probe(id).cloned())
+                    .collect(),
+            }
         }
         Request::RefreshProbes { mut node_ids } => {
             // Only return the visible rows. The full catalog can already be near 1 MiB.

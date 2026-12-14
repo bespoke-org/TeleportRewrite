@@ -323,6 +323,7 @@ pub enum Capability {
     Stats,
     Probe,
     ProbeRefresh,
+    ProbeCache,
     /// Parse subscription text from a local file and list its nodes.
     Subscriptions,
     /// Fetch and refresh HTTP(S) subscriptions using tp-daemon's add_subscription and refresh_subscription

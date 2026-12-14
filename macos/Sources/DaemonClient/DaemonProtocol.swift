@@ -48,6 +48,10 @@ struct DaemonRequest: Encodable, Sendable {
         Self(id: 4, request: Body(op: "list_nodes", source: source))
     }
 
+    static func cachedProbes(_ ids: [String]) -> Self {
+        Self(id: 17, request: Body(op: "cached_probes", nodeIDs: ids))
+    }
+
     static func probe(_ ids: [String]) -> Self {
         Self(id: 16, request: Body(op: "refresh_probes", nodeIDs: ids))
     }
@@ -88,7 +92,7 @@ struct DaemonRequest: Encodable, Sendable {
 }
 
 enum DaemonProtocol {
-    static let version: UInt32 = 4
+    static let version: UInt32 = 5
     static let maximumLength = 1_024 * 1_024
 
     static func payloadLength(_ prefix: Data) throws -> Int {

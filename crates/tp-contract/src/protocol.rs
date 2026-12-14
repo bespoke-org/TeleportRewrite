@@ -52,6 +52,10 @@ pub enum Request {
     ProbeNodes {
         node_ids: Vec<NodeId>,
     },
+    /// Read cached measurements without scheduling work or changing visible rows.
+    CachedProbes {
+        node_ids: Vec<NodeId>,
+    },
     /// Return cached samples and prioritize stale rows in the background.
     RefreshProbes {
         node_ids: Vec<NodeId>,
