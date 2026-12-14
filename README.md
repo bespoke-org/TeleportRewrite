@@ -4,11 +4,13 @@ Teleport is a native macOS menu bar app for connecting to a VPN through Xray. A 
 
 ## Quick start
 
-Use macOS 26+, Swift 6.2+, Rust 1.89+ with Cargo, and [just](https://just.systems/). The workspace uses the stable Rust toolchain. Install Xray separately before connecting. The background daemon searches Homebrew and system directories.
+Use macOS 26+, Swift 6.2+, Rust 1.89+ with Cargo, and [just](https://just.systems/). The workspace uses the stable Rust toolchain. Install [Xray-core](https://github.com/XTLS/Xray-core) separately before connecting. The background daemon searches Homebrew and system directories.
 
 ```sh
 just run
 ```
+
+To build without opening the app or registering services, use `just build`. Local builds use ad-hoc signing by default.
 
 On first launch, click the permission message if macOS asks for approval. Enable Teleport under **System Settings → General → Login Items & Extensions → Background App Activity**. On the first connection, macOS may also ask for administrator approval for the network helper.
 
@@ -28,9 +30,15 @@ After sleep or a network change, Teleport waits for a network and reconnects to 
 
 To run `tp status` and `tp nodes` directly in Terminal, open the copy of Teleport in Applications, go to **Settings → General → Command Line** and click **Install**. The [bundled CLI](docs/macos.md#command-line-tool) automatically uses the menu bar app’s daemon. For a standalone daemon, pass [`--socket <path>`](docs/ipc.md#standalone-mode).
 
+## Privacy and security
+
+Teleport saves subscription URLs, imported credentials and generated Xray configurations in [local files](docs/macos.md#local-files). Uninstalling the app keeps your data. Use only providers you trust. Keep links, configs and logs private.
+
+The [network helper](docs/macos.md#tunnel-setup-and-recovery) runs as root to change routes and DNS. [Portal checks](docs/ipc.md#portal-latency) send an HTTP request through each tested portal to Cloudflare by default. [Report security issues privately](SECURITY.md).
+
 ## Development
 
-Work on a branch and open a pull request against `main`. [CI](.github/workflows/ci.yml) runs `just lint`, `just test`, `just test-xray` and `just build` on macOS. A separate Linux job tests the Rust workspace with the minimum supported Rust version.
+See [Contributing](CONTRIBUTING.md) for isolated testing and pull requests. [CI](.github/workflows/ci.yml) runs `just lint`, `just test`, `just test-xray` and `just build` on macOS. A separate Linux job tests the Rust workspace with the minimum supported Rust version.
 
 The daemon uses `/usr/bin/curl` 7.84 or later to read subscription headers from the final HTTP response.
 
