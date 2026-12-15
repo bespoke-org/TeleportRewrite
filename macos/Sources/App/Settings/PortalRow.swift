@@ -20,6 +20,7 @@ struct PortalRow: View {
     let shareable: Bool
     var subtitle: String? = nil
     var count: Int? = nil
+    @Environment(\.isEnabled) private var isEnabled
     @State private var renameDraft: String?
     @State private var showing = false
     @State private var sharing = false
@@ -71,6 +72,13 @@ struct PortalRow: View {
         }
         .buttonStyle(.borderless)
         .symbolRenderingMode(.monochrome)
+        .onChange(of: isEnabled) {
+            if !isEnabled {
+                showing = false
+                sharing = false
+                renameDraft = nil
+            }
+        }
     }
 }
 

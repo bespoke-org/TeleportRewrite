@@ -22,41 +22,46 @@ struct SettingsView: View {
     let model: ConnectionModel
     @AppStorage("settingsPage") private var page = SettingsPage.general
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var commandLineTool = CommandLineTool()
     @State private var contentHeight: CGFloat = 0
 
     var body: some View {
-        VStack(spacing: 0) {
-            switch page {
-            case .general: GeneralSettings(model: model, tool: commandLineTool)
-            case .portals:
-                PortalsSettings(store: model.portals)
-                    // A fast tab switch can beat the first load. Avoid resizing to the spinner.
-                    .frame(minHeight: model.portals.list == nil ? contentHeight : nil)
-            case .routing:
-                VStack(spacing: 8) {
-                    Image(systemName: "point.bottomleft.forward.to.point.topright.scurvepath")
-                        .font(.system(size: 44, weight: .light))
-                        .foregroundStyle(.primary, .secondary)
-                        .accessibilityHidden(true)
-                        .padding(.bottom, 8)
-                    Text("Routing is coming soon")
-                        .font(.title2.weight(.semibold))
-                    Text(
-                        "You’ll be able to choose which sites use Teleport and which connect directly."
-                    )
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 280)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
+        ZStack(alignment: .top) {
+            GeneralSettings(model: model, tool: commandLineTool)
+                .settingsPane(selected: page == .general)
+            PortalsSettings(store: model.portals, selected: page == .portals)
+                // A fast tab switch can beat the first load. Avoid resizing to the spinner.
+                .frame(minHeight: model.portals.list == nil ? contentHeight : nil)
+                .settingsPane(selected: page == .portals)
+            VStack(spacing: 8) {
+                Image(systemName: "point.bottomleft.forward.to.point.topright.scurvepath")
+                    .font(.system(size: 44, weight: .light))
+                    .foregroundStyle(.primary, .secondary)
+                    .accessibilityHidden(true)
+                    .padding(.bottom, 8)
+                Text("Routing is coming soon")
+                    .font(.title2.weight(.semibold))
+                Text(
+                    "You’ll be able to choose which sites use Teleport and which connect directly."
+                )
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 280)
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 40)
+            .settingsPane(selected: page == .routing)
         }
         .task {
             if page != .portals && model.portals.list == nil {
                 await model.portals.load()
             }
+        }
+        .onChange(of: page == .general && scenePhase == .active, initial: true) { _, active in
+            guard active else { return }
+            model.services.refreshLoginItem()
+            commandLineTool.refresh()
         }
         .contentShape(Rectangle())
         .gesture(WindowDragGesture())
@@ -88,6 +93,18 @@ struct SettingsView: View {
         .containerBackground(.ultraThickMaterial, for: .window)
         .windowResizeAnchor(.top)
         .windowFullScreenBehavior(.disabled)
+    }
+}
+
+extension View {
+    // Keep controls at their natural size between visits. Only the selected pane sizes the window.
+    fileprivate func settingsPane(selected: Bool) -> some View {
+        fixedSize(horizontal: false, vertical: true)
+            .frame(height: selected ? nil : 0, alignment: .bottom)
+            .opacity(selected ? 1 : 0)
+            .disabled(!selected)
+            .allowsHitTesting(selected)
+            .accessibilityHidden(!selected)
     }
 }
 
@@ -185,7 +202,6 @@ private struct GeneralSettings: View {
     let tool: CommandLineTool
     @State private var toolChangeFailed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("connectOnLaunch") private var connectOnLaunch = false
     @AppStorage("animateMenuBarIcon") private var animateMenuBarIcon = true
 
@@ -244,10 +260,6 @@ private struct GeneralSettings: View {
         .scrollContentBackground(.hidden)
         .frame(maxHeight: 440)
         .scrollBounceBehavior(.basedOnSize)
-        .onChange(of: scenePhase, initial: true) {
-            services.refreshLoginItem()
-            tool.refresh()
-        }
         .alert("Couldn’t change “Launch at login”", isPresented: $services.loginItemChangeFailed) {
             Button("Open Login Items", action: SMAppService.openSystemSettingsLoginItems)
             Button("Cancel", role: .cancel) {}

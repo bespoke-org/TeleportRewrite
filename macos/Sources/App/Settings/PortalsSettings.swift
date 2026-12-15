@@ -12,6 +12,7 @@ extension View {
 
 struct PortalsSettings: View {
     let store: PortalStore
+    let selected: Bool
     @Environment(\.pixelLength) private var pixelLength
     @State private var hasScrolled = false
     private let edgeInset: CGFloat = 12
@@ -30,11 +31,13 @@ struct PortalsSettings: View {
                 .frame(maxWidth: .infinity, minHeight: 180)
             }
         }
-        .task { await store.load() }
+        .task(id: selected) {
+            if selected { await store.load() }
+        }
         .alert(
             "Portals",
             isPresented: Binding(
-                get: { store.notice != nil }, set: { if !$0 { store.notice = nil } }
+                get: { selected && store.notice != nil }, set: { if !$0 { store.notice = nil } }
             )
         ) {
             Button("OK") { store.notice = nil }
@@ -122,6 +125,7 @@ private struct AddButton: View {
     let store: PortalStore
     let target: PortalTarget.Kind
     private var title: String { target == .portal ? "Add Portal" : "Add Subscription" }
+    @Environment(\.isEnabled) private var isEnabled
     @State private var editing = false
     @State private var name = ""
     @State private var link = ""
@@ -138,6 +142,10 @@ private struct AddButton: View {
         .disabled(store.busy && !editing)
         .popover(isPresented: $editing) {
             form
+        }
+        .onChange(of: isEnabled) {
+            // A pasted link can contain credentials. Drop the draft when leaving Portals.
+            if !isEnabled { clearAndClose() }
         }
     }
 
