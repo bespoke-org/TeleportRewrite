@@ -1,5 +1,4 @@
 //! Local client protocol and event delivery.
-use crate::catalog::PortalSource;
 use crate::subs;
 use crate::{
     session::{Handle, Intent},
@@ -9,7 +8,7 @@ use std::sync::Arc;
 use tp_bus::EventStream;
 use tp_contract::error::{bad_request, ErrorBody};
 use tp_contract::model::{Capability, DaemonHello};
-use tp_contract::protocol::{Event, Frame, Outcome, Request, Response};
+use tp_contract::protocol::{Event, Frame, Outcome, PortalTarget, Request, Response};
 use tp_ipc::Connection;
 
 impl Shared {
@@ -40,6 +39,7 @@ impl Shared {
                 // different network requirements.
                 Capability::SubscriptionFetch,
                 Capability::PortalDeletion,
+                Capability::PortalSharing,
             ],
             pid: std::process::id(),
             started_at_ms: self.started_at_ms,
@@ -91,8 +91,8 @@ pub(super) async fn handle_connection(shared: Arc<Shared>, session: Handle, mut 
                     }
                     // A response or event from a client violates the frame protocol. Close the
                     // connection.
-                    Ok(other) => {
-                        tracing::debug!(?other, "Client sent a non-request frame. Closing connection.");
+                    Ok(_) => {
+                        tracing::debug!("Client sent a non-request frame. Closing connection.");
                         break;
                     }
                     Err(error) => {
@@ -180,6 +180,16 @@ async fn dispatch(
             shared.patch_settings(&patch).await?;
             Response::Ok
         }
+        Request::ShareLink { target } => {
+            let link = shared.share_link(target).await?;
+            // Allow room for the response envelope and JSON escaping.
+            if serde_json::to_string(&link).unwrap().len() + 128
+                > tp_contract::MAX_FRAME_BYTES as usize
+            {
+                return Err(bad_request("This configuration is too large to share."));
+            }
+            Response::ShareLink { link }
+        }
         Request::ListSubscriptions => Response::Subscriptions {
             subscriptions: shared
                 .subscriptions
@@ -190,11 +200,11 @@ async fn dispatch(
                 .collect(),
         },
         Request::DeleteNode { node_id } => {
-            session.delete(PortalSource::Manual(node_id)).await?;
+            session.delete(PortalTarget::Portal(node_id)).await?;
             Response::Ok
         }
         Request::DeleteSubscription { id } => {
-            session.delete(PortalSource::Subscription(id)).await?;
+            session.delete(PortalTarget::Subscription(id)).await?;
             Response::Ok
         }
         Request::ImportNodes { payload } => Response::NodesImported {

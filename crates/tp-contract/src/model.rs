@@ -213,7 +213,12 @@ pub struct NodeView {
     /// Upstream protocol name (vless, vmess, trojan, ss, freedom, etc.).
     pub protocol: String,
     pub endpoint: String,
-    pub source: NodeSource,
+    /// Implicit for a manual-only list. The picker always receives the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<NodeSource>,
+    /// Only requested by the manual-only list. The link requires a separate request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shareable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<ProbeResult>,
 }
@@ -368,6 +373,8 @@ pub enum Capability {
     NodeImport,
     /// Remove a standalone import or a remote subscription.
     PortalDeletion,
+    /// Export a single standalone portal or a whole remote subscription on request.
+    PortalSharing,
 }
 
 /// Subscription topics. Sending only requested event types reduces unnecessary work and power consumption.

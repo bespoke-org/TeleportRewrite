@@ -2,7 +2,7 @@
 
 use super::{Core, Session};
 use crate::network::Uplink;
-use crate::{catalog::PortalSource, helper::HelperClient, logs, now_ms};
+use crate::{helper::HelperClient, logs, now_ms};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tp_contract::error::{bad_request, internal, ErrorBody, ErrorCode};
 use tp_contract::model::{LogLevel, NoticeSeverity, RunMode};
+use tp_contract::protocol::PortalTarget;
 use tp_datapath::DatapathSpec;
 use tp_helperproto::{SessionRef, TunUpArgs};
 use tp_state::{Signal, State};
@@ -149,7 +150,7 @@ impl Session {
                     outbound: node.outbound.clone(),
                 },
                 node.endpoint.clone(),
-                PortalSource::for_node(&node_id, source),
+                PortalTarget::for_node(&node_id, source),
             )
         };
 

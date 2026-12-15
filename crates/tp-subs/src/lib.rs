@@ -34,7 +34,7 @@ pub use xray_json::member_host;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tp_contract::error::{bad_request, ErrorBody};
 use tp_contract::model::{NodeId, SubscriptionUsage};
 
@@ -48,17 +48,19 @@ pub enum SubscriptionFormat {
     XrayJson,
 }
 
-/// Parsed subscription node.
+/// Parsed node and private on-disk record. The outbound and original link can contain credentials.
 ///
 /// The ID uses the stable derivation above. The endpoint brackets IPv6 hosts. The outbound
 /// holds a single proxy or a self-contained Xray balancer profile with tagged members.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParsedNode {
     pub id: NodeId,
     pub name: String,
     pub protocol: String,
     pub endpoint: String,
     pub outbound: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_link: Option<String>,
 }
 
 /// Parse result with the format actually used.
@@ -282,7 +284,9 @@ fn parse_link_list(
         if line.is_empty() {
             continue;
         }
-        nodes.push(uri::parse_share_link(line, idx + 1)?);
+        let mut node = uri::parse_share_link(line, idx + 1)?;
+        node.original_link = Some(line.to_owned());
+        nodes.push(node);
     }
     if nodes.is_empty() {
         return Err(bad_request("Subscription contains no nodes"));
@@ -326,6 +330,7 @@ pub(crate) fn assemble(
         name,
         protocol: protocol.to_string(),
         endpoint: endpoint_of(host, port),
+        original_link: None,
         outbound: serde_json::json!({
             "protocol": protocol,
             "settings": settings,
@@ -537,6 +542,19 @@ mod tests {
         // Credentials are excluded: the same tuple always yields the same ID.
         let with_secret = node_id("vless", "a.example.com", 443, "Tokyo – 01");
         assert_eq!(a, with_secret);
+    }
+
+    #[test]
+    fn plain_and_base64_lists_retain_each_original_link() {
+        let first = "trojan://fake@a.example:443?extra=%2B#One";
+        let second = "trojan://other@b.example:443#Two";
+        let body = format!("#announce: Test\n {first} \r\n{second}\n");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&body);
+        for payload in [body, encoded] {
+            let imported = parse(payload).unwrap();
+            assert_eq!(imported.nodes[0].original_link.as_deref(), Some(first));
+            assert_eq!(imported.nodes[1].original_link.as_deref(), Some(second));
+        }
     }
 
     #[test]

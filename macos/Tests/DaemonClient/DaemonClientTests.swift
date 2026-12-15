@@ -43,11 +43,14 @@ struct DaemonClientTests {
         }
     }
 
-    @Test func deletionRequiresDaemonSupport() async throws {
+    @Test func deletionAndSharingRequireDaemonSupport() async throws {
         let daemon = TestDaemon()
         try await daemon.start(snapshot: #""stage":"disconnected""#)
         await #expect(throws: DaemonProtocolError.unsupportedOperation) {
             try await daemon.client.updatePortals(.deleteNode("a"))
+        }
+        await #expect(throws: DaemonProtocolError.unsupportedOperation) {
+            try await daemon.client.shareLink(PortalTarget(.portal, id: "a"))
         }
     }
 
@@ -81,7 +84,7 @@ struct DaemonClientTests {
         var replies = [
             (
                 1, "hello",
-                #"{"result":"hello","protocol_version":7,"capabilities":["subscriptions"]}"#
+                #"{"result":"hello","protocol_version":8,"capabilities":["subscriptions"]}"#
             )
         ]
         if catalogOnly {

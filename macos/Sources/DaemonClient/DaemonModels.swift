@@ -115,6 +115,7 @@ package struct Destination: Identifiable, Equatable, Decodable, Sendable {
     package var source: Source?
     package var `protocol`: String?
     package var endpoint: String?
+    package var shareable: Bool?
 }
 
 package struct ProbeResult: Equatable, Decodable, Sendable {
@@ -193,7 +194,22 @@ package enum PortalCapability: String, Sendable {
     case nodeImport = "node_import"
     case subscriptions
     case subscriptionFetch = "subscription_fetch"
+    case portalSharing = "portal_sharing"
     case portalDeletion = "portal_deletion"
+}
+
+package struct PortalTarget: Encodable, Sendable {
+    package enum Kind: String, Encodable, Sendable {
+        case portal, subscription
+    }
+
+    package let kind: Kind
+    package let id: String
+
+    package init(_ kind: Kind, id: String) {
+        self.kind = kind
+        self.id = id
+    }
 }
 
 package enum PortalResult: Equatable, Sendable {

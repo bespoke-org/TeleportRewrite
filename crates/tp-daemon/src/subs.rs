@@ -28,8 +28,7 @@
 
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
 use tp_contract::model::{SubscriptionId, SubscriptionUsage, SubscriptionView};
-
-use crate::storage::StoredNode;
+use tp_subs::ParsedNode;
 
 /// Use an absolute path because GUI launches can have a different PATH.
 const CURL_BIN: &str = "/usr/bin/curl";
@@ -59,7 +58,7 @@ pub(crate) struct SubscriptionRecord {
     pub(crate) fetched_at_ms: Option<u64>,
     /// Persist fetched nodes so the catalog is available offline after startup.
     #[serde(default)]
-    pub(crate) nodes: Vec<StoredNode>,
+    pub(crate) nodes: Vec<ParsedNode>,
     /// Most recent fetch error, cleared on success.
     #[serde(default)]
     pub(crate) last_error: Option<ErrorBody>,
@@ -74,7 +73,7 @@ impl SubscriptionRecord {
             announcement: parsed.announcement.clone(),
             profile_title: parsed.profile_title.clone(),
             usage: parsed.usage.clone(),
-            nodes: parsed.nodes.iter().map(StoredNode::from).collect(),
+            nodes: parsed.nodes.clone(),
             last_error: None,
         }
     }
@@ -372,8 +371,7 @@ mod tests {
     #[test]
     fn view_reports_the_real_node_count() {
         let mut one = record("sub-1", "https://a.com");
-        let nodes = tp_subs::parse_links("trojan://test@a.example.com:443#n1").unwrap();
-        one.nodes.push(StoredNode::from(&nodes[0]));
+        one.nodes = tp_subs::parse_links("trojan://test@a.example.com:443#n1").unwrap();
         let view = view(&one);
         assert_eq!(view.node_count, 1);
         assert_eq!(view.id.as_str(), "sub-1");

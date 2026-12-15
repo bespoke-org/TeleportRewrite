@@ -1,11 +1,13 @@
 //! Load and update the catalog and subscription records.
-use crate::storage::{merge_imported, read_records, write_json, StoredNode};
+use crate::storage::{merge_imported, read_records, write_json};
 use crate::{subs, DaemonConfig, Shared};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 use tp_contract::error::{bad_request, not_found, ErrorBody, ErrorCode};
 use tp_contract::model::{LogLevel, NodeId, NodeSource, NoticeSeverity, SubscriptionId};
+use tp_contract::protocol::PortalTarget;
 use tp_nodes::Catalog;
+use tp_subs::ParsedNode;
 
 pub(super) async fn load(config: &DaemonConfig) -> (Catalog, Vec<subs::SubscriptionRecord>) {
     let mut catalog = Catalog::new();
@@ -18,12 +20,9 @@ pub(super) async fn load(config: &DaemonConfig) -> (Catalog, Vec<subs::Subscript
     for record in local.chain(remote) {
         restore_subscription(&mut catalog, record);
     }
-    let manual = load_at_startup::<StoredNode>(&config.imported_nodes_path()).await;
+    let manual = load_at_startup::<ParsedNode>(&config.imported_nodes_path()).await;
     if !manual.is_empty() {
-        catalog.replace_source(
-            NodeSource::Manual,
-            manual.into_iter().map(Into::into).collect(),
-        );
+        catalog.replace_source(NodeSource::Manual, manual);
     }
 
     (catalog, subscriptions)
@@ -42,23 +41,7 @@ fn restore_subscription(catalog: &mut Catalog, record: &subs::SubscriptionRecord
         let source = NodeSource::Subscription {
             id: SubscriptionId::new(&record.id),
         };
-        let nodes = record.nodes.iter().cloned().map(Into::into).collect();
-        catalog.replace_source(source, nodes);
-    }
-}
-
-#[derive(PartialEq, Eq)]
-pub(super) enum PortalSource {
-    Manual(NodeId),
-    Subscription(SubscriptionId),
-}
-
-impl PortalSource {
-    pub(super) fn for_node(id: &NodeId, source: &NodeSource) -> Self {
-        match source {
-            NodeSource::Manual => Self::Manual(id.clone()),
-            NodeSource::Subscription { id } => Self::Subscription(id.clone()),
-        }
+        catalog.replace_source(source, record.nodes.clone());
     }
 }
 
@@ -77,6 +60,29 @@ impl Shared {
         self.catalog.lock().await.outbound_spec(id)
     }
 
+    pub(super) async fn share_link(&self, target: PortalTarget) -> Result<String, ErrorBody> {
+        match target {
+            // IDs can match across sources even when credentials differ.
+            PortalTarget::Portal(id) => self
+                .catalog
+                .lock()
+                .await
+                .parsed_nodes_from(&NodeSource::Manual)
+                .iter()
+                .find(|node| node.id == id)
+                .and_then(|node| node.original_link.clone())
+                .ok_or_else(|| not_found("No saved link for this standalone portal")),
+            PortalTarget::Subscription(id) => {
+                let records = self.subscriptions.lock().await;
+                let record = records
+                    .iter()
+                    .find(|record| record.id != "local" && record.id == id.as_str())
+                    .ok_or_else(|| not_found("Remote subscription not found"))?;
+                subs::validate_url(&record.url)
+            }
+        }
+    }
+
     /// Parse pasted subscriptions or links, merge by node ID, write atomically and replace Manual
     /// entries.
     /// Manual import runs offline. Remote fetching uses add_subscription. Surface parse and I/O
@@ -86,7 +92,7 @@ impl Shared {
         let mut catalog = self.catalog.lock().await;
         let existing = match catalog.parsed_nodes_from(&NodeSource::Manual) {
             [] => read_records(&self.config.imported_nodes_path()).await?,
-            nodes => nodes.iter().map(StoredNode::from).collect(),
+            nodes => nodes.to_vec(),
         };
         let (merged, ids) = merge_imported(existing, parsed.nodes);
         // Base64url IDs need two quotes and a comma each. Reserve 128 bytes for the
@@ -115,27 +121,20 @@ impl Shared {
     fn save_manual_nodes(
         &self,
         catalog: &mut Catalog,
-        nodes: Vec<StoredNode>,
+        nodes: Vec<ParsedNode>,
     ) -> Result<(), ErrorBody> {
         write_json(&self.config.imported_nodes_path(), &nodes)?;
-        catalog.replace_source(
-            NodeSource::Manual,
-            nodes.into_iter().map(Into::into).collect(),
-        );
+        catalog.replace_source(NodeSource::Manual, nodes);
         Ok(())
     }
 
     /// Called by the session owner. Keep the same lock order as add, refresh and connect.
-    pub(super) async fn delete(&self, target: PortalSource) -> Result<(), ErrorBody> {
+    pub(super) async fn delete(&self, target: PortalTarget) -> Result<(), ErrorBody> {
         match &target {
-            PortalSource::Manual(id) => {
+            PortalTarget::Portal(id) => {
                 let mut catalog = self.catalog.lock().await;
                 let manual = catalog.parsed_nodes_from(&NodeSource::Manual);
-                let remaining: Vec<_> = manual
-                    .iter()
-                    .filter(|n| &n.id != id)
-                    .map(StoredNode::from)
-                    .collect();
+                let remaining: Vec<_> = manual.iter().filter(|n| &n.id != id).cloned().collect();
                 if remaining.len() == manual.len() {
                     return Err(not_found("Standalone portal not found"));
                 }
@@ -143,7 +142,7 @@ impl Shared {
                     .await?;
                 self.save_manual_nodes(&mut catalog, remaining)?;
             }
-            PortalSource::Subscription(id) => {
+            PortalTarget::Subscription(id) => {
                 if id.as_str() == "local" {
                     return Err(bad_request(
                         "File subscriptions are managed outside Teleport",
@@ -172,7 +171,7 @@ impl Shared {
     async fn clear_selection_if_last_source(
         &self,
         catalog: &Catalog,
-        target: &PortalSource,
+        target: &PortalTarget,
     ) -> Result<(), ErrorBody> {
         let mut settings = self.settings.lock().await;
         let should_clear = settings.selected_node.as_ref().is_some_and(|id| {
@@ -180,7 +179,7 @@ impl Shared {
             let Some((source, _)) = entries.next() else {
                 return false;
             };
-            entries.next().is_none() && &PortalSource::for_node(id, source) == target
+            entries.next().is_none() && &PortalTarget::for_node(id, source) == target
         });
         if should_clear {
             let mut next = settings.clone();
@@ -341,7 +340,7 @@ async fn load_subscription(
                 announcement: parsed.announcement,
                 profile_title: None,
                 usage: parsed.usage,
-                nodes: parsed.nodes.iter().map(StoredNode::from).collect(),
+                nodes: parsed.nodes,
                 last_error: None,
             });
         }

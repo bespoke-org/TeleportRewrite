@@ -292,11 +292,7 @@ impl Client {
         .await?;
         let hello = match expect_response(&mut reader, HELLO_REQUEST_ID, "hello").await? {
             Response::Hello(hello) => hello,
-            other => {
-                return Err(internal(format!(
-                    "hello expected Response::Hello, got {other:?}"
-                )))
-            }
+            _ => return Err(internal("Unexpected response for hello")),
         };
         if hello.protocol_version != tp_contract::PROTOCOL_VERSION {
             return Err(bad_request(format!(
@@ -321,11 +317,7 @@ impl Client {
         .await?;
         match expect_response(&mut reader, SUBSCRIBE_REQUEST_ID, "subscribe").await? {
             Response::Subscribed { .. } => {}
-            other => {
-                return Err(internal(format!(
-                    "subscribe expected Response::Subscribed, got {other:?}"
-                )))
-            }
+            _ => return Err(internal("Unexpected response for subscribe")),
         }
 
         let (events, _) = broadcast::channel(CLIENT_EVENT_CAPACITY);

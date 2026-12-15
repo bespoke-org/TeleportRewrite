@@ -7,6 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::NodeId;
+use tp_subs::ParsedNode;
 
 impl DaemonConfig {
     pub fn settings_path(&self) -> PathBuf {
@@ -53,54 +54,18 @@ pub(crate) fn lock_directory(path: &Path) -> Result<File, ErrorBody> {
     Err(file_error(path, error))
 }
 
-/// On-disk representation of a manually imported node.
-/// ParsedNode is parser output and implements only Serialize. Declare stored fields explicitly so
-/// the disk format can evolve independently.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct StoredNode {
-    id: String,
-    name: String,
-    protocol: String,
-    endpoint: String,
-    outbound: serde_json::Value,
-}
-
-impl From<&tp_subs::ParsedNode> for StoredNode {
-    fn from(node: &tp_subs::ParsedNode) -> Self {
-        Self {
-            id: node.id.as_str().to_string(),
-            name: node.name.clone(),
-            protocol: node.protocol.clone(),
-            endpoint: node.endpoint.clone(),
-            outbound: node.outbound.clone(),
-        }
-    }
-}
-
-impl From<StoredNode> for tp_subs::ParsedNode {
-    fn from(node: StoredNode) -> Self {
-        Self {
-            id: NodeId::new(node.id),
-            name: node.name,
-            protocol: node.protocol,
-            endpoint: node.endpoint,
-            outbound: node.outbound,
-        }
-    }
-}
-
 /// Keep the first occurrence of each ID and report only what this request inserted.
 pub(crate) fn merge_imported(
-    mut existing: Vec<StoredNode>,
-    parsed: Vec<tp_subs::ParsedNode>,
-) -> (Vec<StoredNode>, Vec<NodeId>) {
-    let mut seen: std::collections::HashSet<String> =
+    mut existing: Vec<ParsedNode>,
+    parsed: Vec<ParsedNode>,
+) -> (Vec<ParsedNode>, Vec<NodeId>) {
+    let mut seen: std::collections::HashSet<_> =
         existing.iter().map(|node| node.id.clone()).collect();
     let mut ids = Vec::new();
     for node in parsed {
-        if seen.insert(node.id.as_str().to_string()) {
-            existing.push(StoredNode::from(&node));
-            ids.push(node.id);
+        if seen.insert(node.id.clone()) {
+            ids.push(node.id.clone());
+            existing.push(node);
         }
     }
     (existing, ids)
@@ -149,18 +114,9 @@ pub(crate) fn write_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn stored(id: &str) -> StoredNode {
-        StoredNode {
-            id: id.to_string(),
-            name: format!("node-{id}"),
-            protocol: "vless".to_string(),
-            endpoint: "a.example.com:443".to_string(),
-            outbound: serde_json::json!({ "protocol": "vless" }),
-        }
-    }
 
     /// Build nodes with the production parser so fixture shapes stay current.
-    fn parsed(host: &str) -> tp_subs::ParsedNode {
+    fn parsed(host: &str) -> ParsedNode {
         let line = format!("vless://uuid-{host}@{host}:443?encryption=none&security=none#{host}");
         tp_subs::parse_links(&line)
             .expect("create test node")
@@ -170,7 +126,7 @@ mod tests {
     #[test]
     fn merge_imported_keeps_existing_and_dedupes_by_id() {
         let node = parsed("new.example.com");
-        let (merged, added) = merge_imported(vec![stored("keep")], vec![node.clone()]);
+        let (merged, added) = merge_imported(vec![parsed("keep.example.com")], vec![node.clone()]);
         assert_eq!(added, std::slice::from_ref(&node.id));
         assert_eq!(merged.len(), 2, "previous imports must survive");
 
@@ -178,7 +134,7 @@ mod tests {
         let (again, added_again) = merge_imported(merged, vec![node.clone()]);
         assert!(added_again.is_empty());
         assert_eq!(again.len(), 2);
-        assert!(again.iter().any(|n| n.id == node.id.as_str()));
+        assert!(again.iter().any(|n| n.id == node.id));
         let one = parsed("one.example");
         let two = parsed("two.example");
         let (_, batch) = merge_imported(again, vec![two.clone(), node, one.clone(), two.clone()]);
@@ -186,13 +142,18 @@ mod tests {
     }
 
     #[test]
-    fn stored_node_round_trips_through_parsed_node() {
-        let node = parsed("roundtrip.example.com");
-        let back = tp_subs::ParsedNode::from(StoredNode::from(&node));
-        assert_eq!(back.id, node.id);
-        assert_eq!(back.name, node.name);
-        assert_eq!(back.protocol, node.protocol);
-        assert_eq!(back.endpoint, node.endpoint);
-        assert_eq!(back.outbound, node.outbound);
+    fn saved_nodes_keep_their_disk_format_with_or_without_a_link() {
+        let mut record = serde_json::json!({
+            "id": "test", "name": "Demo", "protocol": "trojan",
+            "endpoint": "demo.example:443", "outbound": {"protocol": "trojan"}
+        });
+        for link in [None, Some("trojan://fake@demo.example:443#Demo")] {
+            if let Some(link) = link {
+                record["original_link"] = link.into();
+            }
+            let node: ParsedNode = serde_json::from_value(record.clone()).unwrap();
+            assert_eq!(node.original_link.as_deref(), link);
+            assert_eq!(serde_json::to_value(node).unwrap(), record);
+        }
     }
 }
