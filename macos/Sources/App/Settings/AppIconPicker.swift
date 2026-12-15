@@ -7,19 +7,58 @@ nonisolated enum AppIcon: String, CaseIterable {
     case mango = "Mango"
     case berry = "Berry"
     case graphite = "Graphite"
+}
+
+enum IconAppearance: String, CaseIterable {
+    case auto = "Auto"
+    case light = "Light"
+    case dark = "Dark"
+}
+
+enum IconStyle: Equatable {
+    case light, dark, clear, tinted
+
+    init(theme: String?, dark: Bool) {
+        switch theme {
+        case "RegularDark": self = .dark
+        case "RegularAutomatic": self = dark ? .dark : .light
+        case "ClearLight", "ClearDark", "ClearAutomatic": self = .clear
+        case "TintedLight", "TintedDark", "TintedAutomatic": self = .tinted
+        default: self = .light
+        }
+    }
+}
+
+extension UserDefaults {
+    // Undocumented. The default icon style has no value, even in Dark Mode.
+    @objc(AppleIconAppearanceTheme) fileprivate dynamic var iconAppearanceTheme: String? {
+        string(forKey: "AppleIconAppearanceTheme")
+    }
+}
+
+nonisolated enum FinderIcon: Equatable {
+    case native
+    case custom(AppIcon, dark: Bool)
 
     @concurrent
-    func apply(to app: URL, dark: Bool) async -> Bool {
-        guard app.pathExtension == "app" else { return false }
-        let workspace = NSWorkspace.shared
-        if self == .ice {
-            return workspace.setIcon(nil, forFile: app.path, options: [])
+    func apply(to app: URL) async -> sending (success: Bool, image: NSImage?) {
+        guard app.pathExtension == "app" else { return (false, nil) }
+        let image: NSImage?
+        switch self {
+        case .native:
+            image = nil
+        case .custom(let color, let dark):
+            let icons = app.appending(path: "Contents/Resources/Icons")
+            let folder = dark ? icons.appending(path: "Dark") : icons
+            let file = folder.appending(path: "\(color.rawValue).png")
+            guard let source = NSImage(contentsOf: file) else { return (false, nil) }
+            image = source
         }
-        let icons = app.appending(path: "Contents/Resources/Icons")
-        let folder = dark ? icons.appending(path: "Dark") : icons
-        let file = folder.appending(path: "\(rawValue).png")
-        guard let image = NSImage(contentsOf: file) else { return false }
-        return workspace.setIcon(image, forFile: app.path, options: [])
+        let success = NSWorkspace.shared.setIcon(image, forFile: app.path, options: [])
+        // AppKit rasterizes the switcher icon at its point size. Finder's default
+        // is 32 pt. Keep the 1024 px original at 2x for the Dock and ⌘Tab.
+        image?.size = NSSize(width: 512, height: 512)
+        return (success, image)
     }
 }
 
@@ -28,10 +67,30 @@ final class AppIconSettings {
     private let app: URL
     private let defaults: UserDefaults
     @ObservationIgnored private var appearanceObservation: NSKeyValueObservation?
+    @ObservationIgnored private var themeObservation: NSKeyValueObservation?
+    @ObservationIgnored private var frontmostObservation: NSKeyValueObservation?
+    @ObservationIgnored private var settingsCheck: Task<Void, Never>?
     private var dark: Bool
+    private var systemStyle: IconStyle
     private(set) var selection: AppIcon = .ice
+    private(set) var appearance: IconAppearance = .auto
     @ObservationIgnored private(set) var change: Task<Void, Never>?
     var changeFailed = false
+
+    var style: IconStyle {
+        switch appearance {
+        case .auto: systemStyle
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+
+    private var target: FinderIcon {
+        if style == .clear || style == .tinted || (appearance == .auto && selection == .ice) {
+            return .native
+        }
+        return .custom(selection, dark: style == .dark)
+    }
 
     convenience init() {
         let application = NSApplication.shared
@@ -39,6 +98,32 @@ final class AppIconSettings {
         // The Settings window may never open during this session.
         appearanceObservation = application.observe(\.effectiveAppearance) { [weak self] _, _ in
             Task { @MainActor in self?.setDark(Self.isDark) }
+        }
+        frontmostObservation = NSWorkspace.shared.observe(
+            \.frontmostApplication, options: [.initial]
+        ) {
+            [weak self] _, _ in
+            Task { @MainActor in self?.checkSystemSettings() }
+        }
+    }
+
+    // Global defaults changes can be coalesced until our next app event.
+    // Check while the user is in System Settings and once more when they leave.
+    private func checkSystemSettings() {
+        let active =
+            NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            == "com.apple.systempreferences"
+        guard active || settingsCheck != nil else { return }
+        settingsCheck?.cancel()
+        settingsCheck = nil
+        refreshStyle()
+        guard active else { return }
+        settingsCheck = Task { [weak self] in
+            while self != nil {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                self?.refreshStyle()
+            }
         }
     }
 
@@ -50,66 +135,85 @@ final class AppIconSettings {
         self.app = app
         self.defaults = defaults
         self.dark = dark
-        guard let name = defaults.string(forKey: "appIcon"),
-            let saved = AppIcon(rawValue: name), saved != .ice
-        else { return }
-
-        // An update replaces the bundle. If the custom icon survived, only refresh
-        // our own artwork when the appearance changed while Teleport was closed.
-        if FileManager.default.fileExists(atPath: finderIcon.path) {
-            selection = saved
-            guard iconModification == defaults.double(forKey: "appIconModified"),
-                dark != defaults.bool(forKey: "appIconDark")
-            else { return }
+        systemStyle = IconStyle(theme: defaults.iconAppearanceTheme, dark: dark)
+        themeObservation = defaults.observe(\.iconAppearanceTheme, options: [.new]) {
+            [weak self] _, _ in
+            Task { @MainActor in self?.refreshStyle() }
         }
-        select(saved)
+        guard let name = defaults.string(forKey: "appIcon"), let saved = AppIcon(rawValue: name)
+        else { return }
+        let mode =
+            defaults.string(forKey: "appIconAppearance").flatMap(IconAppearance.init) ?? .auto
+        selection = saved
+        appearance = mode
+
+        // An update replaces the bundle. Reapply a missing custom icon, but
+        // leave a manual Finder replacement alone.
+        if let modified = iconModification {
+            guard modified == defaults.double(forKey: "appIconModified"),
+                target != .custom(saved, dark: defaults.bool(forKey: "appIconDark"))
+            else { return }
+        } else {
+            guard target != .native else {
+                defaults.removeObject(forKey: "appIconModified")
+                return
+            }
+            selection = .ice
+            appearance = .auto
+        }
+        select(saved, appearance: mode)
     }
 
-    // Finder stores a custom folder icon in a hidden file named "Icon" plus a carriage
-    // return. A manual replacement should survive subsequent appearance changes.
-    private var finderIcon: URL { app.appending(path: "Icon\r") }
-
     private var iconModification: Double? {
-        try? finderIcon.resourceValues(forKeys: [.contentModificationDateKey])
+        let file = app.appending(path: "Icon\r")
+        return try? file.resourceValues(forKeys: [.contentModificationDateKey])
             .contentModificationDate?.timeIntervalSince1970
     }
 
     func setDark(_ active: Bool) {
-        guard active != dark else { return }
         dark = active
-        guard selection != .ice, change == nil,
-            iconModification == defaults.double(forKey: "appIconModified")
+        refreshStyle()
+    }
+
+    private func refreshStyle() {
+        let current = IconStyle(theme: defaults.iconAppearanceTheme, dark: dark)
+        guard current != systemStyle else { return }
+        let previous = target
+        systemStyle = current
+        guard previous != target, change == nil,
+            iconModification == defaults.object(forKey: "appIconModified") as? Double
         else { return }
         select(selection)
     }
 
-    func select(_ icon: AppIcon) {
-        // A user may have changed the icon in Finder since the last selection.
-        let previous = selection
+    func select(_ icon: AppIcon, appearance mode: IconAppearance? = nil) {
+        var applied = (color: selection, appearance: appearance)
         selection = icon
+        if let mode { appearance = mode }
         guard change == nil else { return }
         change = Task {
             defer { change = nil }
-            var applied = previous
             // Serialize Finder writes and skip intermediate choices during rapid clicks.
             while true {
-                let target = selection
-                let targetDark = dark
-                let success = await target.apply(to: app, dark: targetDark)
+                let choice = (selection, appearance)
+                let artwork = target
+                let (success, image) = await artwork.apply(to: app)
                 if success {
-                    applied = target
+                    applied = choice
                     // Finder changes don't refresh the running app's Dock tile.
                     if app == Bundle.main.bundleURL {
-                        NSApp.applicationIconImage =
-                            target == .ice ? nil : NSWorkspace.shared.icon(forFile: app.path)
+                        NSApp.applicationIconImage = image
                     }
-                    defaults.set(targetDark, forKey: "appIconDark")
+                    if case .custom(_, let dark) = artwork {
+                        defaults.set(dark, forKey: "appIconDark")
+                    }
                     defaults.set(iconModification, forKey: "appIconModified")
                 }
-                defaults.set(applied.rawValue, forKey: "appIcon")
-                guard selection == target, target == .ice || dark == targetDark else { continue }
+                defaults.set(applied.color.rawValue, forKey: "appIcon")
+                defaults.set(applied.appearance.rawValue, forKey: "appIconAppearance")
+                guard choice == (selection, appearance), artwork == target else { continue }
                 if !success {
-                    selection = applied
+                    (selection, appearance) = applied
                     changeFailed = true
                 }
                 return
@@ -120,11 +224,43 @@ final class AppIconSettings {
 
 struct AppIconPicker: View {
     @Environment(AppIconSettings.self) private var settings
-    @Environment(\.colorScheme) private var scheme
     @FocusState private var focus: AppIcon?
 
     var body: some View {
         @Bindable var settings = settings
+        Group {
+            if settings.style == .clear || settings.style == .tinted {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(
+                        settings.style == .clear
+                            ? "macOS uses Clear icons" : "macOS uses Tinted icons")
+                    Text(
+                        "Your \(settings.selection.rawValue) color is saved. Choose Light or Dark to use it now."
+                    )
+                    .foregroundStyle(.secondary)
+                    .font(.callout)
+                }
+            } else {
+                colors
+            }
+            HStack {
+                Text("Icon style")
+                Spacer()
+                IconStylePicker(settings: settings)
+                    .controlSize(.regular)
+                    .fixedSize()
+                    .padding(.vertical, -2)
+            }
+            .help("Auto follows Icon & widget style in System Settings → Appearance.")
+        }
+        .alert("Couldn’t change the app icon", isPresented: $settings.changeFailed) {
+            Button("OK") {}
+        } message: {
+            Text("Check that you have permission to change this copy of Teleport.")
+        }
+    }
+
+    private var colors: some View {
         HStack(spacing: 0) {
             ForEach(AppIcon.allCases, id: \.self) { icon in
                 let selected = settings.selection == icon
@@ -162,15 +298,10 @@ struct AppIconPicker: View {
             self.focus = icons[next]
             settings.select(icons[next])
         }
-        .alert("Couldn’t change the app icon", isPresented: $settings.changeFailed) {
-            Button("OK") {}
-        } message: {
-            Text("Check that you have permission to change this copy of Teleport.")
-        }
     }
 
     private func preview(_ icon: AppIcon, selected: Bool) -> some View {
-        let appearance = scheme == .dark ? "Dark" : "Default"
+        let appearance = settings.style == .dark ? "Dark" : "Default"
         let url = Bundle.main.url(
             forResource: "\(icon.rawValue)-\(appearance)", withExtension: "png",
             subdirectory: "Icons")
@@ -197,5 +328,41 @@ struct AppIconPicker: View {
                         .padding([.trailing, .bottom], -4)
                 }
             }
+    }
+}
+
+private struct IconStylePicker: NSViewRepresentable {
+    let settings: AppIconSettings
+
+    func makeNSView(context: Context) -> Control {
+        let control = Control(
+            labels: IconAppearance.allCases.map(\.rawValue), trackingMode: .selectOne,
+            target: nil, action: #selector(Control.selectStyle))
+        control.target = control
+        control.segmentDistribution = .fillEqually
+        control.segmentStyle = .texturedRounded
+        control.borderShape = .capsule
+        control.setAccessibilityLabel("Icon style")
+        #if canImport(AppKit, _version: 2775)  // macOS 27 SDK
+            if #available(macOS 27, *) { control.role = .tabs }
+        #endif
+        return control
+    }
+
+    func updateNSView(_ control: Control, context: Context) {
+        control.settings = settings
+        let index = IconAppearance.allCases.firstIndex(of: settings.appearance) ?? -1
+        if control.selectedSegment != index { control.selectedSegment = index }
+    }
+
+    final class Control: NSSegmentedControl {
+        var settings: AppIconSettings?
+
+        @objc func selectStyle() {
+            let modes = IconAppearance.allCases
+            guard let settings, modes.indices.contains(selectedSegment) else { return }
+            let mode = modes[selectedSegment]
+            if mode != settings.appearance { settings.select(settings.selection, appearance: mode) }
+        }
     }
 }

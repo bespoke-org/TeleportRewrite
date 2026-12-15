@@ -341,7 +341,6 @@ for (column, palette) in palettes.enumerated() {
         let image = try export(icon, appearance: appearance, size: 96)
         let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!
         try png.write(to: output.appending(path: "\(name)-\(appearance).png"))
-        guard name != "Ice" else { continue }
 
         // Finder expects the transparent margin and shadow baked into custom icons.
         let tile = try export(icon, appearance: appearance, size: 824)
