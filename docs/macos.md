@@ -50,19 +50,19 @@ For development, `just cli status` works without installing the link. You can al
 
 ## Startup
 
-In **Settings → General → Startup**, **Launch at login** opens the menu bar app when you sign in. The switch reflects the macOS login item and is independent of permission to run the background services.
+In **Settings → General**, **Launch at login** opens the menu bar app when you sign in. The switch reflects the macOS login item and is independent of permission to run the background services.
 
 **Connect on launch** takes effect the next time the menu bar app starts. It attempts one VPN connection using the selected portal if the daemon is disconnected and the portal is still available. It leaves an existing session alone. Disconnecting later keeps the VPN off until you connect again or relaunch the app.
 
 ## Portals
 
-In **Settings → Portals**, use **+** to add a standalone share link or a subscription URL. Leave the name blank to use the imported portal name or the subscription’s provider title. If the provider supplies no title, Teleport uses the subscription hostname. Click the sliders at the end of a row to rename the entry or clear its custom name. Custom names survive refreshes. They are local to the Mac app and leave the daemon's node IDs, CLI names and connection selection intact.
+In **Settings → Portals**, use **+** to add a standalone share link or a subscription URL. Leave the name blank to use the imported portal name or the subscription’s provider title. If the provider supplies no title, Teleport uses the subscription hostname. Custom names survive refreshes. They are local to the Mac app and leave the daemon’s node IDs, CLI names and connection selection intact.
 
-Each subscription shows its full portal count. The menu lists a shared destination only once. When the provider supplies more information, click the megaphone to read its announcement or the ring to see account usage, quota and expiration in local time. The ring shows the fraction used. **∞** means unlimited and **?** means the provider supplied only partial information.
+Click the sliders beside a standalone portal to rename or delete it. To rename a subscription, click its sliders, then click the name in the popover. Press Return or click the checkmark to save. Clear the name to use the provider title or hostname again.
 
-Click the sliders to see the last update. Choose **Refresh** to download the latest portals and provider information. A local subscription file reloads when the daemon starts.
+Each subscription shows its full portal count. The menu lists a shared destination only once. Subscription details show the last update and any announcement, usage, quota and expiration the provider supplies. Hover over the expiration date for the exact local time. The circular arrow refreshes the subscription. A local subscription file reloads when the daemon starts.
 
-Click the sliders and choose **Delete** to remove a standalone portal or a remote subscription immediately. Deleting a subscription removes its cached portals. Shared destinations remain available through their other sources. If the last copy of your selected portal is removed, choose another in the menu before connecting. Switch destinations or disconnect before removing an active portal or its subscription.
+To remove a remote subscription, click the trash button and confirm **Delete**. Deleting a subscription removes its cached portals. Shared destinations remain available through their other sources. If the last copy of your selected portal is removed, choose another in the menu before connecting. Switch destinations or disconnect before removing an active portal or its subscription.
 
 ## Service ownership
 
