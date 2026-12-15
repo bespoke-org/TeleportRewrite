@@ -181,9 +181,14 @@ async fn dispatch(
             shared.patch_settings(&patch).await?;
             Response::Ok
         }
-        Request::ShareLink { target } => Response::ShareLink {
-            link: shared.share_link(target).await?,
-        },
+        Request::ShareLink { target } => {
+            let link = shared.share_link(target).await?;
+            // Base64 can expand an accepted import beyond the frame limit.
+            if link.len() + 128 > tp_contract::MAX_FRAME_BYTES as usize {
+                return Err(bad_request("This configuration is too large to share."));
+            }
+            Response::ShareLink { link }
+        }
         Request::ListSubscriptions => Response::Subscriptions {
             subscriptions: shared
                 .subscriptions

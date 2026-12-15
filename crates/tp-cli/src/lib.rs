@@ -162,7 +162,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             let client = connect(cli).await?;
             let subscriptions = match client.request(Request::ListSubscriptions).await? {
                 Response::Subscriptions { subscriptions } => subscriptions,
-                other => return Err(unexpected("subscriptions", &other)),
+                _ => return Err(unexpected("subscriptions")),
             };
             if cli.json {
                 print_json(&subscriptions)?;
@@ -195,7 +195,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                 .request(Request::AddSubscription { url: url.clone() })
                 .await?;
             let Response::SubscriptionAdded { id } = &reply else {
-                return Err(unexpected("add-subscription", &reply));
+                return Err(unexpected("add-subscription"));
             };
             if cli.json {
                 print_json(&reply)?;
@@ -240,7 +240,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             let client = connect(cli).await?;
             let reply = client.request(Request::ImportNodes { payload }).await?;
             let Response::NodesImported { ids } = &reply else {
-                return Err(unexpected("import-nodes", &reply));
+                return Err(unexpected("import-nodes"));
             };
             if cli.json {
                 print_json(&reply)?;
@@ -274,7 +274,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             let client = connect(cli).await?;
             let view = match client.request(Request::Status).await? {
                 Response::Status(view) => view,
-                other => return Err(unexpected("status", &other)),
+                _ => return Err(unexpected("status")),
             };
             print_view(&view, cli.json)?;
             client.close().await;
@@ -284,7 +284,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             let client = connect(cli).await?;
             let nodes = match client.request(Request::ListNodes { source: None }).await? {
                 Response::Nodes { nodes } => nodes,
-                other => return Err(unexpected("nodes", &other)),
+                _ => return Err(unexpected("nodes")),
             };
             if cli.json {
                 print_json(&nodes)?;
@@ -314,7 +314,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                 .await?
             {
                 Response::Accepted => {}
-                other => return Err(unexpected("connect", &other)),
+                _ => return Err(unexpected("connect")),
             }
             let view = wait_for_state(
                 events,
@@ -332,7 +332,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             // Read the current state first to avoid issuing a disconnect when already disconnected.
             let current = match client.request(Request::Status).await? {
                 Response::Status(view) => view,
-                other => return Err(unexpected("status", &other)),
+                _ => return Err(unexpected("status")),
             };
             if current.stage == Stage::Disconnected {
                 println!("Already disconnected (no disconnect request sent)");
@@ -342,7 +342,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             let events = client.events();
             match client.request(Request::Disconnect).await? {
                 Response::Accepted => {}
-                other => return Err(unexpected("disconnect", &other)),
+                _ => return Err(unexpected("disconnect")),
             }
             let view = wait_for_state(events, cli.timeout_ms, Terminal::Disconnected, "disconnect")
                 .await?;
@@ -361,7 +361,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                 .await?
             {
                 Response::Accepted => {}
-                other => return Err(unexpected("switch", &other)),
+                _ => return Err(unexpected("switch")),
             }
             let view = wait_for_state(
                 events,
@@ -388,7 +388,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                 .await?
             {
                 Response::Accepted => {}
-                other => return Err(unexpected("probe", &other)),
+                _ => return Err(unexpected("probe")),
             }
             let results = wait_for_probes(events, cli.timeout_ms, node_ids).await?;
             if cli.json {
@@ -441,7 +441,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             let client = connect(cli).await?;
             let logs = match client.request(Request::TailLogs { lines: *lines }).await? {
                 Response::Logs { logs } => logs,
-                other => return Err(unexpected("tail-logs", &other)),
+                _ => return Err(unexpected("tail-logs")),
             };
             if cli.json {
                 print_json(&logs)?;
@@ -463,7 +463,7 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             let client = connect(cli).await?;
             let settings = match client.request(Request::GetSettings).await? {
                 Response::Settings(settings) => settings,
-                other => return Err(unexpected("get-settings", &other)),
+                _ => return Err(unexpected("get-settings")),
             };
             print_settings(&settings, cli.json)?;
             client.close().await;
@@ -683,7 +683,7 @@ fn parse_log_level(text: &str) -> Result<LogLevel, ErrorBody> {
 fn expect_ok(response: Response) -> Result<(), ErrorBody> {
     match response {
         Response::Ok => Ok(()),
-        other => Err(unexpected("ok", &other)),
+        _ => Err(unexpected("ok")),
     }
 }
 
@@ -700,8 +700,8 @@ fn read_payload(payload: &str) -> Result<String, ErrorBody> {
     Ok(body)
 }
 
-fn unexpected(what: &str, response: &Response) -> ErrorBody {
-    internal(format!("Unexpected response for {what}: {response:?}"))
+fn unexpected(what: &str) -> ErrorBody {
+    internal(format!("Unexpected response for {what}"))
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), ErrorBody> {

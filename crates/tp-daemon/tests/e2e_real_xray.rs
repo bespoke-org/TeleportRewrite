@@ -17,7 +17,7 @@ use tp_contract::model::{
     Capability, ConnectionView, LogLevel, NodeId, NodeSource, NodeView, ProbeResult, RunMode,
     SettingsPatch, Stage, SubscriptionId, SubscriptionUsage, SubscriptionView,
 };
-use tp_contract::protocol::{Event, Request, Response};
+use tp_contract::protocol::{Event, Request, Response, ShareTarget};
 use tp_daemon::{Daemon, DaemonConfig};
 use tp_datapath::DatapathSpec;
 
@@ -1933,6 +1933,30 @@ async fn oversized_import_reply_does_not_commit_nodes() {
     assert_eq!(error.code, ErrorCode::InvalidRequest);
     assert!(!harness.dir.join("imported-nodes.json").exists());
     assert!(list_nodes(&harness.client).await.is_empty());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_share_returns_an_error_without_dropping_the_client() {
+    let harness = ControlHarness::start("share-size", None).await;
+    let client = &harness.client;
+    let payload = serde_json::json!({"outbounds":[{
+        "protocol":"socks", "settings":{"servers":[{"address":"demo.example","port":1080}]},
+        "extra":"a".repeat(800_000)
+    }]})
+    .to_string();
+    client
+        .request(Request::ImportNodes { payload })
+        .await
+        .unwrap();
+    let nodes = list_nodes(client).await;
+    let target = ShareTarget::Portal(nodes[0].id.clone());
+    let error = client
+        .request(Request::ShareLink { target })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(list_nodes(client).await, nodes);
     harness.shutdown().await;
 }
 
