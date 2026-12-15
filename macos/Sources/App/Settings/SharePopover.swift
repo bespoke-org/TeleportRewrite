@@ -6,13 +6,11 @@ struct SharePopover: View {
     let store: PortalStore
     let target: PortalTarget
     let name: String
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
     @State private var link: String?
     @State private var code: CGImage?
     @State private var failed = false
-    @State private var copied: Bool?
-    @State private var copyCount = 0
+    @State private var copyFailed = false
 
     var body: some View {
         VStack(spacing: 12) {
@@ -34,28 +32,12 @@ struct SharePopover: View {
                 } else {
                     Text("This link is too long for a QR code. You can still copy it.")
                 }
-                Button {
-                    copied = Self.copy(link, to: .general)
-                    copyCount += 1
-                } label: {
-                    Label {
-                        Text(copied == true ? "Copied" : "Copy Link")
-                            .contentTransition(.opacity)
-                    } icon: {
-                        Image(systemName: copied == true ? "checkmark" : "doc.on.doc")
-                            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                    }
+                PortalActionButton(title: "Copy Link", icon: "doc.on.doc", successTitle: "Copied") {
+                    copyFailed = !Self.copy(link, to: .general)
+                    return !copyFailed
                 }
-                .labelStyle(.titleAndIcon)
                 .frame(height: 26)
-                .buttonStyle(.glass).buttonBorderShape(.capsule)
-                .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: copied == true)
-                .task(id: copyCount) {
-                    guard copied == true else { return }
-                    try? await Task.sleep(for: .seconds(2))
-                    if !Task.isCancelled { copied = nil }
-                }
-                if copied == false {
+                if copyFailed {
                     Text("Couldn’t copy the link. Try again.").font(.callout)
                 }
             } else if failed {

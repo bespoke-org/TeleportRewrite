@@ -1,11 +1,18 @@
 import DaemonClient
 import SwiftUI
 
+extension PortalRow {
+    init(store: PortalStore, subscription: PortalSubscription) {
+        self.init(
+            store: store, target: PortalTarget(.subscription, id: subscription.id),
+            defaultName: subscription.defaultName, shareable: subscription.id != "local",
+            count: subscription.nodeCount)
+    }
+}
+
 struct SubscriptionDetails: View {
     let store: PortalStore
     let source: PortalSubscription
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var refreshed = false
 
     var body: some View {
         let canRefresh =
@@ -61,35 +68,12 @@ struct SubscriptionDetails: View {
                 }
                 Spacer(minLength: 0)
                 if canRefresh {
-                    Button {
-                        refreshed = false
-                        Task { refreshed = await store.update(.refreshSubscription(source.id)) }
-                    } label: {
-                        Label {
-                            Text("Refresh")
-                        } icon: {
-                            Image(systemName: refreshed ? "checkmark" : "arrow.clockwise")
-                                .contentTransition(
-                                    reduceMotion ? .identity : .symbolEffect(.replace)
-                                )
-                                .symbolEffect(
-                                    .rotate, options: .repeating,
-                                    isActive: store.busy && !reduceMotion
-                                )
-                                .frame(width: 14)
-                        }
+                    PortalActionButton(
+                        title: "Refresh", icon: "arrow.clockwise", refreshing: store.busy
+                    ) {
+                        await store.update(.refreshSubscription(source.id))
                     }
-                    .labelStyle(.titleAndIcon)
-                    .accessibilityLabel(store.busy ? "Refreshing…" : "Refresh")
-                    .accessibilityValue(refreshed ? "Refreshed" : "")
-                    .buttonStyle(.glass).buttonBorderShape(.capsule)
                     .fixedSize()
-                    .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: refreshed)
-                    .task(id: refreshed) {
-                        guard refreshed else { return }
-                        try? await Task.sleep(for: .seconds(2))
-                        if !Task.isCancelled { refreshed = false }
-                    }
                     .help("Refresh Subscription")
                 }
             }

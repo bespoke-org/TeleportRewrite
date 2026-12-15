@@ -25,7 +25,6 @@ struct PortalRow: View {
     @State private var sharing = false
 
     private var isPortal: Bool { target.kind == .portal }
-    private var isLocalFile: Bool { !isPortal && target.id == "local" }
     private var nameKey: String {
         isPortal ? Destination.nameKey(target.id) : PortalSubscription.nameKey(target.id)
     }
@@ -65,53 +64,58 @@ struct PortalRow: View {
             .accessibilityLabel("Edit \(name)")
             .disabled(store.busy && !showing)
             .popover(isPresented: $showing, arrowEdge: .trailing) {
-                settings
+                PortalEditor(
+                    store: store, target: target, nameKey: nameKey, defaultName: defaultName,
+                    subtitle: subtitle, draft: $renameDraft)
             }
         }
         .buttonStyle(.borderless)
         .symbolRenderingMode(.monochrome)
     }
+}
 
-    private var settings: some View {
+private struct PortalEditor: View {
+    let store: PortalStore
+    let target: PortalTarget
+    let nameKey: String
+    let defaultName: String
+    let subtitle: String?
+    @Binding var draft: String?
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var typing: Bool
+    @State private var hoveringTitle = false
+    @State private var hoveringDelete = false
+    @State private var deleting = false
+
+    private var isPortal: Bool { target.kind == .portal }
+
+    var body: some View {
         let source = isPortal ? nil : store.list?.subscriptions.first { $0.id == target.id }
         let title = source?.defaultName ?? defaultName
         let name = store.names[nameKey] ?? title
-        return VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                PortalTitle(
-                    store: store, nameKey: nameKey, defaultName: title,
-                    subtitle: isPortal ? subtitle : (source?.host == name ? nil : source?.host),
-                    renameLabel: isPortal ? "Rename Portal" : "Rename Subscription",
-                    draft: $renameDraft)
+                header(title, name: name, subtitle: isPortal ? subtitle : source?.host)
                 Spacer(minLength: 0)
-                if !isLocalFile, store.list?.capabilities.contains(.portalDeletion) == true {
-                    PortalDeleteButton(store: store, name: name, target: target)
+                if isPortal || target.id != "local",
+                    store.list?.capabilities.contains(.portalDeletion) == true
+                {
+                    deleteButton(name)
                 }
             }
             if let source { SubscriptionDetails(store: store, source: source) }
         }
         .portalPopoverLayout()
     }
-}
 
-private struct PortalTitle: View {
-    let store: PortalStore
-    let nameKey: String
-    let defaultName: String
-    let subtitle: String?
-    let renameLabel: String
-    @Binding var draft: String?
-    @State private var hoveringTitle = false
-    @FocusState private var typing: Bool
-
-    var body: some View {
-        let name = store.names[nameKey] ?? defaultName
-        VStack(alignment: .leading, spacing: 4) {
+    private func header(_ title: String, name: String, subtitle: String?) -> some View {
+        let renameLabel = isPortal ? "Rename Portal" : "Rename Subscription"
+        return VStack(alignment: .leading, spacing: 4) {
             if draft != nil {
                 // SwiftUI can still read the field as it disappears after save or cancellation.
                 let text = Binding(get: { draft ?? "" }, set: { if draft != nil { draft = $0 } })
                 HStack(spacing: 6) {
-                    TextField("Name", text: text, prompt: Text(verbatim: defaultName))
+                    TextField("Name", text: text, prompt: Text(verbatim: title))
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .focused($typing)
@@ -145,7 +149,7 @@ private struct PortalTitle: View {
                     .onHover { hoveringTitle = $0 }
                     .help(renameLabel).accessibilityHint(renameLabel)
             }
-            if let subtitle, !subtitle.isEmpty {
+            if let subtitle, !subtitle.isEmpty, isPortal || subtitle != name {
                 Text(verbatim: subtitle).font(.callout).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
             }
@@ -157,30 +161,20 @@ private struct PortalTitle: View {
         store.rename(nameKey, to: draft)
         self.draft = nil
     }
-}
 
-private struct PortalDeleteButton: View {
-    let store: PortalStore
-    let name: String
-    let target: PortalTarget
-    @Environment(\.dismiss) private var dismiss
-    @State private var hovering = false
-    @State private var deleting = false
-
-    var body: some View {
-        let isPortal = target.kind == .portal
+    private func deleteButton(_ name: String) -> some View {
         let label = isPortal ? "Delete Portal" : "Delete Subscription"
-        Button {
+        return Button {
             deleting = true
         } label: {
             Image(systemName: "trash")
-                .foregroundStyle(hovering ? Color.red : Color.secondary)
+                .foregroundStyle(hoveringDelete ? Color.red : Color.secondary)
                 .portalIconTarget()
         }
         .buttonStyle(.plain)
         .padding(.trailing, -6)
         .disabled(store.busy)
-        .onHover { hovering = $0 }
+        .onHover { hoveringDelete = $0 }
         .help("\(label)…")
         .accessibilityLabel(label)
         .alert("Delete \(name)?", isPresented: $deleting) {
@@ -197,6 +191,45 @@ private struct PortalDeleteButton: View {
                     ? "This removes the standalone portal from Teleport."
                     : "This removes the subscription and its portals from Teleport. Portals available from other sources will remain."
             )
+        }
+    }
+}
+
+struct PortalActionButton: View {
+    let title: String
+    let icon: String
+    var successTitle: String?
+    var refreshing = false
+    let action: () async -> Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var completed: ContinuousClock.Instant?
+
+    var body: some View {
+        let done = completed != nil && !refreshing
+        Button {
+            Task { completed = await action() ? .now : nil }
+        } label: {
+            Label {
+                Text(done ? successTitle ?? title : title).contentTransition(.opacity)
+            } icon: {
+                Image(systemName: done ? "checkmark" : icon)
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                    .symbolEffect(
+                        .rotate, options: .repeating, isActive: refreshing && !reduceMotion
+                    )
+                    .frame(width: 14)
+            }
+        }
+        .labelStyle(.titleAndIcon)
+        .buttonStyle(.glass).buttonBorderShape(.capsule)
+        .accessibilityValue(
+            refreshing ? "Refreshing…" : (done && successTitle == nil ? "Refreshed" : "")
+        )
+        .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: done)
+        .task(id: completed) {
+            guard completed != nil else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { completed = nil }
         }
     }
 }

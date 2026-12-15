@@ -201,13 +201,21 @@ mod tests {
     }
 
     #[test]
-    fn stored_node_round_trips_through_parsed_node() {
-        let node = parsed("roundtrip.example.com");
-        let back = tp_subs::ParsedNode::from(StoredNode::from(&node));
-        assert_eq!(back.id, node.id);
-        assert_eq!(back.name, node.name);
-        assert_eq!(back.protocol, node.protocol);
-        assert_eq!(back.endpoint, node.endpoint);
-        assert_eq!(back.outbound, node.outbound);
+    fn only_a_matching_import_restores_a_missing_link() {
+        let link = "trojan://fake@manual.example:443?extra=%2B#Manual";
+        let old = tp_subs::parse_links(link).unwrap();
+        let data = serde_json::to_vec(&old).unwrap();
+        let legacy = serde_json::from_slice(&data).unwrap();
+        let wrong = tp_subs::parse_import(&link.replace("fake", "other")).unwrap();
+        let (unchanged, ids) = merge_imported(legacy, wrong.nodes);
+        assert!(ids.is_empty());
+        assert_eq!(unchanged, [StoredNode::from(&old[0])]);
+
+        let nodes = tp_subs::parse_import(link).unwrap().nodes;
+        let (restored, ids) = merge_imported(unchanged, nodes.clone());
+        assert!(ids.is_empty());
+        let data = serde_json::to_vec(&restored).unwrap();
+        let [saved]: [StoredNode; 1] = serde_json::from_slice(&data).unwrap();
+        assert_eq!(tp_subs::ParsedNode::from(saved), nodes[0]);
     }
 }

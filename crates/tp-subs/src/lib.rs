@@ -562,18 +562,13 @@ mod tests {
         let first = "trojan://fake@a.example:443?extra=%2B#One";
         let second = "trojan://other@b.example:443#Two";
         let body = format!("#announce: Test\n {first} \r\n{second}\n");
-        for payload in [
-            &body,
-            &base64::engine::general_purpose::STANDARD.encode(&body),
-        ] {
-            let imported = parse_import(payload).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&body);
+        for payload in [body, encoded] {
+            let imported = parse_import(&payload).unwrap();
             assert_eq!(imported.nodes[0].original_link.as_deref(), Some(first));
             assert_eq!(imported.nodes[1].original_link.as_deref(), Some(second));
-            assert!(parse(payload)
-                .unwrap()
-                .nodes
-                .iter()
-                .all(|n| n.original_link.is_none()));
+            let feed = parse(payload).unwrap();
+            assert!(feed.nodes.iter().all(|n| n.original_link.is_none()));
         }
     }
 

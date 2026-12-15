@@ -63,10 +63,7 @@ struct PortalsSettings: View {
                         add: list.capabilities.contains(.subscriptionFetch)
                             ? .subscription : nil
                     ) { source in
-                        PortalRow(
-                            store: store, target: PortalTarget(.subscription, id: source.id),
-                            defaultName: source.defaultName, shareable: source.id != "local",
-                            count: source.nodeCount)
+                        PortalRow(store: store, subscription: source)
                     }
                 }
             }
