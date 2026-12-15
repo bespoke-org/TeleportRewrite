@@ -98,6 +98,11 @@ final class AppIconSettings {
                 let success = await target.apply(to: app, dark: targetDark)
                 if success {
                     applied = target
+                    // Finder changes don't refresh the running app's Dock tile.
+                    if app == Bundle.main.bundleURL {
+                        NSApp.applicationIconImage =
+                            target == .ice ? nil : NSWorkspace.shared.icon(forFile: app.path)
+                    }
                     defaults.set(targetDark, forKey: "appIconDark")
                     defaults.set(iconModification, forKey: "appIconModified")
                 }

@@ -59,6 +59,15 @@ struct TeleportApp: App {
         Settings {
             SettingsView(model: model)
                 .environment(appIcon)
+                .onAppear {
+                    NSApp.setActivationPolicy(.regular)
+                    // Finish dismissing the menu bar popover before requesting focus.
+                    Task { @MainActor in
+                        guard NSApp.activationPolicy() == .regular else { return }
+                        NSApp.activate()
+                    }
+                }
+                .onDisappear { NSApp.setActivationPolicy(.accessory) }
         }
         .windowToolbarStyle(.unified(showsTitle: false))
         .windowResizability(.contentSize)
