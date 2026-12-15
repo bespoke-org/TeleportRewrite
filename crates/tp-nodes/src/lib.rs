@@ -89,18 +89,24 @@ impl Catalog {
 
     /// Return one display summary per node ID, using the first source in catalog order.
     pub fn list(&self) -> Vec<NodeView> {
-        Self::collect_views(&self.sources)
+        self.collect_views(None)
     }
 
     /// Return one display summary per node ID in this source, including IDs shared with other sources.
     pub fn list_from(&self, source: &NodeSource) -> Vec<NodeView> {
-        Self::collect_views(self.sources.iter().filter(|entry| &entry.source == source))
+        self.collect_views(Some(source))
     }
 
-    fn collect_views<'a>(sources: impl IntoIterator<Item = &'a SourceNodes>) -> Vec<NodeView> {
+    fn collect_views(&self, filter: Option<&NodeSource>) -> Vec<NodeView> {
+        // Replace the redundant source with the smaller sharing hint so a list that
+        // fit in one IPC frame before sharing still fits.
+        let manual_only = filter == Some(&NodeSource::Manual);
         let mut seen = std::collections::HashSet::new();
         let mut views = Vec::new();
-        for entry in sources {
+        for entry in &self.sources {
+            if filter.is_some_and(|source| source != &entry.source) {
+                continue;
+            }
             for node in &entry.nodes {
                 if !seen.insert(&node.id) {
                     continue;
@@ -110,8 +116,8 @@ impl Catalog {
                     name: node.name.clone(),
                     protocol: node.protocol.clone(),
                     endpoint: node.endpoint.clone(),
-                    source: entry.source.clone(),
-                    shareable: entry.source == NodeSource::Manual && node.original_link.is_some(),
+                    source: (!manual_only).then(|| entry.source.clone()),
+                    shareable: manual_only && node.original_link.is_some(),
                     probe: None,
                 });
             }
@@ -303,12 +309,12 @@ mod tests {
 
         let views = catalog.list();
         assert_eq!(views.len(), 2);
-        assert_eq!(views[0].source, sub_source("s1"));
+        assert_eq!(views[0].source, Some(sub_source("s1")));
         assert_eq!(
             views[0].probe, None,
             "the catalog does not produce latency measurements"
         );
-        assert_eq!(views[1].source, NodeSource::Manual);
+        assert_eq!(views[1].source, Some(NodeSource::Manual));
     }
 
     #[test]
@@ -319,13 +325,13 @@ mod tests {
         catalog.replace_source(NodeSource::Manual, vec![node]);
         let all = catalog.list();
         assert_eq!(all.len(), 1);
-        assert_eq!(all[0].source, sub_source("s1"));
+        assert_eq!(all[0].source, Some(sub_source("s1")));
         assert_eq!(catalog.list_from(&sub_source("s1")), all);
         assert!(catalog.list_from(&sub_source("missing")).is_empty());
         let manual = catalog.list_from(&NodeSource::Manual);
         assert_eq!(manual.len(), 1);
         assert_eq!(manual[0].id, all[0].id);
-        assert_eq!(manual[0].source, NodeSource::Manual);
+        assert_eq!(manual[0].source, None);
     }
 
     #[test]

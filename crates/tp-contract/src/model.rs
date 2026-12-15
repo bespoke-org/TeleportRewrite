@@ -213,8 +213,10 @@ pub struct NodeView {
     /// Upstream protocol name (vless, vmess, trojan, ss, freedom, etc.).
     pub protocol: String,
     pub endpoint: String,
-    pub source: NodeSource,
-    /// Availability only. The link itself is returned on explicit request.
+    /// Implicit for a manual-only list. The picker always receives the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<NodeSource>,
+    /// Only requested by the manual-only list. The link requires a separate request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shareable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

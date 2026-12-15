@@ -833,7 +833,7 @@ async fn real_xray_end_to_end() {
     assert!(
         imported.iter().any(|node| node.id == ids[0]
             && node.name == "ImportedNode"
-            && node.source == NodeSource::Manual),
+            && node.source == Some(NodeSource::Manual)),
         "imported node must appear in the catalog under Manual: {imported:?}"
     );
     assert_eq!(
@@ -1498,7 +1498,7 @@ async fn remote_subscription_add_list_and_refresh() {
         assert!(
             nodes
                 .iter()
-                .any(|node| node.name == name && node.source == source),
+                .any(|node| node.name == name && node.source.as_ref() == Some(&source)),
             "remote node {name} must appear under {id}: {nodes:?}"
         );
     }
@@ -1878,7 +1878,7 @@ async fn deleting_shared_subscription_preserves_the_other_source_and_its_selecti
         panic!("expected nodes from second subscription")
     };
     assert_eq!(filtered.len(), 1);
-    assert_eq!(filtered[0].source, second);
+    assert_eq!(filtered[0].source, Some(second));
     let select = select_node(&node_id);
     client.request(select.clone()).await.unwrap();
     let single = Request::DeleteNode {
@@ -1933,6 +1933,32 @@ async fn oversized_import_reply_does_not_commit_nodes() {
     assert_eq!(error.code, ErrorCode::InvalidRequest);
     assert!(!harness.dir.join("imported-nodes.json").exists());
     assert!(list_nodes(&harness.client).await.is_empty());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn sharing_keeps_a_near_limit_catalog_readable() {
+    let harness = ControlHarness::start("share-list", None).await;
+    let client = &harness.client;
+    let payload = (0..6700)
+        .map(|i| format!("trojan://fake@demo.example:443#Portal{i:05}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    client
+        .request(Request::ImportNodes { payload })
+        .await
+        .unwrap();
+    let picker = list_nodes(client).await;
+    assert_eq!(picker.len(), 6700);
+    assert!(picker.iter().all(|node| !node.shareable));
+    let request = Request::ListNodes {
+        source: Some(NodeSource::Manual),
+    };
+    let Response::Nodes { nodes } = client.request(request).await.unwrap() else {
+        panic!("expected manual nodes");
+    };
+    assert_eq!(nodes.len(), picker.len());
+    assert!(nodes.iter().all(|node| node.shareable));
     harness.shutdown().await;
 }
 
