@@ -218,6 +218,7 @@ fn group(profile: &Value) -> Option<ParsedNode> {
             format!("{} servers", members.len())
         },
         outbound,
+        original_link: None,
     })
 }
 
@@ -389,6 +390,7 @@ fn convert(outbound: &Value, name: &str) -> Result<Option<ParsedNode>, String> {
         protocol,
         endpoint: endpoint_of(address, port),
         outbound: content,
+        original_link: None,
     }))
 }
 

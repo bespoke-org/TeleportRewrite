@@ -17,6 +17,7 @@ struct PortalRow: View {
     let store: PortalStore
     let target: PortalTarget
     let defaultName: String
+    let shareable: Bool
     var subtitle: String? = nil
     var count: Int? = nil
     @State private var renameDraft: String?
@@ -38,7 +39,7 @@ struct PortalRow: View {
                     .foregroundStyle(.secondary).fixedSize().padding(.leading, 8)
             }
             Spacer(minLength: 4)
-            if !isLocalFile, store.list?.capabilities.contains(.portalSharing) == true {
+            if shareable, store.list?.capabilities.contains(.portalSharing) == true {
                 Button {
                     sharing.toggle()
                 } label: {

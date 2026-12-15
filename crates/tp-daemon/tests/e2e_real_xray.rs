@@ -1937,14 +1937,48 @@ async fn oversized_import_reply_does_not_commit_nodes() {
 }
 
 #[tokio::test]
+async fn only_a_matching_import_restores_a_missing_link() {
+    let dir = temp_dir("share-legacy");
+    let link = "trojan://fake@manual.example:443?extra=%2B#Manual";
+    let old = tp_subs::parse_links(link).unwrap();
+    let path = dir.join("imported-nodes.json");
+    std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+    let harness = ControlHarness::start_in(dir).await;
+    let client = &harness.client;
+    let share = Request::ShareLink {
+        target: ShareTarget::Portal(old[0].id.clone()),
+    };
+    for payload in [link.replace("fake", "other"), link.to_owned()] {
+        assert!(!list_nodes(client).await[0].shareable);
+        assert_eq!(
+            client.request(share.clone()).await.unwrap_err().code,
+            ErrorCode::NotFound
+        );
+        client
+            .request(Request::ImportNodes { payload })
+            .await
+            .unwrap();
+    }
+    let nodes = list_nodes(client).await;
+    assert_eq!(nodes.len(), 1);
+    assert!(nodes[0].shareable);
+    assert_eq!(
+        client.request(share).await.unwrap(),
+        Response::ShareLink { link: link.into() }
+    );
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved[0]["original_link"], link);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn oversized_share_returns_an_error_without_dropping_the_client() {
     let harness = ControlHarness::start("share-size", None).await;
     let client = &harness.client;
-    let payload = serde_json::json!({"outbounds":[{
-        "protocol":"socks", "settings":{"servers":[{"address":"demo.example","port":1080}]},
-        "extra":"a".repeat(800_000)
-    }]})
-    .to_string();
+    let payload = format!(
+        "trojan://fake@demo.example:443?extra={}#A",
+        "a".repeat(tp_contract::MAX_FRAME_BYTES as usize - 150)
+    );
     client
         .request(Request::ImportNodes { payload })
         .await

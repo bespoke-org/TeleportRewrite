@@ -63,6 +63,8 @@ pub(crate) struct StoredNode {
     protocol: String,
     endpoint: String,
     outbound: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_link: Option<String>,
 }
 
 impl From<&tp_subs::ParsedNode> for StoredNode {
@@ -73,6 +75,7 @@ impl From<&tp_subs::ParsedNode> for StoredNode {
             protocol: node.protocol.clone(),
             endpoint: node.endpoint.clone(),
             outbound: node.outbound.clone(),
+            original_link: node.original_link.clone(),
         }
     }
 }
@@ -85,6 +88,7 @@ impl From<StoredNode> for tp_subs::ParsedNode {
             protocol: node.protocol,
             endpoint: node.endpoint,
             outbound: node.outbound,
+            original_link: node.original_link,
         }
     }
 }
@@ -94,11 +98,21 @@ pub(crate) fn merge_imported(
     mut existing: Vec<StoredNode>,
     parsed: Vec<tp_subs::ParsedNode>,
 ) -> (Vec<StoredNode>, Vec<NodeId>) {
-    let mut seen: std::collections::HashSet<String> =
-        existing.iter().map(|node| node.id.clone()).collect();
+    let mut positions: std::collections::HashMap<_, _> = existing
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.id.clone(), index))
+        .collect();
     let mut ids = Vec::new();
     for node in parsed {
-        if seen.insert(node.id.as_str().to_string()) {
+        if let Some(&index) = positions.get(node.id.as_str()) {
+            // Older records lack the URI. IDs exclude credentials, so compare the outbound too.
+            let saved = &mut existing[index];
+            if saved.original_link.is_none() && saved.outbound == node.outbound {
+                saved.original_link = node.original_link;
+            }
+        } else {
+            positions.insert(node.id.to_string(), existing.len());
             existing.push(StoredNode::from(&node));
             ids.push(node.id);
         }
@@ -156,6 +170,7 @@ mod tests {
             protocol: "vless".to_string(),
             endpoint: "a.example.com:443".to_string(),
             outbound: serde_json::json!({ "protocol": "vless" }),
+            original_link: None,
         }
     }
 

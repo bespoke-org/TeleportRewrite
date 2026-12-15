@@ -193,10 +193,11 @@ fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
     assert_eq!(parsed.warning, None);
     assert_eq!(parsed.nodes.len(), 6);
     for (node, profile) in parsed.nodes.into_iter().zip(profiles) {
-        // Sharing a group must preserve all its members and routing.
-        let link = tp_subs::share_link(&node).unwrap();
+        // The saved fragment can be imported again without splitting the group.
+        let mut saved = node.outbound.clone();
+        saved["remarks"] = json!(node.name);
         assert_eq!(
-            tp_subs::parse(link).unwrap().nodes,
+            tp_subs::parse(saved.to_string()).unwrap().nodes,
             std::slice::from_ref(&node)
         );
         let selected = OutboundSpec {

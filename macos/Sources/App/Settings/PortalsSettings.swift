@@ -53,7 +53,7 @@ struct PortalsSettings: View {
                 ) { node in
                     PortalRow(
                         store: store, target: PortalTarget(.portal, id: node.id),
-                        defaultName: node.name,
+                        defaultName: node.name, shareable: node.shareable == true,
                         subtitle: [node.protocol?.uppercased(), node.endpoint]
                             .compactMap { $0 }.joined(separator: " · "))
                 }
@@ -65,7 +65,8 @@ struct PortalsSettings: View {
                     ) { source in
                         PortalRow(
                             store: store, target: PortalTarget(.subscription, id: source.id),
-                            defaultName: source.defaultName, count: source.nodeCount)
+                            defaultName: source.defaultName, shareable: source.id != "local",
+                            count: source.nodeCount)
                     }
                 }
             }

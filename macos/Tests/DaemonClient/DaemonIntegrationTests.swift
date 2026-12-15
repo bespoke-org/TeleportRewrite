@@ -77,20 +77,25 @@ struct DaemonIntegrationTests {
 
         // A shared portal appears once in the picker, but the standalone copy can be deleted.
         let separateCredentials = fixture.replacingOccurrences(of: "11111111", with: "22222222")
+            .replacingOccurrences(of: "#Local", with: "#%4Cocal")
         let imported = try await client.updatePortals(.importNode(separateCredentials))
         let exported = try await client.shareLink(target)
-        #expect(exported.hasPrefix("vless://22222222"))
-        #expect(!exported.contains("provider.example"))
+        #expect(exported == separateCredentials)
         #expect(imported == .nodesImported([node.id]))
         let duplicate = try await client.updatePortals(.importNode(exported))
         #expect(duplicate == .nodesImported([]))
         #expect(try await client.destinationList().nodes == [node])
         let shared = try await client.destinationList(forManagement: true)
         #expect(shared.standalone.map(\.id) == [node.id])
+        #expect(shared.standalone.first?.shareable == true)
         try await client.updatePortals(.deleteNode(node.id))
         await #expect(throws: DaemonFailure.self) {
             try await client.shareLink(target)
         }
+        let reimported = try await client.updatePortals(.importNode(exported))
+        #expect(reimported == .nodesImported([node.id]))
+        #expect(try await client.shareLink(target) == separateCredentials)
+        try await client.updatePortals(.deleteNode(node.id))
         let remaining = try await client.destinationList()
         #expect(remaining.nodes == [node])
         #expect(remaining.savedNodeID == node.id)
@@ -100,7 +105,16 @@ struct DaemonIntegrationTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = PortalStore(client: client, defaults: defaults)
         let link = "trojan://fake@manual.example:443#Manual"
-        await store.update(.importNode(link), name: "Custom")
+        let config = """
+            {"outbounds":[{"protocol":"trojan","tag":"Manual",
+              "settings":{"servers":[{"address":"manual.example","port":443,"password":"fake","level":0}]},
+              "streamSettings":{"network":"tcp","security":"none"}}]}
+            """
+        await store.update(.importNode(config), name: "Custom")
+        #expect(store.list?.standalone.first?.shareable != true)
+        await store.update(.importNode(link))
+        #expect(store.notice == nil)
+        #expect(store.list?.standalone.first?.shareable == true)
         let managed = try #require(store.list)
         #expect(managed.capabilities.contains(.portalDeletion))
         let local = try #require(managed.subscriptions.first { $0.id == "local" })

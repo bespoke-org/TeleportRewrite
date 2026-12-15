@@ -214,6 +214,9 @@ pub struct NodeView {
     pub protocol: String,
     pub endpoint: String,
     pub source: NodeSource,
+    /// Availability only. The link itself is returned on explicit request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shareable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<ProbeResult>,
 }

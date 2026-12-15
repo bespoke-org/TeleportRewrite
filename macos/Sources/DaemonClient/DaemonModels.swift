@@ -115,6 +115,7 @@ package struct Destination: Identifiable, Equatable, Decodable, Sendable {
     package var source: Source?
     package var `protocol`: String?
     package var endpoint: String?
+    package var shareable: Bool?
 }
 
 package struct ProbeResult: Equatable, Decodable, Sendable {

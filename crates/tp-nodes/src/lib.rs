@@ -111,6 +111,7 @@ impl Catalog {
                     protocol: node.protocol.clone(),
                     endpoint: node.endpoint.clone(),
                     source: entry.source.clone(),
+                    shareable: entry.source == NodeSource::Manual && node.original_link.is_some(),
                     probe: None,
                 });
             }

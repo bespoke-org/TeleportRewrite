@@ -183,8 +183,10 @@ async fn dispatch(
         }
         Request::ShareLink { target } => {
             let link = shared.share_link(target).await?;
-            // Base64 can expand an accepted import beyond the frame limit.
-            if link.len() + 128 > tp_contract::MAX_FRAME_BYTES as usize {
+            // Allow room for the response envelope and JSON escaping.
+            if serde_json::to_string(&link).unwrap().len() + 128
+                > tp_contract::MAX_FRAME_BYTES as usize
+            {
                 return Err(bad_request("This configuration is too large to share."));
             }
             Response::ShareLink { link }

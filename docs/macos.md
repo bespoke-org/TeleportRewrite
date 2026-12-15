@@ -60,7 +60,7 @@ In **Settings → Portals**, use **+** to add a standalone share link or a subsc
 
 Click **Share** beside the sliders to show a QR code. **Copy Link** puts the same link on the clipboard, even when it’s too long for a QR code. Anyone who has the link or code can use the portal or the entire remote subscription. Local subscription files have no Share button.
 
-Paste a portal link into **Standalone → +** or a subscription URL into **Subscriptions → +**. Teleport generates a standard protocol link when it can reproduce the saved configuration exactly. Otherwise it uses a `teleport://portal/` link for import in Teleport. Local name overrides stay on this Mac.
+Share uses the original provider URL or the exact link you pasted for a standalone portal. Local names stay on this Mac. If an older portal has no Share button, paste its original link again under **Standalone → +**. Teleport saves the link if the configuration matches. JSON and YAML imports have no original portal link to share.
 
 To rename a standalone portal or subscription, click its sliders, then click the name or pencil in the popover. Press Return or click the checkmark to save, or press Escape to cancel. Clear the name to restore the imported portal name, provider title or hostname. If you click outside while adding or renaming an item, reopen the same popover to resume your draft. Drafts stay in memory while the Portals tab is open.
 

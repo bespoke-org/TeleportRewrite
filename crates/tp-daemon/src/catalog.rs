@@ -80,19 +80,16 @@ impl Shared {
 
     pub(super) async fn share_link(&self, target: ShareTarget) -> Result<String, ErrorBody> {
         match target {
-            ShareTarget::Portal(id) => {
-                // IDs can match across sources even when credentials differ.
-                let node = self
-                    .catalog
-                    .lock()
-                    .await
-                    .parsed_nodes_from(&NodeSource::Manual)
-                    .iter()
-                    .find(|node| node.id == id)
-                    .cloned()
-                    .ok_or_else(|| not_found("Standalone portal not found"))?;
-                tp_subs::share_link(&node)
-            }
+            // IDs can match across sources even when credentials differ.
+            ShareTarget::Portal(id) => self
+                .catalog
+                .lock()
+                .await
+                .parsed_nodes_from(&NodeSource::Manual)
+                .iter()
+                .find(|node| node.id == id)
+                .and_then(|node| node.original_link.clone())
+                .ok_or_else(|| not_found("No saved link for this standalone portal")),
             ShareTarget::Subscription(id) => {
                 let records = self.subscriptions.lock().await;
                 let record = records
@@ -109,7 +106,7 @@ impl Shared {
     /// Manual import runs offline. Remote fetching uses add_subscription. Surface parse and I/O
     /// errors rather than treating failures as empty imports.
     pub(super) async fn import_nodes(&self, payload: String) -> Result<Vec<NodeId>, ErrorBody> {
-        let parsed = tp_subs::parse(&payload)?;
+        let parsed = tp_subs::parse_import(&payload)?;
         let mut catalog = self.catalog.lock().await;
         let existing = match catalog.parsed_nodes_from(&NodeSource::Manual) {
             [] => read_records(&self.config.imported_nodes_path()).await?,

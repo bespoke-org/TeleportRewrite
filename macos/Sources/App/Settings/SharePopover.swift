@@ -34,9 +34,6 @@ struct SharePopover: View {
                 } else {
                     Text("This link is too long for a QR code. You can still copy it.")
                 }
-                if link.hasPrefix("teleport://") {
-                    Text("Import this link in Teleport.").font(.callout)
-                }
                 Button {
                     copied = Self.copy(link, to: .general)
                     copyCount += 1
