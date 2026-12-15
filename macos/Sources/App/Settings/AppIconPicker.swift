@@ -9,13 +9,15 @@ nonisolated enum AppIcon: String, CaseIterable {
     case graphite = "Graphite"
 
     @concurrent
-    func apply(to app: URL) async -> Bool {
+    func apply(to app: URL, dark: Bool) async -> Bool {
         guard app.pathExtension == "app" else { return false }
         let workspace = NSWorkspace.shared
         if self == .ice {
             return workspace.setIcon(nil, forFile: app.path, options: [])
         }
-        let file = app.appending(path: "Contents/Resources/Icons/\(rawValue).png")
+        let icons = app.appending(path: "Contents/Resources/Icons")
+        let folder = dark ? icons.appending(path: "Dark") : icons
+        let file = folder.appending(path: "\(rawValue).png")
         guard let image = NSImage(contentsOf: file) else { return false }
         return workspace.setIcon(image, forFile: app.path, options: [])
     }
@@ -25,24 +27,60 @@ nonisolated enum AppIcon: String, CaseIterable {
 final class AppIconSettings {
     private let app: URL
     private let defaults: UserDefaults
+    @ObservationIgnored private var appearanceObservation: NSKeyValueObservation?
+    private var dark: Bool
     private(set) var selection: AppIcon = .ice
     @ObservationIgnored private(set) var change: Task<Void, Never>?
     var changeFailed = false
 
-    init(app: URL = Bundle.main.bundleURL, defaults: UserDefaults = .standard) {
+    convenience init() {
+        let application = NSApplication.shared
+        self.init(app: Bundle.main.bundleURL, defaults: .standard, dark: Self.isDark)
+        // The Settings window may never open during this session.
+        appearanceObservation = application.observe(\.effectiveAppearance) { [weak self] _, _ in
+            Task { @MainActor in self?.setDark(Self.isDark) }
+        }
+    }
+
+    private static var isDark: Bool {
+        NSApplication.shared.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    }
+
+    init(app: URL, defaults: UserDefaults, dark: Bool) {
         self.app = app
         self.defaults = defaults
+        self.dark = dark
         guard let name = defaults.string(forKey: "appIcon"),
             let saved = AppIcon(rawValue: name), saved != .ice
         else { return }
 
-        // Finder stores custom folder icons in a hidden file named "Icon" plus a carriage
-        // return. Replacing the bundle during an update leaves the new copy without it.
-        if FileManager.default.fileExists(atPath: app.appending(path: "Icon\r").path) {
+        // An update replaces the bundle. If the custom icon survived, only refresh
+        // our own artwork when the appearance changed while Teleport was closed.
+        if FileManager.default.fileExists(atPath: finderIcon.path) {
             selection = saved
-        } else {
-            select(saved)
+            guard iconModification == defaults.double(forKey: "appIconModified"),
+                dark != defaults.bool(forKey: "appIconDark")
+            else { return }
         }
+        select(saved)
+    }
+
+    // Finder stores a custom folder icon in a hidden file named "Icon" plus a carriage
+    // return. A manual replacement should survive subsequent appearance changes.
+    private var finderIcon: URL { app.appending(path: "Icon\r") }
+
+    private var iconModification: Double? {
+        try? finderIcon.resourceValues(forKeys: [.contentModificationDateKey])
+            .contentModificationDate?.timeIntervalSince1970
+    }
+
+    func setDark(_ active: Bool) {
+        guard active != dark else { return }
+        dark = active
+        guard selection != .ice, change == nil,
+            iconModification == defaults.double(forKey: "appIconModified")
+        else { return }
+        select(selection)
     }
 
     func select(_ icon: AppIcon) {
@@ -54,16 +92,23 @@ final class AppIconSettings {
             defer { change = nil }
             var applied = previous
             // Serialize Finder writes and skip intermediate choices during rapid clicks.
-            repeat {
+            while true {
                 let target = selection
-                if await target.apply(to: app) {
+                let targetDark = dark
+                let success = await target.apply(to: app, dark: targetDark)
+                if success {
                     applied = target
-                } else if selection == target {
+                    defaults.set(targetDark, forKey: "appIconDark")
+                    defaults.set(iconModification, forKey: "appIconModified")
+                }
+                defaults.set(applied.rawValue, forKey: "appIcon")
+                guard selection == target, target == .ice || dark == targetDark else { continue }
+                if !success {
                     selection = applied
                     changeFailed = true
                 }
-                defaults.set(applied.rawValue, forKey: "appIcon")
-            } while selection != applied
+                return
+            }
         }
     }
 }
@@ -120,7 +165,7 @@ struct AppIconPicker: View {
     }
 
     private func preview(_ icon: AppIcon, selected: Bool) -> some View {
-        let appearance = icon == .ice && scheme == .dark ? "Dark" : "Default"
+        let appearance = scheme == .dark ? "Dark" : "Default"
         let url = Bundle.main.url(
             forResource: "\(icon.rawValue)-\(appearance)", withExtension: "png",
             subdirectory: "Icons")

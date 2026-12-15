@@ -42,7 +42,9 @@ If the installed version predates `just uninstall`, run `just reinstall` once be
 
 ## App icon
 
-In Settings → General, choose Ice for the native icon or choose one of five other colors. The menu bar symbol stays the same. Ice follows the system icon appearance, including Clear. The alternatives use static Finder icons. Changing one requires write access to the app and affects everyone using that copy. Teleport remembers the color in your preferences and reapplies it to a replacement bundle on launch.
+In Settings → General, choose Ice for the native icon or choose one of five other colors. The menu bar symbol stays the same. Ice follows the system icon appearance, including Clear. For the other colors, Teleport switches between light and dark Finder images when macOS changes appearance. If Teleport is closed, the icon catches up on the next launch. Only Ice supports Clear and tinted appearances.
+
+Changing a Finder icon requires write access to the app and affects everyone using that copy. Teleport remembers the color in your preferences and reapplies it to a replacement bundle on launch. Teleport skips appearance changes for custom icons set manually in Finder. To reset permanently, select Ice in Teleport. Removing the Finder icon alone looks like an update, so Teleport restores your saved color on the next launch.
 
 Finder adds metadata to a customized bundle. Standard signature verification passes, but `codesign --verify --deep --strict` rejects that metadata. Choose Ice to remove it. The build clears any custom Finder icon from its own output before signing. Installation verifies the fresh bundle before replacing the old copy.
 

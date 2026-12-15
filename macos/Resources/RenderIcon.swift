@@ -278,13 +278,31 @@ try files.createDirectory(at: temporary, withIntermediateDirectories: true)
 defer { try? files.removeItem(at: temporary) }
 try files.createDirectory(at: output, withIntermediateDirectories: true)
 
-let palettes: [(String, [String])] = [
-    ("Ice", []),  // Uses the gradient defined in Icon Composer.
-    ("Lavender", ["srgb:0.96078,0.93725,1.00000,1", "srgb:0.87059,0.81569,0.98039,1"]),
-    ("Lime", ["srgb:0.97647,1.00000,0.91373,1", "srgb:0.88627,0.95294,0.74510,1"]),
-    ("Mango", ["srgb:1.00000,0.97255,0.93333,1", "srgb:1.00000,0.87059,0.77255,1"]),
-    ("Berry", ["srgb:1.00000,0.94510,0.96863,1", "srgb:1.00000,0.80392,0.86667,1"]),
-    ("Graphite", ["srgb:0.95294,0.96471,0.98039,1", "srgb:0.83529,0.86275,0.90588,1"]),
+let darkOutput = output.appending(path: "Dark")
+try files.createDirectory(at: darkOutput, withIntermediateDirectories: true)
+
+let palettes: [(String, [String], [String])] = [
+    ("Ice", [], []),  // Uses the gradients defined in Icon Composer.
+    (
+        "Lavender", ["srgb:0.96078,0.93725,1.00000,1", "srgb:0.87059,0.81569,0.98039,1"],
+        ["srgb:0.18,0.15,0.21,1", "srgb:0.056,0.037,0.08,1"]
+    ),
+    (
+        "Lime", ["srgb:0.97647,1.00000,0.91373,1", "srgb:0.88627,0.95294,0.74510,1"],
+        ["srgb:0.19055,0.20488,0.16020,1", "srgb:0.05938,0.06385,0.04992,1"]
+    ),
+    (
+        "Mango", ["srgb:1.00000,0.97255,0.93333,1", "srgb:1.00000,0.87059,0.77255,1"],
+        ["srgb:0.21500,0.18718,0.16610,1", "srgb:0.06700,0.05833,0.05176,1"]
+    ),
+    (
+        "Berry", ["srgb:1.00000,0.94510,0.96863,1", "srgb:1.00000,0.80392,0.86667,1"],
+        ["srgb:0.21500,0.17284,0.18633,1", "srgb:0.06700,0.05386,0.05807,1"]
+    ),
+    (
+        "Graphite", ["srgb:0.95294,0.96471,0.98039,1", "srgb:0.83529,0.86275,0.90588,1"],
+        ["srgb:0.17959,0.18549,0.19476,1", "srgb:0.05596,0.05780,0.06069,1"]
+    ),
 ]
 
 func export(_ icon: URL, appearance: String, size: Int) throws -> CGImage {
@@ -308,29 +326,31 @@ func export(_ icon: URL, appearance: String, size: Int) throws -> CGImage {
 }
 
 for (column, palette) in palettes.enumerated() {
-    let (name, light) = palette
+    let (name, light, dark) = palette
     let icon = column == 0 ? source : temporary.appending(path: name + ".icon")
     try drawLayers(in: icon, column: column)
     if column != 0 {
         let template = try Data(contentsOf: source.appending(path: "icon.json"))
         var json = try JSONSerialization.jsonObject(with: template) as! [String: Any]
         json["fill"] = ["linear-gradient": light]
-        json.removeValue(forKey: "fill-specializations")
+        json["fill-specializations"] = [["appearance": "dark", "value": ["linear-gradient": dark]]]
         try JSONSerialization.data(withJSONObject: json).write(
             to: icon.appending(path: "icon.json"))
+    }
+    for appearance in ["Default", "Dark"] {
+        let image = try export(icon, appearance: appearance, size: 96)
+        let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!
+        try png.write(to: output.appending(path: "\(name)-\(appearance).png"))
+        guard name != "Ice" else { continue }
 
         // Finder expects the transparent margin and shadow baked into custom icons.
-        let tile = try export(icon, appearance: "Default", size: 824)
-        try save(output.appending(path: name).path) { c in
+        let tile = try export(icon, appearance: appearance, size: 824)
+        let folder = appearance == "Dark" ? darkOutput : output
+        try save(folder.appending(path: name).path) { c in
             c.translateBy(x: 0, y: 1024)
             c.scaleBy(x: 1, y: -1)
             c.setShadow(offset: CGSize(width: 0, height: -10), blur: 20, color: color(0, 0.25))
             c.draw(tile, in: CGRect(x: 100, y: 100, width: 824, height: 824))
         }
-    }
-    for appearance in (name == "Ice" ? ["Default", "Dark"] : ["Default"]) {
-        let image = try export(icon, appearance: appearance, size: 96)
-        let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!
-        try png.write(to: output.appending(path: "\(name)-\(appearance).png"))
     }
 }
