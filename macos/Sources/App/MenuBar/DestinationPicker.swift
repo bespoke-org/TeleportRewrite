@@ -69,7 +69,10 @@ struct DestinationPicker: View {
         }
         .transaction { $0.disablesAnimations = true }
         .onChange(of: isEnabled) { if !isEnabled { browsing = false } }
-        .onChange(of: model.portals.list) { model.portalsChanged() }
+        .onChange(of: model.portals.list) { previous, _ in
+            // The picker already loads its own catalog alongside the initial portal list.
+            if previous != nil { model.portalsChanged() }
+        }
         .onDisappear { browsing = false }
     }
 }

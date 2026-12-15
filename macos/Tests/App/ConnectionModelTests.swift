@@ -21,6 +21,30 @@ struct ConnectionModelTests {
         withExtendedLifetime(menu) {}
     }
 
+    @Test func pickerRefreshesForPortalChangesButNotTheInitialList() async throws {
+        let daemon = TestDaemon()
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let model = ConnectionModel(client: daemon.client)
+        model.panelOpened()
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.catalog.list != nil }
+        let initial = model.catalog
+        let picker = NSHostingView(rootView: DestinationPicker(model: model, rowHeight: 24))
+        picker.frame = NSRect(x: 0, y: 0, width: 280, height: 24)
+        picker.layoutSubtreeIfNeeded()
+
+        daemon.savedDestination("oslo")
+        await model.portals.load()
+        picker.layoutSubtreeIfNeeded()
+        try #require(model.catalog == initial)
+
+        daemon.savedDestination("warsaw")
+        await model.portals.load()
+        picker.layoutSubtreeIfNeeded()
+        daemon.savedDestination("warsaw")
+        try await waitUntil { model.catalog.list?.savedNodeID == "warsaw" }
+    }
+
     @Test func pickerReadsCachedMeasurementsOnEachOpen() async throws {
         let daemon = TestDaemon()
         daemon.cachedProbes = #"[{"node_id":"oslo","ttfb_ms":42}]"#
