@@ -166,22 +166,22 @@ private struct PortalEditor: View {
 
     private func deleteButton(_ name: String) -> some View {
         let confirming = deleteRequestedAt != nil
+        let iconColor: Color = hoveringDelete ? .red : .secondary
         let label = isPortal ? "Delete Portal" : "Delete Subscription"
         let consequence =
             isPortal
             ? "Remove this standalone portal from Teleport."
             : "Remove this subscription and its portals. Portals from other sources will remain."
         return Button(role: .destructive, action: requestDelete) {
-            ZStack {
+            HStack(spacing: 8) {
+                Image(systemName: "trash")
+                    .foregroundStyle(confirming ? .white : iconColor)
+                    .frame(width: 14)
                 if confirming {
-                    Text("Delete").foregroundStyle(.white).padding(.horizontal, 12)
-                        .transition(.blurReplace)
-                } else {
-                    Image(systemName: "trash")
-                        .foregroundStyle(hoveringDelete ? Color.red : Color.secondary)
-                        .transition(.blurReplace)
+                    Text("Delete").foregroundStyle(.white).transition(.blurReplace)
                 }
             }
+            .padding(.horizontal, confirming ? 12 : 0)
             .frame(minWidth: 24, minHeight: 24)
             .clipShape(.capsule)
             .glassEffect(.regular.tint(confirming ? .red : nil).interactive(), in: .capsule)
@@ -190,7 +190,6 @@ private struct PortalEditor: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .padding(.trailing, -2)
         .disabled(store.busy)
         .onHover { hoveringDelete = $0 }
         .help(confirming ? consequence : "\(label)…")
