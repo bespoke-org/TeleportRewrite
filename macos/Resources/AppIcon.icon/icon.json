@@ -1,0 +1,102 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.93725,0.98431,1.00000,1",
+      "srgb:0.78431,0.90588,1.00000,1"
+    ]
+  },
+  "fill-specializations": [
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.16863,0.19476,0.21500,1",
+          "srgb:0.05255,0.06069,0.06700,1"
+        ]
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "Face",
+      "layers": [
+        {
+          "name": "Face",
+          "image-name": "Face.png",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "name": "Glass",
+      "layers": [
+        {
+          "name": "Glass",
+          "image-name": "Glass.png",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "name": "Portal",
+      "layers": [
+        {
+          "name": "Portal",
+          "image-name": "Portal.png",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "name": "Atmosphere",
+      "layers": [
+        {
+          "name": "Atmosphere",
+          "image-name": "Atmosphere.png",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

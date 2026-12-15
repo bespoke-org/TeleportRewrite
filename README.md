@@ -4,7 +4,7 @@ Teleport is a native macOS menu bar app for connecting to a VPN through Xray. A 
 
 ## Quick start
 
-Use macOS 26+, Swift 6.2+, Rust 1.89+ with Cargo, and [just](https://just.systems/). The workspace uses the stable Rust toolchain. Install [Xray-core](https://github.com/XTLS/Xray-core) separately before connecting. The background daemon searches Homebrew and system directories.
+Use macOS 26+, Xcode 26+ with Swift 6.2+, Rust 1.89+ with Cargo, and [just](https://just.systems/). The workspace uses the stable Rust toolchain. Install [Xray-core](https://github.com/XTLS/Xray-core) separately before connecting. The background daemon searches Homebrew and system directories.
 
 ```sh
 just run

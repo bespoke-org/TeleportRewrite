@@ -13,7 +13,6 @@ extension View {
 struct PortalsSettings: View {
     let store: PortalStore
     @Environment(\.pixelLength) private var pixelLength
-    @State private var height: CGFloat = 240
     @State private var hasScrolled = false
     private let edgeInset: CGFloat = 12
 
@@ -69,11 +68,6 @@ struct PortalsSettings: View {
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 20 - edgeInset)
-            .onGeometryChange(for: CGFloat.self) {
-                $0.size.height
-            } action: {
-                height = min(572, $0.rounded(.up) + 2 * edgeInset)
-            }
         }
         .scrollBounceBehavior(.basedOnSize)
         .onScrollPhaseChange { _, phase in
@@ -89,7 +83,7 @@ struct PortalsSettings: View {
             }
         }
         .padding(.vertical, edgeInset)
-        .frame(height: height)
+        .frame(maxHeight: 572)
     }
 
     private func group<Item: Identifiable, Row: View>(

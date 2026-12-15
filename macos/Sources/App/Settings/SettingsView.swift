@@ -29,7 +29,10 @@ struct SettingsView: View {
         VStack(spacing: 0) {
             switch page {
             case .general: GeneralSettings(model: model, tool: commandLineTool)
-            case .portals: PortalsSettings(store: model.portals)
+            case .portals:
+                PortalsSettings(store: model.portals)
+                    // A fast tab switch can beat the first load. Avoid resizing to the spinner.
+                    .frame(minHeight: model.portals.list == nil ? contentHeight : nil)
             case .routing:
                 VStack(spacing: 8) {
                     Image(systemName: "point.bottomleft.forward.to.point.topright.scurvepath")
@@ -48,6 +51,11 @@ struct SettingsView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 40)
+            }
+        }
+        .task {
+            if page != .portals && model.portals.list == nil {
+                await model.portals.load()
             }
         }
         .contentShape(Rectangle())
@@ -180,7 +188,6 @@ private struct GeneralSettings: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("connectOnLaunch") private var connectOnLaunch = false
     @AppStorage("animateMenuBarIcon") private var animateMenuBarIcon = true
-    @State private var formHeight: CGFloat = 140
 
     var body: some View {
         @Bindable var services = model.services
@@ -196,6 +203,10 @@ private struct GeneralSettings: View {
                     .onChange(of: connectOnLaunch) {
                         if !connectOnLaunch { model.cancelLaunchConnection() }
                     }
+            }
+
+            Section("App Icon") {
+                AppIconPicker()
             }
 
             Section("Command Line") {
@@ -227,12 +238,7 @@ private struct GeneralSettings: View {
         .formStyle(.grouped)
         .toggleStyle(.switch)
         .scrollContentBackground(.hidden)
-        .onScrollGeometryChange(for: CGFloat.self) {
-            $0.contentSize.height
-        } action: { _, height in
-            if height > 0 { formHeight = min(height.rounded(.up), 440) }
-        }
-        .frame(height: formHeight)
+        .frame(maxHeight: 440)
         .scrollBounceBehavior(.basedOnSize)
         .onChange(of: scenePhase, initial: true) {
             services.refreshLoginItem()

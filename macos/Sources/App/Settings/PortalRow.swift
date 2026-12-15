@@ -82,10 +82,12 @@ private struct PortalEditor: View {
     let subtitle: String?
     @Binding var draft: String?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var typing: Bool
     @State private var hoveringTitle = false
     @State private var hoveringDelete = false
-    @State private var deleting = false
+    @State private var deleteRequestedAt: ContinuousClock.Instant?
+    private let confirmationTime: Duration = .seconds(3)
 
     private var isPortal: Bool { target.kind == .portal }
 
@@ -94,7 +96,7 @@ private struct PortalEditor: View {
         let title = source?.defaultName ?? defaultName
         let name = store.names[nameKey] ?? title
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
                 header(title, name: name, subtitle: isPortal ? subtitle : source?.host)
                 Spacer(minLength: 0)
                 if isPortal || target.id != "local",
@@ -163,35 +165,58 @@ private struct PortalEditor: View {
     }
 
     private func deleteButton(_ name: String) -> some View {
+        let confirming = deleteRequestedAt != nil
+        let iconColor: Color = hoveringDelete ? .red : .secondary
         let label = isPortal ? "Delete Portal" : "Delete Subscription"
-        return Button {
-            deleting = true
-        } label: {
-            Image(systemName: "trash")
-                .foregroundStyle(hoveringDelete ? Color.red : Color.secondary)
-                .portalIconTarget()
+        let consequence =
+            isPortal
+            ? "Remove this standalone portal from Teleport."
+            : "Remove this subscription and its portals. Portals from other sources will remain."
+        return Button(role: .destructive, action: requestDelete) {
+            HStack(spacing: 8) {
+                Image(systemName: "trash")
+                    .foregroundStyle(confirming ? .white : iconColor)
+                    .frame(width: 14)
+                if confirming {
+                    Text("Delete").foregroundStyle(.white).transition(.blurReplace)
+                }
+            }
+            .padding(.horizontal, confirming ? 12 : 0)
+            .frame(minWidth: 24, minHeight: 24)
+            .clipShape(.capsule)
+            .glassEffect(.regular.tint(confirming ? .red : nil).interactive(), in: .capsule)
+            .frame(minWidth: 28, minHeight: 28)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.trailing, -6)
+        .fixedSize()
         .disabled(store.busy)
         .onHover { hoveringDelete = $0 }
-        .help("\(label)…")
-        .accessibilityLabel(label)
-        .alert("Delete \(name)?", isPresented: $deleting) {
-            Button("Delete", role: .destructive) {
-                dismiss()
-                let change: PortalChange =
-                    isPortal ? .deleteNode(target.id) : .deleteSubscription(target.id)
-                Task { await store.update(change) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(
-                isPortal
-                    ? "This removes the standalone portal from Teleport."
-                    : "This removes the subscription and its portals from Teleport. Portals available from other sources will remain."
-            )
+        .help(confirming ? consequence : "\(label)…")
+        .accessibilityLabel(confirming ? "Confirm deletion of \(name)" : label)
+        .accessibilityHint(consequence)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: confirming)
+        .onDisappear { deleteRequestedAt = nil }
+        .task(id: deleteRequestedAt) {
+            guard let start = deleteRequestedAt else { return }
+            try? await Task.sleep(until: start + confirmationTime, clock: .continuous)
+            if !Task.isCancelled { deleteRequestedAt = nil }
         }
+    }
+
+    private func requestDelete() {
+        let now = ContinuousClock.now
+        guard let start = deleteRequestedAt, now - start < confirmationTime else {
+            deleteRequestedAt = now
+            return
+        }
+        // A double-click on the trash icon must not also confirm deletion.
+        guard now - start >= .seconds(NSEvent.doubleClickInterval) else { return }
+        deleteRequestedAt = nil
+        dismiss()
+        let change: PortalChange =
+            isPortal ? .deleteNode(target.id) : .deleteSubscription(target.id)
+        Task { await store.update(change) }
     }
 }
 
