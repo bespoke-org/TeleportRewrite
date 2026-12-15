@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 use tp_contract::error::{bad_request, not_found, ErrorBody, ErrorCode};
 use tp_contract::model::{LogLevel, NodeId, NodeSource, NoticeSeverity, SubscriptionId};
+use tp_contract::protocol::ShareTarget;
 use tp_nodes::Catalog;
 
 pub(super) async fn load(config: &DaemonConfig) -> (Catalog, Vec<subs::SubscriptionRecord>) {
@@ -75,6 +76,32 @@ impl Shared {
         id: &NodeId,
     ) -> Result<tp_xrayconf::OutboundSpec, ErrorBody> {
         self.catalog.lock().await.outbound_spec(id)
+    }
+
+    pub(super) async fn share_link(&self, target: ShareTarget) -> Result<String, ErrorBody> {
+        match target {
+            ShareTarget::Portal(id) => {
+                // IDs can match across sources even when credentials differ.
+                let node = self
+                    .catalog
+                    .lock()
+                    .await
+                    .parsed_nodes_from(&NodeSource::Manual)
+                    .iter()
+                    .find(|node| node.id == id)
+                    .cloned()
+                    .ok_or_else(|| not_found("Standalone portal not found"))?;
+                tp_subs::share_link(&node)
+            }
+            ShareTarget::Subscription(id) => {
+                let records = self.subscriptions.lock().await;
+                let record = records
+                    .iter()
+                    .find(|record| record.id != "local" && record.id == id.as_str())
+                    .ok_or_else(|| not_found("Remote subscription not found"))?;
+                subs::validate_url(&record.url)
+            }
+        }
     }
 
     /// Parse pasted subscriptions or links, merge by node ID, write atomically and replace Manual

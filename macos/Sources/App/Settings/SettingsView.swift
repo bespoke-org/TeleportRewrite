@@ -176,6 +176,7 @@ private struct GeneralSettings: View {
     let model: ConnectionModel
     let tool: CommandLineTool
     @State private var toolChangeFailed = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("connectOnLaunch") private var connectOnLaunch = false
     @AppStorage("animateMenuBarIcon") private var animateMenuBarIcon = true
@@ -201,11 +202,16 @@ private struct GeneralSettings: View {
                 HStack {
                     Text("Use `tp` in Terminal")
                     Spacer()
-                    Button(
-                        tool.status == .installed ? "Uninstall" : "Install", action: changeTool
-                    )
+                    Button(action: changeTool) {
+                        Text(tool.status == .installed ? "Uninstall" : "Install")
+                            .contentTransition(.opacity)
+                    }
                     .buttonStyle(.glass)
                     .buttonBorderShape(.capsule)
+                    .animation(
+                        reduceMotion ? nil : .smooth(duration: 0.22),
+                        value: tool.status == .installed
+                    )
                     // Keep the glass capsule inside the form’s existing vertical insets.
                     .padding(.vertical, -4)
                     .disabled(tool.busy || (tool.status != .available && tool.status != .installed))

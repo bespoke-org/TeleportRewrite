@@ -6,7 +6,7 @@ import Testing
 struct DaemonProtocolTests {
     @Test func requestFramesMatchTheWireProtocol() throws {
         let requests: [(DaemonRequest, UInt64, [String: Any])] = [
-            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 7]),
+            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 8]),
             (.subscribe, 2, ["op": "subscribe", "topics": ["state", "notice"]]),
             (.cachedProbes(["a"]), 17, ["op": "cached_probes", "node_ids": ["a"]]),
             (.status, 3, ["op": "status"]),
@@ -182,8 +182,8 @@ struct DaemonProtocolTests {
 
     @Test func invalidHandshake() throws {
         for body in [
-            #"{"result":"hello","protocol_version":6,"capabilities":[]}"#,
-            #"{"result":"hello","protocol_version":8,"capabilities":[]}"#,
+            #"{"result":"hello","protocol_version":7,"capabilities":[]}"#,
+            #"{"result":"hello","protocol_version":9,"capabilities":[]}"#,
             #"{"result":"subscribed","topics":["log"]}"#,
         ] {
             let frame = #"{"kind":"response","id":1,"outcome":{"status":"ok","response":\#(body)}}"#

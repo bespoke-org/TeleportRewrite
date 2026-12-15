@@ -18,6 +18,13 @@ use crate::model::{
 pub type RequestId = u64;
 pub type EventSeq = u64;
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum ShareTarget {
+    Portal(NodeId),
+    Subscription(SubscriptionId),
+}
+
 /// Client to daemon.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -61,6 +68,9 @@ pub enum Request {
         patch: SettingsPatch,
     },
     ListSubscriptions,
+    ShareLink {
+        target: ShareTarget,
+    },
     AddSubscription {
         url: String,
     },
@@ -111,6 +121,10 @@ pub enum Response {
     Settings(SettingsView),
     Subscriptions {
         subscriptions: Vec<SubscriptionView>,
+    },
+    /// Contains credentials. Never broadcast or record in logs.
+    ShareLink {
+        link: String,
     },
     Logs {
         logs: Vec<LogLine>,

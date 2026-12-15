@@ -368,6 +368,8 @@ pub enum Capability {
     NodeImport,
     /// Remove a standalone import or a remote subscription.
     PortalDeletion,
+    /// Export a single standalone portal or a whole remote subscription on request.
+    PortalSharing,
 }
 
 /// Subscription topics. Sending only requested event types reduces unnecessary work and power consumption.

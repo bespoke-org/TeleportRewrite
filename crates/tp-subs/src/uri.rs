@@ -35,14 +35,26 @@ pub(crate) fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
 
 pub(crate) fn scheme(line: &str) -> Option<&'static str> {
     let (scheme, _) = line.trim_start().split_once("://")?;
-    ["hy2", "hysteria2", "vmess", "vless", "trojan", "ss", "ssr"]
-        .into_iter()
-        .find(|name| scheme.eq_ignore_ascii_case(name))
+    [
+        "teleport",
+        "hy2",
+        "hysteria2",
+        "vmess",
+        "vless",
+        "trojan",
+        "ss",
+        "ssr",
+    ]
+    .into_iter()
+    .find(|name| scheme.eq_ignore_ascii_case(name))
 }
 
 pub(crate) fn parse_share_link(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
     let bad = |reason: &str| link_error(line_no, reason);
     match scheme(line) {
+        Some("teleport") => {
+            crate::share::parse_portal(line).ok_or_else(|| bad("Invalid Teleport portal link"))
+        }
         Some("hy2" | "hysteria2") => crate::hysteria::parse_link(line).map_err(bad),
         Some("vmess") => parse_vmess(line, line_no),
         Some("ss") => parse_ss(line, line_no),

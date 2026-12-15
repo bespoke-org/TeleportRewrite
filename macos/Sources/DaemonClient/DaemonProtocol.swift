@@ -22,9 +22,10 @@ struct DaemonRequest: Encodable, Sendable {
         var payload: String?
         var url: String?
         var id: String?
+        var target: ShareTarget?
 
         private enum CodingKeys: String, CodingKey {
-            case op, topics, source, patch, mode, payload, url, id
+            case op, topics, target, source, patch, mode, payload, url, id
             case clientVersion = "client_version"
             case protocolVersion = "protocol_version"
             case nodeID = "node_id"
@@ -49,6 +50,10 @@ struct DaemonRequest: Encodable, Sendable {
 
     static func cachedProbes(_ ids: [String]) -> Self {
         Self(id: 17, request: Body(op: "cached_probes", nodeIDs: ids))
+    }
+
+    static func shareLink(_ target: ShareTarget) -> Self {
+        Self(id: 18, request: Body(op: "share_link", target: target))
     }
 
     static func portal(_ change: PortalChange) -> Self {
@@ -87,7 +92,7 @@ struct DaemonRequest: Encodable, Sendable {
 }
 
 enum DaemonProtocol {
-    static let version: UInt32 = 7
+    static let version: UInt32 = 8
     static let maximumLength = 1_024 * 1_024
 
     static func payloadLength(_ prefix: Data) throws -> Int {
@@ -124,10 +129,11 @@ struct IncomingFrame: Decodable {
         case settings(String?)
         case nodesImported([String])
         case subscriptionAdded(String)
+        case shareLink(String)
         case ok, accepted
 
         private enum CodingKeys: String, CodingKey {
-            case result, results, topics, nodes, subscriptions, capabilities, ids, id
+            case result, link, results, topics, nodes, subscriptions, capabilities, ids, id
             case protocolVersion = "protocol_version"
             case selectedNode = "selected_node"
         }
@@ -156,6 +162,8 @@ struct IncomingFrame: Decodable {
                 self = .nodesImported(try values.decode([String].self, forKey: .ids))
             case "subscription_added":
                 self = .subscriptionAdded(try values.decode(String.self, forKey: .id))
+            case "share_link":
+                self = .shareLink(try values.decode(String.self, forKey: .link))
             case "ok": self = .ok
             case "accepted": self = .accepted
             default:

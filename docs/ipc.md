@@ -11,7 +11,7 @@ For a standalone daemon, pass `--socket` before or after the command. The CLI on
 Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-endian payload length. The maximum payload is 1 MiB. The first request on every connection must be a hello.
 
 ```json
-{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":7}}
+{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":8}}
 ```
 
 1. Match each response to its request ID. A protocol version mismatch ends the connection. The hello response advertises capabilities. Clients should offer only supported operations.
@@ -75,6 +75,8 @@ The optional `profile_title` field names the subscription as a whole. The daemon
 The optional `usage` object reflects account-wide figures from the last successful fetch’s `subscription-userinfo` header. `used_bytes` sums upload and download when both are valid. A zero `total_bytes` means unlimited. A missing or null value means unknown. `expires_at_ms` converts positive Unix seconds to milliseconds. Invalid fields are ignored independently, and a successful refresh without data clears earlier figures.
 
 The picker uses `list_nodes` without a `source` to show each destination once. Settings passes `"source":{"kind":"manual"}` to list standalone nodes. A source of `{"kind":"subscription","id":"1ac6d581-4eed-478a-983a-94b2666dd89d"}` selects one subscription. The daemon filters before deduplicating IDs, so a shared node appears in each source’s own list.
+
+IPC v8 adds the `portal_sharing` capability. Only request a link when the user chooses Share. Send `{"op":"share_link","target":{"kind":"portal","id":"…"}}` for a standalone import or use `"kind":"subscription"` with a remote subscription ID for the entire provider URL. The daemon looks up standalone portals only in manual imports, even if a subscription contains the same node ID. Local files have no shareable subscription URL. The `{"result":"share_link","link":"…"}` response contains credentials. Keep it out of logs and persistent UI state.
 
 Use `delete_node` with `node_id` for manual imports and `delete_subscription` with `id` for remote subscriptions. Both return `ok` after saving. The CLI exposes them as `just cli delete-node <id>` and `just cli delete-subscription <id>`. The daemon rejects deletion during connection changes or when the target supplies the active connection. The `local` subscription belongs to the external file and cannot be deleted through IPC.
 

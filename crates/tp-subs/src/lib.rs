@@ -25,11 +25,13 @@
 
 mod clash;
 mod hysteria;
+mod share;
 mod stream;
 mod uri;
 mod vless;
 mod xray_json;
 
+pub use share::share_link;
 pub use xray_json::member_host;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

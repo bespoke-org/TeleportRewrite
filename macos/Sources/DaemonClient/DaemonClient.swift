@@ -90,6 +90,20 @@ package struct DaemonClient: Sendable {
         return list
     }
 
+    @concurrent
+    package func shareLink(_ target: ShareTarget) async throws -> String {
+        let (_, link) = try await open { connection, capabilities in
+            guard capabilities.contains(.portalSharing) else {
+                throw DaemonProtocolError.unsupportedOperation
+            }
+            guard case .shareLink(let link) = try await request(.shareLink(target), on: connection),
+                !link.isEmpty
+            else { throw DaemonProtocolError.unexpectedFrame }
+            return link
+        }
+        return link
+    }
+
     @discardableResult
     @concurrent
     package func updatePortals(_ change: PortalChange) async throws -> PortalResult {

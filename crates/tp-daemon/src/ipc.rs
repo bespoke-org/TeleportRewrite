@@ -40,6 +40,7 @@ impl Shared {
                 // different network requirements.
                 Capability::SubscriptionFetch,
                 Capability::PortalDeletion,
+                Capability::PortalSharing,
             ],
             pid: std::process::id(),
             started_at_ms: self.started_at_ms,
@@ -91,8 +92,8 @@ pub(super) async fn handle_connection(shared: Arc<Shared>, session: Handle, mut 
                     }
                     // A response or event from a client violates the frame protocol. Close the
                     // connection.
-                    Ok(other) => {
-                        tracing::debug!(?other, "Client sent a non-request frame. Closing connection.");
+                    Ok(_) => {
+                        tracing::debug!("Client sent a non-request frame. Closing connection.");
                         break;
                     }
                     Err(error) => {
@@ -180,6 +181,9 @@ async fn dispatch(
             shared.patch_settings(&patch).await?;
             Response::Ok
         }
+        Request::ShareLink { target } => Response::ShareLink {
+            link: shared.share_link(target).await?,
+        },
         Request::ListSubscriptions => Response::Subscriptions {
             subscriptions: shared
                 .subscriptions

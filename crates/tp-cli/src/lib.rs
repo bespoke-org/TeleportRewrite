@@ -758,6 +758,7 @@ fn capability_str(capability: Capability) -> &'static str {
         Capability::SubscriptionFetch => "subscription_fetch",
         Capability::NodeImport => "node_import",
         Capability::PortalDeletion => "portal_deletion",
+        Capability::PortalSharing => "portal_sharing",
     }
 }
 

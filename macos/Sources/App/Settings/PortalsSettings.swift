@@ -1,6 +1,14 @@
 import DaemonClient
 import SwiftUI
 
+extension View {
+    func portalPopoverLayout(contentWidth: CGFloat = 288) -> some View {
+        frame(width: contentWidth)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(16)
+    }
+}
+
 struct PortalsSettings: View {
     let store: PortalStore
     @Environment(\.pixelLength) private var pixelLength
@@ -40,18 +48,28 @@ struct PortalsSettings: View {
             VStack(spacing: 24) {
                 group(
                     "Standalone", items: list.standalone,
-                    add: list.capabilities.contains(.nodeImport) ? .portal(nil) : nil
+                    add: list.capabilities.contains(.nodeImport) ? .portal : nil
                 ) { node in
-                    PortalButton(
-                        store: store, target: .portal(node), name: node.displayName(store.names))
+                    PortalRow(
+                        store: store, name: node.displayName(store.names),
+                        target: ShareTarget(.portal, id: node.id)
+                    ) { draft in
+                        StandaloneDetails(store: store, node: node, draft: draft)
+                    }
                 }
                 if list.capabilities.contains(.subscriptions) {
                     group(
                         "Subscriptions", items: list.subscriptions,
                         add: list.capabilities.contains(.subscriptionFetch)
-                            ? .addSubscription : nil
+                            ? .subscription : nil
                     ) { source in
-                        SubscriptionRow(store: store, source: source)
+                        PortalRow(
+                            store: store, name: store.names[source.nameKey] ?? source.defaultName,
+                            target: ShareTarget(.subscription, id: source.id),
+                            count: source.nodeCount
+                        ) { draft in
+                            SubscriptionDetails(store: store, id: source.id, draft: draft)
+                        }
                     }
                 }
             }
@@ -81,13 +99,13 @@ struct PortalsSettings: View {
     }
 
     private func group<Item: Identifiable, Row: View>(
-        _ title: String, items: [Item], add: PortalTarget?, row: @escaping (Item) -> Row
+        _ title: String, items: [Item], add: AddTarget?, row: @escaping (Item) -> Row
     ) -> some View {
         VStack(spacing: 8) {
             HStack {
                 Text(title).font(.headline)
                 Spacer()
-                if let add { PortalButton(store: store, target: add) }
+                if let add { AddButton(store: store, target: add) }
             }
             .padding(.horizontal, 10)
             VStack(spacing: 0) {
@@ -112,157 +130,119 @@ struct PortalsSettings: View {
     }
 }
 
-private enum PortalTarget {
-    case portal(Destination?)
-    case addSubscription
+private struct StandaloneDetails: View {
+    let store: PortalStore
+    let node: Destination
+    @Binding var draft: String?
 
-    var node: Destination? {
-        if case .portal(let node) = self { return node }
-        return nil
+    var body: some View {
+        let details = [node.protocol?.uppercased(), node.endpoint].compactMap { $0 }
+            .joined(separator: " · ")
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            PortalTitle(
+                store: store, nameKey: node.nameKey, defaultName: node.name,
+                subtitle: details, renameLabel: "Rename Portal", draft: $draft)
+            Spacer(minLength: 0)
+            if store.list?.capabilities.contains(.portalDeletion) == true {
+                PortalDeleteButton(
+                    store: store, name: node.displayName(store.names),
+                    label: "Delete Portal",
+                    message: "This removes the standalone portal from Teleport.",
+                    change: .deleteNode(node.id))
+            }
+        }
+        .portalPopoverLayout()
     }
+}
+
+private enum AddTarget {
+    case portal, subscription
 
     var title: String {
         switch self {
-        case .portal(let node): node == nil ? "Add Portal" : "Edit Portal"
-        case .addSubscription: "Add Subscription"
+        case .portal: "Add Portal"
+        case .subscription: "Add Subscription"
         }
     }
 }
 
-private struct PortalButton: View {
+private struct AddButton: View {
     let store: PortalStore
-    let target: PortalTarget
-    var name = ""
+    let target: AddTarget
     @State private var editing = false
+    @State private var name = ""
+    @State private var link = ""
 
     var body: some View {
-        HStack(spacing: 12) {
-            if target.node != nil {
-                Text(verbatim: name).lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 0)
-                editorButton
-                    .buttonStyle(.borderless)
-                    .symbolRenderingMode(.monochrome)
-                    .foregroundStyle(.secondary, .tertiary)
-            } else {
-                editorButton
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.circle)
-                    .controlSize(.small)
-            }
-        }
-    }
-
-    private var editorButton: some View {
         Button {
             editing = true
         } label: {
-            if target.node == nil {
-                Image(systemName: "plus")
-            } else {
-                Image(systemName: "slider.horizontal.3")
-                    .frame(width: 20, height: 24)
-                    .contentShape(Rectangle())
-            }
+            Image(systemName: "plus")
         }
+        .buttonStyle(.glass)
+        .buttonBorderShape(.circle)
+        .controlSize(.small)
         .help(target.title)
-        .accessibilityLabel(target.node == nil ? target.title : "Edit \(name)")
+        .accessibilityLabel(target.title)
         .disabled(store.busy && !editing)
         .popover(isPresented: $editing) {
-            PortalEditor(store: store, target: target)
+            form.presentationBackground(.ultraThickMaterial)
         }
-    }
-}
-
-private struct PortalEditor: View {
-    let store: PortalStore
-    let target: PortalTarget
-    let originalName: String
-    @State private var name: String
-    @State private var link = ""
-    @Environment(\.dismiss) private var dismiss
-
-    init(store: PortalStore, target: PortalTarget) {
-        self.store = store
-        self.target = target
-        originalName = target.node?.displayName(store.names) ?? ""
-        _name = State(initialValue: originalName)
     }
 
     private var trimmedLink: String { link.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    var body: some View {
+    private var form: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 8) {
                 Text(target.title).font(.headline)
                 Spacer()
-                if store.busy, target.node == nil { ProgressView().controlSize(.small) }
+                if store.busy { ProgressView().controlSize(.small) }
             }
-            VStack(alignment: .leading, spacing: 8) {
-                switch target {
-                case .portal(nil):
-                    SecureField("Config link", text: $link).accessibilityLabel("Config link")
-                case .addSubscription:
-                    SecureField("Subscription URL", text: $link)
-                        .accessibilityLabel("Subscription URL")
-                default: EmptyView()
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                GridRow {
+                    let label = target == .portal ? "Config link" : "Subscription URL"
+                    Text("Link").font(.callout).accessibilityHidden(true)
+                    SecureField("", text: $link).accessibilityLabel(label)
                 }
-                TextField("Name (optional)", text: $name)
-                    .accessibilityLabel("Name")
-                if let node = target.node {
-                    let details = [node.protocol?.uppercased(), node.endpoint].compactMap { $0 }
-                        .joined(separator: " · ")
-                    if !details.isEmpty {
-                        Text(verbatim: details)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
+                GridRow {
+                    Text("Name").font(.callout).accessibilityHidden(true)
+                    TextField("Optional", text: $name).accessibilityLabel("Name (optional)")
                 }
             }
             .textFieldStyle(.roundedBorder)
             .controlSize(.large)
             HStack(spacing: 8) {
-                if let node = target.node,
-                    store.list?.capabilities.contains(.portalDeletion) == true
-                {
-                    Button("Delete", role: .destructive) {
-                        dismiss()
-                        Task { await store.update(.deleteNode(node.id)) }
-                    }
-                    .foregroundStyle(.red)
-                    .disabled(store.busy)
-                }
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(target.node == nil ? "Add" : "Done", action: save)
+                Button("Cancel", action: clearAndClose).keyboardShortcut(.cancelAction)
+                Button("Add", action: save)
                     .buttonStyle(.glassProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(target.node == nil && trimmedLink.isEmpty)
+                    .disabled(trimmedLink.isEmpty)
             }
             .buttonStyle(.glass)
             .buttonBorderShape(.capsule)
         }
-        .disabled(store.busy && target.node == nil)
-        .interactiveDismissDisabled(store.busy && target.node == nil)
-        .padding(20)
-        .frame(width: 320)
+        .disabled(store.busy)
+        .onExitCommand { if !store.busy { clearAndClose() } }
+        .interactiveDismissDisabled(store.busy)
+        .portalPopoverLayout()
+    }
+
+    private func clearAndClose() {
+        editing = false
+        link = ""
+        name = ""
     }
 
     private func save() {
-        if let node = target.node {
-            if name != originalName { store.rename(node.nameKey, to: name) }
-            dismiss()
-            return
-        }
         let change: PortalChange =
             switch target {
             case .portal: .importNode(trimmedLink)
-            case .addSubscription: .addSubscription(trimmedLink)
+            case .subscription: .addSubscription(trimmedLink)
             }
         Task {
-            if await store.update(change, name: name) { dismiss() }
+            if await store.update(change, name: name) { clearAndClose() }
         }
     }
 }

@@ -27,6 +27,10 @@ struct DaemonIntegrationTests {
         try ("#announce: Maintenance tonight\n" + fixture).write(
             to: directory.appending(path: "subscription.txt"), atomically: true, encoding: .utf8)
 
+        let subscriptionURL = "https://provider.example/sub?token=test-only%2B1"
+        try #"[{"id":"remote","url":"\#(subscriptionURL)"}]"#.write(
+            to: directory.appending(path: "subscriptions.json"), atomically: true, encoding: .utf8)
+
         let daemon = Process()
         let binary = try #require(ProcessInfo.processInfo.environment["TP_TEST_DAEMON"])
         daemon.executableURL = URL(filePath: binary)
@@ -60,15 +64,33 @@ struct DaemonIntegrationTests {
         try await client.submit(.save(node.id))
         #expect(try await client.destinationList().savedNodeID == node.id)
 
+        #expect(list.capabilities.contains(.portalSharing))
+        let providerLink = try await client.shareLink(ShareTarget(.subscription, id: "remote"))
+        #expect(providerLink == subscriptionURL)
+        await #expect(throws: DaemonFailure.self) {
+            try await client.shareLink(ShareTarget(.subscription, id: "local"))
+        }
+        let target = ShareTarget(.portal, id: node.id)
+        await #expect(throws: DaemonFailure.self) {
+            try await client.shareLink(target)
+        }
+
         // A shared portal appears once in the picker, but the standalone copy can be deleted.
-        let imported = try await client.updatePortals(.importNode(fixture))
+        let separateCredentials = fixture.replacingOccurrences(of: "11111111", with: "22222222")
+        let imported = try await client.updatePortals(.importNode(separateCredentials))
+        let exported = try await client.shareLink(target)
+        #expect(exported.hasPrefix("vless://22222222"))
+        #expect(!exported.contains("provider.example"))
         #expect(imported == .nodesImported([node.id]))
-        let duplicate = try await client.updatePortals(.importNode(fixture))
+        let duplicate = try await client.updatePortals(.importNode(exported))
         #expect(duplicate == .nodesImported([]))
         #expect(try await client.destinationList().nodes == [node])
         let shared = try await client.destinationList(forManagement: true)
         #expect(shared.standalone.map(\.id) == [node.id])
         try await client.updatePortals(.deleteNode(node.id))
+        await #expect(throws: DaemonFailure.self) {
+            try await client.shareLink(target)
+        }
         let remaining = try await client.destinationList()
         #expect(remaining.nodes == [node])
         #expect(remaining.savedNodeID == node.id)
@@ -81,9 +103,9 @@ struct DaemonIntegrationTests {
         await store.update(.importNode(link), name: "Custom")
         let managed = try #require(store.list)
         #expect(managed.capabilities.contains(.portalDeletion))
-        #expect(managed.subscriptions.map(\.id) == ["local"])
-        #expect(managed.subscriptions.first?.nodeCount == 1)
-        #expect(managed.subscriptions.first?.announcement == "Maintenance tonight")
+        let local = try #require(managed.subscriptions.first { $0.id == "local" })
+        #expect(local.nodeCount == 1)
+        #expect(local.announcement == "Maintenance tonight")
         #expect(managed.nodes.filter { $0.source?.id == nil }.map(\.name) == ["Manual"])
         #expect(managed.savedNodeID == node.id)
         await #expect(throws: DaemonFailure.self) {

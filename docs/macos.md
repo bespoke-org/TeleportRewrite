@@ -22,17 +22,17 @@ If you already have `/Applications/TeleportRewrite.app`, `just reinstall` update
 
 To switch to the new filename, first make sure `/Applications/Teleport.app` is free. Disconnect, run `just uninstall`, then `just install`. Your preferences, subscriptions and destinations carry over. If you linked `tp` from Settings, [install the link again](#command-line-tool). Avoid renaming a registered app in Finder.
 
-### Upgrading to IPC v7
+### Upgrading to IPC v8
 
-The installer checks that the running daemon is disconnected before replacing it. If you see `Protocol version 7 does not match daemon version 6`, disconnect Teleport and run the following from the current checkout.
+The installer checks that the running daemon is disconnected before replacing it. If you see `Protocol version 8 does not match daemon version 7`, disconnect Teleport and run the following from the current checkout.
 
 ```sh
 previous=$(mktemp -d)
-git archive 39f82e2 | tar -x -C "$previous"
+git archive 7f31d24 | tar -x -C "$previous"
 TP_CLI_MANIFEST="$previous/Cargo.toml" just reinstall
 ```
 
-For earlier versions, replace `39f82e2` with the commit used to build the installed daemon. For IPC v2 use `c32d8e9`, and for v1 use `4d77ead`. Only the status checks use the previous CLI. The app, daemon and helper build from the current checkout. Once the upgrade succeeds, you can discard the temporary directory and use `just reinstall` normally. To remove an older installation instead, use the same override with `just uninstall`.
+For earlier versions, replace `7f31d24` with the commit used to build the installed daemon. For IPC v6 use `39f82e2`, for v2 use `c32d8e9`, and for v1 use `4d77ead`. Only the status checks use the previous CLI. The app, daemon and helper build from the current checkout. Once the upgrade succeeds, you can discard the temporary directory and use `just reinstall` normally. To remove an older installation instead, use the same override with `just uninstall`.
 
 ### Installing again after uninstall
 
@@ -58,11 +58,15 @@ In **Settings → General**, **Launch at login** opens the menu bar app when you
 
 In **Settings → Portals**, use **+** to add a standalone share link or a subscription URL. Leave the name blank to use the imported portal name or the subscription’s provider title. If the provider supplies no title, Teleport uses the subscription hostname. Custom names survive refreshes. They are local to the Mac app and leave the daemon’s node IDs, CLI names and connection selection intact.
 
-Click the sliders beside a standalone portal to rename or delete it. To rename a subscription, click its sliders, then click the name in the popover. Press Return or click the checkmark to save. Clear the name to use the provider title or hostname again.
+Click **Share** beside the sliders to show a QR code. **Copy Link** puts the same link on the clipboard, even when it’s too long for a QR code. Anyone who has the link or code can use the portal or the entire remote subscription. Local subscription files have no Share button.
 
-Each subscription shows its full portal count. The menu lists a shared destination only once. Subscription details show the last update and any announcement, usage, quota and expiration the provider supplies. Hover over the expiration date for the exact local time. The circular arrow refreshes the subscription. A local subscription file reloads when the daemon starts.
+Paste a portal link into **Standalone → +** or a subscription URL into **Subscriptions → +**. Teleport generates a standard protocol link when it can reproduce the saved configuration exactly. Otherwise it uses a `teleport://portal/` link for import in Teleport. Local name overrides stay on this Mac.
 
-To remove a remote subscription, click the trash button and confirm **Delete**. Deleting a subscription removes its cached portals. Shared destinations remain available through their other sources. If the last copy of your selected portal is removed, choose another in the menu before connecting. Switch destinations or disconnect before removing an active portal or its subscription.
+To rename a standalone portal or subscription, click its sliders, then click the name or pencil in the popover. Press Return or click the checkmark to save, or press Escape to cancel. Clear the name to restore the imported portal name, provider title or hostname. If you click outside while adding or renaming an item, reopen the same popover to resume your draft. Drafts stay in memory while the Portals tab is open.
+
+Each subscription shows its full portal count. The menu lists a shared destination only once. Subscription details show the last update and any announcement, usage, quota and expiration the provider supplies. Hover over the expiration date for the exact local time. Click **Refresh** to fetch the latest subscription data. A local subscription file reloads when the daemon starts.
+
+To remove a standalone portal or remote subscription, click the trash button and confirm **Delete**. Deleting a subscription removes its cached portals. Shared destinations remain available through their other sources. If the last copy of your selected portal is removed, choose another in the menu before connecting. Switch destinations or disconnect before removing an active portal or its subscription.
 
 ## Service ownership
 

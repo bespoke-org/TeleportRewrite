@@ -27,6 +27,11 @@ final class PortalStore {
         defaults.set(names, forKey: "portalNames")
     }
 
+    func shareLink(_ target: ShareTarget) async throws -> String {
+        guard let client else { throw DaemonProtocolError.unsupportedOperation }
+        return try await client.shareLink(target)
+    }
+
     func load() async {
         guard !busy, let client else { return }
         busy = true
