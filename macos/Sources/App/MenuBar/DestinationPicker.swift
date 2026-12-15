@@ -150,10 +150,7 @@ private struct DestinationMenu: View {
                                 choose(node.id)
                             } label: {
                                 row(
-                                    NodeName(
-                                        text: duplicate ? node.detailedName : node.name,
-                                        keepSuffix: duplicate
-                                    ),
+                                    duplicate ? node.detailedName : node.name,
                                     selected: node.id == selectedID,
                                     probe: probes[node.id]
                                 )
@@ -231,10 +228,10 @@ private struct DestinationMenu: View {
             .padding(.horizontal, 12)
     }
 
-    private func row(_ label: NodeName, selected: Bool, probe: ProbeResult?) -> some View {
+    private func row(_ label: String, selected: Bool, probe: ProbeResult?) -> some View {
         HStack(spacing: 8) {
             HStack(spacing: 8) {
-                label
+                NodeName(text: label)
                 if selected {
                     Image(systemName: "checkmark").font(.caption.weight(.semibold))
                         .fixedSize()
@@ -254,34 +251,65 @@ private struct DestinationMenu: View {
 
 private struct NodeName: View {
     let text: String
-    var keepSuffix = false
+    @Environment(\.isMenuRowHovered) private var hovered
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var textWidth: CGFloat = 0
+    @State private var visibleWidth: CGFloat = 0
 
     var body: some View {
         let label = Text(verbatim: text)
+        let overflow = max(0, textWidth - visibleWidth)
+        let travel = hovered && !reduceMotion ? overflow : 0
         ViewThatFits(in: .horizontal) {
             label
-            HStack(spacing: 4) {
-                edge(label, leading: true)
-                // Keep the endpoint visible when multiple nodes share a name.
-                if keepSuffix { edge(label, leading: false) }
-            }
-            .help(text)
+            label.fixedSize()
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.size.width
+                } action: {
+                    textWidth = $0
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.size.width
+                } action: {
+                    visibleWidth = $0
+                }
+                .keyframeAnimator(initialValue: CGFloat.zero, trigger: travel) { view, offset in
+                    view.offset(x: -offset)
+                        .mask(Self.fade(left: offset, right: overflow - offset))
+                } keyframes: { _ in
+                    KeyframeTrack {
+                        if travel > 0 {
+                            let duration = travel / 36
+                            LinearKeyframe(0, duration: 0.45)
+                            LinearKeyframe(travel, duration: duration)
+                            LinearKeyframe(travel, duration: 1)
+                            LinearKeyframe(0, duration: duration)
+                        } else {
+                            MoveKeyframe(CGFloat.zero)
+                        }
+                    }
+                }
+                .help(reduceMotion ? text : "")
         }
         .lineLimit(1)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: text))
     }
 
-    private func edge(_ label: Text, leading: Bool) -> some View {
-        label.fixedSize()
-            .frame(minWidth: 0, maxWidth: .infinity, alignment: leading ? .leading : .trailing)
-            .mask {
-                LinearGradient(
-                    colors: [.black, .clear],
-                    startPoint: UnitPoint(x: leading ? 0.9 : 0.1, y: 0.5),
-                    endPoint: leading ? .trailing : .leading
-                )
-            }
+    private nonisolated static func fade(left: CGFloat, right: CGFloat) -> LinearGradient {
+        func edge(_ hidden: CGFloat) -> Color {
+            .black.opacity(1 - min(1, max(0, hidden / 12)))
+        }
+        return LinearGradient(
+            stops: [
+                .init(color: edge(left), location: 0),
+                .init(color: .black, location: 0.1),
+                .init(color: .black, location: 0.9),
+                .init(color: edge(right), location: 1),
+            ],
+            startPoint: .leading, endPoint: .trailing
+        )
     }
 }
 
