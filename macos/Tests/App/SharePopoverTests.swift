@@ -22,6 +22,7 @@ struct SharePopoverTests {
         #expect(board.string(forType: .string) == "Before")
         #expect(SharePopover.copy(link, to: board))
         #expect(board.string(forType: .string) == link)
+        #expect(board.types?.contains(.init("org.nspasteboard.ConcealedType")) == true)
     }
 
     @Test func oversizedLinkCanStillBeCopied() {

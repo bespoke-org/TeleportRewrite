@@ -22,7 +22,7 @@ struct DaemonRequest: Encodable, Sendable {
         var payload: String?
         var url: String?
         var id: String?
-        var target: ShareTarget?
+        var target: PortalTarget?
 
         private enum CodingKeys: String, CodingKey {
             case op, topics, target, source, patch, mode, payload, url, id
@@ -52,7 +52,7 @@ struct DaemonRequest: Encodable, Sendable {
         Self(id: 17, request: Body(op: "cached_probes", nodeIDs: ids))
     }
 
-    static func shareLink(_ target: ShareTarget) -> Self {
+    static func shareLink(_ target: PortalTarget) -> Self {
         Self(id: 18, request: Body(op: "share_link", target: target))
     }
 

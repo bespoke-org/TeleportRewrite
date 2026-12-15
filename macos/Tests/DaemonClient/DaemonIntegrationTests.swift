@@ -65,12 +65,12 @@ struct DaemonIntegrationTests {
         #expect(try await client.destinationList().savedNodeID == node.id)
 
         #expect(list.capabilities.contains(.portalSharing))
-        let providerLink = try await client.shareLink(ShareTarget(.subscription, id: "remote"))
+        let providerLink = try await client.shareLink(PortalTarget(.subscription, id: "remote"))
         #expect(providerLink == subscriptionURL)
         await #expect(throws: DaemonFailure.self) {
-            try await client.shareLink(ShareTarget(.subscription, id: "local"))
+            try await client.shareLink(PortalTarget(.subscription, id: "local"))
         }
-        let target = ShareTarget(.portal, id: node.id)
+        let target = PortalTarget(.portal, id: node.id)
         await #expect(throws: DaemonFailure.self) {
             try await client.shareLink(target)
         }

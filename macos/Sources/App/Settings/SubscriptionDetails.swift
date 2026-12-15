@@ -3,52 +3,30 @@ import SwiftUI
 
 struct SubscriptionDetails: View {
     let store: PortalStore
-    let id: String
-    @Binding var draft: String?
+    let source: PortalSubscription
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var refreshed = false
 
     var body: some View {
-        if let list = store.list, let source = list.subscriptions.first(where: { $0.id == id }) {
-            let name = store.names[source.nameKey] ?? source.defaultName
-            let canDelete = id != "local" && list.capabilities.contains(.portalDeletion)
-            let canRefresh = id != "local" && list.capabilities.contains(.subscriptionFetch)
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    PortalTitle(
-                        store: store, nameKey: source.nameKey, defaultName: source.defaultName,
-                        subtitle: source.host == name ? nil : source.host,
-                        renameLabel: "Rename Subscription", draft: $draft)
-                    Spacer(minLength: 0)
-                    if canDelete {
-                        PortalDeleteButton(
-                            store: store, name: name,
-                            label: "Delete Subscription",
-                            message:
-                                "This removes the subscription and its portals from Teleport. Portals available from other sources will remain.",
-                            change: .deleteSubscription(id))
-                    }
+        let canRefresh =
+            source.id != "local" && store.list?.capabilities.contains(.subscriptionFetch) == true
+        if source.usage != nil || source.announcement != nil { Divider() }
+        if let usage = source.usage { usageView(usage) }
+        if let message = source.announcement {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Announcement").font(.headline)
+                ScrollView {
+                    Text(verbatim: message).foregroundStyle(.secondary).lineSpacing(1)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if source.usage != nil || source.announcement != nil { Divider() }
-                if let usage = source.usage { usageView(usage) }
-                if let message = source.announcement {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Announcement").font(.headline)
-                        ScrollView {
-                            Text(verbatim: message).foregroundStyle(.secondary).lineSpacing(1)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .scrollBounceBehavior(.basedOnSize)
-                        .frame(maxHeight: 180)
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                if canRefresh || source.updated != nil {
-                    footer(source, canRefresh: canRefresh)
-                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight: 180)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .portalPopoverLayout()
+        }
+        if canRefresh || source.updated != nil {
+            footer(canRefresh: canRefresh)
         }
     }
 
@@ -73,7 +51,7 @@ struct SubscriptionDetails: View {
         }
     }
 
-    private func footer(_ source: PortalSubscription, canRefresh: Bool) -> some View {
+    private func footer(canRefresh: Bool) -> some View {
         VStack(spacing: 10) {
             Divider()
             HStack(spacing: 8) {
@@ -85,7 +63,7 @@ struct SubscriptionDetails: View {
                 if canRefresh {
                     Button {
                         refreshed = false
-                        Task { refreshed = await store.update(.refreshSubscription(id)) }
+                        Task { refreshed = await store.update(.refreshSubscription(source.id)) }
                     } label: {
                         Label {
                             Text("Refresh")

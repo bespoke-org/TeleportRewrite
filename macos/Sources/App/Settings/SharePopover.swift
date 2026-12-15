@@ -4,9 +4,10 @@ import SwiftUI
 
 struct SharePopover: View {
     let store: PortalStore
-    let target: ShareTarget
+    let target: PortalTarget
     let name: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
     @State private var link: String?
     @State private var code: CGImage?
     @State private var failed = false
@@ -20,8 +21,13 @@ struct SharePopover: View {
                 .lineLimit(1).truncationMode(.middle)
             if let link {
                 if let code {
-                    Image(decorative: code, scale: 1)
+                    // Fractional scaling below two pixels per module can make dense codes unreadable.
+                    let width = CGFloat(code.width) / displayScale
+                    let side = width * 2 > 188 ? width : 188
+                    let label = target.kind == .portal ? "Portal QR code" : "Subscription QR code"
+                    Image(code, scale: 1, label: Text(label))
                         .resizable().interpolation(.none)
+                        .frame(width: side, height: side)
                         .frame(width: 188, height: 188)
                         .padding(16)
                         .background(.white, in: .rect(cornerRadius: 12))
@@ -77,8 +83,13 @@ struct SharePopover: View {
     }
 
     static func copy(_ link: String, to pasteboard: NSPasteboard) -> Bool {
+        // Let clipboard managers that recognize this marker skip saving credentials.
+        let item = NSPasteboardItem()
+        guard item.setString(link, forType: .string),
+            item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+        else { return false }
         pasteboard.clearContents()
-        return pasteboard.setString(link, forType: .string)
+        return pasteboard.writeObjects([item])
     }
 
     static func qrCode(for link: String) -> CGImage? {

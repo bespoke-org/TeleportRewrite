@@ -6,6 +6,7 @@ extension View {
         frame(width: contentWidth)
             .fixedSize(horizontal: false, vertical: true)
             .padding(16)
+            .presentationBackground(.ultraThickMaterial)
     }
 }
 
@@ -51,11 +52,10 @@ struct PortalsSettings: View {
                     add: list.capabilities.contains(.nodeImport) ? .portal : nil
                 ) { node in
                     PortalRow(
-                        store: store, name: node.displayName(store.names),
-                        target: ShareTarget(.portal, id: node.id)
-                    ) { draft in
-                        StandaloneDetails(store: store, node: node, draft: draft)
-                    }
+                        store: store, target: PortalTarget(.portal, id: node.id),
+                        defaultName: node.name,
+                        subtitle: [node.protocol?.uppercased(), node.endpoint]
+                            .compactMap { $0 }.joined(separator: " · "))
                 }
                 if list.capabilities.contains(.subscriptions) {
                     group(
@@ -64,12 +64,8 @@ struct PortalsSettings: View {
                             ? .subscription : nil
                     ) { source in
                         PortalRow(
-                            store: store, name: store.names[source.nameKey] ?? source.defaultName,
-                            target: ShareTarget(.subscription, id: source.id),
-                            count: source.nodeCount
-                        ) { draft in
-                            SubscriptionDetails(store: store, id: source.id, draft: draft)
-                        }
+                            store: store, target: PortalTarget(.subscription, id: source.id),
+                            defaultName: source.defaultName, count: source.nodeCount)
                     }
                 }
             }
@@ -99,7 +95,7 @@ struct PortalsSettings: View {
     }
 
     private func group<Item: Identifiable, Row: View>(
-        _ title: String, items: [Item], add: AddTarget?, row: @escaping (Item) -> Row
+        _ title: String, items: [Item], add: PortalTarget.Kind?, row: @escaping (Item) -> Row
     ) -> some View {
         VStack(spacing: 8) {
             HStack {
@@ -107,7 +103,7 @@ struct PortalsSettings: View {
                 Spacer()
                 if let add { AddButton(store: store, target: add) }
             }
-            .padding(.horizontal, 10)
+            .padding(.leading, 10).padding(.trailing, 6)
             VStack(spacing: 0) {
                 if items.isEmpty {
                     Text("None").foregroundStyle(.secondary)
@@ -124,51 +120,16 @@ struct PortalsSettings: View {
                         }
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.leading, 10).padding(.trailing, 6)
             .background(.primary.opacity(0.04), in: .rect(cornerRadius: 12))
-        }
-    }
-}
-
-private struct StandaloneDetails: View {
-    let store: PortalStore
-    let node: Destination
-    @Binding var draft: String?
-
-    var body: some View {
-        let details = [node.protocol?.uppercased(), node.endpoint].compactMap { $0 }
-            .joined(separator: " · ")
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            PortalTitle(
-                store: store, nameKey: node.nameKey, defaultName: node.name,
-                subtitle: details, renameLabel: "Rename Portal", draft: $draft)
-            Spacer(minLength: 0)
-            if store.list?.capabilities.contains(.portalDeletion) == true {
-                PortalDeleteButton(
-                    store: store, name: node.displayName(store.names),
-                    label: "Delete Portal",
-                    message: "This removes the standalone portal from Teleport.",
-                    change: .deleteNode(node.id))
-            }
-        }
-        .portalPopoverLayout()
-    }
-}
-
-private enum AddTarget {
-    case portal, subscription
-
-    var title: String {
-        switch self {
-        case .portal: "Add Portal"
-        case .subscription: "Add Subscription"
         }
     }
 }
 
 private struct AddButton: View {
     let store: PortalStore
-    let target: AddTarget
+    let target: PortalTarget.Kind
+    private var title: String { target == .portal ? "Add Portal" : "Add Subscription" }
     @State private var editing = false
     @State private var name = ""
     @State private var link = ""
@@ -177,16 +138,14 @@ private struct AddButton: View {
         Button {
             editing = true
         } label: {
-            Image(systemName: "plus")
+            Image(systemName: "plus").portalGlassIcon()
         }
-        .buttonStyle(.glass)
-        .buttonBorderShape(.circle)
-        .controlSize(.small)
-        .help(target.title)
-        .accessibilityLabel(target.title)
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
         .disabled(store.busy && !editing)
         .popover(isPresented: $editing) {
-            form.presentationBackground(.ultraThickMaterial)
+            form
         }
     }
 
@@ -195,7 +154,7 @@ private struct AddButton: View {
     private var form: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 8) {
-                Text(target.title).font(.headline)
+                Text(title).font(.headline)
                 Spacer()
                 if store.busy { ProgressView().controlSize(.small) }
             }

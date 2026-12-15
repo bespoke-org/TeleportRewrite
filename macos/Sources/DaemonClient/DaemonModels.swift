@@ -197,7 +197,7 @@ package enum PortalCapability: String, Sendable {
     case portalDeletion = "portal_deletion"
 }
 
-package struct ShareTarget: Encodable, Sendable {
+package struct PortalTarget: Encodable, Sendable {
     package enum Kind: String, Encodable, Sendable {
         case portal, subscription
     }

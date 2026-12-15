@@ -91,7 +91,7 @@ package struct DaemonClient: Sendable {
     }
 
     @concurrent
-    package func shareLink(_ target: ShareTarget) async throws -> String {
+    package func shareLink(_ target: PortalTarget) async throws -> String {
         let (_, link) = try await open { connection, capabilities in
             guard capabilities.contains(.portalSharing) else {
                 throw DaemonProtocolError.unsupportedOperation
