@@ -52,7 +52,13 @@ struct MenuBarView: View {
         .padding(.horizontal, 4)
         .font(.system(size: 13))
         .frame(width: 280)
-        .onAppear(perform: model.panelOpened)
+        .onAppear {
+            model.panelOpened()
+            // Opening Settings dismisses this menu. Let the initial read finish across that handoff.
+            if model.portals.list == nil {
+                Task { [portals = model.portals] in await portals.load() }
+            }
+        }
         .task { await model.services.refreshHelperStatus() }
         .onDisappear(perform: model.panelClosed)
         .alert("Reset the connection?", isPresented: $confirmingReset) {

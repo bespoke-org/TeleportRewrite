@@ -1,3 +1,4 @@
+import SwiftUI
 import Testing
 
 @testable import DaemonClient
@@ -5,6 +6,21 @@ import Testing
 
 @MainActor
 struct ConnectionModelTests {
+    @Test func openingMenuPreloadsPortalsBeforeSettings() async throws {
+        let daemon = TestDaemon()
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let model = ConnectionModel(client: daemon.client)
+        let menu = NSHostingView(rootView: MenuBarView(model: model))
+        menu.frame = NSRect(x: 0, y: 0, width: 280, height: 200)
+        menu.layoutSubtreeIfNeeded()
+        // The destination picker and portal management list have separate requests.
+        daemon.savedDestination("oslo")
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.catalog.list != nil && model.portals.list != nil }
+        #expect(model.portals.list?.nodes.count == 2)
+        withExtendedLifetime(menu) {}
+    }
+
     @Test func pickerReadsCachedMeasurementsOnEachOpen() async throws {
         let daemon = TestDaemon()
         daemon.cachedProbes = #"[{"node_id":"oslo","ttfb_ms":42}]"#
