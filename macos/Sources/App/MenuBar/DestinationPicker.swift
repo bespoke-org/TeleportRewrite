@@ -37,7 +37,7 @@ struct DestinationPicker: View {
             browsing.toggle()
         } label: {
             HStack {
-                Text(verbatim: title).lineLimit(1)
+                NodeName(text: title)
                 Spacer()
                 if model.pendingChange != nil || model.status.stage == .connecting
                     || model.status.stage == .disconnecting
@@ -150,11 +150,13 @@ private struct DestinationMenu: View {
                                 choose(node.id)
                             } label: {
                                 row(
-                                    duplicate ? node.detailedName : node.name,
+                                    NodeName(
+                                        text: duplicate ? node.detailedName : node.name,
+                                        keepSuffix: duplicate
+                                    ),
                                     selected: node.id == selectedID,
                                     probe: probes[node.id]
                                 )
-                                .truncationMode(duplicate ? .middle : .tail)
                             }
                             .buttonStyle(.menuRow(height: rowHeight))
                             .onHover { if $0 { expanded = nil } }
@@ -229,20 +231,57 @@ private struct DestinationMenu: View {
             .padding(.horizontal, 12)
     }
 
-    private func row(_ label: String, selected: Bool, probe: ProbeResult?) -> some View {
+    private func row(_ label: NodeName, selected: Bool, probe: ProbeResult?) -> some View {
         HStack(spacing: 8) {
-            Text(verbatim: label).lineLimit(1)
-            if selected {
-                Image(systemName: "checkmark").font(.caption.weight(.semibold))
-                    .fixedSize()
-                    .accessibilityHidden(true)
+            HStack(spacing: 8) {
+                label
+                if selected {
+                    Image(systemName: "checkmark").font(.caption.weight(.semibold))
+                        .fixedSize()
+                        .accessibilityHidden(true)
+                }
             }
-            Spacer(minLength: 0)
-            MenuDetail(text: probe?.label ?? "")
-                .frame(width: 48, alignment: .trailing)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let probe {
+                MenuDetail(text: probe.label)
+                    .fixedSize()
+            }
         }
         .padding(.horizontal, 12)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct NodeName: View {
+    let text: String
+    var keepSuffix = false
+
+    var body: some View {
+        let label = Text(verbatim: text)
+        ViewThatFits(in: .horizontal) {
+            label
+            HStack(spacing: 4) {
+                edge(label, leading: true)
+                // Keep the endpoint visible when multiple nodes share a name.
+                if keepSuffix { edge(label, leading: false) }
+            }
+            .help(text)
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: text))
+    }
+
+    private func edge(_ label: Text, leading: Bool) -> some View {
+        label.fixedSize()
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: leading ? .leading : .trailing)
+            .mask {
+                LinearGradient(
+                    colors: [.black, .clear],
+                    startPoint: UnitPoint(x: leading ? 0.9 : 0.1, y: 0.5),
+                    endPoint: leading ? .trailing : .leading
+                )
+            }
     }
 }
 
