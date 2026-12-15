@@ -62,16 +62,10 @@ fmt:
 
 # Check formatting and treat warnings in both languages as errors.
 [group('Quality')]
-lint: lint-rust lint-swift
-
-[private]
-lint-rust:
+lint:
     cargo fmt --all --check
-    cargo clippy --locked --workspace --all-targets -- -D warnings
-
-[private]
-lint-swift:
     xcrun swift-format lint --strict --recursive macos/Package.swift macos/Sources macos/Tests
+    cargo clippy --locked --workspace --all-targets -- -D warnings
     swift build --package-path macos --build-tests -Xswiftc -warnings-as-errors
 
 # Rust workspace, including offline integration tests.

@@ -13,8 +13,6 @@ just test-xray
 just build
 ```
 
-CI skips both test jobs for changes limited to the README, `AGENTS.md`, or Markdown under `docs/` and `.github/`. Rust changes run Rust checks on macOS and Linux, including Xray tests on macOS. Changes under `macos/` run Swift checks. Both paths run the Swift-to-Rust integration test and build the app. Shared files, including the bundled `THIRD-PARTY.md`, trigger the full suite.
-
 The Xray tests use loopback. The build signs a local bundle and leaves it closed. On Linux, run `cargo test --workspace --locked` for the Rust workspace.
 
 For manual testing, use [standalone mode](../docs/ipc.md#standalone-mode) with temporary state, a private socket and synthetic portals. Set `TP_SOCKET` before using `just cli`. The app still uses your macOS preferences, so use a separate test account for UI work. A standalone daemon does not isolate system routes or DNS. Leave Connect off unless you intend to change the machine’s network.
