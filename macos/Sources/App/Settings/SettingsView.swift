@@ -29,7 +29,10 @@ struct SettingsView: View {
         VStack(spacing: 0) {
             switch page {
             case .general: GeneralSettings(model: model, tool: commandLineTool)
-            case .portals: PortalsSettings(store: model.portals)
+            case .portals:
+                PortalsSettings(store: model.portals)
+                    // A fast tab switch can beat the first load. Avoid resizing to the spinner.
+                    .frame(minHeight: model.portals.list == nil ? contentHeight : nil)
             case .routing:
                 VStack(spacing: 8) {
                     Image(systemName: "point.bottomleft.forward.to.point.topright.scurvepath")
@@ -48,6 +51,11 @@ struct SettingsView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 40)
+            }
+        }
+        .task {
+            if page != .portals && model.portals.list == nil {
+                await model.portals.load()
             }
         }
         .contentShape(Rectangle())
