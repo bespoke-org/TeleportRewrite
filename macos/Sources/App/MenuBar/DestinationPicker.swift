@@ -259,7 +259,7 @@ private struct NodeName: View {
     var body: some View {
         let label = Text(verbatim: text)
         let overflow = max(0, textWidth - visibleWidth)
-        let travel = hovered && !reduceMotion ? overflow : 0
+        let scrolling = hovered && !reduceMotion && overflow > 0
         ViewThatFits(in: .horizontal) {
             label
             label.fixedSize()
@@ -274,22 +274,21 @@ private struct NodeName: View {
                 } action: {
                     visibleWidth = $0
                 }
-                .keyframeAnimator(initialValue: CGFloat.zero, trigger: travel) { view, offset in
+                .keyframeAnimator(initialValue: CGFloat.zero, repeating: scrolling) {
+                    view, offset in
                     view.offset(x: -offset)
                         .mask(Self.fade(left: offset, right: overflow - offset))
                 } keyframes: { _ in
                     KeyframeTrack {
-                        if travel > 0 {
-                            let duration = travel / 62
-                            LinearKeyframe(0, duration: 0.45)
-                            LinearKeyframe(travel, duration: duration)
-                            LinearKeyframe(travel, duration: 1)
-                            LinearKeyframe(0, duration: duration)
-                        } else {
-                            MoveKeyframe(CGFloat.zero)
-                        }
+                        let duration = overflow / 62
+                        LinearKeyframe(0, duration: 0.45)
+                        LinearKeyframe(overflow, duration: duration)
+                        LinearKeyframe(overflow, duration: 1)
+                        LinearKeyframe(0, duration: duration)
                     }
                 }
+                // Reset immediately when the pointer leaves, even mid-cycle.
+                .id(scrolling)
                 .help(reduceMotion ? text : "")
         }
         .lineLimit(1)
