@@ -25,6 +25,12 @@ mkdir -p "$contents/Resources" "$contents/MacOS" \
 cp Resources/dev.bespoke.teleport.daemon.plist "$contents/Library/LaunchAgents/"
 cp Resources/dev.bespoke.teleport.helper.plist "$contents/Library/LaunchDaemons/"
 cp ../LICENSE ../THIRD-PARTY.md "$contents/Resources/"
+cp -R Resources/Icons "$contents/Resources/"
+
+# A local run can leave a Finder icon on the build output. Clear it before signing.
+if [ -f "$bundle/$(printf 'Icon\r')" ]; then
+    swift -e 'import AppKit; _ = NSWorkspace.shared.setIcon(nil, forFile: CommandLine.arguments[1], options: [])' "$bundle"
+fi
 
 package_id=$(cargo pkgid --locked -p tp-daemon)
 version=${package_id##*#}
@@ -33,6 +39,12 @@ plist="$contents/Info.plist"
 cp Resources/Info.plist "$plist"
 plutil -insert CFBundleShortVersionString -string "$version" "$plist"
 plutil -insert CFBundleVersion -string "$build_number" "$plist"
+
+min_macos=$(plutil -extract LSMinimumSystemVersion raw "$plist")
+xcrun actool "$PWD/Resources/AppIcon.icon" --compile "$contents/Resources" \
+    --platform macosx --minimum-deployment-target "$min_macos" --app-icon AppIcon \
+    --output-partial-info-plist "$PWD/.build/AppIcon.plist" --output-format human-readable-text >&2
+/usr/libexec/PlistBuddy -c 'Merge .build/AppIcon.plist' "$plist"
 
 # The privileged helper trusts the signed daemon's designated requirement.
 daemon="$contents/Resources/tp-daemon"

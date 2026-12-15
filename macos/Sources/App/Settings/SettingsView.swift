@@ -198,6 +198,10 @@ private struct GeneralSettings: View {
                     }
             }
 
+            Section("App Icon") {
+                AppIconPicker()
+            }
+
             Section("Command Line") {
                 HStack {
                     Text("Use `tp` in Terminal")

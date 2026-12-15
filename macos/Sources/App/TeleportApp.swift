@@ -46,6 +46,7 @@ enum TeleportMain {
 
 struct TeleportApp: App {
     @State private var model = ConnectionModel()
+    private let appIcon = AppIconSettings()
 
     var body: some Scene {
         MenuBarExtra {
@@ -57,6 +58,7 @@ struct TeleportApp: App {
 
         Settings {
             SettingsView(model: model)
+                .environment(appIcon)
         }
         .windowToolbarStyle(.unified(showsTitle: false))
         .windowResizability(.contentSize)

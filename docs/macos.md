@@ -40,6 +40,18 @@ For earlier versions, replace `7f31d24` with the commit used to build the instal
 
 If the installed version predates `just uninstall`, run `just reinstall` once before uninstalling.
 
+## App icon
+
+In Settings → General, choose Ice for the native icon or choose one of five other colors. The menu bar symbol stays the same. Ice follows the system icon appearance, including Clear. The alternatives use static Finder icons. Changing one requires write access to the app and affects everyone using that copy. Teleport remembers the color in your preferences and reapplies it to a replacement bundle on launch.
+
+Finder adds metadata to a customized bundle. Standard signature verification passes, but `codesign --verify --deep --strict` rejects that metadata. Choose Ice to remove it. The build clears any custom Finder icon from its own output before signing. Installation verifies the fresh bundle before replacing the old copy.
+
+The build compiles [Ice](../macos/Resources/AppIcon.icon) with Xcode’s `actool` and copies the [picker previews and Finder images](../macos/Resources/Icons). To edit the artwork, change [RenderIcon.swift](../macos/Resources/RenderIcon.swift) or the Icon Composer layer settings. Regenerate and commit the PNGs from the repository root with this command.
+
+```sh
+swift macos/Resources/RenderIcon.swift "$(xcode-select -p)/../Applications/Icon Composer.app/Contents/Executables/ictool"
+```
+
 ## Command line tool
 
 The app includes a signed CLI at `Contents/MacOS/tp`. Open Teleport from `/Applications`. In **Settings → General → Command Line**, click **Install** to link `/usr/local/bin/tp` to this copy of Teleport for all users. macOS may ask for administrator approval. Run `tp status` in Terminal to check the connection. If your shell doesn’t search `/usr/local/bin`, use `/usr/local/bin/tp status`.
