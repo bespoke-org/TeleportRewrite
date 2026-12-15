@@ -3,10 +3,10 @@
   Teleport
 </h3>
 
-<p align="center">
-  A native Xray client for the desktop and command line.<br>
-  Teleport is in very early development and isn’t ready for use yet.
-</p>
+<p align="center">A native Xray client for the desktop and command line.</p>
+
+> [!NOTE]
+> Teleport is in very early development and isn’t ready for use yet.
 
 ## Quick start
 
