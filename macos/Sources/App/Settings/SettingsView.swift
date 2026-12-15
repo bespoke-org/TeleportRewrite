@@ -185,7 +185,8 @@ private struct GeneralSettings: View {
         @Bindable var services = model.services
 
         Form {
-            Section("Startup") {
+            Section {
+                Toggle("Animate menu bar icon", isOn: $animateMenuBarIcon)
                 Toggle(
                     "Launch at login",
                     isOn: Binding(get: { services.launchAtLogin }, set: services.setLaunchAtLogin)
@@ -196,13 +197,9 @@ private struct GeneralSettings: View {
                     }
             }
 
-            Section("Menu Bar") {
-                Toggle("Animate menu bar icon", isOn: $animateMenuBarIcon)
-            }
-
             Section("Command Line") {
                 HStack {
-                    Text("Control Teleport from terminal with `tp`")
+                    Text("Use `tp` in Terminal")
                     Spacer()
                     Button(
                         tool.status == .installed ? "Uninstall" : "Install", action: changeTool
