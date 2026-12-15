@@ -60,13 +60,16 @@ fmt:
     cargo fmt --all
     xcrun swift-format format --in-place --recursive macos/Package.swift macos/Sources macos/Tests
 
+# Keep SwiftPM's build settings identical so tests reuse the lint build.
+swift_flags := "--package-path macos -Xswiftc -warnings-as-errors"
+
 # Check formatting and treat warnings in both languages as errors.
 [group('Quality')]
 lint:
     cargo fmt --all --check
     xcrun swift-format lint --strict --recursive macos/Package.swift macos/Sources macos/Tests
     cargo clippy --locked --workspace --all-targets -- -D warnings
-    swift build --package-path macos --build-tests -Xswiftc -warnings-as-errors
+    swift build {{swift_flags}} --build-tests
 
 # Rust workspace, including offline integration tests.
 [private]
@@ -76,11 +79,11 @@ test-rust:
 # Swift tests with the in-process test daemon.
 [private]
 test-swift:
-    swift test --package-path macos --skip DaemonIntegrationTests
+    swift test {{swift_flags}} --skip DaemonIntegrationTests
 
 # Exercise Swift against a real daemon with isolated state.
 [private]
 test-integration:
     cargo build --locked -p tp-daemon
     @target=$(cargo metadata --locked --no-deps --format-version 1 | plutil -extract target_directory raw -o - -- -); \
-        TP_TEST_DAEMON="$target/debug/tp-daemon" swift test --package-path macos --filter DaemonIntegrationTests
+        TP_TEST_DAEMON="$target/debug/tp-daemon" swift test {{swift_flags}} --filter DaemonIntegrationTests
