@@ -130,7 +130,9 @@ mod tests {
         let mut ws = Url::parse(&format!("{LINK}?type=ws&host=cdn.test&path=%2Fws&security=tls&sni=front.test&fp=firefox&alpn=http%2F1.1&vcn=server.test&pcs={pin}#WS")).unwrap();
         ws.query_pairs_mut().append_pair("fm", &mask.to_string());
 
-        let links = crate::parse(STANDARD.encode(format!("{xhttp}\n{ws}"))).unwrap();
+        let mut links = crate::parse(STANDARD.encode(format!("{xhttp}\n{ws}"))).unwrap();
+        assert_eq!(links.nodes[0].original_link.take(), Some(xhttp.to_string()));
+        assert_eq!(links.nodes[1].original_link.take(), Some(ws.to_string()));
         let settings = json!({"vnext":[{"address":"proxy.test","port":443,
             "users":[{"id":"secret","encryption":"none","level":0}]}]});
         let profiles = json!([

@@ -59,7 +59,7 @@ pub struct ParsedNode {
     pub protocol: String,
     pub endpoint: String,
     pub outbound: serde_json::Value,
-    /// Only a manually imported URI has a link to share. It may contain credentials.
+    /// Original URI, if the node came from a link. May contain credentials.
     #[serde(skip)]
     pub original_link: Option<String>,
 }
@@ -77,16 +77,7 @@ pub struct Subscription {
 
 /// Detect the format and parse the subscription body.
 pub fn parse(body: impl AsRef<[u8]>) -> Result<Subscription, ErrorBody> {
-    parse_body(body.as_ref(), false)
-}
-
-/// Retain each pasted URI separately, never the entire feed or a subscription's member links.
-pub fn parse_import(payload: &str) -> Result<Subscription, ErrorBody> {
-    parse_body(payload.as_bytes(), true)
-}
-
-fn parse_body(body: &[u8], keep_links: bool) -> Result<Subscription, ErrorBody> {
-    let body = trim_body(body);
+    let body = trim_body(body.as_ref());
     if body.is_empty() {
         return Err(bad_request(
             "Subscription body is empty; there are no nodes to parse",
@@ -111,7 +102,7 @@ fn parse_body(body: &[u8], keep_links: bool) -> Result<Subscription, ErrorBody> 
     } else if lines.any(|line| uri::scheme(line).is_some()) {
         (
             SubscriptionFormat::UriList,
-            parse_link_list(body, &mut announcement, keep_links)?,
+            parse_link_list(body, &mut announcement)?,
         )
     } else {
         let text = utf8(body)?;
@@ -123,7 +114,7 @@ fn parse_body(body: &[u8], keep_links: bool) -> Result<Subscription, ErrorBody> 
         })?;
         (
             SubscriptionFormat::Base64UriList,
-            parse_link_list(trim_body(&decoded), &mut announcement, keep_links)?,
+            parse_link_list(trim_body(&decoded), &mut announcement)?,
         )
     };
 
@@ -278,13 +269,12 @@ pub fn parse_announcement(value: &str) -> Option<String> {
 /// Manual imports, single test nodes and decoded base64 subscriptions can call this directly without format
 /// detection.
 pub fn parse_links(text: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
-    parse_link_list(text.as_bytes(), &mut None, false)
+    parse_link_list(text.as_bytes(), &mut None)
 }
 
 fn parse_link_list(
     body: &[u8],
     announcement: &mut Option<String>,
-    keep_links: bool,
 ) -> Result<Vec<ParsedNode>, ErrorBody> {
     let mut nodes = Vec::new();
     for (idx, raw) in feed_lines(body).enumerate() {
@@ -296,9 +286,7 @@ fn parse_link_list(
             continue;
         }
         let mut node = uri::parse_share_link(line, idx + 1)?;
-        if keep_links {
-            node.original_link = Some(line.to_owned());
-        }
+        node.original_link = Some(line.to_owned());
         nodes.push(node);
     }
     if nodes.is_empty() {
@@ -558,17 +546,15 @@ mod tests {
     }
 
     #[test]
-    fn only_manual_imports_retain_each_original_link() {
+    fn plain_and_base64_lists_retain_each_original_link() {
         let first = "trojan://fake@a.example:443?extra=%2B#One";
         let second = "trojan://other@b.example:443#Two";
         let body = format!("#announce: Test\n {first} \r\n{second}\n");
         let encoded = base64::engine::general_purpose::STANDARD.encode(&body);
         for payload in [body, encoded] {
-            let imported = parse_import(&payload).unwrap();
+            let imported = parse(payload).unwrap();
             assert_eq!(imported.nodes[0].original_link.as_deref(), Some(first));
             assert_eq!(imported.nodes[1].original_link.as_deref(), Some(second));
-            let feed = parse(payload).unwrap();
-            assert!(feed.nodes.iter().all(|n| n.original_link.is_none()));
         }
     }
 

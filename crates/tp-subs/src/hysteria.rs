@@ -142,12 +142,12 @@ mod tests {
     fn both_schemes_and_base64_keep_auth_tls_and_obfuscation() {
         let pin = "ab".repeat(32);
         let link = format!("hy2://user:p%40ss%3Aword@[::1]:9443/?sni=server.test&insecure=0&pinSHA256={pin}&obfs=salamander&obfs-password=a%26b#Home%202");
-        let node = crate::parse(&link).unwrap().nodes.remove(0);
+        let mut node = crate::parse(&link).unwrap().nodes.remove(0);
         let long = link.replacen("hy2://", "Hysteria2://", 1);
-        assert_eq!(
-            crate::parse(STANDARD.encode(long)).unwrap().nodes,
-            std::slice::from_ref(&node)
-        );
+        let mut decoded = crate::parse(STANDARD.encode(&long)).unwrap().nodes;
+        assert_eq!(node.original_link.take(), Some(link));
+        assert_eq!(decoded[0].original_link.take(), Some(long));
+        assert_eq!(decoded, std::slice::from_ref(&node));
         assert_eq!(node.name, "Home 2");
         assert_eq!(node.endpoint, "[::1]:9443");
         assert_eq!(node.id, crate::node_id("hysteria", "::1", 9443, "Home 2"));

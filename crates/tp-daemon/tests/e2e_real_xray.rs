@@ -1296,6 +1296,10 @@ async fn advanced_vless_subscription() {
     let links = format!("vless://{UUID_1}@127.0.0.1:{xhttp}?type=xhttp&mode=stream-one&host=cdn.test&path=/upload&security=reality&sni=server.test&fp=chrome&sid=abcd&pbk=Uw4mTN7wER_VmM82incilBTPZWpIAlswL3L2DPtle00&extra={extra}#XHTTP\n\
         vless://{UUID_1}@127.0.0.1:{ws}?type=ws&host=cdn.test&path=/ws&security=tls&sni=front.test&fp=chrome&alpn=http%2F1.1&vcn=server.test&fm={fm}#WS");
     let nodes = tp_subs::parse_links(&links).unwrap();
+    let mut expected = json!(nodes);
+    for (index, link) in links.lines().enumerate() {
+        expected[index]["original_link"] = json!(link);
+    }
     let mut ws_out = nodes[1].outbound.clone();
     assert!(ws_out.get("mux").is_none());
     ws_out["mux"] =
@@ -1330,7 +1334,7 @@ async fn advanced_vless_subscription() {
     let records: serde_json::Value =
         serde_json::from_slice(&std::fs::read(initial.dir.join("subscriptions.json")).unwrap())
             .unwrap();
-    assert_eq!(records[0]["nodes"], json!(nodes));
+    assert_eq!(records[0]["nodes"], expected);
     initial
         .client
         .request(Request::RefreshSubscription { id })
@@ -1705,6 +1709,7 @@ async fn provider_metadata_follows_the_last_successful_subscription() {
         assert_eq!(saved[0]["profile_title"].as_str(), title);
         assert_eq!(saved[0]["usage"], serde_json::json!(usage));
         assert_eq!(saved[0]["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(saved[0]["nodes"][0]["original_link"], LINK);
     }
     harness.shutdown().await;
 }

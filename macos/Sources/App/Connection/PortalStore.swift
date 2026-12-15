@@ -58,18 +58,7 @@ final class PortalStore {
         do {
             switch try await client.updatePortals(change) {
             case .nodesImported(let ids) where ids.isEmpty:
-                // Pasting an older portal’s link can enable sharing without adding a row.
-                let missing = Set(
-                    (list?.standalone ?? []).filter { $0.shareable != true }.map(\.id))
-                await reload(using: client)
-                let restored =
-                    list?.standalone.contains {
-                        $0.shareable == true && missing.contains($0.id)
-                    } ?? false
-                if !restored && notice == nil {
-                    notice = "This portal is already in your destinations."
-                }
-                return true
+                notice = "This portal is already in your destinations."
             case .nodesImported(let ids) where ids.count == 1:
                 rename(Destination.nameKey(ids[0]), to: name)
             case .nodesImported:

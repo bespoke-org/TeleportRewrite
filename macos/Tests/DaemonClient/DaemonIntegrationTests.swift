@@ -115,10 +115,6 @@ struct DaemonIntegrationTests {
         #expect(unlinked.shareable != true)
         let manualTarget = PortalTarget(.portal, id: unlinked.id)
         await #expect(throws: DaemonFailure.self) { try await client.shareLink(manualTarget) }
-        await store.update(.importNode(link))
-        #expect(try await client.shareLink(manualTarget) == link)
-        #expect(store.notice == nil)
-        #expect(store.list?.standalone.first?.shareable == true)
         let managed = try #require(store.list)
         #expect(managed.capabilities.contains(.portalDeletion))
         let local = try #require(managed.subscriptions.first { $0.id == "local" })

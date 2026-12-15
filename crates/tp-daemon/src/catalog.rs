@@ -106,7 +106,7 @@ impl Shared {
     /// Manual import runs offline. Remote fetching uses add_subscription. Surface parse and I/O
     /// errors rather than treating failures as empty imports.
     pub(super) async fn import_nodes(&self, payload: String) -> Result<Vec<NodeId>, ErrorBody> {
-        let parsed = tp_subs::parse_import(&payload)?;
+        let parsed = tp_subs::parse(&payload)?;
         let mut catalog = self.catalog.lock().await;
         let existing = match catalog.parsed_nodes_from(&NodeSource::Manual) {
             [] => read_records(&self.config.imported_nodes_path()).await?,

@@ -60,7 +60,7 @@ In **Settings → Portals**, use **+** to add a standalone share link or a subsc
 
 Click **Share** beside the sliders to show a QR code. **Copy Link** puts the same link on the clipboard, even when it’s too long for a QR code. Anyone who has the link or code can use the portal or the entire remote subscription. Local subscription files have no Share button.
 
-Share uses the original provider URL or the exact link you pasted for a standalone portal. Local names stay on this Mac. If an older portal has no Share button, paste its original link again under **Standalone → +**. Teleport saves the link if the configuration matches. JSON and YAML imports have no original portal link to share.
+Share uses the original provider URL or the exact link you pasted for a standalone portal. Local names stay on this Mac. You can also paste supported Xray JSON or Clash YAML into the **Link** field under **Standalone → +**. These portals have settings but no Share button because they have no original link.
 
 To rename a standalone portal or subscription, click its sliders, then click the name or pencil in the popover. Press Return or click the checkmark to save, or press Escape to cancel. Clear the name to restore the imported portal name, provider title or hostname. If you click outside while adding or renaming an item, reopen the same popover to resume your draft. Drafts stay in memory while the Portals tab is open.
 
@@ -89,7 +89,7 @@ The daemon gives Xray five seconds to exit after SIGTERM and another three after
 
 The user daemon owns `$XDG_DATA_HOME/teleport` or `~/.local/share/teleport`. A standalone instance can override this with `--state-dir`. Only one daemon may own a state directory.
 
-- `settings.json`, `subscriptions.json`, `imported-nodes.json` and optional `subscription.txt` contain settings or provider data.
+- `settings.json`, `subscriptions.json`, `imported-nodes.json` and optional `subscription.txt` contain settings or provider data. Standalone imports and cached subscriptions retain original portal links when available.
 - `xray.json` is the generated connection configuration. Probe configurations go over stdin.
 - `tun-session.json` identifies a session whose teardown must be confirmed. The helper keeps the system rollback snapshot in `/Library/Application Support/Teleport/helper-session.json`.
 

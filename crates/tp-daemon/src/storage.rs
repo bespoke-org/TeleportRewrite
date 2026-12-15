@@ -53,7 +53,7 @@ pub(crate) fn lock_directory(path: &Path) -> Result<File, ErrorBody> {
     Err(file_error(path, error))
 }
 
-/// On-disk representation of a manually imported node.
+/// On-disk representation of a standalone or cached subscription node.
 /// ParsedNode is parser output and implements only Serialize. Declare stored fields explicitly so
 /// the disk format can evolve independently.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -98,21 +98,11 @@ pub(crate) fn merge_imported(
     mut existing: Vec<StoredNode>,
     parsed: Vec<tp_subs::ParsedNode>,
 ) -> (Vec<StoredNode>, Vec<NodeId>) {
-    let mut positions: std::collections::HashMap<_, _> = existing
-        .iter()
-        .enumerate()
-        .map(|(index, node)| (node.id.clone(), index))
-        .collect();
+    let mut seen: std::collections::HashSet<String> =
+        existing.iter().map(|node| node.id.clone()).collect();
     let mut ids = Vec::new();
     for node in parsed {
-        if let Some(&index) = positions.get(node.id.as_str()) {
-            // Older records lack the URI. IDs exclude credentials, so compare the outbound too.
-            let saved = &mut existing[index];
-            if saved.original_link.is_none() && saved.outbound == node.outbound {
-                saved.original_link = node.original_link;
-            }
-        } else {
-            positions.insert(node.id.to_string(), existing.len());
+        if seen.insert(node.id.as_str().to_string()) {
             existing.push(StoredNode::from(&node));
             ids.push(node.id);
         }
@@ -201,21 +191,10 @@ mod tests {
     }
 
     #[test]
-    fn only_a_matching_import_restores_a_missing_link() {
-        let link = "trojan://fake@manual.example:443?extra=%2B#Manual";
-        let old = tp_subs::parse_links(link).unwrap();
-        let data = serde_json::to_vec(&old).unwrap();
-        let legacy = serde_json::from_slice(&data).unwrap();
-        let wrong = tp_subs::parse_import(&link.replace("fake", "other")).unwrap();
-        let (unchanged, ids) = merge_imported(legacy, wrong.nodes);
-        assert!(ids.is_empty());
-        assert_eq!(unchanged, [StoredNode::from(&old[0])]);
-
-        let nodes = tp_subs::parse_import(link).unwrap().nodes;
-        let (restored, ids) = merge_imported(unchanged, nodes.clone());
-        assert!(ids.is_empty());
-        let data = serde_json::to_vec(&restored).unwrap();
-        let [saved]: [StoredNode; 1] = serde_json::from_slice(&data).unwrap();
-        assert_eq!(tp_subs::ParsedNode::from(saved), nodes[0]);
+    fn stored_node_round_trips_through_parsed_node() {
+        let node = parsed("roundtrip.example.com");
+        let data = serde_json::to_vec(&StoredNode::from(&node)).unwrap();
+        let saved: StoredNode = serde_json::from_slice(&data).unwrap();
+        assert_eq!(tp_subs::ParsedNode::from(saved), node);
     }
 }
