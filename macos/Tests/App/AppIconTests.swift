@@ -26,8 +26,7 @@ struct AppIconTests {
         try await withTemporaryApp { app, _ in
             for dark in [false, true] {
                 let icon = FinderIcon.custom(.lime, dark: dark)
-                let (success, image) = await icon.apply(to: app)
-                try #require(success)
+                let image = await icon.apply(to: app)
                 let source = try #require(image)
                 #expect(source.size == NSSize(width: 512, height: 512))
                 #expect(
@@ -35,9 +34,11 @@ struct AppIconTests {
                         $0.pixelsWide == 1024 && $0.pixelsHigh == 1024
                     })
             }
-            let (reset, image) = await FinderIcon.native.apply(to: app)
-            #expect(reset)
-            #expect(image == nil)
+            // nil makes AppKit restore the launch icon, which could be Lime.
+            let image = await FinderIcon.native.apply(to: app)
+            let restored = try #require(image)
+            #expect(restored.size == NSSize(width: 512, height: 512))
+            #expect(!FileManager.default.fileExists(atPath: app.appending(path: "Icon\r").path))
         }
     }
 
@@ -101,7 +102,7 @@ struct AppIconTests {
             let resources = app.appending(path: "Contents/Resources")
             defaults.set("RegularAutomatic", forKey: "AppleIconAppearanceTheme")
             let settings = AppIconSettings(app: app, defaults: defaults, dark: false)
-            settings.setDark(true)
+            settings.refreshStyle(dark: true)
             #expect(settings.change == nil)
             // With the light file absent, this only succeeds if the dark artwork is used.
             let light = resources.appending(path: "Icons/Lavender.png")
@@ -110,7 +111,7 @@ struct AppIconTests {
             await settings.change?.value
             #expect(defaults.bool(forKey: "appIconDark"))
             try files.copyItem(at: artwork.appending(path: "Lavender.png"), to: light)
-            settings.setDark(false)
+            settings.refreshStyle(dark: false)
             await settings.change?.value
             #expect(!defaults.bool(forKey: "appIconDark"))
             #expect(settings.selection == .lavender)
@@ -119,9 +120,9 @@ struct AppIconTests {
             let relaunched = AppIconSettings(app: app, defaults: defaults, dark: true)
             await relaunched.change?.value
             #expect(defaults.bool(forKey: "appIconDark"))
-            relaunched.setDark(false)
+            relaunched.refreshStyle(dark: false)
             relaunched.select(.mango)
-            relaunched.setDark(true)
+            relaunched.refreshStyle(dark: true)
             relaunched.select(.berry)
             await relaunched.change?.value
             #expect(!relaunched.changeFailed)
@@ -130,7 +131,7 @@ struct AppIconTests {
 
             let manual = try #require(NSImage(contentsOf: artwork.appending(path: "Lime.png")))
             #expect(NSWorkspace.shared.setIcon(manual, forFile: app.path, options: []))
-            relaunched.setDark(false)
+            relaunched.refreshStyle(dark: false)
             #expect(relaunched.change == nil)
             let reopened = AppIconSettings(app: app, defaults: defaults, dark: false)
             #expect(reopened.change == nil)

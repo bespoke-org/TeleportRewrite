@@ -41,8 +41,8 @@ nonisolated enum FinderIcon: Equatable {
     case custom(AppIcon, dark: Bool)
 
     @concurrent
-    func apply(to app: URL) async -> sending (success: Bool, image: NSImage?) {
-        guard app.pathExtension == "app" else { return (false, nil) }
+    func apply(to app: URL) async -> sending NSImage? {
+        guard app.pathExtension == "app" else { return nil }
         let image: NSImage?
         switch self {
         case .native:
@@ -51,14 +51,19 @@ nonisolated enum FinderIcon: Equatable {
             let icons = app.appending(path: "Contents/Resources/Icons")
             let folder = dark ? icons.appending(path: "Dark") : icons
             let file = folder.appending(path: "\(color.rawValue).png")
-            guard let source = NSImage(contentsOf: file) else { return (false, nil) }
+            guard let source = NSImage(contentsOf: file) else { return nil }
             image = source
         }
-        let success = NSWorkspace.shared.setIcon(image, forFile: app.path, options: [])
-        // AppKit rasterizes the switcher icon at its point size. Finder's default
-        // is 32 pt. Keep the 1024 px original at 2x for the Dock and ⌘Tab.
-        image?.size = NSSize(width: 512, height: 512)
-        return (success, image)
+        guard NSWorkspace.shared.setIcon(image, forFile: app.path, options: []) else { return nil }
+        return Self.runningIcon(for: app, custom: image)
+    }
+
+    static func runningIcon(for app: URL, custom: NSImage? = nil) -> NSImage {
+        // Resetting NSApp to nil restores the launch icon, possibly a previous color.
+        // Resolve the native icon after removing the override, at full Retina size.
+        let icon = custom ?? NSWorkspace.shared.icon(forFile: app.path)
+        icon.size = NSSize(width: 512, height: 512)
+        return icon
     }
 }
 
@@ -71,7 +76,7 @@ final class AppIconSettings {
     @ObservationIgnored private var frontmostObservation: NSKeyValueObservation?
     @ObservationIgnored private var settingsCheck: Task<Void, Never>?
     private var dark: Bool
-    private var systemStyle: IconStyle
+    private var theme: String?
     private(set) var selection: AppIcon = .ice
     private(set) var appearance: IconAppearance = .auto
     @ObservationIgnored private(set) var change: Task<Void, Never>?
@@ -79,7 +84,7 @@ final class AppIconSettings {
 
     var style: IconStyle {
         switch appearance {
-        case .auto: systemStyle
+        case .auto: IconStyle(theme: theme, dark: dark)
         case .light: .light
         case .dark: .dark
         }
@@ -97,7 +102,7 @@ final class AppIconSettings {
         self.init(app: Bundle.main.bundleURL, defaults: .standard, dark: Self.isDark)
         // The Settings window may never open during this session.
         appearanceObservation = application.observe(\.effectiveAppearance) { [weak self] _, _ in
-            Task { @MainActor in self?.setDark(Self.isDark) }
+            Task { @MainActor in self?.refreshStyle(dark: Self.isDark) }
         }
         frontmostObservation = NSWorkspace.shared.observe(
             \.frontmostApplication, options: [.initial]
@@ -135,7 +140,7 @@ final class AppIconSettings {
         self.app = app
         self.defaults = defaults
         self.dark = dark
-        systemStyle = IconStyle(theme: defaults.iconAppearanceTheme, dark: dark)
+        theme = defaults.iconAppearanceTheme
         themeObservation = defaults.observe(\.iconAppearanceTheme, options: [.new]) {
             [weak self] _, _ in
             Task { @MainActor in self?.refreshStyle() }
@@ -170,20 +175,22 @@ final class AppIconSettings {
             .contentModificationDate?.timeIntervalSince1970
     }
 
-    func setDark(_ active: Bool) {
-        dark = active
-        refreshStyle()
-    }
-
-    private func refreshStyle() {
-        let current = IconStyle(theme: defaults.iconAppearanceTheme, dark: dark)
-        guard current != systemStyle else { return }
+    func refreshStyle(dark active: Bool? = nil) {
+        let newTheme = defaults.iconAppearanceTheme
+        let newDark = active ?? dark
+        guard newTheme != theme || newDark != dark else { return }
         let previous = target
-        systemStyle = current
-        guard previous != target, change == nil,
+        theme = newTheme
+        dark = newDark
+        guard change == nil,
             iconModification == defaults.object(forKey: "appIconModified") as? Double
         else { return }
-        select(selection)
+        if previous != target {
+            select(selection)
+        } else if target == .native, app == Bundle.main.bundleURL {
+            // Clear and Tinted can change appearance without changing the Finder override.
+            NSApp.applicationIconImage = FinderIcon.runningIcon(for: app)
+        }
     }
 
     func select(_ icon: AppIcon, appearance mode: IconAppearance? = nil) {
@@ -197,8 +204,8 @@ final class AppIconSettings {
             while true {
                 let choice = (selection, appearance)
                 let artwork = target
-                let (success, image) = await artwork.apply(to: app)
-                if success {
+                let image = await artwork.apply(to: app)
+                if let image {
                     applied = choice
                     // Finder changes don't refresh the running app's Dock tile.
                     if app == Bundle.main.bundleURL {
@@ -212,7 +219,7 @@ final class AppIconSettings {
                 defaults.set(applied.color.rawValue, forKey: "appIcon")
                 defaults.set(applied.appearance.rawValue, forKey: "appIconAppearance")
                 guard choice == (selection, appearance), artwork == target else { continue }
-                if !success {
+                if image == nil {
                     (selection, appearance) = applied
                     changeFailed = true
                 }
