@@ -1,10 +1,10 @@
-<h1 align="center">
+<h3 align="center">
   <img src="macos/Resources/Icons/Ice.png" alt="" width="128" height="128"><br>
   Teleport
-</h1>
+</h3>
 
 <p align="center">
-  A native macOS menu bar app for connecting to a VPN through Xray.<br>
+  A native proxy client for the macOS menu bar, powered by Xray.<br>
   Teleport is in very early development and isn’t ready for use yet.
 </p>
 
@@ -20,11 +20,11 @@ This creates `macos/.build/Teleport.app` without launching it or registering bac
 
 To test a connection, install [Xray-core](https://github.com/XTLS/Xray-core) separately and [allow background activity](docs/macos.md#service-ownership) if prompted. Add a share link or subscription URL in **Settings → Portals**, then choose a destination and click the power button in the menu bar.
 
-Quitting the app leaves the VPN running. Use the power button to disconnect.
+Quitting the app leaves the tunnel open. Use the power button to disconnect.
 
 ## Privacy and security
 
-- Teleport has no kill switch. Traffic can go outside the VPN while it reconnects.
+- Teleport has no kill switch. Traffic can bypass the proxy while Teleport reconnects.
 - The [network helper](docs/macos.md#tunnel-setup-and-recovery) runs as root to change routes and DNS.
 - Teleport stores credentials and subscription URLs [locally](docs/macos.md#local-files). Uninstalling keeps this data.
 - [Latency checks](docs/ipc.md#portal-latency) send a request through each tested portal to Cloudflare by default.
