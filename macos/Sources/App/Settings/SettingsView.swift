@@ -197,7 +197,11 @@ private struct GeneralSettings: View {
                 Toggle("Animate menu bar icon", isOn: $animateMenuBarIcon)
                 Toggle(
                     "Launch at login",
-                    isOn: Binding(get: { services.launchAtLogin }, set: services.setLaunchAtLogin)
+                    isOn: Binding(
+                        get: { services.launchAtLogin },
+                        // A direct method reference crashes the Xcode 26 compiler.
+                        set: { services.setLaunchAtLogin($0) }
+                    )
                 )
                 Toggle("Connect on launch", isOn: $connectOnLaunch)
                     .onChange(of: connectOnLaunch) {
