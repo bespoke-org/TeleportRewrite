@@ -354,6 +354,7 @@ private struct IconStylePicker: NSViewRepresentable {
     }
 
     func updateNSView(_ control: Control, context: Context) {
+        control.isEnabled = context.environment.isEnabled
         control.settings = settings
         if control.selectedSegment != selectedIndex { control.selectedSegment = selectedIndex }
     }
