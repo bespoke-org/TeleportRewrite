@@ -10,22 +10,61 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Skip individual jobs so GitHub still reports both required checks on docs PRs.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.paths.outputs.rust }}
+      swift: ${{ steps.paths.outputs.swift }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: paths
+        name: Select checks
+        run: |
+          # Compare the PR merge commit with its base. Count both sides of renames.
+          git diff --name-only --no-renames -z HEAD^1 HEAD > "$RUNNER_TEMP/paths"
+          rust=false
+          swift=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              README.md|AGENTS.md|docs/*.md|.github/*.md) ;;
+              crates/*|Cargo.toml|Cargo.lock|rust-toolchain.toml) rust=true ;;
+              macos/*) swift=true ;;
+              *) rust=true; swift=true ;;
+            esac
+          done < "$RUNNER_TEMP/paths"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "swift=$swift" >> "$GITHUB_OUTPUT"
+
   macos:
     name: macOS
+    needs: changes
+    # Missing outputs (e.g. a failed diff) must run the full suite.
+    if: ${{ !cancelled() && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.swift != 'false') }}
     runs-on: xcode-27
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: brew install just xray
-      - run: just lint
-      - run: just test
-      - run: just test-xray
+      - run: brew install just
+      - if: needs.changes.outputs.rust != 'false'
+        run: |
+          brew install xray
+          just lint-rust test-rust test-xray
+      - if: needs.changes.outputs.swift != 'false'
+        run: just lint-swift test-swift
+      - run: just test-integration
       - run: just build
 
   linux:
     name: Linux (minimum Rust)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
