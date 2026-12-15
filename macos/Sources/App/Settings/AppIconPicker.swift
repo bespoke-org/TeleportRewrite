@@ -330,6 +330,10 @@ struct AppIconPicker: View {
 private struct IconStylePicker: NSViewRepresentable {
     let settings: AppIconSettings
 
+    private var selectedIndex: Int {
+        IconAppearance.allCases.firstIndex(of: settings.appearance) ?? -1
+    }
+
     func makeNSView(context: Context) -> Control {
         let control = Control(
             labels: IconAppearance.allCases.map(\.rawValue), trackingMode: .selectOne,
@@ -342,13 +346,16 @@ private struct IconStylePicker: NSViewRepresentable {
         #if canImport(AppKit, _version: 2775)  // macOS 27 SDK
             if #available(macOS 27, *) { control.role = .tabs }
         #endif
+        // Lay out the glass segments before AppKit can animate their labels from zero width.
+        control.selectedSegment = selectedIndex
+        control.sizeToFit()
+        control.layoutSubtreeIfNeeded()
         return control
     }
 
     func updateNSView(_ control: Control, context: Context) {
         control.settings = settings
-        let index = IconAppearance.allCases.firstIndex(of: settings.appearance) ?? -1
-        if control.selectedSegment != index { control.selectedSegment = index }
+        if control.selectedSegment != selectedIndex { control.selectedSegment = selectedIndex }
     }
 
     final class Control: NSSegmentedControl {

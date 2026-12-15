@@ -180,7 +180,6 @@ private struct GeneralSettings: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("connectOnLaunch") private var connectOnLaunch = false
     @AppStorage("animateMenuBarIcon") private var animateMenuBarIcon = true
-    @State private var formHeight: CGFloat = 140
 
     var body: some View {
         @Bindable var services = model.services
@@ -231,12 +230,7 @@ private struct GeneralSettings: View {
         .formStyle(.grouped)
         .toggleStyle(.switch)
         .scrollContentBackground(.hidden)
-        .onScrollGeometryChange(for: CGFloat.self) {
-            $0.contentSize.height
-        } action: { _, height in
-            if height > 0 { formHeight = min(height.rounded(.up), 440) }
-        }
-        .frame(height: formHeight)
+        .frame(maxHeight: 440)
         .scrollBounceBehavior(.basedOnSize)
         .onChange(of: scenePhase, initial: true) {
             services.refreshLoginItem()
