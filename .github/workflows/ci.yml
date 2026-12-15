@@ -13,22 +13,24 @@ jobs:
   # A workflow-level paths-ignore would leave the required checks pending.
   changes:
     runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
     outputs:
-      docs_only: ${{ steps.diff.outputs.docs_only }}
+      tests: ${{ steps.paths.outputs.tests }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: paths
+        # GitHub lists at most 3,000 files. Larger PRs run both jobs.
+        if: github.event.pull_request.changed_files <= 3000
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
-          fetch-depth: 2
-          persist-credentials: false
-      - id: diff
-        run: |
-          if git diff --quiet HEAD^1 HEAD -- . ':!README.md' ':!AGENTS.md' ':!docs/*.md' ':!.github/*.md'; then
-            echo "docs_only=true" >> "$GITHUB_OUTPUT"
-          fi
+          filters: |
+            tests:
+              - '!**/*.md'
+              - 'THIRD-PARTY.md'  # Included in the app bundle.
 
   macos:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.tests != 'false' }}
     name: macOS
     runs-on: xcode-27
     timeout-minutes: 20
@@ -44,7 +46,7 @@ jobs:
 
   linux:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.tests != 'false' }}
     name: Linux (minimum Rust)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
