@@ -14,12 +14,12 @@ use tp_contract::error::{conflict, internal, ErrorBody};
 use tp_contract::model::{
     ConnectionView, NodeId, NoticeSeverity, RunMode, SettingsPatch, Stage, StatsView,
 };
-use tp_contract::protocol::Event;
+use tp_contract::protocol::{Event, PortalTarget};
 use tp_datapath::RunningDatapath;
 use tp_state::{apply, begin_connect, begin_switch, Signal, State};
 use tp_stats::StatsClient;
 
-use crate::{catalog::PortalSource, helper::TunCleanup, network::Network, now_ms, Shared};
+use crate::{helper::TunCleanup, network::Network, now_ms, Shared};
 
 #[derive(Clone, Copy)]
 pub(super) enum Intent {
@@ -33,7 +33,7 @@ enum Command {
         intent: Intent,
         accepted: oneshot::Sender<Result<(), ErrorBody>>,
     },
-    Delete(PortalSource, oneshot::Sender<Result<(), ErrorBody>>),
+    Delete(PortalTarget, oneshot::Sender<Result<(), ErrorBody>>),
     Disconnect,
     Sample(oneshot::Sender<ConnectionView>),
 }
@@ -59,7 +59,7 @@ impl Handle {
     }
 
     // Serialize deletion with session intents so even the gap between switch stages is protected.
-    pub(super) async fn delete(&self, target: PortalSource) -> Result<(), ErrorBody> {
+    pub(super) async fn delete(&self, target: PortalTarget) -> Result<(), ErrorBody> {
         let (tx, rx) = oneshot::channel();
         self.send(Command::Delete(target, tx)).await?;
         rx.await
@@ -104,7 +104,7 @@ struct Session {
 /// The log task and cached counters have the same lifetime as this child.
 struct Core {
     // Preserve the actual origin even if a refresh changes the catalog while connected.
-    source: PortalSource,
+    source: PortalTarget,
     process: RunningDatapath,
     logs: JoinHandle<()>,
     stats: Option<StatsClient>,

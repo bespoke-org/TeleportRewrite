@@ -7,17 +7,36 @@ struct SharePopover: View {
     let target: PortalTarget
     let name: String
     @Environment(\.displayScale) private var displayScale
-    @State private var link: String?
-    @State private var code: CGImage?
-    @State private var failed = false
+    @State private var content: Content = .loading
     @State private var copyFailed = false
+
+    private enum Content {
+        case loading
+        case ready(link: String, code: CGImage?)
+        case failed
+    }
 
     var body: some View {
         VStack(spacing: 12) {
             Text(verbatim: name)
                 .font(.title2.weight(.semibold))
                 .lineLimit(1).truncationMode(.middle)
-            if let link {
+            switch content {
+            case .loading:
+                ProgressView().controlSize(.small)
+                    .task {
+                        do {
+                            let link = try await store.shareLink(target)
+                            guard !Task.isCancelled else { return }
+                            content = .ready(link: link, code: Self.qrCode(for: link))
+                        } catch {
+                            if !Task.isCancelled { content = .failed }
+                        }
+                    }
+            case .failed:
+                Text("Couldn’t share this item.").foregroundStyle(.secondary)
+                Button("Try Again") { content = .loading }
+            case .ready(let link, let code):
                 if let code {
                     // Fractional scaling below two pixels per module can make dense codes unreadable.
                     let width = CGFloat(code.width) / displayScale
@@ -40,21 +59,6 @@ struct SharePopover: View {
                 if copyFailed {
                     Text("Couldn’t copy the link. Try again.").font(.callout)
                 }
-            } else if failed {
-                Text("Couldn’t share this item.").foregroundStyle(.secondary)
-                Button("Try Again") { failed = false }
-            } else {
-                ProgressView().controlSize(.small)
-                    .task {
-                        do {
-                            let value = try await store.shareLink(target)
-                            guard !Task.isCancelled else { return }
-                            code = Self.qrCode(for: value)
-                            link = value
-                        } catch {
-                            if !Task.isCancelled { failed = true }
-                        }
-                    }
             }
         }
         .multilineTextAlignment(.center)

@@ -34,7 +34,7 @@ pub use xray_json::member_host;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tp_contract::error::{bad_request, ErrorBody};
 use tp_contract::model::{NodeId, SubscriptionUsage};
 
@@ -48,19 +48,18 @@ pub enum SubscriptionFormat {
     XrayJson,
 }
 
-/// Parsed subscription node.
+/// Parsed node and private on-disk record. The outbound and original link can contain credentials.
 ///
 /// The ID uses the stable derivation above. The endpoint brackets IPv6 hosts. The outbound
 /// holds a single proxy or a self-contained Xray balancer profile with tagged members.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParsedNode {
     pub id: NodeId,
     pub name: String,
     pub protocol: String,
     pub endpoint: String,
     pub outbound: serde_json::Value,
-    /// Original URI, if the node came from a link. May contain credentials.
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub original_link: Option<String>,
 }
 

@@ -1,5 +1,4 @@
 //! Local client protocol and event delivery.
-use crate::catalog::PortalSource;
 use crate::subs;
 use crate::{
     session::{Handle, Intent},
@@ -9,7 +8,7 @@ use std::sync::Arc;
 use tp_bus::EventStream;
 use tp_contract::error::{bad_request, ErrorBody};
 use tp_contract::model::{Capability, DaemonHello};
-use tp_contract::protocol::{Event, Frame, Outcome, Request, Response};
+use tp_contract::protocol::{Event, Frame, Outcome, PortalTarget, Request, Response};
 use tp_ipc::Connection;
 
 impl Shared {
@@ -201,11 +200,11 @@ async fn dispatch(
                 .collect(),
         },
         Request::DeleteNode { node_id } => {
-            session.delete(PortalSource::Manual(node_id)).await?;
+            session.delete(PortalTarget::Portal(node_id)).await?;
             Response::Ok
         }
         Request::DeleteSubscription { id } => {
-            session.delete(PortalSource::Subscription(id)).await?;
+            session.delete(PortalTarget::Subscription(id)).await?;
             Response::Ok
         }
         Request::ImportNodes { payload } => Response::NodesImported {

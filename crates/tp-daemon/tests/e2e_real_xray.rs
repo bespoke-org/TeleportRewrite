@@ -17,7 +17,7 @@ use tp_contract::model::{
     Capability, ConnectionView, LogLevel, NodeId, NodeSource, NodeView, ProbeResult, RunMode,
     SettingsPatch, Stage, SubscriptionId, SubscriptionUsage, SubscriptionView,
 };
-use tp_contract::protocol::{Event, Request, Response, ShareTarget};
+use tp_contract::protocol::{Event, PortalTarget, Request, Response};
 use tp_daemon::{Daemon, DaemonConfig};
 use tp_datapath::DatapathSpec;
 
@@ -1296,10 +1296,6 @@ async fn advanced_vless_subscription() {
     let links = format!("vless://{UUID_1}@127.0.0.1:{xhttp}?type=xhttp&mode=stream-one&host=cdn.test&path=/upload&security=reality&sni=server.test&fp=chrome&sid=abcd&pbk=Uw4mTN7wER_VmM82incilBTPZWpIAlswL3L2DPtle00&extra={extra}#XHTTP\n\
         vless://{UUID_1}@127.0.0.1:{ws}?type=ws&host=cdn.test&path=/ws&security=tls&sni=front.test&fp=chrome&alpn=http%2F1.1&vcn=server.test&fm={fm}#WS");
     let nodes = tp_subs::parse_links(&links).unwrap();
-    let mut expected = json!(nodes);
-    for (index, link) in links.lines().enumerate() {
-        expected[index]["original_link"] = json!(link);
-    }
     let mut ws_out = nodes[1].outbound.clone();
     assert!(ws_out.get("mux").is_none());
     ws_out["mux"] =
@@ -1334,7 +1330,7 @@ async fn advanced_vless_subscription() {
     let records: serde_json::Value =
         serde_json::from_slice(&std::fs::read(initial.dir.join("subscriptions.json")).unwrap())
             .unwrap();
-    assert_eq!(records[0]["nodes"], expected);
+    assert_eq!(records[0]["nodes"], json!(nodes));
     initial
         .client
         .request(Request::RefreshSubscription { id })
@@ -1770,7 +1766,7 @@ async fn remote_subscription_failure_never_leaks_the_url() {
 /// nodes in the catalog after removing the subscription on every restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn saved_local_subscription_is_pruned_when_the_file_is_gone() {
-    // Write the daemon's on-disk representation (subs::SubscriptionRecord and StoredNode).
+    // Write the daemon's on-disk representation.
     let saved = r#"[
       {
         "id": "local",
@@ -1980,7 +1976,7 @@ async fn oversized_share_returns_an_error_without_dropping_the_client() {
         .await
         .unwrap();
     let nodes = list_nodes(client).await;
-    let target = ShareTarget::Portal(nodes[0].id.clone());
+    let target = PortalTarget::Portal(nodes[0].id.clone());
     let error = client
         .request(Request::ShareLink { target })
         .await

@@ -20,9 +20,18 @@ pub type EventSeq = u64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
-pub enum ShareTarget {
+pub enum PortalTarget {
     Portal(NodeId),
     Subscription(SubscriptionId),
+}
+
+impl PortalTarget {
+    pub fn for_node(id: &NodeId, source: &NodeSource) -> Self {
+        match source {
+            NodeSource::Manual => Self::Portal(id.clone()),
+            NodeSource::Subscription { id } => Self::Subscription(id.clone()),
+        }
+    }
 }
 
 /// Client to daemon.
@@ -69,7 +78,7 @@ pub enum Request {
     },
     ListSubscriptions,
     ShareLink {
-        target: ShareTarget,
+        target: PortalTarget,
     },
     AddSubscription {
         url: String,
