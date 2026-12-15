@@ -280,7 +280,7 @@ private struct NodeName: View {
                 } keyframes: { _ in
                     KeyframeTrack {
                         if travel > 0 {
-                            let duration = travel / 36
+                            let duration = travel / 62
                             LinearKeyframe(0, duration: 0.45)
                             LinearKeyframe(travel, duration: duration)
                             LinearKeyframe(travel, duration: 1)
