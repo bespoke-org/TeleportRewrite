@@ -43,16 +43,13 @@ nonisolated enum FinderIcon: Equatable {
     @concurrent
     func apply(to app: URL) async -> sending NSImage? {
         guard app.pathExtension == "app" else { return nil }
-        let image: NSImage?
-        switch self {
-        case .native:
-            image = nil
-        case .custom(let color, let dark):
+        var image: NSImage?
+        if case .custom(let color, let dark) = self {
             let icons = app.appending(path: "Contents/Resources/Icons")
             let folder = dark ? icons.appending(path: "Dark") : icons
             let file = folder.appending(path: "\(color.rawValue).png")
-            guard let source = NSImage(contentsOf: file) else { return nil }
-            image = source
+            image = NSImage(contentsOf: file)
+            guard image != nil else { return nil }
         }
         guard NSWorkspace.shared.setIcon(image, forFile: app.path, options: []) else { return nil }
         return Self.runningIcon(for: app, custom: image)
@@ -71,12 +68,9 @@ nonisolated enum FinderIcon: Equatable {
 final class AppIconSettings {
     private let app: URL
     private let defaults: UserDefaults
-    @ObservationIgnored private var appearanceObservation: NSKeyValueObservation?
-    @ObservationIgnored private var themeObservation: NSKeyValueObservation?
-    @ObservationIgnored private var frontmostObservation: NSKeyValueObservation?
+    @ObservationIgnored private var observations: [NSKeyValueObservation] = []
     @ObservationIgnored private var settingsCheck: Task<Void, Never>?
-    private var dark: Bool
-    private var theme: String?
+    private var system: (theme: String?, dark: Bool)
     private(set) var selection: AppIcon = .ice
     private(set) var appearance: IconAppearance = .auto
     @ObservationIgnored private(set) var change: Task<Void, Never>?
@@ -84,7 +78,7 @@ final class AppIconSettings {
 
     var style: IconStyle {
         switch appearance {
-        case .auto: IconStyle(theme: theme, dark: dark)
+        case .auto: IconStyle(theme: system.theme, dark: system.dark)
         case .light: .light
         case .dark: .dark
         }
@@ -98,18 +92,17 @@ final class AppIconSettings {
     }
 
     convenience init() {
-        let application = NSApplication.shared
         self.init(app: Bundle.main.bundleURL, defaults: .standard, dark: Self.isDark)
         // The Settings window may never open during this session.
-        appearanceObservation = application.observe(\.effectiveAppearance) { [weak self] _, _ in
-            Task { @MainActor in self?.refreshStyle(dark: Self.isDark) }
-        }
-        frontmostObservation = NSWorkspace.shared.observe(
-            \.frontmostApplication, options: [.initial]
-        ) {
-            [weak self] _, _ in
-            Task { @MainActor in self?.checkSystemSettings() }
-        }
+        observations.append(
+            NSApplication.shared.observe(\.effectiveAppearance) { [weak self] _, _ in
+                Task { @MainActor in self?.refreshStyle(dark: Self.isDark) }
+            })
+        observations.append(
+            NSWorkspace.shared.observe(\.frontmostApplication, options: [.initial]) {
+                [weak self] _, _ in
+                Task { @MainActor in self?.checkSystemSettings() }
+            })
     }
 
     // Global defaults changes can be coalesced until our next app event.
@@ -139,34 +132,16 @@ final class AppIconSettings {
     init(app: URL, defaults: UserDefaults, dark: Bool) {
         self.app = app
         self.defaults = defaults
-        self.dark = dark
-        theme = defaults.iconAppearanceTheme
-        themeObservation = defaults.observe(\.iconAppearanceTheme, options: [.new]) {
-            [weak self] _, _ in
-            Task { @MainActor in self?.refreshStyle() }
-        }
-        guard let name = defaults.string(forKey: "appIcon"), let saved = AppIcon(rawValue: name)
-        else { return }
-        let mode =
-            defaults.string(forKey: "appIconAppearance").flatMap(IconAppearance.init) ?? .auto
+        system = (defaults.iconAppearanceTheme, dark)
+        observations.append(
+            defaults.observe(\.iconAppearanceTheme) { [weak self] _, _ in
+                Task { @MainActor in self?.refreshStyle() }
+            })
+        guard let saved = defaults.string(forKey: "appIcon").flatMap(AppIcon.init) else { return }
         selection = saved
-        appearance = mode
-
-        // An update replaces the bundle. Reapply a missing custom icon, but
-        // leave a manual Finder replacement alone.
-        if let modified = iconModification {
-            guard modified == defaults.double(forKey: "appIconModified"),
-                target != .custom(saved, dark: defaults.bool(forKey: "appIconDark"))
-            else { return }
-        } else {
-            guard target != .native else {
-                defaults.removeObject(forKey: "appIconModified")
-                return
-            }
-            selection = .ice
-            appearance = .auto
-        }
-        select(saved, appearance: mode)
+        appearance =
+            defaults.string(forKey: "appIconAppearance").flatMap(IconAppearance.init) ?? .auto
+        syncWithFinder(onLaunch: true)
     }
 
     private var iconModification: Double? {
@@ -175,30 +150,44 @@ final class AppIconSettings {
             .contentModificationDate?.timeIntervalSince1970
     }
 
-    func refreshStyle(dark active: Bool? = nil) {
-        let newTheme = defaults.iconAppearanceTheme
-        let newDark = active ?? dark
-        guard newTheme != theme || newDark != dark else { return }
-        let previous = target
-        theme = newTheme
-        dark = newDark
-        guard change == nil,
-            iconModification == defaults.object(forKey: "appIconModified") as? Double
+    func refreshStyle(dark: Bool? = nil) {
+        let current = (defaults.iconAppearanceTheme, dark ?? system.dark)
+        guard current != system else { return }
+        system = current
+        syncWithFinder()
+    }
+
+    private func syncWithFinder(onLaunch: Bool = false) {
+        guard change == nil else { return }
+        let modified = iconModification
+        // Updates replace the bundle. Otherwise respect manual Finder changes.
+        let freshBundle = onLaunch && modified == nil
+        guard freshBundle || modified == defaults.object(forKey: "appIconModified") as? Double
         else { return }
-        if previous != target {
-            select(selection)
-        } else if target == .native, app == Bundle.main.bundleURL {
+        let installed: FinderIcon =
+            modified == nil
+            ? .native : .custom(selection, dark: defaults.bool(forKey: "appIconDark"))
+        if installed != target {
+            apply(previous: freshBundle ? (.ice, .auto) : (selection, appearance))
+        } else if freshBundle {
+            defaults.removeObject(forKey: "appIconModified")
+        } else if installed == .native, app == Bundle.main.bundleURL {
             // Clear and Tinted can change appearance without changing the Finder override.
             NSApp.applicationIconImage = FinderIcon.runningIcon(for: app)
         }
     }
 
     func select(_ icon: AppIcon, appearance mode: IconAppearance? = nil) {
-        var applied = (color: selection, appearance: appearance)
+        let previous = (selection, appearance)
         selection = icon
         if let mode { appearance = mode }
+        apply(previous: previous)
+    }
+
+    private func apply(previous: (color: AppIcon, appearance: IconAppearance)) {
         guard change == nil else { return }
         change = Task {
+            var applied = previous
             defer { change = nil }
             // Serialize Finder writes and skip intermediate choices during rapid clicks.
             while true {
