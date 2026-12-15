@@ -4,7 +4,7 @@
 </h3>
 
 <p align="center">
-  A native proxy client for the macOS menu bar, powered by Xray.<br>
+  A native Xray client for the desktop and command line.<br>
   Teleport is in very early development and isn’t ready for use yet.
 </p>
 
@@ -32,6 +32,8 @@ Quitting the app leaves the tunnel open. Use the power button to disconnect.
 [Report security issues privately](.github/SECURITY.md).
 
 ## Development
+
+Teleport currently targets macOS. We plan to support Linux with a dedicated desktop app and the same CLI.
 
 Run `just` to list commands. See [Contributing](.github/CONTRIBUTING.md) for checks and isolated testing.
 
