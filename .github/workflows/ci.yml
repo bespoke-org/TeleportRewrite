@@ -1,12 +1,15 @@
 name: CI
 
-on: pull_request
+on:
+  pull_request:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -22,8 +25,26 @@ jobs:
       - run: just lint
       - run: just test
       - run: just test-xray
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+      - name: Package and verify Teleport.app
+        id: package
+        run: |
+          zip="$RUNNER_TEMP/Teleport-${RUNNER_ARCH}-${GITHUB_SHA:0:8}.zip"
+          ditto -c -k --keepParent macos/.build/Teleport.app "$zip"
+          ditto -x -k "$zip" "$RUNNER_TEMP/verify"
+          codesign --verify --deep --strict "$RUNNER_TEMP/verify/Teleport.app"
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+      - name: Upload the main build
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ steps.package.outputs.zip }}
+          archive: false
+          if-no-files-found: error
 
   linux:
+    if: github.event_name == 'pull_request'
     name: Linux (minimum Rust)
     runs-on: ubuntu-24.04
     timeout-minutes: 10

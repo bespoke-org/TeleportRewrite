@@ -8,6 +8,14 @@
 > [!NOTE]
 > Teleport is in very early development and isn’t ready for use yet.
 
+## Development builds
+
+Sign in to GitHub and open the [latest successful builds from main](https://github.com/bespoke-org/TeleportRewrite/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush+is%3Asuccess). Choose the newest run and download the Teleport ZIP under **Artifacts**. The filename includes the Mac architecture and commit.
+
+For a first install, unzip and move Teleport to Applications before opening it. These macOS 26+ builds use ad-hoc signing and haven’t been notarized by Apple. macOS may block them from opening.
+
+If Teleport is already installed, disconnect first and follow the [reinstall instructions](docs/macos.md#build-and-install). Replacing the app in Finder skips tunnel cleanup checks and service restarts.
+
 ## Quick start
 
 To build from source, you need macOS 26+, Xcode 26+ with Swift 6.2+, Rust 1.89+ with Cargo, and [just](https://just.systems/).
