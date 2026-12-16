@@ -39,7 +39,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Mutex;
 use tp_bus::Bus;
-use tp_contract::error::{internal, ErrorBody, ErrorCode};
+use tp_contract::error::{internal, xray_unavailable, ErrorBody, ErrorCode};
 use tp_contract::model::{LogLevel, LogLine, NoticeSeverity, SettingsPatch, SettingsView};
 use tp_ipc::Server;
 use tp_nodes::Catalog;
@@ -79,10 +79,10 @@ fn resolve_xray_in(
     // macOS searches these system directories when PATH is unset. An empty PATH searches cwd.
     let directories = search_path.unwrap_or_else(|| OsStr::new("/usr/bin:/bin"));
     let executable = which::which_in(binary, Some(directories), cwd).map_err(|e| {
-        ErrorBody::new(
-            ErrorCode::DatapathUnavailable,
-            format!("Cannot locate executable {}: {e}", binary.display()),
-        )
+        xray_unavailable(format!(
+            "Cannot locate executable {}: {e}",
+            binary.display()
+        ))
     })?;
     if executable.is_absolute() {
         return Ok(executable);
@@ -329,6 +329,7 @@ mod tests {
         let search_path = Some(OsStr::new("bin"));
         let missing = resolve_xray_in(Path::new("xray"), &cwd, search_path).unwrap_err();
         assert_eq!(missing.code, ErrorCode::DatapathUnavailable);
+        assert_eq!(missing.detail.unwrap()["reason"], "xray_unavailable");
 
         std::os::unix::fs::symlink("/bin/sh", &xray).unwrap();
         assert_eq!(

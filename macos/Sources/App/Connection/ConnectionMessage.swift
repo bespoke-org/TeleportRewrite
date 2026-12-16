@@ -69,8 +69,16 @@ enum ConnectionMessage: Equatable {
         if failure?.code == .notFound, change != .disconnect {
             return .text("That destination is unavailable. Choose another.")
         }
-        // TODO: Have the daemon identify Xray lookup failures so the menu can say it couldn't find
-        // Xray and show where it looked.
+        if failure?.isXrayUnavailable == true {
+            switch change {
+            case .connect, .switchTo, nil:
+                return managedHelper
+                    ? .text(
+                        "Teleport couldn’t run its copy of Xray. Reinstall Teleport and try again.")
+                    : .text("The daemon couldn’t run Xray. Check its Xray installation and path.")
+            case .disconnect, .save: break
+            }
+        }
         switch change {
         case .connect: return .text("Couldn’t connect. Try again or choose another destination.")
         case .disconnect: return .unconfirmed(.disconnect)

@@ -19,14 +19,14 @@ struct Cli {
 
     /// Use the LaunchAgent's private per-user socket.
     #[cfg(target_os = "macos")]
-    #[arg(long, conflicts_with = "socket")]
+    #[arg(long, conflicts_with_all = ["socket", "xray"])]
     user_service: bool,
 
     /// State directory for settings.json, subscription.txt and generated Xray configurations
     #[arg(long, default_value_os_t = default_state_dir())]
     state_dir: PathBuf,
 
-    /// Xray executable (default: TP_XRAY_BIN, then xray on PATH)
+    /// Standalone Xray executable (default: TP_XRAY_BIN, then xray on PATH)
     #[arg(long)]
     xray: Option<PathBuf>,
 
@@ -68,6 +68,30 @@ fn parse_level(raw: &str) -> LogLevel {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn bundled_xray(daemon: &std::path::Path) -> std::io::Result<PathBuf> {
+    // The LaunchAgent runs Contents/Resources/tp-daemon, even if the app was renamed.
+    let contents = daemon
+        .parent()
+        .and_then(std::path::Path::parent)
+        .ok_or_else(|| std::io::Error::other("Missing app bundle directory"))?;
+    Ok(contents.join("MacOS/xray"))
+}
+
+impl Cli {
+    fn xray_bin(&self) -> std::io::Result<PathBuf> {
+        #[cfg(target_os = "macos")]
+        if self.user_service {
+            return bundled_xray(&std::env::current_exe()?);
+        }
+        Ok(self
+            .xray
+            .clone()
+            .or_else(|| std::env::var_os("TP_XRAY_BIN").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("xray")))
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     if let Err(error) = run(Cli::parse()).await {
@@ -90,6 +114,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
 
+    let xray_bin = cli.xray_bin()?;
     #[cfg(target_os = "macos")]
     let socket_path = if cli.user_service {
         tp_ipc::service_socket()?
@@ -101,10 +126,6 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let subscription_file = cli
         .subscription_file
         .unwrap_or_else(|| cli.state_dir.join("subscription.txt"));
-    let xray_bin = cli
-        .xray
-        .or_else(|| std::env::var_os("TP_XRAY_BIN").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("xray"));
     let config = DaemonConfig {
         socket_path,
         state_dir: cli.state_dir,
@@ -132,4 +153,48 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn only_standalone_daemons_can_override_xray() {
+    let service = Cli::parse_from(["tp-daemon", "--user-service"]);
+    assert!(service.xray_bin().unwrap().ends_with("MacOS/xray"));
+    assert!(Cli::try_parse_from(["tp-daemon", "--user-service", "--xray", "other"]).is_err());
+
+    let standalone = Cli::parse_from(["tp-daemon", "--xray", "other"]);
+    assert_eq!(standalone.xray_bin().unwrap(), PathBuf::from("other"));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires the packaged LaunchAgent, run just test-xray"]
+fn packaged_agent_finds_bundled_xray() {
+    let app =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../macos/.build/Teleport.app");
+    let plist = app.join("Contents/Library/LaunchAgents/dev.bespoke.teleport.daemon.plist");
+    let output = std::process::Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(plist)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct LaunchAgent {
+        bundle_program: PathBuf,
+        program_arguments: Vec<String>,
+    }
+    let agent: LaunchAgent = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        Cli::try_parse_from(agent.program_arguments)
+            .unwrap()
+            .user_service
+    );
+    assert!(agent.bundle_program.is_relative());
+    assert!(agent.bundle_program.ends_with("tp-daemon"));
+    let daemon = which::which(app.join(agent.bundle_program)).expect("packaged daemon");
+    let xray = bundled_xray(&daemon).unwrap();
+    assert_eq!(xray, app.join("Contents/MacOS/xray"));
+    which::which(xray).expect("bundled Xray must be executable");
 }

@@ -47,9 +47,16 @@ logs lines="100":
 [group('Quality')]
 test: test-rust test-swift test-integration
 
-# Test generated configs and loopback traffic with Xray.
+# Test configs and loopback traffic with the bundled Xray on macOS or a standalone Xray.
 [group('Quality')]
 test-xray:
+    #!/bin/sh
+    set -eu
+    if [ "{{os()}}" = macos ] && [ -z "${TP_XRAY_BIN:-${XRAY_BIN:-}}" ]; then
+        just build
+        cargo test --locked -p tp-daemon --bin tp-daemon -- --include-ignored
+        export TP_XRAY_BIN="$PWD/macos/.build/Teleport.app/Contents/MacOS/xray"
+    fi
     cargo test --locked -p tp-xrayconf --test xray_accepts_generated_config -- --ignored
     # Both daemons select probe ports from the same loopback range.
     cargo test --locked -p tp-daemon --test e2e_real_xray -- --ignored --test-threads=1

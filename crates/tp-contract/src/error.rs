@@ -98,6 +98,12 @@ pub fn bad_request(message: impl Into<String>) -> ErrorBody {
     ErrorBody::new(ErrorCode::InvalidRequest, message)
 }
 
+/// Xray itself is missing or unusable. Other datapath errors can be network failures.
+pub fn xray_unavailable(message: impl Into<String>) -> ErrorBody {
+    ErrorBody::new(ErrorCode::DatapathUnavailable, message)
+        .with_detail(serde_json::json!({"reason": "xray_unavailable"}))
+}
+
 pub fn not_found(message: impl Into<String>) -> ErrorBody {
     ErrorBody::new(ErrorCode::NotFound, message)
 }

@@ -113,7 +113,7 @@ stage_build() {
     ditto macos/.build/Teleport.app "$stage/new.app"
     codesign --verify --deep --strict "$stage/new.app"
     [[ -n "$team" ]] || return 0
-    for component in "" /Contents/Resources/tp-daemon /Contents/MacOS/tp-helperd /Contents/MacOS/tp; do
+    for component in "" /Contents/Resources/tp-daemon /Contents/MacOS/tp-helperd /Contents/MacOS/tp /Contents/MacOS/xray; do
         [[ $(signing_team "$stage/new.app$component") == "$team" ]] ||
             fail "Set CODE_SIGN_IDENTITY to a signing identity for team $team."
     done

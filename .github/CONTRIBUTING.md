@@ -10,10 +10,11 @@ Start with the [build requirements](../README.md#quick-start) and [architecture]
 just lint
 just test
 just test-xray
-just build
 ```
 
-The Xray tests use loopback. The build signs a local bundle and leaves it closed. On Linux, run `cargo test --workspace --locked` for the Rust workspace.
+On macOS, `just test-xray` builds and signs the app, checks the packaged LaunchAgent and tests the bundled Xray over loopback without opening the app. Set `TP_XRAY_BIN` to an absolute executable path to test a standalone Xray and skip the app build.
+
+On Linux, run `cargo test --workspace --locked` for the Rust workspace. `just test-xray` uses `xray` on PATH unless you set `TP_XRAY_BIN`.
 
 For manual testing, use [standalone mode](../docs/ipc.md#standalone-mode) with temporary state, a private socket and synthetic portals. Set `TP_SOCKET` before using `just cli`. The app still uses your macOS preferences, so use a separate test account for UI work. A standalone daemon does not isolate system routes or DNS. Leave Connect off unless you intend to change the machine’s network.
 
