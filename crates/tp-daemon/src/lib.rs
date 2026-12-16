@@ -175,7 +175,8 @@ impl Daemon {
         let tun = helper::TunCleanup::new(&config.state_dir, helper_socket);
         // A permissions error must never prevent recovery of a previous tunnel.
         let recovery = tun.release().await;
-        let protection = storage::protect_state(&config, &directory);
+        let protection =
+            storage::protect_state(&config, &directory, &DaemonConfig::default_state_dir());
         recovery?;
         protection.map_err(|e| storage::file_error(&config.state_dir, e))?;
 

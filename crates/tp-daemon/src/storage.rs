@@ -70,7 +70,11 @@ pub(crate) fn lock_directory(path: &Path) -> Result<File, ErrorBody> {
 
 /// Existing custom directories may also contain unrelated data. Only the default directory
 /// belongs to Teleport, but the daemon owns the same state files in either location.
-pub(crate) fn protect_state(config: &DaemonConfig, dir: &File) -> io::Result<()> {
+pub(crate) fn protect_state(
+    config: &DaemonConfig,
+    dir: &File,
+    default_dir: &Path,
+) -> io::Result<()> {
     let metadata = dir.metadata()?;
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -86,7 +90,7 @@ pub(crate) fn protect_state(config: &DaemonConfig, dir: &File) -> io::Result<()>
             "State directory is a symlink or changed during startup",
         ));
     }
-    if path == DaemonConfig::default_state_dir() {
+    if path == default_dir {
         if metadata.mode() & 0o777 != 0o700 {
             dir.set_permissions(fs::Permissions::from_mode(0o700))?;
         }
@@ -96,12 +100,25 @@ pub(crate) fn protect_state(config: &DaemonConfig, dir: &File) -> io::Result<()>
         ));
     }
 
+    // Only the old catalog and recovery writers left fixed temporary files. Don't
+    // infer ownership of other files in a custom directory from their names.
     let subscription = config.subscription_file.metadata().ok();
     let mut result = Ok(());
-    for entry in fs::read_dir(path)? {
-        // A failure on one file should not leave the other credentials exposed.
-        if let Err(error) = entry.and_then(|e| protect_file(e, uid, subscription.as_ref())) {
-            result = Err(error);
+    for name in [
+        "xray.json",
+        "subscriptions.json",
+        "subscriptions.json.tmp",
+        "imported-nodes.json",
+        "imported-nodes.json.tmp",
+        "settings.json",
+        "tun-session.json",
+        "tun-session.json.tmp",
+    ] {
+        if let Err(error) = protect_file(&path.join(name), uid, subscription.as_ref()) {
+            if error.kind() != io::ErrorKind::NotFound {
+                // Still protect the remaining files if one fails.
+                result = Err(error);
+            }
         }
     }
     result
@@ -111,29 +128,7 @@ fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
-fn protect_file(
-    entry: fs::DirEntry,
-    uid: u32,
-    subscription: Option<&fs::Metadata>,
-) -> io::Result<()> {
-    let name = entry.file_name();
-    let Some(name) = name.to_str() else {
-        return Ok(());
-    };
-    if !matches!(
-        name,
-        "settings.json"
-            | "xray.json"
-            | "subscriptions.json"
-            | "imported-nodes.json"
-            | "tun-session.json"
-            | "subscriptions.json.tmp"
-            | "imported-nodes.json.tmp"
-            | "tun-session.json.tmp"
-    ) && !old_settings_temp(name)
-    {
-        return Ok(());
-    }
+fn protect_file(path: &Path, uid: u32, subscription: Option<&fs::Metadata>) -> io::Result<()> {
     let needs_protection = |m: &fs::Metadata| {
         m.is_file()
             && m.uid() == uid
@@ -141,26 +136,19 @@ fn protect_file(
             && m.mode() & 0o077 != 0
             && !subscription.is_some_and(|s| same_file(s, m))
     };
-    let original = entry.metadata()?;
+    let original = path.symlink_metadata()?;
     if !needs_protection(&original) {
         return Ok(());
     }
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(entry.path())?;
+        .open(path)?;
     let metadata = file.metadata()?;
     if same_file(&original, &metadata) && needs_protection(&metadata) {
         file.set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o600))?;
     }
     Ok(())
-}
-
-fn old_settings_temp(name: &str) -> bool {
-    name.strip_prefix("settings.json.")
-        .and_then(|s| s.strip_suffix(".tmp"))
-        .and_then(|s| s.split_once('.'))
-        .is_some_and(|(pid, seq)| pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok())
 }
 
 /// Keep the first occurrence of each ID and report only what this request inserted.
@@ -213,6 +201,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_state_is_private_on_creation_and_upgrade() {
+        let mut config = crate::helper::tests::daemon_config("upgrade");
+        let root = config.state_dir.clone();
+        let dir = root.join("teleport");
+        config.state_dir = dir.clone();
+        let lock = lock_directory(&dir).unwrap();
+        assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o700);
+
+        lock.set_permissions(fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let files = [
+            ("settings.json", 0o644, 0o600),
+            ("subscriptions.json", 0o644, 0o600),
+            ("imported-nodes.json", 0o644, 0o600),
+            ("subscriptions.json.tmp", 0o644, 0o600),
+            ("tun-session.json.tmp", 0o000, 0o000),
+            ("subscription.txt", 0o644, 0o644),
+        ];
+        for (name, before, _) in files {
+            fs::write(dir.join(name), "synthetic-token").unwrap();
+            fs::set_permissions(dir.join(name), fs::Permissions::from_mode(before)).unwrap();
+        }
+        std::os::unix::fs::symlink("subscription.txt", dir.join("imported-nodes.json.tmp"))
+            .unwrap();
+
+        protect_state(&config, &lock, &dir).unwrap();
+        assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o700);
+        for (name, _, after) in files {
+            let path = dir.join(name);
+            assert_eq!(path.metadata().unwrap().mode() & 0o777, after, "{name}");
+            if after != 0 {
+                assert_eq!(fs::read_to_string(path).unwrap(), "synthetic-token");
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn custom_state_protects_only_daemon_files_and_replaces_xray_atomically() {
         use std::os::unix::fs::symlink;
 
@@ -227,7 +253,7 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         symlink(&dir, root.join("alias")).unwrap();
         config.state_dir = root.join("alias/.");
-        assert!(protect_state(&config, &lock).is_err());
+        assert!(protect_state(&config, &lock, &root).is_err());
         assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o644);
 
         let source = dir.join("subscriptions.json.tmp");
@@ -235,7 +261,7 @@ mod tests {
         fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
         symlink(&source, &config.subscription_file).unwrap();
         config.state_dir = dir;
-        protect_state(&config, &lock).unwrap();
+        protect_state(&config, &lock, &root).unwrap();
         assert_eq!(source.metadata().unwrap().mode() & 0o777, 0o644);
         assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o755);
         assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
