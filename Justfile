@@ -47,6 +47,12 @@ logs lines="100":
 [group('Quality')]
 test: test-rust test-swift test-integration
 
+# Build the app and test its signed Xray on loopback.
+[group('Quality')]
+[macos]
+test-bundled-xray: build
+    TP_XRAY_BIN="$PWD/macos/.build/Teleport.app/Contents/MacOS/xray" just test-xray
+
 # Test generated configs and loopback traffic with Xray.
 [group('Quality')]
 test-xray:

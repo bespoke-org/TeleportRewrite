@@ -18,7 +18,7 @@ just build
 
 This creates `macos/.build/Teleport.app` without launching it or registering background services. Use `just run` to open the development build.
 
-To test a connection, install [Xray-core](https://github.com/XTLS/Xray-core) separately and [allow background activity](docs/macos.md#service-ownership) if prompted. Add a share link or subscription URL in **Settings → Portals**, then choose a destination and click the power button in the menu bar.
+The build downloads and verifies [Xray-core](https://github.com/XTLS/Xray-core) and includes it in the app. To test a connection, [allow background activity](docs/macos.md#service-ownership) if prompted. Add a share link or subscription URL in **Settings → Portals**, then choose a destination and click the power button in the menu bar.
 
 Quitting the app leaves the tunnel open. Use the power button to disconnect.
 

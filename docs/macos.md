@@ -2,7 +2,9 @@
 
 ## Build and install
 
-[build.sh](../macos/build.sh) builds the Swift executable, `tp`, `tp-daemon` and `tp-helperd`. It signs the daemon first and embeds its designated requirement in the helper. Keep the four components together when updating, especially with ad-hoc signatures.
+[build.sh](../macos/build.sh) builds the Swift executable, `tp`, `tp-daemon` and `tp-helperd`. It signs the daemon first and embeds its designated requirement in the helper. Keep the whole bundle together when updating, especially with ad-hoc signatures.
+
+[fetch-xray.sh](../macos/fetch-xray.sh) downloads the official Xray archive for the daemon’s architecture and caches it under `macos/.build/xray`. Every build verifies the archive against the pinned SHA-256 before extracting and signing Xray. To upgrade, update the version and both archive hashes in that script and the source reference in [THIRD-PARTY.md](../THIRD-PARTY.md), then run the [checks](../.github/CONTRIBUTING.md).
 
 - `just build` creates `macos/.build/Teleport.app`. `just run` opens that development bundle.
 - `just install` installs and opens `/Applications/Teleport.app`. It refuses to overwrite an existing app.
@@ -12,7 +14,7 @@
 
 The short version comes from `workspace.package.version` in [Cargo.toml](../Cargo.toml). Regenerate Cargo.lock after a version bump. The build number defaults to the current Git commit count, or 1 outside Git. Set `BUILD_NUMBER` to supply a specific number, especially with shallow history.
 
-New builds default to ad-hoc signing. For local Apple Development signing use `CODE_SIGN_IDENTITY="Apple Development" just install`. When the installed app or its registered services specify a signing team, `just reinstall` defaults to Apple Development and verifies that the app, CLI, daemon and helper match that team before replacing anything. Set `CODE_SIGN_IDENTITY` explicitly to select a particular certificate. For distribution, use a Developer ID Application identity and notarize and staple separately.
+New builds default to ad-hoc signing. For local Apple Development signing use `CODE_SIGN_IDENTITY="Apple Development" just install`. When the installed app or its registered services specify a signing team, `just reinstall` defaults to Apple Development and verifies that the app, CLI, daemon, helper and Xray match that team before replacing anything. Set `CODE_SIGN_IDENTITY` explicitly to select a particular certificate. For distribution, use a Developer ID Application identity and notarize and staple separately.
 
 If an earlier reinstall left the menu on **Checking connection…** because macOS rejected the services at launch, run `just reinstall` again. For a job that failed to spawn with exit 78 and has no process, the installer checks for outstanding tunnel cleanup and asks the newly installed app to renew that registration. If macOS removes the old job but rejects the replacement, the installer retries once. The menu can still open while the helper needs approval. In **System Settings → General → Login Items**, enable **Teleport.app** under Background Activity. If helper setup is still incomplete, open the Teleport menu and try connecting again.
 
@@ -91,7 +93,7 @@ To remove a standalone portal or remote subscription, click the trash button and
 
 ## Service ownership
 
-The app registers the [LaunchAgent](../macos/Resources/dev.bespoke.teleport.daemon.plist) using SMAppService. The agent runs as the logged-in user. Its PATH includes /opt/homebrew/bin and /usr/local/bin for an externally installed Xray. Use `TP_XRAY_BIN` or `--xray` when launching the daemon manually.
+The app registers the [LaunchAgent](../macos/Resources/dev.bespoke.teleport.daemon.plist) using SMAppService. The agent runs as the logged-in user and uses `Contents/MacOS/xray` inside the app for both connections and latency checks. A standalone daemon still accepts `--xray` or `TP_XRAY_BIN` and otherwise looks up `xray` on PATH.
 
 On first Connect, the app registers the [LaunchDaemon](../macos/Resources/dev.bespoke.teleport.helper.plist). If startup recovery needs the helper before the daemon is available, click **Set Up Connection…** in the Teleport menu. Click the permission message to open **System Settings → General → Login Items & Extensions**. Enable Teleport under **Background App Activity**. The app checks for approval while permission is pending. The helper runs as root and restricts its socket to root and the admin group.
 

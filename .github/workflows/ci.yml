@@ -18,11 +18,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: brew install just xray
+      - run: brew install just
       - run: just lint
       - run: just test
-      - run: just test-xray
-      - run: just build
+      - run: just test-bundled-xray
 
   linux:
     name: Linux (minimum Rust)

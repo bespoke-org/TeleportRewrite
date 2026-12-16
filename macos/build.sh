@@ -20,6 +20,9 @@ rust_target=$(cargo metadata --locked --no-deps --format-version 1 | plutil -ext
 swift build -c release --product TeleportMenuBar
 swift_bin=$(swift build -c release --show-bin-path)
 
+archive=$(./fetch-xray.sh "$(lipo -archs "$rust_target/release/tp-daemon")")
+unzip -p "$archive" xray > .build/xray/unsigned-xray
+
 mkdir -p "$contents/Resources" "$contents/MacOS" \
     "$contents/Library/LaunchAgents" "$contents/Library/LaunchDaemons"
 cp Resources/dev.bespoke.teleport.daemon.plist "$contents/Library/LaunchAgents/"
@@ -56,6 +59,9 @@ TP_DAEMON_REQUIREMENT="$requirement" cargo build --release --locked -p tp-helper
 install_signed "$rust_target/release/tp-helperd" "$contents/MacOS/tp-helperd" dev.bespoke.teleport.helper
 
 install_signed "$rust_target/release/tp" "$contents/MacOS/tp" dev.bespoke.teleport.cli
+
+install_signed .build/xray/unsigned-xray "$contents/MacOS/xray" dev.bespoke.teleport.xray
+unzip -p "$archive" LICENSE > "$contents/Resources/Xray-LICENSE"
 
 menu="$contents/MacOS/TeleportMenuBar"
 install -m 755 "$swift_bin/TeleportMenuBar" "$menu.new"
