@@ -6,11 +6,10 @@
 //! Find Xray via TP_XRAY_BIN, the legacy XRAY_BIN, or PATH. If missing, fail rather than silently skipping
 //! validation.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Command;
 
-use tp_contract::model::{LogLevel, NodeId};
+use tp_contract::model::LogLevel;
 use tp_xrayconf::{generate, generate_probe, ConfigInputs, OutboundSpec};
 
 fn xray_bin() -> PathBuf {
@@ -32,10 +31,25 @@ fn xray_bin() -> PathBuf {
     );
 }
 
-/// Use tp-subs to parse an actual link, exercising the production outbound representation.
-fn node_from_link(link: &str) -> (NodeId, serde_json::Value) {
-    let nodes = tp_subs::parse_links(link).expect("parse test link");
-    (nodes[0].id.clone(), nodes[0].outbound.clone())
+fn spec(node: tp_subs::ParsedNode) -> OutboundSpec {
+    OutboundSpec {
+        node_id: node.id,
+        outbound: node.outbound,
+        sniffing: node.sniffing,
+    }
+}
+
+fn node_from_link(link: &str) -> OutboundSpec {
+    spec(tp_subs::parse_links(link).unwrap().remove(0))
+}
+
+fn proxy_inputs(selected: OutboundSpec) -> ConfigInputs {
+    ConfigInputs {
+        selected,
+        listen_socks: "127.0.0.1:1090".parse().unwrap(),
+        api_listen: "127.0.0.1:1091".parse().unwrap(),
+        log_level: LogLevel::Info,
+    }
 }
 
 fn assert_xray_accepts(config: &str, label: &str) {
@@ -70,40 +84,19 @@ fn assert_xray_accepts(config: &str, label: &str) {
 #[test]
 #[ignore = "requires Xray, run just test-xray"]
 fn real_xray_accepts_the_proxy_config() {
-    let (id, outbound) = node_from_link(
+    let selected = node_from_link(
         "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:17443?encryption=none&security=none&type=tcp#E2E",
     );
-    let inputs = ConfigInputs {
-        listen_socks: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17580),
-        api_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17581),
-        selected: OutboundSpec {
-            node_id: id,
-            outbound,
-        },
-        log_level: LogLevel::Info,
-    };
-    let config = generate(&inputs).expect("generate configuration");
-    assert_xray_accepts(&config, "proxy");
+    assert_xray_accepts(&generate(&proxy_inputs(selected)).unwrap(), "proxy");
 }
 
 /// Probe instance with separate SOCKS inbounds and corresponding outbounds.
 #[test]
 #[ignore = "requires Xray, run just test-xray"]
 fn real_xray_accepts_the_probe_config() {
-    let (id_a, outbound_a) = node_from_link(
-        "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:17443?encryption=none&security=none#A",
-    );
-    let (id_b, outbound_b) =
-        node_from_link("trojan://password@127.0.0.1:17444?security=none&type=tcp#B");
-    let specs = vec![
-        OutboundSpec {
-            node_id: id_a,
-            outbound: outbound_a,
-        },
-        OutboundSpec {
-            node_id: id_b,
-            outbound: outbound_b,
-        },
+    let specs = [
+        node_from_link("vless://11111111-1111-1111-1111-111111111111@127.0.0.1:17443?encryption=none&security=none#A"),
+        node_from_link("trojan://password@127.0.0.1:17444?security=none&type=tcp#B"),
     ];
     let (config, ports) =
         generate_probe(&specs, 17600, Some("lo0")).expect("generate probe configuration");
@@ -115,22 +108,12 @@ fn real_xray_accepts_the_probe_config() {
 #[test]
 #[ignore = "requires Xray, run just test-xray"]
 fn real_xray_accepts_a_reality_grpc_node() {
-    let (id, outbound) = node_from_link(
+    let selected = node_from_link(
         "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:17445?encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=0123456789abcdef&type=grpc&serviceName=grpcsvc#REALITY",
     );
-    let inputs = ConfigInputs {
-        listen_socks: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17582),
-        api_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17583),
-        selected: OutboundSpec {
-            node_id: id,
-            outbound,
-        },
-        log_level: LogLevel::Debug,
-    };
-    assert_xray_accepts(
-        &generate(&inputs).expect("generate configuration"),
-        "reality-grpc",
-    );
+    let mut inputs = proxy_inputs(selected);
+    inputs.log_level = LogLevel::Debug;
+    assert_xray_accepts(&generate(&inputs).unwrap(), "reality-grpc");
 }
 
 fn group(index: usize, count: usize) -> serde_json::Value {
@@ -166,7 +149,11 @@ fn group(index: usize, count: usize) -> serde_json::Value {
     members.push(json!({"tag":"direct","protocol":"freedom"}));
     json!({
         "remarks":format!("Group {index}"), "outbounds":members,
-        "inbounds":[{"tag":"untrusted"}],
+        "log":{"loglevel":"debug"},
+        "inbounds":[{"protocol":"socks", "listen":"0.0.0.0", "port":5555, "tag":"api",
+            "settings":{"auth":"password","udp":false,"userLevel":7},
+            "sniffing":{"enabled":true,"destOverride":["http","tls"],"routeOnly":index.is_multiple_of(2)}
+        }, {"protocol":"http","listen":"::","port":8888}],
         "routing":{"rules":[
             {"type":"field","domain":["domain:example.test"],"outboundTag":"direct"},
             {"type":"field","network":"tcp,udp","balancerTag":"auto"}
@@ -196,31 +183,23 @@ fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
         // The saved fragment can be imported again without splitting the group.
         let mut saved = node.outbound.clone();
         saved["remarks"] = json!(node.name);
+        saved["inbounds"] = profile["inbounds"].clone();
         assert_eq!(
             tp_subs::parse(saved.to_string()).unwrap().nodes,
             std::slice::from_ref(&node)
         );
-        let selected = OutboundSpec {
-            node_id: node.id,
-            outbound: node.outbound,
-        };
+        let input = proxy_inputs(spec(node));
         assert_eq!(
-            selected.outbound["burstObservatory"],
+            input.selected.outbound["burstObservatory"],
             profile["burstObservatory"]
         );
         let mut observer = profile["burstObservatory"].clone();
         observer["pingConfig"]["connectivity"] = json!("");
-        let input = ConfigInputs {
-            selected: selected.clone(),
-            listen_socks: "127.0.0.1:1090".parse().unwrap(),
-            api_listen: "127.0.0.1:1091".parse().unwrap(),
-            log_level: LogLevel::Info,
-        };
         let proxy: Value = serde_json::from_str(&generate(&input).unwrap()).unwrap();
         let tun: Value = serde_json::from_str(
             &tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
                 api_listen: input.api_listen,
-                selected: selected.clone(),
+                selected: input.selected.clone(),
                 proxy_dns: [(
                     "s0.example.test".to_owned(),
                     vec!["192.0.2.1".parse().unwrap()],
@@ -237,8 +216,16 @@ fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
         )
         .unwrap();
         let (probe, _) =
-            generate_probe(std::slice::from_ref(&selected), 19000, Some("lo0")).unwrap();
+            generate_probe(std::slice::from_ref(&input.selected), 19000, Some("lo0")).unwrap();
         let probe: Value = serde_json::from_str(&probe).unwrap();
+        let socks = &proxy["inbounds"][0];
+        assert_eq!(socks["listen"], "127.0.0.1");
+        assert_eq!(socks["port"], 1090);
+        assert_eq!(
+            socks["settings"],
+            json!({"auth":"noauth","udp":true,"userLevel":0})
+        );
+        assert!(probe["inbounds"][0].get("sniffing").is_none());
         for (config, inbound) in [(&proxy, "socks"), (&tun, "tun-in"), (&probe, "socks-0")] {
             assert_eq!(
                 config["routing"]["balancers"],
@@ -248,6 +235,13 @@ fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
             assert_eq!(rules.last().unwrap()["balancerTag"], "auto");
             assert_eq!(rules.last().unwrap()["inboundTag"], json!([inbound]));
             if inbound != "socks-0" {
+                let inbounds = config["inbounds"].as_array().unwrap();
+                assert_eq!(inbounds.len(), 2);
+                assert_eq!(inbounds[0]["sniffing"], profile["inbounds"][0]["sniffing"]);
+                assert_eq!(inbounds[1]["listen"], "127.0.0.1");
+                assert_eq!(inbounds[1]["port"], 1091);
+                assert!(inbounds[1].get("sniffing").is_none());
+                assert_eq!(config["log"]["loglevel"], "info");
                 assert_eq!(rules.len(), 2);
                 assert_eq!(rules[0]["outboundTag"], "api");
             }
@@ -277,16 +271,7 @@ fn real_xray_accepts_balancer_strategies() {
         let mut profile = group(index, if index == 0 { 13 } else { 2 });
         profile["routing"]["balancers"][0]["strategy"]["type"] = serde_json::json!(strategy);
         let node = tp_subs::parse(profile.to_string()).unwrap().nodes.remove(0);
-        let config = generate(&ConfigInputs {
-            selected: OutboundSpec {
-                node_id: node.id,
-                outbound: node.outbound,
-            },
-            listen_socks: "127.0.0.1:1090".parse().unwrap(),
-            api_listen: "127.0.0.1:1091".parse().unwrap(),
-            log_level: LogLevel::Info,
-        })
-        .unwrap();
+        let config = generate(&proxy_inputs(spec(node))).unwrap();
         assert_xray_accepts(&config, strategy);
     }
 }

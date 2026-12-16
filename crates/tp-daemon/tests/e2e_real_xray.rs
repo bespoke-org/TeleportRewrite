@@ -251,7 +251,10 @@ async fn socks5_get(socks: SocketAddr, host: &str, port: u16, path: &str) -> Vec
         other => panic!("unknown address type {other}"),
     }
 
-    // 3. Send an HTTP GET and read until the peer closes.
+    http_get(stream, host, path).await
+}
+
+async fn http_get(mut stream: TcpStream, host: &str, path: &str) -> Vec<u8> {
     let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(request.as_bytes())
@@ -760,8 +763,11 @@ async fn real_xray_end_to_end() {
             }
         }]
     });
+    let mut vless = profile("n1", UUID_1, server_port);
+    vless["inbounds"] = json!([{"protocol":"socks",
+        "sniffing":{"enabled":true,"destOverride":["http","tls"],"routeOnly":false}}]);
     let subscription = serde_json::json!([
-        profile("n1", UUID_1, server_port),
+        vless,
         {"outbounds":[{"protocol":"unsupported"}]},
         hysteria
     ])
@@ -883,6 +889,16 @@ async fn real_xray_end_to_end() {
     assert_eq!(body, expected_payload(), "body must match the origin");
     eprintln!("[e2e] SOCKS5 request received {} bytes", body.len());
 
+    // HTTP clients share the same port with SOCKS.
+    let stream = TcpStream::connect(socks_addr).await.unwrap();
+    let body = http_get(
+        stream,
+        &origin_addr.to_string(),
+        &format!("http://{origin_addr}/"),
+    )
+    .await;
+    assert_eq!(body, expected_payload());
+
     // 7. Request a Status sample through StatsService.
     let status = match client.request(Request::Status).await.expect("Status") {
         Response::Status(view) => view,
@@ -994,6 +1010,7 @@ async fn real_xray_end_to_end() {
         !process_alive(pid2),
         "core process must exit on disconnect (pid={pid2})"
     );
+    assert!(TcpStream::connect(socks_addr).await.is_err());
     eprintln!("[e2e] Disconnected. PID {pid2} has exited.");
 
     // 11. Probe actual TTFB through an auxiliary core with one SOCKS port per node.
