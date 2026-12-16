@@ -97,49 +97,50 @@ pub struct TunConfigInputs {
 
 /// Generate the main proxy-mode configuration.
 pub fn generate(input: &ConfigInputs) -> Result<String, ErrorBody> {
-    let socks = validate_socks(input.listen_socks)?;
-    let api = validate_api(input.listen_socks, input.api_listen)?;
+    let socks = input.listen_socks;
+    let api = input.api_listen;
+    validate_proxy(socks, api)?;
+    // Xray also accepts HTTP proxy requests on this loopback SOCKS port.
+    let inbound = json!({
+        "protocol": "socks", "listen": socks.ip(), "port": socks.port(),
+        "settings": { "auth": "noauth", "udp": true, "userLevel": 0 }
+    });
+    finish_session(inbound, api, &input.selected, input.log_level, None)
+}
 
+fn finish_session(
+    mut inbound: Value,
+    api: SocketAddr,
+    selected: &OutboundSpec,
+    log_level: LogLevel,
+    tun: Option<&TunConfigInputs>,
+) -> Result<String, ErrorBody> {
+    if !api.ip().is_loopback() {
+        return Err(
+            bad_request(format!("API inbound must listen on loopback, got {api}"))
+                .with_detail(json!({ "api_listen": api })),
+        );
+    }
+    let tag = if tun.is_some() { TUN_TAG } else { SOCKS_TAG };
+    inbound["tag"] = json!(tag);
+    if let Some(sniffing) = &selected.sniffing {
+        inbound["sniffing"] = sniffing.clone();
+    }
     let mut root = Map::new();
-    root.insert("log".into(), log_section(input.log_level));
+    root.insert("log".into(), log_section(log_level));
     root.insert("api".into(), api_section());
     root.insert("stats".into(), json!({}));
     root.insert("policy".into(), policy_section());
     root.insert(
         "inbounds".into(),
-        json!([
-            {
-                "tag": SOCKS_TAG,
-                "listen": socks.ip().to_string(),
-                "port": socks.port(),
-                "protocol": "socks",
-                // Xray also accepts HTTP proxy requests on this loopback SOCKS port.
-                "settings": { "auth": "noauth", "udp": true, "userLevel": 0 }
-            },
-            {
-                "tag": API_TAG,
-                "listen": api.ip().to_string(),
-                "port": api.port(),
-                "protocol": "dokodemo-door",
-                "settings": { "address": api.ip().to_string() }
-            }
-        ]),
+        json!([inbound, {
+            "tag": API_TAG, "listen": api.ip(), "port": api.port(),
+            "protocol": "dokodemo-door", "settings": { "address": api.ip() }
+        }]),
     );
-    finish_session(root, &input.selected, SOCKS_TAG, None)
-}
-
-fn finish_session(
-    mut root: Map<String, Value>,
-    selected: &OutboundSpec,
-    inbound: &str,
-    tun: Option<&TunConfigInputs>,
-) -> Result<String, ErrorBody> {
-    if let Some(sniffing) = &selected.sniffing {
-        root["inbounds"][0]["sniffing"] = sniffing.clone();
-    }
     let mut outbounds = Vec::new();
-    let api = json!({"type":"field", "inboundTag":[API_TAG], "outboundTag":API_TAG});
-    let route = add_portal(&mut root, &mut outbounds, selected, inbound)?;
+    let api_rule = json!({"type":"field", "inboundTag":[API_TAG], "outboundTag":API_TAG});
+    let route = add_portal(&mut root, &mut outbounds, selected, tag)?;
     let mut direct = json!({"tag":DIRECT_TAG, "protocol":"freedom", "settings":{}});
     if let Some(tun) = tun {
         socket_options(&mut direct)?["interface"] = json!(tun.physical_interface);
@@ -158,7 +159,7 @@ fn finish_session(
     }
     outbounds.push(direct);
     root.insert("outbounds".into(), Value::Array(outbounds));
-    root.entry("routing").or_insert_with(|| json!({}))["rules"] = json!([api, route]);
+    root.entry("routing").or_insert_with(|| json!({}))["rules"] = json!([api_rule, route]);
     root["routing"]["domainStrategy"] = json!("IPIfNonMatch");
     serialize(root)
 }
@@ -276,10 +277,7 @@ pub fn generate_probe(
     rendered.push(json!({ "tag": DIRECT_TAG, "protocol": "freedom", "settings": {} }));
 
     // Only TTFB is needed during probes; suppress extra logging.
-    root.insert(
-        "log".into(),
-        json!({ "loglevel": "warning", "access": "", "error": "" }),
-    );
+    root.insert("log".into(), log_section(LogLevel::Warn));
     root.insert("inbounds".into(), Value::Array(inbounds));
     root.insert("outbounds".into(), Value::Array(rendered));
     root.entry("routing").or_insert_with(|| json!({}))["rules"] = Value::Array(rules);
@@ -287,105 +285,35 @@ pub fn generate_probe(
     Ok((serialize(root)?, ports))
 }
 
-/// Generate a native TUN and API inbound, a selected-node outbound, and direct.
-///
-/// # Passing the utun fd
-///
-/// The privileged helper opens the descriptor. Xray on macOS/Linux can receive an externally provided fd
-/// via XRAY_TUN_FD. A descriptor number is process-specific and does not belong in the configuration file.
-///
-/// # Empty autoSystemRoutingTable
-///
-/// The helper snapshots and rolls back interface and route changes. Emit an explicit empty array to
-/// indicate that the core should skip configuring addresses and routes itself.
-///
-/// # Preventing route loops
-///
-/// Once the helper installs routes through utun, the core's own direct traffic, including upstream DNS
-/// queries, can loop back into the tunnel. Two settings address this:
-///
-/// Set settings.autoOutboundsInterface to the physical interface for outbound sockets and internal DNS.
-/// Also set streamSettings.sockopt.interface explicitly on direct: upstream tests found the global binding
-/// alone did not always take effect.
-///
-/// Use the Xray infra/conf/tun.go field names and types. gateway and dns are arrays, while
-/// autoSystemRoutingTable and autoOutboundsInterface use camelCase. Wrong types, such as a string gateway,
-/// can prevent startup.
+/// The helper passes the utun descriptor via XRAY_TUN_FD and owns all routes.
+/// Bind both Xray's internal sockets and the direct outbound to the physical interface.
+/// The global setting alone did not reliably prevent traffic looping back into the tunnel.
 pub fn generate_tun(input: &TunConfigInputs) -> Result<String, ErrorBody> {
     validate_tun(input)?;
 
-    let api = input.api_listen;
-
-    // TUN inbound settings must match Xray's keys and types.
-    let mut tun_settings = Map::new();
-    tun_settings.insert("mtu".into(), json!(input.mtu));
-    // userLevel matches the key in policy.levels. Level 0 is the only configured policy.
-    tun_settings.insert("userLevel".into(), json!(0));
-    // The gateway array contains CIDR prefixes assigned to the interface, rather than next hops. macOS uses
-    // the first IPv4 prefix.
-    tun_settings.insert(
-        "gateway".into(),
-        Value::Array(input.addresses.iter().cloned().map(Value::String).collect()),
-    );
+    let mut inbound = json!({
+        "protocol": "tun",
+        "settings": {
+            "mtu": input.mtu, "userLevel": 0, "gateway": input.addresses,
+            "autoSystemRoutingTable": [], "autoOutboundsInterface": input.physical_interface
+        },
+        // TUN connections originate locally. A partial first packet could be dropped with Fast Open.
+        "streamSettings": { "sockopt": { "tcpFastOpen": false } },
+        "sniffing": { "enabled": true, "destOverride": ["http", "tls"] }
+    });
     if !input.dns_server_addr.trim().is_empty() {
-        // The dns field takes effect on Windows. macOS ignores it and uses the system DNS set by the
-        // helper.
-        tun_settings.insert(
-            "dns".into(),
-            Value::Array(vec![Value::String(input.dns_server_addr.clone())]),
-        );
+        inbound["settings"]["dns"] = json!([input.dns_server_addr]);
     }
-    // Explicit empty array: the helper owns the routes.
-    tun_settings.insert("autoSystemRoutingTable".into(), json!([]));
-    tun_settings.insert(
-        "autoOutboundsInterface".into(),
-        Value::String(input.physical_interface.clone()),
-    );
-
-    let mut root = Map::new();
-    root.insert("log".into(), log_section(input.log_level));
-    root.insert("api".into(), api_section());
-    root.insert("stats".into(), json!({}));
-    root.insert("policy".into(), policy_section());
-    root.insert(
-        "inbounds".into(),
-        json!([
-            {
-                "tag": TUN_TAG,
-                "protocol": "tun",
-                "settings": Value::Object(tun_settings),
-                // Disable tcpFastOpen: TUN connections originate locally and cannot reuse a handshake. A
-                // partial first packet could be dropped silently.
-                "streamSettings": { "sockopt": { "tcpFastOpen": false } },
-                // Sniff domain names so rules can match domains in addition to IPs.
-                "sniffing": { "enabled": true, "destOverride": ["http", "tls"] }
-            },
-            {
-                "tag": API_TAG,
-                "listen": api.ip().to_string(),
-                "port": api.port(),
-                "protocol": "dokodemo-door",
-                "settings": { "address": api.ip().to_string() }
-            }
-        ]),
-    );
-    finish_session(root, &input.selected, TUN_TAG, Some(input))
+    finish_session(
+        inbound,
+        input.api_listen,
+        &input.selected,
+        input.log_level,
+        Some(input),
+    )
 }
 
-/// Validate all TUN inputs before generation. Return InvalidRequest with the offending input instead of a
-/// less specific core parse error.
-///
-/// TUN has no SOCKS inbound, so the port-offset requirement in [`validate_api`] does not apply. The
-/// unauthenticated API must still bind only to loopback.
 fn validate_tun(input: &TunConfigInputs) -> Result<(), ErrorBody> {
-    if !input.api_listen.ip().is_loopback() {
-        return Err(bad_request(format!(
-            "API inbound must listen on loopback, got {}",
-            input.api_listen
-        ))
-        .with_detail(json!({ "api_listen": input.api_listen.to_string() })));
-    }
-
     let Some(first_address) = input.addresses.first() else {
         return Err(bad_request(
             "TUN requires at least one CIDR address (for example 198.18.0.1/15)",
@@ -525,24 +453,12 @@ fn xray_log_level(level: LogLevel) -> &'static str {
     }
 }
 
-fn validate_socks(addr: SocketAddr) -> Result<SocketAddr, ErrorBody> {
-    if !addr.ip().is_loopback() {
-        // The unauthenticated inbound serves local clients only. Non-loopback binding would expose the
-        // user's proxy to the LAN.
-        return Err(
-            bad_request(format!("SOCKS inbound must listen on loopback, got {addr}"))
-                .with_detail(json!({ "listen_socks": addr.to_string() })),
-        );
-    }
-    Ok(addr)
-}
-
-fn validate_api(socks: SocketAddr, api: SocketAddr) -> Result<SocketAddr, ErrorBody> {
-    if !api.ip().is_loopback() {
-        return Err(
-            bad_request(format!("API inbound must listen on loopback, got {api}"))
-                .with_detail(json!({ "api_listen": api.to_string() })),
-        );
+fn validate_proxy(socks: SocketAddr, api: SocketAddr) -> Result<(), ErrorBody> {
+    if !socks.ip().is_loopback() {
+        return Err(bad_request(format!(
+            "SOCKS inbound must listen on loopback, got {socks}"
+        ))
+        .with_detail(json!({ "listen_socks": socks })));
     }
     let expected = socks
         .port()
@@ -554,11 +470,11 @@ fn validate_api(socks: SocketAddr, api: SocketAddr) -> Result<SocketAddr, ErrorB
             api.port()
         ))
         .with_detail(json!({
-            "listen_socks": socks.to_string(),
-            "api_listen": api.to_string(),
+            "listen_socks": socks,
+            "api_listen": api,
         })));
     }
-    Ok(api)
+    Ok(())
 }
 
 /// Pretty-print JSON so the saved configuration is readable for diagnostics.
@@ -597,68 +513,52 @@ mod tests {
         }
     }
 
-    /// Verify the correspondence between the SOCKS rule, outbound tag and NodeId.
     #[test]
-    fn socks_route_points_at_the_only_node_outbound_with_matching_id() {
+    fn both_modes_route_only_session_traffic_to_the_selected_node() {
         let node = spec("bm9kZS0x", "vless");
-        let config: Value =
-            serde_json::from_str(&generate(&inputs(node.clone())).expect("generate"))
-                .expect("valid JSON");
+        let proxy: Value = serde_json::from_str(&generate(&inputs(node.clone())).unwrap()).unwrap();
+        let tun = tun_config(&tun_inputs(node.clone()));
+        let target = node_tag(&node.node_id);
+        assert!(proxy["inbounds"][0].get("sniffing").is_none());
+        assert!(tun.get("dns").is_none());
+        assert_eq!(
+            tun["outbounds"][1]["streamSettings"]["sockopt"]["interface"],
+            "en0"
+        );
 
-        let outbounds = config["outbounds"].as_array().expect("outbounds array");
-        assert_eq!(outbounds.len(), 2);
-        let node_tag_value = node_tag(&node.node_id);
-        assert_eq!(outbounds[0]["tag"], json!(node_tag_value));
-        assert_eq!(outbounds[0]["protocol"], json!("vless"));
-        assert_eq!(outbounds[1]["tag"], json!(DIRECT_TAG));
-
-        let rules = config["routing"]["rules"].as_array().expect("rules");
-        assert_eq!(rules.len(), 2);
-        let socks_rule = rules
-            .iter()
-            .find(|r| r["inboundTag"] == json!([SOCKS_TAG]))
-            .expect("SOCKS rule");
-        assert_eq!(socks_rule["outboundTag"], json!(node_tag_value));
-
-        // Exactly one node-<id> tag exists and it belongs to the selected node.
-        let node_tags: Vec<&str> = outbounds
-            .iter()
-            .filter_map(|o| o["tag"].as_str())
-            .filter(|t| t.starts_with(NODE_TAG_PREFIX))
-            .collect();
-        assert_eq!(node_tags, vec![node_tag_value.as_str()]);
-        assert!(config["inbounds"]
-            .as_array()
-            .expect("inbounds")
-            .iter()
-            .any(|i| i["tag"] == json!(SOCKS_TAG)));
-    }
-
-    #[test]
-    fn stats_and_api_are_wired_for_real_counters() {
-        let config: Value =
-            serde_json::from_str(&generate(&inputs(spec("a", "vless"))).expect("generate"))
-                .expect("JSON");
-        assert_eq!(config["stats"], json!({}));
-        assert_eq!(config["api"]["services"], json!(["StatsService"]));
-        let api_inbound = config["inbounds"]
-            .as_array()
-            .expect("inbounds")
-            .iter()
-            .find(|i| i["tag"] == json!(API_TAG))
-            .expect("API inbound");
-        assert_eq!(api_inbound["protocol"], json!("dokodemo-door"));
-        assert_eq!(api_inbound["port"], json!(1081));
-        for key in [
-            "statsInboundUplink",
-            "statsInboundDownlink",
-            "statsOutboundUplink",
-            "statsOutboundDownlink",
-        ] {
+        for (config, tag) in [(proxy, SOCKS_TAG), (tun, TUN_TAG)] {
+            let inbounds = config["inbounds"].as_array().unwrap();
+            assert_eq!(inbounds.len(), 2);
+            assert_eq!(inbounds[0]["tag"], tag);
             assert_eq!(
-                config["policy"]["system"][key],
-                json!(true),
-                "{key} must be true"
+                inbounds[1],
+                json!({
+                    "tag": API_TAG, "protocol": "dokodemo-door", "listen": "127.0.0.1",
+                    "port": 1081, "settings": {"address":"127.0.0.1"}
+                })
+            );
+            assert_eq!(config["api"]["services"], json!(["StatsService"]));
+            assert_eq!(config["stats"], json!({}));
+            for key in [
+                "statsInboundUplink",
+                "statsInboundDownlink",
+                "statsOutboundUplink",
+                "statsOutboundDownlink",
+            ] {
+                assert_eq!(config["policy"]["system"][key], true, "{key}");
+            }
+            let outbounds = config["outbounds"].as_array().unwrap();
+            assert_eq!(outbounds.len(), 2);
+            assert_eq!(outbounds[0]["tag"], target);
+            assert_eq!(outbounds[0]["protocol"], "vless");
+            assert_eq!(outbounds[1]["tag"], DIRECT_TAG);
+            assert_eq!(outbounds[1]["protocol"], "freedom");
+            assert_eq!(
+                config["routing"]["rules"],
+                json!([
+                    {"type":"field","inboundTag":[API_TAG],"outboundTag":API_TAG},
+                    {"type":"field","inboundTag":[tag],"outboundTag":target}
+                ])
             );
         }
     }
@@ -810,51 +710,6 @@ mod tests {
 
         input.selected.outbound["streamSettings"]["sockopt"] = json!("invalid");
         assert!(generate_tun(&input).is_err());
-    }
-
-    /// Route TUN to the node and API to its own tag. Bind direct to the physical interface to avoid a loop.
-    #[test]
-    fn tun_routes_to_the_selected_node_and_binds_direct_to_the_physical_interface() {
-        let node = spec("bm9kZS0x", "vless");
-        let config = tun_config(&tun_inputs(node.clone()));
-        let node_tag_value = node_tag(&node.node_id);
-        assert!(config.get("dns").is_none());
-
-        let outbounds = config["outbounds"].as_array().expect("outbounds");
-        assert_eq!(outbounds.len(), 2);
-        assert_eq!(outbounds[0]["tag"], json!(node_tag_value));
-        assert_eq!(outbounds[0]["protocol"], json!("vless"));
-        assert_eq!(outbounds[1]["tag"], json!(DIRECT_TAG));
-        assert_eq!(outbounds[1]["protocol"], json!("freedom"));
-        assert_eq!(
-            outbounds[1]["streamSettings"]["sockopt"]["interface"],
-            json!("en0"),
-            "direct must bind to the physical interface to prevent a route loop"
-        );
-
-        let rules = config["routing"]["rules"].as_array().expect("rules");
-        assert_eq!(rules.len(), 2);
-        let tun_rule = rules
-            .iter()
-            .find(|r| r["inboundTag"] == json!([TUN_TAG]))
-            .expect("TUN rule");
-        assert_eq!(tun_rule["outboundTag"], json!(node_tag_value));
-        let api_rule = rules
-            .iter()
-            .find(|r| r["inboundTag"] == json!([API_TAG]))
-            .expect("API rule");
-        assert_eq!(api_rule["outboundTag"], json!(API_TAG));
-
-        assert_eq!(config["api"]["services"], json!(["StatsService"]));
-        assert_eq!(config["stats"], json!({}));
-        let api_inbound = config["inbounds"]
-            .as_array()
-            .expect("inbounds")
-            .iter()
-            .find(|i| i["tag"] == json!(API_TAG))
-            .expect("API inbound");
-        assert_eq!(api_inbound["protocol"], json!("dokodemo-door"));
-        assert_eq!(api_inbound["port"], json!(1081));
     }
 
     #[test]

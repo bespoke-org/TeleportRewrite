@@ -96,7 +96,16 @@ fn sniffing(profile: &Value) -> Option<Value> {
         Value::Array(items) => !items.is_empty(),
         _ => true,
     };
-    if policy["enabled"] != true
+    let keys = [
+        "enabled",
+        "destOverride",
+        "routeOnly",
+        "metadataOnly",
+        "domainsExcluded",
+        "ipsExcluded",
+    ];
+    if !canonical_keys(policy, &keys)
+        || policy["enabled"] != true
         || policy["metadataOnly"] == true
         || excluded("domainsExcluded")
         || excluded("ipsExcluded")
@@ -553,6 +562,7 @@ mod tests {
             json!({"enabled":true,"metadataOnly":true}),
             json!({"enabled":true,"domainsExcluded":"example.test"}),
             json!({"enabled":true,"ipsExcluded":["127.0.0.1"]}),
+            json!({"enabled":true,"RouteOnly":true,"destOverride":["tls"]}),
         ] {
             let profile = json!({"inbounds":[{"protocol":"socks","sniffing":policy}]});
             assert_eq!(sniffing(&profile), Some(json!({"enabled":false})));
