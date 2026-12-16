@@ -21,7 +21,7 @@ jobs:
       - run: brew install just
       - run: just lint
       - run: just test
-      - run: just test-bundled-xray
+      - run: just test-xray
 
   linux:
     name: Linux (minimum Rust)

@@ -168,7 +168,7 @@ fn only_standalone_daemons_can_override_xray() {
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
-#[ignore = "requires the packaged LaunchAgent, run just test-bundled-xray"]
+#[ignore = "requires the packaged LaunchAgent, run just test-xray"]
 fn packaged_agent_finds_bundled_xray() {
     let app =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../macos/.build/Teleport.app");
