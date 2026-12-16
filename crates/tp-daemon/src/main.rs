@@ -23,7 +23,7 @@ struct Cli {
     user_service: bool,
 
     /// State directory for settings.json, subscription.txt and generated Xray configurations
-    #[arg(long, default_value_os_t = default_state_dir())]
+    #[arg(long, default_value_os_t = DaemonConfig::default_state_dir())]
     state_dir: PathBuf,
 
     /// Standalone Xray executable (default: TP_XRAY_BIN, then xray on PATH)
@@ -41,22 +41,6 @@ struct Cli {
     /// Probe target URL. Use a loopback address for offline tests.
     #[arg(long, default_value = tp_probe::DEFAULT_PROBE_URL)]
     probe_url: String,
-}
-
-/// Prefer the XDG data directory, then HOME, then the temporary directory. A working-directory
-/// default would change with the launch location.
-fn default_state_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("teleport");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".local/share/teleport");
-        }
-    }
-    std::env::temp_dir().join("teleport")
 }
 
 fn parse_level(raw: &str) -> LogLevel {

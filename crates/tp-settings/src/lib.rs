@@ -9,7 +9,9 @@
 //!    JSON or wrong field types, return a concrete ErrorBody rather than silently clearing the
 //!    user's settings (I3).
 
+use std::io::{self, Write};
 use std::net::SocketAddr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -111,20 +113,37 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), ErrorBody> {
         )
     })?;
 
-    let tmp = temp_path(path);
-    if let Err(err) = std::fs::write(&tmp, json.as_bytes()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(io_error(
-            "Failed to write temporary settings file",
-            &tmp,
-            &err,
-        ));
+    write_private(path, json.as_bytes())
+        .map_err(|err| io_error("Failed to save settings file", path, &err))
+}
+
+/// Replace a daemon state file without exposing partial contents or reusing an old inode.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace(path, |file| file.write_all(bytes))
+}
+
+fn replace(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let (tmp, mut file) = loop {
+        let tmp = temp_path(path);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(file) => break (tmp, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let result = write(&mut file).and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
     }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(io_error("Failed to replace settings file", path, &err));
-    }
-    Ok(())
+    result
 }
 
 /// Include the PID and a per-process counter in temporary names so concurrent writers cannot overwrite or
@@ -222,6 +241,24 @@ mod tests {
             leftovers.is_empty(),
             "temporary file should have been renamed"
         );
+    }
+
+    #[test]
+    fn failed_write_discards_private_partial_file_and_keeps_original() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_dir("partial");
+        let path = dir.join("xray.json");
+        write_private(&path, b"complete").unwrap();
+        let result = replace(&path, |file| {
+            assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
+            file.write_all(b"partial")?;
+            Err(io::Error::other("simulated write failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"complete");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

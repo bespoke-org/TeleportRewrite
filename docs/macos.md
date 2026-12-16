@@ -116,4 +116,8 @@ The user daemon owns `$XDG_DATA_HOME/teleport` or `~/.local/share/teleport`. A s
 - `xray.json` is the generated connection configuration. Probe configurations go over stdin.
 - `tun-session.json` identifies a session whose teardown must be confirmed. The helper keeps the system rollback snapshot in `/Library/Application Support/Teleport/helper-session.json`.
 
+The daemon creates its state directory with mode `0700` and writes each JSON file through a new `0600` temporary file before renaming it into place. On startup it attempts pending tunnel cleanup first, then restricts the default directory and existing daemon files. These files remain unencrypted. Teleport leaves the permissions of `subscription.txt` and other user-supplied subscription files to you.
+
+For `--state-dir`, use a dedicated directory you own. Teleport keeps the permissions of an existing custom directory and refuses to start if the group or other users can write to it. Supply the directory itself instead of a symlink.
+
 Treat provider data and generated configurations as sensitive. Do not delete session records to resolve an outstanding disconnect.

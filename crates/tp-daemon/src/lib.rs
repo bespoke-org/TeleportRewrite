@@ -173,7 +173,11 @@ impl Daemon {
     ) -> Result<Self, ErrorBody> {
         let directory = storage::lock_directory(&config.state_dir)?;
         let tun = helper::TunCleanup::new(&config.state_dir, helper_socket);
-        tun.release().await?;
+        // A permissions error must never prevent recovery of a previous tunnel.
+        let recovery = tun.release().await;
+        let protection = storage::protect_state(&config, &directory);
+        recovery?;
+        protection.map_err(|e| storage::file_error(&config.state_dir, e))?;
 
         let settings_path = config.settings_path();
         let mut settings = tp_settings::load(&settings_path)?;
