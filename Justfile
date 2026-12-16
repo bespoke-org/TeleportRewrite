@@ -51,6 +51,7 @@ test: test-rust test-swift test-integration
 [group('Quality')]
 [macos]
 test-bundled-xray: build
+    cargo test --locked -p tp-daemon --bin tp-daemon -- --include-ignored
     TP_XRAY_BIN="$PWD/macos/.build/Teleport.app/Contents/MacOS/xray" just test-xray
 
 # Test generated configs and loopback traffic with Xray.

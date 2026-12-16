@@ -596,11 +596,11 @@ async fn read_version(xray_bin: &Path) -> Result<String, ErrorBody> {
         })?;
     let output = output.map_err(|e| execution_error(xray_bin, e))?;
     if !output.status.success() {
-        return Err(xray_unavailable(format!(
-            "{} version failed: {}",
-            xray_bin.display(),
-            output.status
-        )));
+        // A signal can interrupt a healthy executable. Only suggest repair for clear failures.
+        return Err(ErrorBody::new(
+            ErrorCode::DatapathUnavailable,
+            format!("{} version failed: {}", xray_bin.display(), output.status),
+        ));
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let first = text
@@ -868,6 +868,19 @@ signal.pause()
         assert_eq!(err.code, ErrorCode::DatapathUnavailable);
         assert_eq!(err.detail.unwrap()["reason"], "xray_unavailable");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interrupted_version_check_does_not_suggest_reinstallation() {
+        let _serial = serialize_process_spawning();
+        let dir = temp_dir("interrupted-version");
+        let binary = dir.join("xray");
+        std::fs::write(&binary, "#!/bin/sh\nkill -TERM $$\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = read_version(&binary).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::DatapathUnavailable);
+        assert!(error.detail.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

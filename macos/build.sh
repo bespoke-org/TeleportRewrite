@@ -43,10 +43,10 @@ unzip -p "$archive" LICENSE > "$contents/Resources/Xray-LICENSE"
 
 cp Resources/dev.bespoke.teleport.daemon.plist "$contents/Library/LaunchAgents/"
 cp Resources/dev.bespoke.teleport.helper.plist "$contents/Library/LaunchDaemons/"
-cp ../LICENSE "$contents/Resources/"
+cp ../LICENSE ../THIRD-PARTY.md "$contents/Resources/"
 xray_version=$(plutil -extract version raw xray-release.json)
-sed "s|macos/xray-release.json|https://github.com/XTLS/Xray-core/tree/$xray_version|g" \
-    ../THIRD-PARTY.md > "$contents/Resources/THIRD-PARTY.md"
+printf '\n[Xray-core %s source](https://github.com/XTLS/Xray-core/tree/%s)\n' \
+    "$xray_version" "$xray_version" >> "$contents/Resources/THIRD-PARTY.md"
 cp -R Resources/Icons "$contents/Resources/"
 
 # A local run can leave a Finder icon on the build output. Clear it before signing.
