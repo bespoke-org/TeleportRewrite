@@ -53,6 +53,7 @@ const MTU_MIN: u16 = 1200;
 pub struct OutboundSpec {
     pub node_id: NodeId,
     pub outbound: Value,
+    pub sniffing: Option<Value>,
 }
 
 impl OutboundSpec {
@@ -112,8 +113,7 @@ pub fn generate(input: &ConfigInputs) -> Result<String, ErrorBody> {
                 "listen": socks.ip().to_string(),
                 "port": socks.port(),
                 "protocol": "socks",
-                // Keep UDP available for the data path, including future tun2socks/QUIC support.
-                // Loopback-only binding allows noauth.
+                // Xray also accepts HTTP proxy requests on this loopback SOCKS port.
                 "settings": { "auth": "noauth", "udp": true, "userLevel": 0 }
             },
             {
@@ -134,6 +134,9 @@ fn finish_session(
     inbound: &str,
     tun: Option<&TunConfigInputs>,
 ) -> Result<String, ErrorBody> {
+    if let Some(sniffing) = &selected.sniffing {
+        root["inbounds"][0]["sniffing"] = sniffing.clone();
+    }
     let mut outbounds = Vec::new();
     let api = json!({"type":"field", "inboundTag":[API_TAG], "outboundTag":API_TAG});
     let route = add_portal(&mut root, &mut outbounds, selected, inbound)?;
@@ -576,6 +579,7 @@ mod tests {
     fn spec(id: &str, protocol: &str) -> OutboundSpec {
         OutboundSpec {
             node_id: NodeId::new(id),
+            sniffing: None,
             outbound: json!({
                 "protocol": protocol,
                 "settings": { "vnext": [{ "address": "a.example.com", "port": 443, "users": [{ "id": "u", "encryption": "none" }] }] },

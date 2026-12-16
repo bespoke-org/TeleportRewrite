@@ -83,6 +83,46 @@ fn has_balancer(profile: &Value) -> bool {
             .is_some_and(|rules| rules.iter().any(|rule| rule.get("balancerTag").is_some()))
 }
 
+// Only copy the supported sniffing policy. Provider listeners never enter the saved node.
+fn sniffing(profile: &Value) -> Option<Value> {
+    let socks = profile["inbounds"]
+        .as_array()?
+        .iter()
+        .find(|i| i["protocol"] == "socks")?;
+    let policy = socks.get("sniffing")?;
+    // Don't inspect payloads when the profile restricts inspection to metadata or excludes hosts.
+    let excluded = |key: &str| match &policy[key] {
+        Value::Null => false,
+        Value::Array(items) => !items.is_empty(),
+        _ => true,
+    };
+    if policy["enabled"] != true
+        || policy["metadataOnly"] == true
+        || excluded("domainsExcluded")
+        || excluded("ipsExcluded")
+    {
+        return Some(json!({"enabled": false}));
+    }
+    let requested = |name| match &policy["destOverride"] {
+        Value::String(list) => list.split(',').any(|s| s.eq_ignore_ascii_case(name)),
+        Value::Array(list) => list
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|s| s.eq_ignore_ascii_case(name)),
+        _ => false,
+    };
+    let mut protocols = vec![];
+    if requested("http") {
+        protocols.push("http");
+    }
+    if requested("tls") || requested("https") || requested("ssl") {
+        protocols.push("tls");
+    }
+    Some(json!({
+        "enabled": true, "destOverride": protocols, "routeOnly": policy["routeOnly"] == true
+    }))
+}
+
 fn parse_profile(profile: &Value) -> Option<ParsedNode> {
     if has_balancer(profile) {
         return group(profile);
@@ -93,10 +133,11 @@ fn parse_profile(profile: &Value) -> Option<ParsedNode> {
         let name = remarks.or_else(|| {
             display_name(outbound.get("tag")).filter(|s| !s.eq_ignore_ascii_case("proxy"))
         });
-        if let Some(node) = convert(outbound, name.unwrap_or_default()).ok()? {
+        if let Some(mut node) = convert(outbound, name.unwrap_or_default()).ok()? {
             if proxy.is_some() || !valid_label(&node.endpoint) {
                 return None;
             }
+            node.sniffing = sniffing(profile);
             proxy = Some(node);
         }
     }
@@ -218,6 +259,7 @@ fn group(profile: &Value) -> Option<ParsedNode> {
             format!("{} servers", members.len())
         },
         outbound,
+        sniffing: sniffing(profile),
         original_link: None,
     })
 }
@@ -335,17 +377,19 @@ fn parse_object(document: &Value) -> Result<Vec<ParsedNode>, ErrorBody> {
         ));
     }
 
+    let sniffing = sniffing(document);
     let mut nodes = Vec::new();
     for (index, outbound) in outbounds.iter().enumerate() {
         let name = outbound
             .get("tag")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if let Some(node) = convert(outbound, name).map_err(|reason| {
+        if let Some(mut node) = convert(outbound, name).map_err(|reason| {
             // Authentication may be nested anywhere in the outbound, including streamSettings.
             bad_request(format!("Failed to parse entry {}: {reason}", index + 1))
                 .with_detail(serde_json::json!({"index": index + 1, "reason": reason}))
         })? {
+            node.sniffing = sniffing.clone();
             nodes.push(node);
         }
     }
@@ -390,6 +434,7 @@ fn convert(outbound: &Value, name: &str) -> Result<Option<ParsedNode>, String> {
         protocol,
         endpoint: endpoint_of(address, port),
         outbound: content,
+        sniffing: None,
         original_link: None,
     }))
 }
@@ -501,8 +546,23 @@ mod tests {
     }
 
     #[test]
+    fn restricted_sniffing_never_falls_back_to_tun_overrides() {
+        for policy in [
+            json!({}),
+            json!({"enabled":false}),
+            json!({"enabled":true,"metadataOnly":true}),
+            json!({"enabled":true,"domainsExcluded":"example.test"}),
+            json!({"enabled":true,"ipsExcluded":["127.0.0.1"]}),
+        ] {
+            let profile = json!({"inbounds":[{"protocol":"socks","sniffing":policy}]});
+            assert_eq!(sniffing(&profile), Some(json!({"enabled":false})));
+        }
+    }
+
+    #[test]
     fn keeps_outbound_content_and_drops_routing_infrastructure() {
         let body = json!({
+            "inbounds": [{"protocol":"socks", "sniffing":{"enabled":true, "destOverride":"HTTPS,quic"}}],
             "outbounds": [
                 { "tag": "proxy-a", "protocol": "vless", "settings": { "vnext": [{ "address": "a.example.com", "port": 443, "users": [{ "id": "u", "encryption": "none" }] }] }, "streamSettings": { "network": "tcp", "security": "none" }, "mux": { "enabled": true } },
                 { "tag": "direct", "protocol": "freedom", "settings": {} },
@@ -514,6 +574,10 @@ mod tests {
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].name, "proxy-a");
         assert_eq!(nodes[0].endpoint, "a.example.com:443");
+        assert_eq!(
+            nodes[0].sniffing,
+            Some(json!({"enabled":true, "destOverride":["tls"], "routeOnly":false}))
+        );
         // tp-xrayconf owns the tag.
         assert!(nodes[0].outbound.get("tag").is_none());
         // Preserve the user's mux configuration.

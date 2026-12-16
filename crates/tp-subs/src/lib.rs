@@ -60,6 +60,8 @@ pub struct ParsedNode {
     pub endpoint: String,
     pub outbound: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub sniffing: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub original_link: Option<String>,
 }
 
@@ -330,6 +332,7 @@ pub(crate) fn assemble(
         name,
         protocol: protocol.to_string(),
         endpoint: endpoint_of(host, port),
+        sniffing: None,
         original_link: None,
         outbound: serde_json::json!({
             "protocol": protocol,

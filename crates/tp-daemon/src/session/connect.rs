@@ -147,6 +147,7 @@ impl Session {
                 OutboundSpec {
                     node_id: node.id.clone(),
                     outbound: node.outbound.clone(),
+                    sniffing: node.sniffing.clone(),
                 },
                 node.endpoint.clone(),
                 PortalTarget::for_node(&node_id, source),
@@ -389,6 +390,7 @@ mod tests {
         let bad = member("pool-4", "bad\0name");
         let mut spec = OutboundSpec {
             node_id: NodeId::new("test"),
+            sniffing: None,
             outbound: json!({
                 "outbounds":[member("pool-0","192.0.2.1"), member("pool-1","192.0.2.1"),
                     member("pool-2","192.0.2.2"),member("pool-3","localhost"),bad],

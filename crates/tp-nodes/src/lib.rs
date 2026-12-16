@@ -221,6 +221,7 @@ impl Catalog {
         Ok(OutboundSpec {
             node_id: node.id.clone(),
             outbound: node.outbound.clone(),
+            sniffing: node.sniffing.clone(),
         })
     }
 

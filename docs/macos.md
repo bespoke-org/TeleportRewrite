@@ -85,6 +85,8 @@ Click **Share** beside the sliders to show a QR code. **Copy Link** puts the sam
 
 Share uses the original provider URL or the exact link you pasted for a standalone portal. Local names stay on this Mac. You can also paste supported Xray JSON or Clash YAML into the **Link** field under **Standalone → +**. These portals have settings but no Share button because they have no original link.
 
+The VPN can use an Xray profile’s [HTTP and TLS sniffing settings](ipc.md#portal-management) to identify the requested host. Importing a profile never opens its SOCKS or HTTP ports on your Mac. Teleport controls local access and logging so a provider can’t expose a proxy to your network or turn on debug logging.
+
 To rename a standalone portal or subscription, click its sliders, then click the name or pencil in the popover. Press Return or click the checkmark to save, or press Escape to cancel. Clear the name to restore the imported portal name, provider title or hostname. If you click outside while adding or renaming an item, reopen the same popover to resume your draft. Drafts stay in memory while the Portals tab is open.
 
 Each subscription shows its full portal count. The menu lists a shared destination only once. Subscription details show the last update and any announcement, usage, quota and expiration the provider supplies. Hover over the expiration date for the exact local time. Click **Refresh** to fetch the latest subscription data. A local subscription file reloads when the daemon starts.
