@@ -27,10 +27,19 @@ fn wifi() -> Uplink {
         interface: "en0".into(),
         ipv4: Some(Path {
             router: [192, 0, 2, 1].into(),
-            address: [192, 0, 2, 2].into(),
+            addresses: [[192, 0, 2, 2].into()].into(),
         }),
         ipv6: None,
     }
+}
+
+fn dual_stack() -> Uplink {
+    let mut dual = wifi();
+    dual.ipv6 = Some(Path {
+        router: "fe80::1".parse().unwrap(),
+        addresses: ["2001:db8::2".parse().unwrap()].into(),
+    });
+    dual
 }
 
 fn ethernet() -> Uplink {
@@ -211,17 +220,11 @@ sys.exit(1)
             Call::DiscoverPhysical
         );
         let uplink = self.network.borrow().clone().unwrap();
-        write_response_frame(
-            &mut stream,
-            &Reply::PhysicalUplink {
-                gateway: uplink.primary_router(),
-                interface: uplink.interface,
-            },
-        )
-        .await;
+        write_response_frame(&mut stream, &Reply::PhysicalUplink(uplink.routers())).await;
         let Call::TunUp { args } = read_request_frame(&mut stream).await else {
             panic!("expected TunUp")
         };
+        assert_eq!(args.physical, uplink.routers());
         assert_eq!(
             args.default_routes,
             ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]
@@ -709,18 +712,14 @@ fn only_a_changed_uplink_advances_the_network_revision() {
     update(&tx, Some(wifi()));
     assert!(!rx.has_changed().unwrap());
     let mut changed = wifi();
-    changed.ipv4.as_mut().unwrap().address = [192, 0, 2, 4].into();
+    changed.ipv4.as_mut().unwrap().addresses = [[192, 0, 2, 4].into()].into();
     update(&tx, Some(changed));
     assert!(rx.has_changed().unwrap());
 }
 
 #[test]
 fn ipv6_router_change_advances_the_revision_with_unchanged_ipv4() {
-    let mut dual = wifi();
-    dual.ipv6 = Some(Path {
-        router: "fe80::1".parse().unwrap(),
-        address: "2001:db8::2".parse().unwrap(),
-    });
+    let mut dual = dual_stack();
     let (tx, rx) = watch::channel(Some(dual.clone()));
     dual.ipv6.as_mut().unwrap().router = "fe80::2".parse().unwrap();
     update(&tx, Some(dual));
@@ -872,11 +871,8 @@ async fn route_discovery_retries_are_bounded_and_leave_the_actual_error() {
         update(&f.network, Some(changed));
         f.release(old).await;
         // Same interface, but the kernel still has the previous gateway.
-        f.reject_route(Reply::PhysicalUplink {
-            interface: wifi().interface,
-            gateway: wifi().primary_router(),
-        })
-        .await;
+        f.reject_route(Reply::PhysicalUplink(wifi().routers()))
+            .await;
         for _ in 0..2 {
             f.reject_route(Reply::Error {
                 error: ErrorBody::new(ErrorCode::NotFound, "Missing default route")
@@ -914,13 +910,28 @@ async fn stale_or_incomplete_default_route_never_reaches_tun_up() {
 
         update(&f.network, Some(ethernet()));
         f.release(old).await;
-        for (interface, gateway) in [("en0", wifi().primary_router()), ("en1", None)] {
-            f.reject_route(Reply::PhysicalUplink {
-                interface: interface.into(),
-                gateway,
-            })
+        f.reject_route(Reply::PhysicalUplink(wifi().routers()))
             .await;
-        }
+        let mut incomplete = ethernet().routers();
+        incomplete.ipv4 = None;
+        f.reject_route(Reply::PhysicalUplink(incomplete)).await;
+        let _new = f.connect(&new).await;
+        f.disconnect(&new).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_waits_for_ipv6_even_when_ipv4_already_matches() {
+    Fixture::recovery("route-settle-v6", async |f, old, _tunnel| {
+        let new = session("new");
+        update(&f.network, Some(dual_stack()));
+        f.release(old).await;
+        let mut stale = dual_stack().routers();
+        stale.ipv6 = Some("fe80::2".parse().unwrap());
+        f.reject_route(Reply::PhysicalUplink(stale)).await;
+        f.reject_route(Reply::PhysicalUplink(wifi().routers()))
+            .await;
         let _new = f.connect(&new).await;
         f.disconnect(&new).await;
     })

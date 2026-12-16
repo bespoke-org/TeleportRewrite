@@ -80,7 +80,7 @@ pub fn restore_stale(state_dir: &Path) -> Result<Option<String>, ErrorBody> {
     }
 }
 
-/// Find the interface and optional gateway of the physical default route.
+/// Find the physical interface and its default routers.
 ///
 /// The daemon needs the uplink interface name for the Xray direct outbound's sockopt.interface and
 /// settings.autoOutboundsInterface. The helper reads the route table and replies to DiscoverPhysical. If

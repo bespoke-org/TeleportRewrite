@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use serde::{Deserialize, Serialize};
 
 use tp_contract::error::{bad_request, ErrorBody};
+pub use tp_contract::model::PhysicalUplink;
 
 /// A CIDR preserves host bits (for example 198.18.0.1/15) for assigning interface addresses. Use
 /// [`Cidr::network`] for the network address.
@@ -108,12 +109,13 @@ pub struct InstalledRoute {
 /// Interface creation request specified in §5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunRequest {
+    pub physical: PhysicalUplink,
     /// Interface addresses in 198.18.0.1/15 form.
     pub addresses: Vec<String>,
     pub mtu: u16,
     /// LAN and gateway host routes installed through the physical gateway before the default routes at commit.
     pub bypass_routes: Vec<String>,
-    /// IPv4 half-defaults (0.0.0.0/1 and 128.0.0.0/1) installed through utun at commit.
+    /// Half-defaults for both families installed through utun at commit.
     pub default_routes: Vec<String>,
     pub dns_servers: Vec<String>,
 }
@@ -144,14 +146,6 @@ pub struct DnsBackup {
     pub service: String,
     /// Original DNS servers, excluding the tunnel sentinel (see imp::dns).
     pub servers: Vec<String>,
-}
-
-/// Physical uplink interface and gateway used by the helper for bypass routes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PhysicalUplink {
-    pub interface: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gateway: Option<IpAddr>,
 }
 
 /// Persistent record of the system changes made for this TUN session.

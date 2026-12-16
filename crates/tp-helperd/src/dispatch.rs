@@ -163,10 +163,7 @@ pub fn dispatch(state: &State, request: Request) -> Result<Outcome, ErrorBody> {
         // before TunUp. Discovery does not change the network.
         Request::DiscoverPhysical => {
             let uplink = tp_macosnet::discover_physical()?;
-            Ok(Outcome::reply(Response::PhysicalUplink {
-                interface: uplink.interface,
-                gateway: uplink.gateway,
-            }))
+            Ok(Outcome::reply(Response::PhysicalUplink(uplink)))
         }
         Request::TunUp { args } => tun_up(state, args),
         Request::TakeTunFd { session } => take_tun_fd(state, session),
@@ -213,6 +210,7 @@ fn tun_up(state: &State, args: TunUpArgs) -> Result<Outcome, ErrorBody> {
     }
 
     let request = TunRequest {
+        physical: args.physical,
         addresses: args.addresses,
         mtu: args.mtu,
         bypass_routes: args.bypass_routes,

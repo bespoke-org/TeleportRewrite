@@ -254,21 +254,19 @@ impl Session {
         expected: Option<&Uplink>,
     ) -> Result<(Tunnel, OwnedFd), ErrorBody> {
         let mut delays = [2, 5].into_iter();
-        let ((selected, proxy), mut helper, physical_interface, gateway) = loop {
+        let ((selected, proxy), mut helper, physical) = loop {
             let discovery = async {
                 let proxy = proxy_routes(&selected, endpoint).await?;
                 let mut helper = HelperClient::connect_for_tun(&self.tun.socket).await?;
-                let (interface, gateway) = helper.discover_physical().await?;
-                if expected.is_some_and(|path| {
-                    path.interface != interface || gateway != path.primary_router()
-                }) {
+                let physical = helper.discover_physical().await?;
+                if expected.is_some_and(|path| path.routers() != physical) {
                     return Err(ErrorBody::new(
                         ErrorCode::DatapathUnavailable,
                         "The default route does not match the current network",
                     )
                     .with_detail(serde_json::json!({"reason": "route_unavailable"})));
                 }
-                Ok((proxy, helper, interface, gateway))
+                Ok((proxy, helper, physical))
             };
             let error = match discovery.await {
                 Ok(found) => break found,
@@ -283,13 +281,13 @@ impl Session {
             };
             tokio::time::sleep(Duration::from_secs(seconds)).await;
         };
-        let uplink = match gateway {
-            Some(gateway) => format!("Physical uplink: {physical_interface} (gateway {gateway})"),
-            None => format!(
-                "Physical uplink: {physical_interface} (no gateway entry, using interface route)"
-            ),
-        };
-        self.shared.log_daemon(LogLevel::Info, uplink).await;
+        let physical_interface = physical.interface.clone();
+        self.shared
+            .log_daemon(
+                LogLevel::Info,
+                format!("Physical uplink: {physical_interface}"),
+            )
+            .await;
 
         let addresses = Vec::from(TUN_ADDRESSES.map(str::to_owned));
         let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
@@ -309,6 +307,7 @@ impl Session {
 
         let session = helper
             .tun_up(TunUpArgs {
+                physical,
                 addresses,
                 mtu: TUN_MTU,
                 bypass_routes: proxy.bypass,

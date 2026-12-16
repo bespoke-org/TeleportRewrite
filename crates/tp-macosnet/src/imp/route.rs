@@ -25,7 +25,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use tp_contract::error::{bad_request, not_found, ErrorBody};
+use tp_contract::error::{bad_request, conflict, not_found, ErrorBody};
 
 use crate::imp::{args, run, run_ok, tools};
 use crate::model::{Cidr, PhysicalUplink, RouteVia};
@@ -35,31 +35,36 @@ use crate::validate::validate_interface_name;
 // Default uplink discovery
 // ---------------------------------------------------------------------------
 
-/// Find the interface and gateway of the current default route.
-///
-/// route -n get default produces labeled fields independent of table size. -n suppresses reverse DNS
-/// lookups while DNS is changing.
-///
-/// An interface route may have no gateway line, such as a default on a point-to-point interface. Return
-/// None; imp::tun_up handles that case when it needs a gateway.
-pub(crate) fn discover_physical() -> Result<crate::model::PhysicalUplink, ErrorBody> {
-    run(tools::ROUTE, &args(&["-n", "get", "default"]))
-        .map_err(unavailable)
-        .and_then(|out| parse_physical_uplink(&out))
-        .or_else(|error| discover_ipv6()?.ok_or(error))
+/// Xray binds both families to one interface, preferring the IPv4 default.
+pub(crate) fn discover_physical() -> Result<PhysicalUplink, ErrorBody> {
+    select_uplink(
+        default_route(&["-n", "get", "default"])?,
+        default_route(&["-n", "get", "-inet6", "default"])?,
+    )
 }
 
-pub(super) fn discover_ipv6() -> Result<Option<PhysicalUplink>, ErrorBody> {
-    let out = run(tools::ROUTE, &args(&["-n", "get", "-inet6", "default"])).map_err(unavailable)?;
-    // macOS route get succeeds with empty stdout when the route is absent.
-    if out.is_empty() {
-        return Ok(None);
+fn select_uplink(
+    v4: Option<PhysicalUplink>,
+    v6: Option<PhysicalUplink>,
+) -> Result<PhysicalUplink, ErrorBody> {
+    let physical = |p: &PhysicalUplink| !p.interface.starts_with("utun") && p.interface != "lo0";
+    let v4 = v4.filter(|p| physical(p) && p.ipv4.is_some());
+    let v6 = v6.filter(|p| physical(p) && p.ipv6.is_some());
+    if let Some(mut path) = v4 {
+        path.ipv6 = v6
+            .filter(|v| v.interface == path.interface)
+            .and_then(|v| v.ipv6);
+        return Ok(path);
     }
-    let path = parse_physical_uplink(&out)?;
-    Ok(
-        (!path.interface.starts_with("utun") && matches!(path.gateway, Some(IpAddr::V6(_))))
-            .then_some(path),
-    )
+    v6.ok_or_else(|| unavailable(not_found("No physical default gateway")))
+}
+
+fn default_route(argv: &[&str]) -> Result<Option<PhysicalUplink>, ErrorBody> {
+    match run(tools::ROUTE, &args(argv)) {
+        Ok(out) => parse_physical_uplink(&out).map(Some),
+        Err(e) if stderr_of(&e).is_some_and(is_missing_route) => Ok(None),
+        Err(e) => Err(unavailable(e)),
+    }
 }
 
 /// Tag a route failure so the menu can distinguish it from a deleted destination.
@@ -83,7 +88,16 @@ fn parse_physical_uplink(output: &str) -> Result<PhysicalUplink, ErrorBody> {
             "No default route: route -n get default returned no interface",
         ))
     })?;
-    Ok(PhysicalUplink { interface, gateway })
+    let (ipv4, ipv6) = match gateway {
+        Some(IpAddr::V4(ip)) => (Some(ip), None),
+        Some(IpAddr::V6(ip)) => (None, Some(ip)),
+        None => (None, None),
+    };
+    Ok(PhysicalUplink {
+        interface,
+        ipv4,
+        ipv6,
+    })
 }
 
 /// Extract (interface, gateway) from route -n get output.
@@ -135,13 +149,10 @@ fn stderr_of(error: &ErrorBody) -> Option<&str> {
     error.detail.as_ref()?.get("stderr")?.as_str()
 }
 
-/// Three case-insensitive route(8) messages indicate that a route is already absent.
-///
-/// "not in table" denotes a missing route; "no such process" is an equivalent kernel error on some paths;
-/// "bad address" indicates an unaccepted target, for example during repeated cleanup.
+/// A malformed address or permission error must leave cleanup pending.
 fn is_missing_route(stderr: &str) -> bool {
     let s = stderr.to_ascii_lowercase();
-    s.contains("not in table") || s.contains("no such process") || s.contains("bad address")
+    s.contains("not in table") || s.contains("no such process")
 }
 
 /// Build route(8) arguments without running the command.
@@ -205,6 +216,45 @@ fn build_args(action: &str, destination: &Cidr, via: &RouteVia) -> Result<Vec<St
 // ---------------------------------------------------------------------------
 // Exact prefix lookup
 // ---------------------------------------------------------------------------
+
+/// A more specific off-link route wins over our /1 even when both adds succeed.
+/// Check only at setup. Rollback must always look up the exact routes we own.
+pub(super) fn check_ipv6_routes(tunnel: &str) -> Result<(), ErrorBody> {
+    let table = run(tools::NETSTAT, &args(&["-rn", "-f", "inet6"]))?;
+    if let Some(dest) = ipv6_conflict(&table, tunnel) {
+        return Err(
+            conflict(format!("IPv6 route {dest} would bypass the tunnel"))
+                .with_detail(serde_json::json!({"reason": "route_conflict"})),
+        );
+    }
+    Ok(())
+}
+
+fn ipv6_conflict<'a>(table: &'a str, tunnel: &str) -> Option<&'a str> {
+    table.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let dest = fields.next()?;
+        let gateway = fields.next()?;
+        let flags = fields.next()?;
+        let interface = fields.next()?;
+        // Connected LAN prefixes clone neighbor entries. Static and point-to-point
+        // routes can also use link# gateways, so a missing G flag alone is insufficient.
+        let connected =
+            gateway.starts_with("link#") && flags.contains('C') && !flags.contains(['G', 'S']);
+        if interface == tunnel || interface == "lo0" || flags.contains(['I', 'L']) || connected {
+            return None;
+        }
+        let (IpAddr::V6(net), prefix) = parse_netstat_destination(dest)? else {
+            return None;
+        };
+        // Include supernets of global unicast (2000::/3), such as ::/2.
+        match prefix {
+            2 if net.is_unspecified() => Some(dest),
+            3.. if (0x2000..=0x3fff).contains(&net.segments()[0]) => Some(dest),
+            _ => None,
+        }
+    })
+}
 
 /// Find any previous route for this exact network address and prefix length.
 ///
@@ -429,7 +479,7 @@ destination: default
 ";
         let up = parse_physical_uplink(sample).expect("expected physical uplink");
         assert_eq!(up.interface, "en0");
-        assert_eq!(up.gateway, Some("192.168.1.1".parse().unwrap()));
+        assert_eq!(up.ipv4, Some("192.168.1.1".parse().unwrap()));
     }
 
     #[test]
@@ -438,7 +488,40 @@ destination: default
         let sample = "   route to: default\n  interface: utun4\n";
         let up = parse_physical_uplink(sample).expect("expected physical uplink");
         assert_eq!(up.interface, "utun4");
-        assert_eq!(up.gateway, None);
+        assert_eq!(up.ipv4, None);
+    }
+
+    #[test]
+    fn only_usable_gateways_on_the_selected_interface_participate_in_recovery() {
+        let v6 = parse_physical_uplink("gateway: fe80::1%en0\ninterface: en0").unwrap();
+        for output in [
+            "interface: en1",
+            "gateway: 192.0.2.1\ninterface: utun4",
+            "gateway: 127.0.0.1\ninterface: lo0",
+        ] {
+            let v4 = parse_physical_uplink(output).unwrap();
+            assert_eq!(select_uplink(Some(v4), Some(v6.clone())).unwrap(), v6);
+        }
+        let mut v4 = parse_physical_uplink("gateway: 192.0.2.1\ninterface: en0").unwrap();
+        assert_eq!(
+            select_uplink(Some(v4.clone()), Some(v6.clone()))
+                .unwrap()
+                .ipv6,
+            v6.ipv6
+        );
+        v4.interface = "en1".into();
+        assert_eq!(select_uplink(Some(v4.clone()), Some(v6)).unwrap(), v4);
+    }
+
+    #[test]
+    fn failed_table_dump_cannot_look_like_an_empty_table() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"Routing tables\n".to_vec(),
+            stderr: b"netstat: sysctl: net.route.0.0.dump: Cannot allocate memory".to_vec(),
+        };
+        assert!(crate::imp::checked_output(tools::NETSTAT, output).is_err());
     }
 
     #[test]
@@ -461,7 +544,7 @@ destination: default
     fn unparsable_gateway_line_is_none() {
         let sample = "  gateway: link#14\n  interface: en0\n";
         let up = parse_physical_uplink(sample).unwrap();
-        assert_eq!(up.gateway, None);
+        assert_eq!(up.ipv4, None);
     }
 
     // -----------------------------------------------------------------------
@@ -643,7 +726,7 @@ destination: default
             "route: writing to routing socket: not in table"
         ));
         assert!(is_missing_route("delete net 0.0.0.0: not in table"));
-        assert!(is_missing_route("route: bad address: 255.255.255.255/32"));
+        assert!(!is_missing_route("route: bad address: 255.255.255.255/32"));
         assert!(is_missing_route("route: No Such Process"));
         assert!(is_missing_route("NOT IN TABLE"));
         assert!(!is_missing_route("route: permission denied"));
@@ -702,10 +785,36 @@ destination: default
     // -----------------------------------------------------------------------
 
     #[test]
+    fn more_specific_public_ipv6_routes_block_setup_without_affecting_rollback() {
+        let local = "default fe80::1%en0 UGcg en0
+::/1 utun4 USc utun4
+2001:db8:1::/64 link#6 UC en0
+2001:db8:1::2 00:11:22:33:44:55 UHLWI en0
+2001:db8::1 ::1 UHL lo0
+2000::/3 fe80::1%en0 UGSI en0
+fd00::/8 fe80::1%en0 UGS en0
+fe80::%utun5/64 link#5 UCI utun5
+ff00::/8 link#5 UmCI utun5";
+        assert_eq!(ipv6_conflict(local, "utun4"), None);
+        for row in [
+            "2000::/3 fe80::1%en0 UGS en0",
+            "::/2 fe80::1%en0 UGS en0",
+            "2001:db8::42 fe80::1%en0 UGHS en0",
+            "2001:db8::/32 link#5 USc utun5",
+            "2000::/3 link#8 USc ppp0",
+            "2000::/3 link#8 U ipsec0",
+            "2001:db8::/32 link#6 USC en0",
+        ] {
+            assert_eq!(ipv6_conflict(row, "utun4"), row.split_whitespace().next());
+            assert_eq!(existing_route_in_netstat(row, &cidr("::/1"), None), None);
+        }
+    }
+
+    #[test]
     fn ipv6_gateway_keeps_its_zone_for_setup_and_rollback() {
         let path = parse_physical_uplink("gateway: fe80::1%en0\ninterface: en0").unwrap();
         let via = RouteVia::ScopedGateway {
-            addr: path.gateway.unwrap(),
+            addr: path.ipv6.unwrap().into(),
             interface: path.interface,
         };
         let dest = cidr("::/0");

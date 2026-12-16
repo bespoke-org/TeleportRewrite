@@ -7,6 +7,7 @@ use core_foundation::{
     runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopRunResult},
     string::CFString,
 };
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
@@ -38,7 +39,7 @@ fn sample(read: impl Fn(&str) -> Option<CFPropertyList>) -> Option<Uplink> {
     })
 }
 
-fn path<A: FromStr + Copy + Into<IpAddr>>(
+fn path<A: FromStr + Copy + Ord + Into<IpAddr>>(
     read: &impl Fn(&str) -> Option<CFPropertyList>,
     key: &str,
 ) -> Option<(String, Path<A>)> {
@@ -56,13 +57,16 @@ fn path<A: FromStr + Copy + Into<IpAddr>>(
         (!ip.into().is_unspecified()).then_some(ip)
     };
     // A link-local address can stay unchanged while the routable IPv6 prefix changes.
-    let address = addresses.iter().find_map(|raw| {
-        // SAFETY: the array owns its property list elements.
-        let ip = parse(unsafe { CFType::wrap_under_get_rule(*raw) })?;
-        (!matches!(ip.into(), IpAddr::V6(v6) if v6.is_unicast_link_local())).then_some(ip)
-    })?;
+    let addresses: BTreeSet<_> = addresses
+        .iter()
+        .filter_map(|raw| {
+            // SAFETY: the array owns its property list elements.
+            let ip = parse(unsafe { CFType::wrap_under_get_rule(*raw) })?;
+            (!matches!(ip.into(), IpAddr::V6(v6) if v6.is_unicast_link_local())).then_some(ip)
+        })
+        .collect();
     let router = parse(value(&global, "Router")?)?;
-    Some((interface, Path { router, address }))
+    (!addresses.is_empty()).then_some((interface, Path { router, addresses }))
 }
 
 pub(crate) fn observe() -> Network {
@@ -185,25 +189,31 @@ fn observes_single_and_dual_stack_paths() {
         (CFString::new("Router"), CFString::new("fe80::1%en7")),
     ])
     .into_untyped();
-    let addresses = CFDictionary::from_CFType_pairs(&[(
-        CFString::new("Addresses"),
-        CFArray::from_CFTypes(&[CFString::new("fe80::2%en7"), CFString::new("2001:db8::3")]),
-    )])
-    .into_untyped();
-    let v6 = |key: &str| match key {
-        IPV6 => Some(router.to_CFPropertyList()),
-        "State:/Network/Interface/en7/IPv6" => Some(addresses.to_CFPropertyList()),
-        _ => None,
+    let with_v6 = |ips: &[&str], include_v4: bool| {
+        let addresses = CFDictionary::from_CFType_pairs(&[(
+            CFString::new("Addresses"),
+            CFArray::from_CFTypes(&ips.iter().map(|s| CFString::new(s)).collect::<Vec<_>>()),
+        )])
+        .into_untyped();
+        sample(|key| match key {
+            IPV6 => Some(router.to_CFPropertyList()),
+            "State:/Network/Interface/en7/IPv6" => Some(addresses.to_CFPropertyList()),
+            _ if include_v4 => v4(key),
+            _ => None,
+        })
+        .unwrap()
     };
     let v4_only = sample(v4).unwrap();
-    let v6_only = sample(v6).unwrap();
-    let dual = sample(|key| v4(key).or_else(|| v6(key))).unwrap();
-    assert_eq!(dual.interface, "en7");
-    assert_eq!(dual.ipv4.unwrap().router.octets(), [192, 0, 2, 1]);
-    assert_eq!(dual.ipv4.unwrap().address.octets(), [192, 0, 2, 3]);
-    assert_eq!(dual.ipv6.unwrap().router.to_string(), "fe80::1");
-    assert_eq!(dual.ipv6.unwrap().address.to_string(), "2001:db8::3");
-    assert_eq!(dual.primary_router(), v4_only.primary_router());
-    assert_eq!(v6_only.primary_router(), Some("fe80::1".parse().unwrap()));
+    let v6_only = with_v6(&["2001:db8::3"], false);
+    assert!(v6_only.ipv4.is_none() && v6_only.ipv6.is_some());
+    let dual = |ips: &[&str]| with_v6(ips, true);
+    let both = dual(&["fe80::2%en7", "fd00::2", "2001:db8:1::3"]);
+    assert_eq!(both.interface, "en7");
+    assert!(both.ipv4 == v4_only.ipv4);
+    assert_eq!(both.routers().ipv4.unwrap().octets(), [192, 0, 2, 1]);
+    assert_eq!(both.routers().ipv6.unwrap().to_string(), "fe80::1");
+    assert!(dual(&["fe80::2%en7"]) == v4_only);
+    assert!(dual(&["2001:db8:1::3", "fd00::2"]) == both);
+    assert!(dual(&["fd00::2", "2001:db8:2::3"]) != both);
     assert!(sample(|_| None).is_none());
 }

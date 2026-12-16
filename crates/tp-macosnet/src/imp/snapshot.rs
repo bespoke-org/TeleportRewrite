@@ -137,7 +137,8 @@ mod tests {
             dns_servers: vec!["1.1.1.1".into()],
             physical: Some(PhysicalUplink {
                 interface: "en0".into(),
-                gateway: None,
+                ipv4: None,
+                ipv6: None,
             }),
             dns: Some(DnsBackup {
                 service: "Wi-Fi".into(),
@@ -237,12 +238,20 @@ mod tests {
                 snap,
                 &dir,
                 |_, _| Ok(None),
-                |_, _| Err(tp_contract::error::internal("route add failed")),
+                |_, _| {
+                    use std::os::unix::process::ExitStatusExt;
+                    let output = std::process::Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: vec![],
+                        stderr: b"route: writing to routing socket: File exists".to_vec(),
+                    };
+                    super::super::checked_output(super::super::tools::ROUTE, output).map(drop)
+                },
             )
             .unwrap_err()
             .code
         };
-        assert_eq!(attempt(&mut snap), ErrorCode::Internal);
+        assert_eq!(attempt(&mut snap), ErrorCode::Io);
         let mut retry = load(&dir).unwrap().unwrap();
         assert!(retry.installed_routes.is_empty());
         assert_eq!(attempt(&mut retry), ErrorCode::Conflict);

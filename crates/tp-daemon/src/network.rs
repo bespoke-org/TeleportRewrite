@@ -1,11 +1,13 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use tokio::sync::watch;
+use tp_contract::model::PhysicalUplink;
 
 /// A local address can change without a change of interface or router.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Path<A> {
     pub router: A,
-    pub address: A,
+    pub addresses: BTreeSet<A>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -16,11 +18,12 @@ pub(crate) struct Uplink {
 }
 
 impl Uplink {
-    /// Match the helper's choice of default route for Xray's single outbound interface.
-    pub fn primary_router(&self) -> Option<IpAddr> {
-        self.ipv4
-            .map(|p| IpAddr::V4(p.router))
-            .or_else(|| self.ipv6.map(|p| IpAddr::V6(p.router)))
+    pub fn routers(&self) -> PhysicalUplink {
+        PhysicalUplink {
+            interface: self.interface.clone(),
+            ipv4: self.ipv4.as_ref().map(|p| p.router),
+            ipv6: self.ipv6.as_ref().map(|p| p.router),
+        }
     }
 }
 
