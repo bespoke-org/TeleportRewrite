@@ -15,13 +15,11 @@ fn fresh_and_upgraded_state_is_private() {
     fs::create_dir(&root).unwrap();
     let dir = root.join("teleport");
     // Stop at bind after startup, without leaving a daemon running.
-    let socket = root.join("occupied");
-    fs::write(&socket, "").unwrap();
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_tp-daemon"));
     daemon
         .env("XDG_DATA_HOME", &root)
         .arg("--socket")
-        .arg(&socket);
+        .arg(&root);
     // SAFETY: umask is async-signal-safe and changes only the child process.
     unsafe {
         daemon.pre_exec(|| {

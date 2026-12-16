@@ -2,7 +2,6 @@
 use crate::DaemonConfig;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tp_contract::error::{ErrorBody, ErrorCode};
@@ -13,17 +12,12 @@ impl DaemonConfig {
     /// Prefer the XDG data directory, then HOME, then the temporary directory. A working-directory
     /// default would change with the launch location.
     pub fn default_state_dir() -> PathBuf {
-        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-            if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("teleport");
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.is_empty() {
-                return PathBuf::from(home).join(".local/share/teleport");
-            }
-        }
-        std::env::temp_dir().join("teleport")
+        let env = |key| std::env::var(key).ok().filter(|v| !v.is_empty());
+        env("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+            .unwrap_or_else(std::env::temp_dir)
+            .join("teleport")
     }
 
     pub fn settings_path(&self) -> PathBuf {
@@ -64,18 +58,14 @@ pub(crate) fn lock_directory(path: &Path) -> Result<File, ErrorBody> {
         .custom_flags(libc::O_DIRECTORY)
         .open(path)
         .map_err(|e| file_error(path, e))?;
-    // SAFETY: dir owns the descriptor until the lock is released by closing the file.
-    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(dir);
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::WouldBlock {
-        return Err(tp_contract::error::conflict(format!(
+    match dir.try_lock() {
+        Ok(()) => Ok(dir),
+        Err(fs::TryLockError::WouldBlock) => Err(tp_contract::error::conflict(format!(
             "Another daemon is using {}",
             path.display()
-        )));
+        ))),
+        Err(fs::TryLockError::Error(e)) => Err(file_error(path, e)),
     }
-    Err(file_error(path, error))
 }
 
 /// Existing custom directories may also contain unrelated data. Only the default directory
@@ -223,45 +213,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn custom_directory_keeps_its_mode_and_writes_replace_private_files() {
-        let config = crate::helper::tests::daemon_config("private");
-        let dir = &config.state_dir;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
-        let lock = lock_directory(dir).unwrap();
-        let path = config.active_config_path();
+    fn custom_state_protects_only_daemon_files_and_replaces_xray_atomically() {
+        use std::os::unix::fs::symlink;
+
+        let mut config = crate::helper::tests::daemon_config("private");
+        let root = config.state_dir.clone();
+        let dir = root.join("state");
+        let lock = lock_directory(&dir).unwrap();
+        lock.set_permissions(fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let path = dir.join("xray.json");
         fs::write(&path, "original").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&dir, root.join("alias")).unwrap();
+        config.state_dir = root.join("alias/.");
+        assert!(protect_state(&config, &lock).is_err());
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o644);
+
+        let source = dir.join("subscriptions.json.tmp");
+        fs::write(&source, "local feed").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&source, &config.subscription_file).unwrap();
+        config.state_dir = dir;
         protect_state(&config, &lock).unwrap();
+        assert_eq!(source.metadata().unwrap().mode() & 0o777, 0o644);
         assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o755);
         assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+
         let old = File::open(&path).unwrap();
         config.write_xray_config("replacement").unwrap();
         assert_eq!(std::io::read_to_string(old).unwrap(), "original");
         assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
         assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn migration_leaves_linked_directories_and_subscription_aliases_alone() {
-        use std::os::unix::fs::symlink;
-
-        let mut config = crate::helper::tests::daemon_config("aliases");
-        let root = config.state_dir.clone();
-        let dir = root.join("state");
-        let lock = lock_directory(&dir).unwrap();
-        let source = dir.join("subscriptions.json.tmp");
-        fs::write(&source, "local feed").unwrap();
-        fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
-        symlink(&dir, root.join("alias")).unwrap();
-        config.state_dir = root.join("alias/.");
-        assert!(protect_state(&config, &lock).is_err());
-        assert_eq!(source.metadata().unwrap().mode() & 0o777, 0o644);
-
-        config.state_dir = dir;
-        symlink(&source, &config.subscription_file).unwrap();
-        protect_state(&config, &lock).unwrap();
-        assert_eq!(source.metadata().unwrap().mode() & 0o777, 0o644);
         fs::remove_dir_all(root).unwrap();
     }
 

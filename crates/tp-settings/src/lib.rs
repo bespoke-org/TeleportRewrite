@@ -15,7 +15,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
+use tp_contract::error::{bad_request, internal, ErrorBody, ErrorCode};
 use tp_contract::model::{LogLevel, NodeId, SettingsPatch, SettingsView};
 
 /// On-disk representation. The fields correspond to SettingsView, but the persistence type can evolve
@@ -105,14 +105,9 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), ErrorBody> {
             )
         })?;
 
-    let json = serde_json::to_string_pretty(settings).map_err(|err| {
-        ErrorBody::new(
-            ErrorCode::Internal,
-            format!("Failed to serialize settings: {err}"),
-        )
-    })?;
-
-    write_private(path, |file| file.write_all(json.as_bytes()))
+    let bytes = serde_json::to_vec_pretty(settings)
+        .map_err(|err| internal(format!("Failed to serialize settings: {err}")))?;
+    write_private(path, |file| file.write_all(&bytes))
         .map_err(|err| io_error("Failed to save settings file", path, &err))
 }
 
@@ -122,15 +117,12 @@ pub fn write_private(
     write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
     // Exclusive creation also handles concurrent writers and leftovers from interrupted writes.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
     let mut attempt = 0;
     let (tmp, mut file) = loop {
         let tmp = path.with_extension(format!("teleport-{attempt}.tmp"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-        {
+        match options.open(&tmp) {
             Ok(file) => break (tmp, file),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
             Err(err) => return Err(err),
