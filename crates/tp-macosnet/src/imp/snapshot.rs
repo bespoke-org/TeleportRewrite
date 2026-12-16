@@ -219,6 +219,36 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn failed_first_ipv6_route_cannot_be_retried_as_an_empty_commit() {
+        use tp_contract::error::ErrorCode;
+
+        let dir = temp_state_dir("failed-ipv6");
+        let mut snap = sample();
+        snap.installed_routes.clear();
+        snap.dns = None;
+        snap.pending_routes[0].destination = Cidr::parse("::/0").unwrap();
+        snap.pending_routes[0].via = RouteVia::ScopedGateway {
+            addr: "fe80::1".parse().unwrap(),
+            interface: "en0".into(),
+        };
+        let attempt = |snap: &mut Snapshot| {
+            super::super::install_routes(
+                snap,
+                &dir,
+                |_, _| Ok(None),
+                |_, _| Err(tp_contract::error::internal("route add failed")),
+            )
+            .unwrap_err()
+            .code
+        };
+        assert_eq!(attempt(&mut snap), ErrorCode::Internal);
+        let mut retry = load(&dir).unwrap().unwrap();
+        assert!(retry.installed_routes.is_empty());
+        assert_eq!(attempt(&mut retry), ErrorCode::Conflict);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// If the second add fails, recovery knows about the first and leaves a pre-existing route alone.
     #[test]
     fn partial_route_installation_records_only_owned_routes() {

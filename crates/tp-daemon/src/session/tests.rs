@@ -228,6 +228,13 @@ sys.exit(1)
             args.addresses,
             ["198.18.0.1/15", "fd65:6c65:706f:7274::1/128"]
         );
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(self.config.active_config_path()).unwrap())
+                .unwrap();
+        assert_eq!(
+            config["inbounds"][0]["settings"]["gateway"],
+            serde_json::json!(args.addresses)
+        );
         write_response_frame(
             &mut stream,
             &Reply::TunUp {
@@ -368,10 +375,6 @@ async fn tun_resolves_the_server_before_committing_dns() {
         f.wait_for(Stage::Disconnected).await;
         f.finish().await;
 
-        assert_eq!(
-            config["inbounds"][0]["settings"]["gateway"][1],
-            "fd65:6c65:706f:7274::1/128"
-        );
         let server = &config["outbounds"][0];
         assert_eq!(server["settings"]["servers"][0]["address"], "localhost");
         assert_eq!(

@@ -248,6 +248,10 @@ fn install_routes(
     existing: impl Fn(&Cidr, &RouteVia) -> Result<Option<RouteVia>, ErrorBody>,
     mut add: impl FnMut(&Cidr, &RouteVia) -> Result<(), ErrorBody>,
 ) -> Result<(), ErrorBody> {
+    // A failed first add leaves no installed routes and consumes the pending list.
+    if snap.pending_routes.is_empty() {
+        return Err(conflict("No pending routes to commit"));
+    }
     let optional_probe = |route: &InstalledRoute| {
         route.destination.addr.is_ipv4() && matches!(route.via, RouteVia::ScopedGateway { .. })
     };
