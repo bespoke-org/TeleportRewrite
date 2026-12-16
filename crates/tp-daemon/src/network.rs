@@ -1,19 +1,27 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tokio::sync::watch;
 
-/// The primary path macOS reports for traffic outside the tunnel.
-///
-/// Xray binds outbound sockets to `interface`. Bypass routes send traffic
-/// to the VPN server through `router`. The local `address` is part of the
-/// comparison because DHCP can assign a new IP without changing either.
-///
-/// An uplink alone does not establish that the VPN server is reachable.
+/// A local address can change without a change of interface or router.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Path<A> {
+    pub router: A,
+    pub address: A,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Uplink {
     pub interface: String,
-    pub router: IpAddr,
-    pub address: IpAddr,
-    pub secondary_ipv6: Option<(IpAddr, IpAddr)>,
+    pub ipv4: Option<Path<Ipv4Addr>>,
+    pub ipv6: Option<Path<Ipv6Addr>>,
+}
+
+impl Uplink {
+    /// Match the helper's choice of default route for Xray's single outbound interface.
+    pub fn primary_router(&self) -> Option<IpAddr> {
+        self.ipv4
+            .map(|p| IpAddr::V4(p.router))
+            .or_else(|| self.ipv6.map(|p| IpAddr::V6(p.router)))
+    }
 }
 
 #[derive(Clone, Default)]

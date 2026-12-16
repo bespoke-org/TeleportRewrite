@@ -1,4 +1,4 @@
-use super::{update, Network, Uplink};
+use super::{update, Network, Path, Uplink};
 use core_foundation::{
     array::CFArray,
     base::{CFType, TCFType},
@@ -8,6 +8,7 @@ use core_foundation::{
     string::CFString,
 };
 use std::net::IpAddr;
+use std::str::FromStr;
 use std::time::Duration;
 use system_configuration::dynamic_store::{SCDynamicStoreBuilder, SCDynamicStoreCallBackContext};
 use tokio::sync::watch;
@@ -26,19 +27,23 @@ fn string(value: CFType) -> Option<String> {
 }
 
 fn sample(read: impl Fn(&str) -> Option<CFPropertyList>) -> Option<Uplink> {
-    let v6 = path(&read, "IPv6");
-    let Some(mut primary) = path(&read, "IPv4") else {
-        return v6;
-    };
-    primary.secondary_ipv6 = v6
-        .filter(|v| v.interface == primary.interface)
-        .map(|v| (v.router, v.address));
-    Some(primary)
+    let (v4_interface, ipv4) = path(&read, IPV4).unzip();
+    let (v6_interface, ipv6) = path(&read, IPV6).unzip();
+    // Xray binds both families to one interface. Follow the helper's IPv4-first choice.
+    let ipv6 = ipv6.filter(|_| v4_interface.is_none() || v4_interface == v6_interface);
+    Some(Uplink {
+        interface: v4_interface.or(v6_interface)?,
+        ipv4,
+        ipv6,
+    })
 }
 
-fn path(read: impl Fn(&str) -> Option<CFPropertyList>, family: &str) -> Option<Uplink> {
-    let global =
-        read(&format!("State:/Network/Global/{family}"))?.downcast_into::<CFDictionary>()?;
+fn path<A: FromStr + Copy + Into<IpAddr>>(
+    read: &impl Fn(&str) -> Option<CFPropertyList>,
+    key: &str,
+) -> Option<(String, Path<A>)> {
+    let global = read(key)?.downcast_into::<CFDictionary>()?;
+    let family = key.rsplit('/').next()?;
     let interface = string(value(&global, "PrimaryInterface")?)?;
     if interface.starts_with("utun") || interface == "lo0" {
         return None;
@@ -46,20 +51,18 @@ fn path(read: impl Fn(&str) -> Option<CFPropertyList>, family: &str) -> Option<U
     let key = format!("State:/Network/Interface/{interface}/{family}");
     let details = read(&key)?.downcast_into::<CFDictionary>()?;
     let addresses = value(&details, "Addresses")?.downcast_into::<CFArray>()?;
-    let parse = |raw: CFType| string(raw)?.split('%').next()?.parse::<IpAddr>().ok();
+    let parse = |raw: CFType| {
+        let ip = string(raw)?.split('%').next()?.parse::<A>().ok()?;
+        (!ip.into().is_unspecified()).then_some(ip)
+    };
     // A link-local address can stay unchanged while the routable IPv6 prefix changes.
     let address = addresses.iter().find_map(|raw| {
         // SAFETY: the array owns its property list elements.
         let ip = parse(unsafe { CFType::wrap_under_get_rule(*raw) })?;
-        (!matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())).then_some(ip)
+        (!matches!(ip.into(), IpAddr::V6(v6) if v6.is_unicast_link_local())).then_some(ip)
     })?;
-    let uplink = Uplink {
-        interface,
-        router: parse(value(&global, "Router")?)?,
-        secondary_ipv6: None,
-        address,
-    };
-    (!uplink.router.is_unspecified() && !uplink.address.is_unspecified()).then_some(uplink)
+    let router = parse(value(&global, "Router")?)?;
+    Some((interface, Path { router, address }))
 }
 
 pub(crate) fn observe() -> Network {
@@ -192,15 +195,15 @@ fn observes_single_and_dual_stack_paths() {
         "State:/Network/Interface/en7/IPv6" => Some(addresses.to_CFPropertyList()),
         _ => None,
     };
-    let path = sample(v4).unwrap();
-    assert_eq!(path.interface, "en7");
-    assert_eq!(path.router, IpAddr::from([192, 0, 2, 1]));
-    assert_eq!(path.address, IpAddr::from([192, 0, 2, 3]));
-    let only = sample(v6).unwrap();
-    assert_eq!(only.router.to_string(), "fe80::1");
-    assert_eq!(only.address.to_string(), "2001:db8::3");
+    let v4_only = sample(v4).unwrap();
+    let v6_only = sample(v6).unwrap();
     let dual = sample(|key| v4(key).or_else(|| v6(key))).unwrap();
-    assert_eq!(dual.router, path.router);
-    assert_eq!(dual.secondary_ipv6, Some((only.router, only.address)));
+    assert_eq!(dual.interface, "en7");
+    assert_eq!(dual.ipv4.unwrap().router.octets(), [192, 0, 2, 1]);
+    assert_eq!(dual.ipv4.unwrap().address.octets(), [192, 0, 2, 3]);
+    assert_eq!(dual.ipv6.unwrap().router.to_string(), "fe80::1");
+    assert_eq!(dual.ipv6.unwrap().address.to_string(), "2001:db8::3");
+    assert_eq!(dual.primary_router(), v4_only.primary_router());
+    assert_eq!(v6_only.primary_router(), Some("fe80::1".parse().unwrap()));
     assert!(sample(|_| None).is_none());
 }

@@ -19,15 +19,17 @@ use tp_ipc::Client;
 use crate::helper::tests::{
     accept_status, daemon_config, read_request_frame, send_fd, write_response_frame,
 };
-use crate::network::{update, Network, Uplink};
+use crate::network::{update, Network, Path, Uplink};
 use crate::{Daemon, DaemonConfig};
 
 fn wifi() -> Uplink {
     Uplink {
         interface: "en0".into(),
-        secondary_ipv6: None,
-        router: "192.0.2.1".parse().unwrap(),
-        address: "192.0.2.2".parse().unwrap(),
+        ipv4: Some(Path {
+            router: [192, 0, 2, 1].into(),
+            address: [192, 0, 2, 2].into(),
+        }),
+        ipv6: None,
     }
 }
 
@@ -212,8 +214,8 @@ sys.exit(1)
         write_response_frame(
             &mut stream,
             &Reply::PhysicalUplink {
+                gateway: uplink.primary_router(),
                 interface: uplink.interface,
-                gateway: Some(uplink.router),
             },
         )
         .await;
@@ -706,13 +708,22 @@ fn only_a_changed_uplink_advances_the_network_revision() {
     let (tx, rx) = watch::channel(Some(wifi()));
     update(&tx, Some(wifi()));
     assert!(!rx.has_changed().unwrap());
-    update(
-        &tx,
-        Some(Uplink {
-            address: [192, 0, 2, 4].into(),
-            ..wifi()
-        }),
-    );
+    let mut changed = wifi();
+    changed.ipv4.as_mut().unwrap().address = [192, 0, 2, 4].into();
+    update(&tx, Some(changed));
+    assert!(rx.has_changed().unwrap());
+}
+
+#[test]
+fn ipv6_router_change_advances_the_revision_with_unchanged_ipv4() {
+    let mut dual = wifi();
+    dual.ipv6 = Some(Path {
+        router: "fe80::1".parse().unwrap(),
+        address: "2001:db8::2".parse().unwrap(),
+    });
+    let (tx, rx) = watch::channel(Some(dual.clone()));
+    dual.ipv6.as_mut().unwrap().router = "fe80::2".parse().unwrap();
+    update(&tx, Some(dual));
     assert!(rx.has_changed().unwrap());
 }
 
@@ -856,18 +867,14 @@ async fn loss_during_commit_rolls_back_before_replacing_and_disconnect_wins() {
 #[tokio::test]
 async fn route_discovery_retries_are_bounded_and_leave_the_actual_error() {
     Fixture::recovery("retry-route", async |f, old, _tunnel| {
-        update(
-            &f.network,
-            Some(Uplink {
-                router: [192, 0, 2, 22].into(),
-                ..wifi()
-            }),
-        );
+        let mut changed = wifi();
+        changed.ipv4.as_mut().unwrap().router = [192, 0, 2, 22].into();
+        update(&f.network, Some(changed));
         f.release(old).await;
         // Same interface, but the kernel still has the previous gateway.
         f.reject_route(Reply::PhysicalUplink {
             interface: wifi().interface,
-            gateway: Some(wifi().router),
+            gateway: wifi().primary_router(),
         })
         .await;
         for _ in 0..2 {
@@ -907,7 +914,7 @@ async fn stale_or_incomplete_default_route_never_reaches_tun_up() {
 
         update(&f.network, Some(ethernet()));
         f.release(old).await;
-        for (interface, gateway) in [("en0", Some(wifi().router)), ("en1", None)] {
+        for (interface, gateway) in [("en0", wifi().primary_router()), ("en1", None)] {
             f.reject_route(Reply::PhysicalUplink {
                 interface: interface.into(),
                 gateway,

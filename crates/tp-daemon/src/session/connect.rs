@@ -259,9 +259,9 @@ impl Session {
                 let proxy = proxy_routes(&selected, endpoint).await?;
                 let mut helper = HelperClient::connect_for_tun(&self.tun.socket).await?;
                 let (interface, gateway) = helper.discover_physical().await?;
-                if expected
-                    .is_some_and(|path| path.interface != interface || gateway != Some(path.router))
-                {
+                if expected.is_some_and(|path| {
+                    path.interface != interface || gateway != path.primary_router()
+                }) {
                     return Err(ErrorBody::new(
                         ErrorCode::DatapathUnavailable,
                         "The default route does not match the current network",
