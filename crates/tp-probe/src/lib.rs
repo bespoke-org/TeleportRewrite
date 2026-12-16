@@ -142,7 +142,10 @@ impl Prober {
         if plan.targets.is_empty() {
             return Err(bad_request("No nodes to probe"));
         }
-        tokio::fs::create_dir_all(&plan.working_dir)
+        tokio::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&plan.working_dir)
             .await
             .map_err(|e| {
                 ErrorBody::new(

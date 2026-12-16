@@ -637,6 +637,8 @@ async fn probe_reports_xray_diagnostic_for_config_on_stdin() {
             .contains("unknown-probe-protocol")),
         "{detail}"
     );
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
     std::fs::remove_dir(dir).expect("a failed probe must leave the working directory empty");
 }
 

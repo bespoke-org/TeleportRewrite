@@ -1,9 +1,8 @@
 //! Paths, the daemon directory lock and on-disk representations.
 use crate::DaemonConfig;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::NodeId;
@@ -16,12 +15,12 @@ impl DaemonConfig {
     pub fn active_config_path(&self) -> PathBuf {
         self.state_dir.join("xray.json")
     }
-    // TODO: Write xray.json atomically with mode 0600 in a private state directory.
     pub(crate) fn write_xray_config(&self, json: &str) -> Result<(), ErrorBody> {
         let path = self.active_config_path();
         // Bootstrap already created and locked the directory. Finish this small write in
         // the session task so a cancelled startup cannot overwrite the next node's config.
-        fs::write(&path, json).map_err(|e| file_error(&path, e))
+        tp_settings::write_private(&path, |file| file.write_all(json.as_bytes()))
+            .map_err(|e| file_error(&path, e))
     }
 
     /// File for manually imported nodes from Request::ImportNodes.
@@ -38,20 +37,20 @@ impl DaemonConfig {
 
 /// Hold this descriptor for the daemon's lifetime so two daemons cannot use the same state.
 pub(crate) fn lock_directory(path: &Path) -> Result<File, ErrorBody> {
-    fs::create_dir_all(path).map_err(|e| file_error(path, e))?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| file_error(path, e))?;
     let dir = File::open(path).map_err(|e| file_error(path, e))?;
-    // SAFETY: dir owns the descriptor until the lock is released by closing the file.
-    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(dir);
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::WouldBlock {
-        return Err(tp_contract::error::conflict(format!(
+    match dir.try_lock() {
+        Ok(()) => Ok(dir),
+        Err(fs::TryLockError::WouldBlock) => Err(tp_contract::error::conflict(format!(
             "Another daemon is using {}",
             path.display()
-        )));
+        ))),
+        Err(fs::TryLockError::Error(e)) => Err(file_error(path, e)),
     }
-    Err(file_error(path, error))
 }
 
 /// Keep the first occurrence of each ID and report only what this request inserted.
@@ -93,27 +92,35 @@ pub(crate) fn write_json(
     path: &Path,
     value: &(impl serde::Serialize + ?Sized),
 ) -> Result<(), ErrorBody> {
-    let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| {
         tp_contract::error::internal(format!("Could not encode {}: {e}", path.display()))
     })?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| file_error(&tmp, e))?;
-    let result = file.write_all(&bytes).and_then(|_| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result.map_err(|e| file_error(path, e))
+    tp_settings::write_private(path, |file| file.write_all(&bytes)).map_err(|e| file_error(path, e))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_state_is_private_and_xray_replacement_is_atomic() {
+        use std::os::unix::fs::MetadataExt;
+
+        let mut config = crate::helper::tests::daemon_config("private");
+        let root = config.state_dir.clone();
+        config.state_dir = root.join("state");
+        let dir = lock_directory(&config.state_dir).unwrap();
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+
+        let path = config.active_config_path();
+        config.write_xray_config("original").unwrap();
+        let old = File::open(&path).unwrap();
+        config.write_xray_config("replacement").unwrap();
+        assert_eq!(std::io::read_to_string(old).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// Build nodes with the production parser so fixture shapes stay current.
     fn parsed(host: &str) -> ParsedNode {
