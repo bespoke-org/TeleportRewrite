@@ -37,7 +37,7 @@ struct DestinationPicker: View {
             browsing.toggle()
         } label: {
             HStack {
-                Text(verbatim: title).lineLimit(1)
+                NodeName(text: title)
                 Spacer()
                 if model.pendingChange != nil || model.status.stage == .connecting
                     || model.status.stage == .disconnecting
@@ -154,7 +154,6 @@ private struct DestinationMenu: View {
                                     selected: node.id == selectedID,
                                     probe: probes[node.id]
                                 )
-                                .truncationMode(duplicate ? .middle : .tail)
                             }
                             .buttonStyle(.menuRow(height: rowHeight))
                             .onHover { if $0 { expanded = nil } }
@@ -231,18 +230,75 @@ private struct DestinationMenu: View {
 
     private func row(_ label: String, selected: Bool, probe: ProbeResult?) -> some View {
         HStack(spacing: 8) {
-            Text(verbatim: label).lineLimit(1)
-            if selected {
-                Image(systemName: "checkmark").font(.caption.weight(.semibold))
-                    .fixedSize()
-                    .accessibilityHidden(true)
+            HStack(spacing: 8) {
+                NodeName(text: label)
+                if selected {
+                    Image(systemName: "checkmark").font(.caption.weight(.semibold))
+                        .fixedSize()
+                        .accessibilityHidden(true)
+                }
             }
-            Spacer(minLength: 0)
-            MenuDetail(text: probe?.label ?? "")
-                .frame(width: 48, alignment: .trailing)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let probe {
+                MenuDetail(text: probe.label)
+                    .fixedSize()
+            }
         }
         .padding(.horizontal, 12)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct NodeName: View {
+    let text: String
+    @Environment(\.isMenuRowHovered) private var hovered
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var textWidth: CGFloat = 0
+    @State private var visibleWidth: CGFloat = 0
+
+    var body: some View {
+        let label = Text(verbatim: text)
+        let overflow = max(0, textWidth - visibleWidth)
+        let scrolling = hovered && !reduceMotion && overflow > 0
+        ViewThatFits(in: .horizontal) {
+            label
+            label.fixedSize()
+                .onGeometryChange(for: CGFloat.self, of: \.size.width) { textWidth = $0 }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self, of: \.size.width) { visibleWidth = $0 }
+                .keyframeAnimator(initialValue: CGFloat.zero, repeating: scrolling) {
+                    view, offset in
+                    view.offset(x: -offset)
+                        .mask(Self.fade(left: offset, right: overflow - offset))
+                } keyframes: { _ in
+                    let duration = overflow / 62
+                    LinearKeyframe(0, duration: 0.45)
+                    LinearKeyframe(overflow, duration: duration)
+                    LinearKeyframe(overflow, duration: 1)
+                    LinearKeyframe(0, duration: duration)
+                }
+                // Reset immediately when the pointer leaves, even mid-cycle.
+                .id(scrolling)
+                .help(reduceMotion ? text : "")
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+    }
+
+    private nonisolated static func fade(left: CGFloat, right: CGFloat) -> LinearGradient {
+        func edge(_ hidden: CGFloat) -> Color {
+            .black.opacity(1 - min(1, max(0, hidden / 12)))
+        }
+        return LinearGradient(
+            stops: [
+                .init(color: edge(left), location: 0),
+                .init(color: .black, location: 0.1),
+                .init(color: .black, location: 0.9),
+                .init(color: edge(right), location: 1),
+            ],
+            startPoint: .leading, endPoint: .trailing
+        )
     }
 }
 

@@ -1,5 +1,9 @@
 import SwiftUI
 
+extension EnvironmentValues {
+    @Entry var isMenuRowHovered = false
+}
+
 struct MenuRowHighlight: ViewModifier {
     let isPressed: Bool
     let foreground: Color
@@ -9,6 +13,7 @@ struct MenuRowHighlight: ViewModifier {
     func body(content: Content) -> some View {
         let highlighted = isEnabled && (isHovered || isPressed)
         content
+            .environment(\.isMenuRowHovered, isEnabled && isHovered)
             .foregroundStyle(foreground, Color.secondary)
             .background {
                 if highlighted {
