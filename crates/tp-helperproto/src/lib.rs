@@ -22,21 +22,21 @@
 #[cfg(target_os = "macos")]
 pub mod ready;
 
-use std::net::IpAddr;
-
 use serde::{Deserialize, Serialize};
 
 use tp_contract::error::{bad_request, ErrorBody};
+use tp_contract::model::PhysicalUplink;
 use tp_contract::MAX_FRAME_BYTES;
 
 /// Helper protocol version, independent of the daemon's PROTOCOL_VERSION.
-/// Version 3 ties unclaimed TunUp sessions to their socket and defers all route changes to CommitRoutes.
-pub const HELPER_PROTOCOL_VERSION: u32 = 3;
+/// Version 4 checks both default routers between DiscoverPhysical and TunUp.
+pub const HELPER_PROTOCOL_VERSION: u32 = 4;
 
 /// Wire arguments for TunUp mirror tp_macosnet::model::TunRequest. helperproto does not depend on
 /// tp-macosnet; helperd maps between them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunUpArgs {
+    pub physical: PhysicalUplink,
     pub addresses: Vec<String>,
     pub mtu: u16,
     /// Install via the physical gateway before the default routes at commit.
@@ -105,13 +105,7 @@ pub enum Response {
     RestoreStale {
         interface: Option<String>,
     },
-    /// Physical interface and gateway from route -n get default.
-    /// An interface route can legitimately omit the gateway. Failure to find a default route is a
-    /// Response::Error.
-    PhysicalUplink {
-        interface: String,
-        gateway: Option<IpAddr>,
-    },
+    PhysicalUplink(PhysicalUplink),
     /// Structured helper error response.
     /// The connection handler wraps dispatch failures in a single error response to preserve
     /// ErrorBody's code and message. This lets a client distinguish a missing session from
@@ -186,9 +180,18 @@ fn frame_too_big(len: usize) -> ErrorBody {
 mod tests {
     use super::*;
 
+    fn physical() -> PhysicalUplink {
+        PhysicalUplink {
+            interface: "en7".into(),
+            ipv4: Some("192.0.2.1".parse().unwrap()),
+            ipv6: Some("fe80::1".parse().unwrap()),
+        }
+    }
+
     fn tun_up() -> Request {
         Request::TunUp {
             args: TunUpArgs {
+                physical: physical(),
                 addresses: vec!["198.18.0.1/15".into()],
                 mtu: 1420,
                 bypass_routes: vec!["192.168.1.0/24".into()],
@@ -250,14 +253,7 @@ mod tests {
                 interface: Some("utun4".into()),
             },
             Response::RestoreStale { interface: None },
-            Response::PhysicalUplink {
-                interface: "en0".into(),
-                gateway: None,
-            },
-            Response::PhysicalUplink {
-                interface: "en7".into(),
-                gateway: Some("192.168.1.1".parse().unwrap()),
-            },
+            Response::PhysicalUplink(physical()),
             // Preserve error codes and messages across a round trip so clients can distinguish
             // dispatch failures.
             Response::Error {

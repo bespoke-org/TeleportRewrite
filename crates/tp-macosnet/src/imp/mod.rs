@@ -15,7 +15,7 @@ use std::os::fd::{IntoRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Mutex;
 
-use tp_contract::error::{bad_request, conflict, internal, not_found, ErrorBody, ErrorCode};
+use tp_contract::error::{conflict, internal, not_found, ErrorBody, ErrorCode};
 
 use crate::model::{
     Cidr, DnsBackup, InstalledRoute, RouteVia, SessionState, Snapshot, TunRequest, TunSession,
@@ -43,7 +43,13 @@ pub(crate) fn run(program: &str, args: &[String]) -> Result<String, ErrorBody> {
         .args(args)
         .output()
         .map_err(|e| ErrorBody::new(ErrorCode::Io, format!("Failed to execute {program}: {e}")))?;
-    if !output.status.success() {
+    checked_output(program, output)
+}
+
+fn checked_output(program: &str, output: std::process::Output) -> Result<String, ErrorBody> {
+    // Both tools can report a failed routing socket write or table dump and exit zero.
+    let diagnostic = matches!(program, tools::ROUTE | tools::NETSTAT) && !output.stderr.is_empty();
+    if !output.status.success() || diagnostic {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(ErrorBody::new(
             ErrorCode::Io,
@@ -74,7 +80,7 @@ struct ActiveSession {
 
 static ACTIVE: Mutex<Option<ActiveSession>> = Mutex::new(None);
 
-/// Find the physical uplink interface and optional gateway from the default route.
+/// Find the physical interface and its default routers.
 ///
 /// Run a read-only route query and propagate failures, such as a missing default route. Guessing an
 /// interface name could bind direct traffic to the wrong interface.
@@ -99,11 +105,12 @@ pub(crate) fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
     let defaults = validate::parse_cidrs(&req.default_routes)?;
 
     let physical = route::discover_physical()?;
-    let gateway = physical.gateway.ok_or_else(|| {
-        route::unavailable(bad_request(
-            "physical uplink has no default gateway for bypass routes",
-        ))
-    })?;
+    if physical != req.physical {
+        return Err(route::unavailable(ErrorBody::new(
+            ErrorCode::DatapathUnavailable,
+            "The default routes changed during tunnel setup",
+        )));
+    }
 
     let (fd, interface) = utun::create()?;
 
@@ -111,13 +118,26 @@ pub(crate) fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
         netif::configure_address(&interface, addr, req.mtu)?;
     }
     let mut pending_routes = Vec::new();
-    for destination in bypass {
-        let via = RouteVia::Gateway { addr: gateway };
-        pending_routes.push(InstalledRoute {
-            destination,
-            via,
-            replaced: None,
-        });
+    if let Some(addr) = physical.ipv4 {
+        for destination in bypass.into_iter().filter(|d| d.addr.is_ipv4()) {
+            pending_routes.push(InstalledRoute {
+                destination,
+                via: RouteVia::Gateway { addr: addr.into() },
+                replaced: None,
+            });
+        }
+    }
+    let scoped = |destination, addr| InstalledRoute {
+        destination,
+        via: RouteVia::ScopedGateway {
+            addr,
+            interface: physical.interface.clone(),
+        },
+        replaced: None,
+    };
+    // Keep Xray's interface-bound sockets on the uplink before covering both defaults.
+    if let Some(addr) = physical.ipv6 {
+        pending_routes.push(scoped(Cidr::parse("::/0")?, addr.into()));
     }
     for destination in defaults {
         let via = RouteVia::Interface {
@@ -130,17 +150,10 @@ pub(crate) fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
         });
     }
 
-    // The two tunnel routes hide the physical default even from IP_BOUND_IF sockets.
-    // One interface-scoped default covers every probe without bypassing the tunnel for
-    // ordinary connections to those addresses.
-    pending_routes.push(InstalledRoute {
-        destination: Cidr::parse("0.0.0.0/0")?,
-        via: RouteVia::ScopedGateway {
-            addr: gateway,
-            interface: physical.interface.clone(),
-        },
-        replaced: None,
-    });
+    // The optional IPv4 probe route must be last for install_routes.
+    if let Some(addr) = physical.ipv4 {
+        pending_routes.push(scoped(Cidr::parse("0.0.0.0/0")?, addr.into()));
+    }
 
     let id = new_session_id();
     let snap = Snapshot {
@@ -212,6 +225,13 @@ pub(crate) fn commit_routes(session: &TunSession) -> Result<(), ErrorBody> {
         .physical
         .as_ref()
         .ok_or_else(|| not_found("missing physical uplink in snapshot"))?;
+    if snap
+        .pending_routes
+        .iter()
+        .any(|r| r.destination.addr.is_ipv6() && r.destination.prefix == 1)
+    {
+        route::check_ipv6_routes(&snap.interface)?;
+    }
     let backup = dns::backup(&physical.interface)?;
 
     install_routes(&mut snap, dir, route::existing_route, route::add)?;
@@ -232,12 +252,19 @@ fn install_routes(
     existing: impl Fn(&Cidr, &RouteVia) -> Result<Option<RouteVia>, ErrorBody>,
     mut add: impl FnMut(&Cidr, &RouteVia) -> Result<(), ErrorBody>,
 ) -> Result<(), ErrorBody> {
+    // A failed first add leaves no installed routes and consumes the pending list.
+    if snap.pending_routes.is_empty() {
+        return Err(conflict("No pending routes to commit"));
+    }
+    let optional_probe = |route: &InstalledRoute| {
+        route.destination.addr.is_ipv4() && matches!(route.via, RouteVia::ScopedGateway { .. })
+    };
     for route in std::mem::take(&mut snap.pending_routes) {
         match existing(&route.destination, &route.via) {
             Ok(None) => snap.installed_routes.push(route),
             Ok(Some(via)) if via == route.via => {} // Already usable and owned by someone else.
             // Leave an optional probe route alone if its ownership is uncertain.
-            _ if matches!(route.via, RouteVia::ScopedGateway { .. }) => {}
+            _ if optional_probe(&route) => {}
             Err(error) => return Err(error),
             Ok(Some(_)) => {
                 // TODO: Support automatic handoff from another VPN or proxy on Connect.
@@ -253,14 +280,11 @@ fn install_routes(
     snapshot::save(snap, dir)?;
     for (index, route) in snap.installed_routes.iter().enumerate() {
         if let Err(error) = add(&route.destination, &route.via) {
-            if !matches!(route.via, RouteVia::ScopedGateway { .. }) {
-                return Err(error);
-            }
-            // The optional probe route is always last. Never tear down a working
-            // tunnel or claim a route installed by a concurrent network change.
+            // Never claim a route installed by a concurrent network change.
+            let optional = optional_probe(route);
             snap.installed_routes.truncate(index);
             snapshot::save(snap, dir)?;
-            break;
+            return if optional { Ok(()) } else { Err(error) };
         }
     }
     Ok(())

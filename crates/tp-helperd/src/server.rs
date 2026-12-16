@@ -366,6 +366,11 @@ mod tests {
             interface: "utun4".into(),
         };
         let args = tp_helperproto::TunUpArgs {
+            physical: tp_contract::model::PhysicalUplink {
+                interface: "en0".into(),
+                ipv4: Some([192, 0, 2, 1].into()),
+                ipv6: None,
+            },
             addresses: vec![],
             mtu: 1420,
             bypass_routes: vec![],

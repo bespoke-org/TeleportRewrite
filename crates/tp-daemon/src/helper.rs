@@ -169,9 +169,9 @@ impl HelperClient {
     /// the wrong uplink.
     pub async fn discover_physical(
         &mut self,
-    ) -> Result<(String, Option<std::net::IpAddr>), ErrorBody> {
+    ) -> Result<tp_contract::model::PhysicalUplink, ErrorBody> {
         match self.exchange(Request::DiscoverPhysical).await? {
-            Response::PhysicalUplink { interface, gateway } => Ok((interface, gateway)),
+            Response::PhysicalUplink(uplink) => Ok(uplink),
             other => Err(unexpected_response("DiscoverPhysical", &other)),
         }
     }
@@ -640,6 +640,11 @@ pub(crate) mod tests {
         };
         let error = client
             .tun_up(TunUpArgs {
+                physical: tp_contract::model::PhysicalUplink {
+                    interface: "en0".into(),
+                    ipv4: Some([192, 0, 2, 1].into()),
+                    ipv6: None,
+                },
                 addresses: vec!["198.18.0.1/15".into()],
                 mtu: 1420,
                 bypass_routes: Vec::new(),

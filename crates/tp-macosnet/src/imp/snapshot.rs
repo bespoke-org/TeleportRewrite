@@ -137,7 +137,8 @@ mod tests {
             dns_servers: vec!["1.1.1.1".into()],
             physical: Some(PhysicalUplink {
                 interface: "en0".into(),
-                gateway: None,
+                ipv4: None,
+                ipv6: None,
             }),
             dns: Some(DnsBackup {
                 service: "Wi-Fi".into(),
@@ -219,6 +220,44 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn failed_first_ipv6_route_cannot_be_retried_as_an_empty_commit() {
+        use tp_contract::error::ErrorCode;
+
+        let dir = temp_state_dir("failed-ipv6");
+        let mut snap = sample();
+        snap.installed_routes.clear();
+        snap.dns = None;
+        snap.pending_routes[0].destination = Cidr::parse("::/0").unwrap();
+        snap.pending_routes[0].via = RouteVia::ScopedGateway {
+            addr: "fe80::1".parse().unwrap(),
+            interface: "en0".into(),
+        };
+        let attempt = |snap: &mut Snapshot| {
+            super::super::install_routes(
+                snap,
+                &dir,
+                |_, _| Ok(None),
+                |_, _| {
+                    use std::os::unix::process::ExitStatusExt;
+                    let output = std::process::Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: vec![],
+                        stderr: b"route: writing to routing socket: File exists".to_vec(),
+                    };
+                    super::super::checked_output(super::super::tools::ROUTE, output).map(drop)
+                },
+            )
+            .unwrap_err()
+            .code
+        };
+        assert_eq!(attempt(&mut snap), ErrorCode::Io);
+        let mut retry = load(&dir).unwrap().unwrap();
+        assert!(retry.installed_routes.is_empty());
+        assert_eq!(attempt(&mut retry), ErrorCode::Conflict);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// If the second add fails, recovery knows about the first and leaves a pre-existing route alone.
     #[test]
     fn partial_route_installation_records_only_owned_routes() {
@@ -251,6 +290,7 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(attempted, [routes[1].destination, routes[2].destination]);
+        assert_eq!(load(&dir).unwrap().unwrap().installed_routes, routes[1..2]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

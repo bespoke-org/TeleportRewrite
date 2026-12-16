@@ -5,6 +5,14 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Kernel default routers on the single interface used by Xray and the helper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicalUplink {
+    pub interface: String,
+    pub ipv4: Option<std::net::Ipv4Addr>,
+    pub ipv6: Option<std::net::Ipv6Addr>,
+}
+
 /// Stable node ID. A subscription refresh can reorder nodes, so an index would no longer identify the same
 /// server.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
