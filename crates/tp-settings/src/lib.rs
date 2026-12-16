@@ -12,8 +12,7 @@
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
@@ -113,21 +112,19 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), ErrorBody> {
         )
     })?;
 
-    write_private(path, json.as_bytes())
+    write_private(path, |file| file.write_all(json.as_bytes()))
         .map_err(|err| io_error("Failed to save settings file", path, &err))
 }
 
 /// Replace a daemon state file without exposing partial contents or reusing an old inode.
-pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    replace(path, |file| file.write_all(bytes))
-}
-
-fn replace(
+pub fn write_private(
     path: &Path,
     write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
+    // Exclusive creation also handles concurrent writers and leftovers from interrupted writes.
+    let mut attempt = 0;
     let (tmp, mut file) = loop {
-        let tmp = temp_path(path);
+        let tmp = path.with_extension(format!("teleport-{attempt}.tmp"));
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -135,7 +132,7 @@ fn replace(
             .open(&tmp)
         {
             Ok(file) => break (tmp, file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
             Err(err) => return Err(err),
         }
     };
@@ -144,18 +141,6 @@ fn replace(
         let _ = std::fs::remove_file(tmp);
     }
     result
-}
-
-/// Include the PID and a per-process counter in temporary names so concurrent writers cannot overwrite or
-/// rename each other's temp files.
-fn temp_path(path: &Path) -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "settings".into());
-    path.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()))
 }
 
 fn io_error(message: &str, path: &Path, err: &std::io::Error) -> ErrorBody {
@@ -171,6 +156,8 @@ fn detail(path: &Path, reason: String) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tp-settings-{tag}-{}", std::process::id()));
@@ -231,26 +218,16 @@ mod tests {
         };
         save(&path, &settings).expect("save");
         assert_eq!(load(&path).expect("read back"), settings);
-        // Atomic replacement leaves no temporary files.
-        let leftovers: Vec<_> = std::fs::read_dir(&dir)
-            .expect("list directory")
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "temporary file should have been renamed"
-        );
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 
     #[test]
     fn failed_write_discards_private_partial_file_and_keeps_original() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tmp_dir("partial");
         let path = dir.join("xray.json");
-        write_private(&path, b"complete").unwrap();
-        let result = replace(&path, |file| {
+        std::fs::write(&path, b"complete").unwrap();
+        let result = write_private(&path, |file| {
             assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
             file.write_all(b"partial")?;
             Err(io::Error::other("simulated write failure"))

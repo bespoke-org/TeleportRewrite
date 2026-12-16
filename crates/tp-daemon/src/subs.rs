@@ -393,7 +393,10 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Io);
         assert!(!dir.exists());
         std::fs::create_dir(&dir).expect("create test state directory");
+        let stale = dir.join("subscriptions.teleport-0.tmp");
+        std::fs::write(&stale, "old token").unwrap();
         crate::storage::write_json(&path, &records).expect("persist records");
+        assert_eq!(std::fs::read_to_string(stale).unwrap(), "old token");
 
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
         assert_eq!(

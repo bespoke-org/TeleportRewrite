@@ -1,7 +1,7 @@
 //! Paths, the daemon directory lock and on-disk representations.
 use crate::DaemonConfig;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -36,7 +36,8 @@ impl DaemonConfig {
         let path = self.active_config_path();
         // Bootstrap already created and locked the directory. Finish this small write in
         // the session task so a cancelled startup cannot overwrite the next node's config.
-        tp_settings::write_private(&path, json.as_bytes()).map_err(|e| file_error(&path, e))
+        tp_settings::write_private(&path, |file| file.write_all(json.as_bytes()))
+            .map_err(|e| file_error(&path, e))
     }
 
     /// File for manually imported nodes from Request::ImportNodes.
@@ -214,7 +215,7 @@ pub(crate) fn write_json(
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| {
         tp_contract::error::internal(format!("Could not encode {}: {e}", path.display()))
     })?;
-    tp_settings::write_private(path, &bytes).map_err(|e| file_error(path, e))
+    tp_settings::write_private(path, |file| file.write_all(&bytes)).map_err(|e| file_error(path, e))
 }
 
 #[cfg(test)]
@@ -230,9 +231,6 @@ mod tests {
         let path = config.active_config_path();
         fs::write(&path, "original").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        let stale = dir.join("subscriptions.json.tmp");
-        fs::write(&stale, "old token").unwrap();
-        fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).unwrap();
         protect_state(&config, &lock).unwrap();
         assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o755);
         assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
@@ -240,12 +238,7 @@ mod tests {
         config.write_xray_config("replacement").unwrap();
         assert_eq!(std::io::read_to_string(old).unwrap(), "original");
         assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
-        write_json(&config.subscriptions_path(), &["new token"]).unwrap();
-        assert_eq!(fs::read_to_string(stale).unwrap(), "old token");
-        tp_settings::save(&config.settings_path(), &Default::default()).unwrap();
-        for file in [path, config.subscriptions_path(), config.settings_path()] {
-            assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
-        }
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
         fs::remove_dir_all(dir).unwrap();
     }
 
