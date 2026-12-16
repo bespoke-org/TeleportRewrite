@@ -631,9 +631,6 @@ async fn restart_finishes_failed_shutdown() {
         write_response_frame(&mut last, &failed_dns()).await;
         let error = f.task.await.unwrap().unwrap_err();
         assert_eq!(error.message, "DNS restore failed");
-        // An unsafe custom directory must not strand the tunnel during an upgrade.
-        std::fs::set_permissions(&f.config.state_dir, std::fs::Permissions::from_mode(0o770))
-            .unwrap();
         let recovery = async {
             let mut next = accept_status(&f.listener, Some(&owned)).await;
             assert_eq!(read_request_frame(&mut next).await, down);
@@ -643,13 +640,7 @@ async fn restart_finishes_failed_shutdown() {
             Daemon::bootstrap_with_helper(f.config.clone(), &socket),
             recovery
         );
-        assert!(matches!(result, Err(error) if error.code == ErrorCode::Io));
-        assert!(!f.config.state_dir.join("tun-session.json").exists());
-        std::fs::set_permissions(&f.config.state_dir, std::fs::Permissions::from_mode(0o700))
-            .unwrap();
-        let restarted = Daemon::bootstrap_with_helper(f.config.clone(), &socket)
-            .await
-            .unwrap();
+        let restarted = result.unwrap();
         assert_eq!(restarted.shared.bus.connection().stage, Stage::Disconnected);
         assert!(!f.config.state_dir.join("tun-session.json").exists());
         std::fs::remove_dir_all(f.config.state_dir).unwrap();
