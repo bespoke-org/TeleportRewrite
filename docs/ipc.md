@@ -22,6 +22,8 @@ Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-
 
 Notices are broadcasts and omit the originating request ID. The Swift client checks the capabilities required for portal changes. It does not check sequence gaps. The [Rust client](../crates/tp-ipc/src/lib.rs) checks event sequences.
 
+A `datapath_unavailable` error with `detail.reason` set to `xray_unavailable` means the daemon could not find or use the Xray executable. Other datapath failures, such as a DNS lookup failure, do not imply a damaged installation.
+
 ## Portal latency
 
 With `probe_cache`, send `{"op":"cached_probes","node_ids":["n1"]}` for up to 256 IDs per request while loading the picker. This returns measurements without changing the queue or contacting portals. Separate replies keep the catalog within the frame size limit.

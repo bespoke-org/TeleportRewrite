@@ -2,19 +2,10 @@
 set -eu
 cd "$(dirname "$0")"
 
-version=v26.11.9
-case "$1" in
-    arm64)
-        asset=Xray-macos-arm64-v8a.zip
-        sha256=233f0c66681cd0726f81a6b2b6ed6a5710869e312047b522e46ed53035bebd26
-        ;;
-    x86_64)
-        asset=Xray-macos-64.zip
-        sha256=488963e676e06f5e48547f9dd38116aaca8de4234959b4272ae8f284e658dfd0
-        ;;
-    *) echo "Unsupported daemon architecture: $1" >&2; exit 1 ;;
-esac
-
+arch=$1
+version=$(plutil -extract version raw xray-release.json)
+asset=$(plutil -extract "$arch.archive" raw xray-release.json)
+sha256=$(plutil -extract "$arch.sha256" raw xray-release.json)
 cache=".build/xray/$version"
 mkdir -p "$cache"
 archive="$cache/$asset"

@@ -47,6 +47,10 @@ package struct DaemonFailure: Equatable, Decodable, LocalizedError, Sendable {
         code == .coreExitedEarly && reason == "connection_interrupted"
     }
 
+    package var isXrayUnavailable: Bool {
+        rawCode == "datapath_unavailable" && reason == "xray_unavailable"
+    }
+
     package var isRouteUnavailable: Bool { reason == "route_unavailable" }
 
     package var isRouteConflict: Bool {

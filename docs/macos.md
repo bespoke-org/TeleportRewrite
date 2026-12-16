@@ -4,7 +4,7 @@
 
 [build.sh](../macos/build.sh) builds the Swift executable, `tp`, `tp-daemon` and `tp-helperd`. It signs the daemon first and embeds its designated requirement in the helper. Keep the whole bundle together when updating, especially with ad-hoc signatures.
 
-[fetch-xray.sh](../macos/fetch-xray.sh) downloads the official Xray archive for the daemon’s architecture and caches it under `macos/.build/xray`. Every build verifies the archive against the pinned SHA-256 before extracting and signing Xray. To upgrade, update the version and both archive hashes in that script and the source reference in [THIRD-PARTY.md](../THIRD-PARTY.md), then run the [checks](../.github/CONTRIBUTING.md).
+[fetch-xray.sh](../macos/fetch-xray.sh) downloads the official Xray archive for the daemon’s architecture and caches it under `macos/.build/xray`. Every build verifies the archive’s SHA-256 and checks that the extracted Xray supports the daemon’s architecture before signing it. To upgrade, update the version and both archive hashes in [xray-release.json](../macos/xray-release.json), then run the [checks](../.github/CONTRIBUTING.md). The build uses this version for the source link in the bundled third-party notices.
 
 - `just build` creates `macos/.build/Teleport.app`. `just run` opens that development bundle.
 - `just install` installs and opens `/Applications/Teleport.app`. It refuses to overwrite an existing app.

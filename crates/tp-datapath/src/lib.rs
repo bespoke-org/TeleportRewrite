@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
-use tp_contract::error::{ErrorBody, ErrorCode};
+use tp_contract::error::{xray_unavailable, ErrorBody, ErrorCode};
 use tp_contract::model::{LogLevel, LogLine};
 
 /// Default deadline for readiness. A live listener timeout is DatapathUnavailable, distinct from
@@ -228,12 +228,7 @@ pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), 
             ),
         )
     })?
-    .map_err(|e| {
-        ErrorBody::new(
-            ErrorCode::DatapathUnavailable,
-            format!("Could not execute {}: {e}", xray_bin.display()),
-        )
-    })?;
+    .map_err(|e| execution_error(xray_bin, e))?;
 
     if output.status.success() {
         return Ok(());
@@ -569,6 +564,16 @@ fn forward_to_tracing(line: &LogLine, level: LogLevel) {
     }
 }
 
+fn execution_error(binary: &Path, error: std::io::Error) -> ErrorBody {
+    let message = format!("Could not execute {}: {error}", binary.display());
+    match error.raw_os_error() {
+        Some(libc::ENOENT | libc::EACCES | libc::ENOEXEC) => xray_unavailable(message),
+        #[cfg(target_os = "macos")]
+        Some(libc::EBADARCH | libc::EBADMACHO | libc::EBADEXEC) => xray_unavailable(message),
+        _ => ErrorBody::new(ErrorCode::DatapathUnavailable, message),
+    }
+}
+
 /// Read the first line of xray version or return an error if none was observed.
 async fn read_version(xray_bin: &Path) -> Result<String, ErrorBody> {
     let probe = Command::new(xray_bin)
@@ -589,21 +594,13 @@ async fn read_version(xray_bin: &Path) -> Result<String, ErrorBody> {
                 ),
             )
         })?;
-    let output = output.map_err(|e| {
-        ErrorBody::new(
-            ErrorCode::DatapathUnavailable,
-            format!("Could not run {} version: {e}", xray_bin.display()),
-        )
-    })?;
+    let output = output.map_err(|e| execution_error(xray_bin, e))?;
     if !output.status.success() {
-        return Err(ErrorBody::new(
-            ErrorCode::DatapathUnavailable,
-            format!(
-                "{} version returned exit code {:?}",
-                xray_bin.display(),
-                output.status.code()
-            ),
-        ));
+        return Err(xray_unavailable(format!(
+            "{} version failed: {}",
+            xray_bin.display(),
+            output.status
+        )));
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let first = text
@@ -612,10 +609,10 @@ async fn read_version(xray_bin: &Path) -> Result<String, ErrorBody> {
         .find(|l| !l.is_empty())
         .unwrap_or("");
     if first.is_empty() {
-        return Err(ErrorBody::new(
-            ErrorCode::DatapathUnavailable,
-            format!("{} version produced no output", xray_bin.display()),
-        ));
+        return Err(xray_unavailable(format!(
+            "{} version produced no output",
+            xray_bin.display()
+        )));
     }
     Ok(first.to_string())
 }
@@ -869,7 +866,19 @@ signal.pause()
             .err()
             .expect("missing executable must fail to start");
         assert_eq!(err.code, ErrorCode::DatapathUnavailable);
+        assert_eq!(err.detail.unwrap()["reason"], "xray_unavailable");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_executable_and_temporary_spawn_errors_have_different_guidance() {
+        let error =
+            |errno| execution_error(Path::new("xray"), std::io::Error::from_raw_os_error(errno));
+        assert_eq!(
+            error(libc::ENOEXEC).detail.unwrap()["reason"],
+            "xray_unavailable"
+        );
+        assert!(error(libc::EAGAIN).detail.is_none());
     }
 
     /// A live core that never listens reports DatapathUnavailable at the deadline.

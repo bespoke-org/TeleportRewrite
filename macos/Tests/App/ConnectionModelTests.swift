@@ -750,6 +750,30 @@ struct ConnectionModelTests {
         #expect(model.connectionMessage == message)
     }
 
+    @Test func xrayRepairGuidanceDependsOnTheDaemonAndFailureReason() throws {
+        let json = #"""
+            {"code":"datapath_unavailable","message":"failed","detail":{"reason":"xray_unavailable"}}
+            """#
+        let failure = try JSONDecoder().decode(DaemonFailure.self, from: Data(json.utf8))
+        #expect(
+            ConnectionMessage.failure(for: .connect("oslo"), failure, managedHelper: true)
+                == .text(
+                    "Teleport couldn’t run its copy of Xray. Reinstall Teleport and try again."))
+        #expect(
+            ConnectionMessage.failure(for: nil, failure, managedHelper: false)
+                == .text("The daemon couldn’t run Xray. Check its Xray installation and path."))
+        #expect(
+            ConnectionMessage.failure(for: .disconnect, failure, managedHelper: true)
+                == .unconfirmed(.disconnect))
+
+        let dns =
+            #"{"code":"datapath_unavailable","message":"Could not resolve any proxy endpoint"}"#
+        let network = try JSONDecoder().decode(DaemonFailure.self, from: Data(dns.utf8))
+        #expect(
+            ConnectionMessage.failure(for: .connect("oslo"), network, managedHelper: true)
+                == .text("Couldn’t connect. Try again or choose another destination."))
+    }
+
     @Test func missingRouteDuringRecoveryDoesNotBlameTheDestination() async throws {
         let daemon = TestDaemon()
         try await daemon.start(snapshot: #""stage":"reconnecting","mode":"tun","node_id":"oslo""#)
