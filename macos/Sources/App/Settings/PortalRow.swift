@@ -203,19 +203,23 @@ private struct PortalEditor: View {
         .help(confirming ? consequence : "\(label)…")
         .accessibilityLabel(confirming ? "Confirm deletion of \(name)" : label)
         .accessibilityHint(consequence)
-        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: confirming)
         .onDisappear { deleteRequestedAt = nil }
         .task(id: deleteRequestedAt) {
             guard let start = deleteRequestedAt else { return }
             try? await Task.sleep(until: start + confirmationTime, clock: .continuous)
-            if !Task.isCancelled { deleteRequestedAt = nil }
+            guard !Task.isCancelled else { return }
+            withAnimation(confirmationAnimation) { deleteRequestedAt = nil }
         }
+    }
+
+    private var confirmationAnimation: Animation? {
+        reduceMotion ? nil : .smooth(duration: 0.2)
     }
 
     private func requestDelete() {
         let now = ContinuousClock.now
         guard let start = deleteRequestedAt, now - start < confirmationTime else {
-            deleteRequestedAt = now
+            withAnimation(confirmationAnimation) { deleteRequestedAt = now }
             return
         }
         // A double-click on the trash icon must not also confirm deletion.
