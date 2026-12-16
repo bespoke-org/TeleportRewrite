@@ -1,7 +1,7 @@
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use tokio::sync::watch;
 
-/// The primary IPv4 path macOS reports for traffic outside the tunnel.
+/// The primary path macOS reports for traffic outside the tunnel.
 ///
 /// Xray binds outbound sockets to `interface`. Bypass routes send traffic
 /// to the VPN server through `router`. The local `address` is part of the
@@ -11,8 +11,9 @@ use tokio::sync::watch;
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Uplink {
     pub interface: String,
-    pub router: Ipv4Addr,
-    pub address: Ipv4Addr,
+    pub router: IpAddr,
+    pub address: IpAddr,
+    pub secondary_ipv6: Option<(IpAddr, IpAddr)>,
 }
 
 #[derive(Clone, Default)]

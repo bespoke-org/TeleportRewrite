@@ -251,6 +251,7 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(attempted, [routes[1].destination, routes[2].destination]);
+        assert_eq!(load(&dir).unwrap().unwrap().installed_routes, routes[1..2]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

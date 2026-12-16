@@ -25,6 +25,7 @@ use crate::{Daemon, DaemonConfig};
 fn wifi() -> Uplink {
     Uplink {
         interface: "en0".into(),
+        secondary_ipv6: None,
         router: "192.0.2.1".parse().unwrap(),
         address: "192.0.2.2".parse().unwrap(),
     }
@@ -212,14 +213,21 @@ sys.exit(1)
             &mut stream,
             &Reply::PhysicalUplink {
                 interface: uplink.interface,
-                gateway: Some(uplink.router.into()),
+                gateway: Some(uplink.router),
             },
         )
         .await;
-        assert!(matches!(
-            read_request_frame(&mut stream).await,
-            Call::TunUp { .. }
-        ));
+        let Call::TunUp { args } = read_request_frame(&mut stream).await else {
+            panic!("expected TunUp")
+        };
+        assert_eq!(
+            args.default_routes,
+            ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]
+        );
+        assert_eq!(
+            args.addresses,
+            ["198.18.0.1/15", "fd65:6c65:706f:7274::1/128"]
+        );
         write_response_frame(
             &mut stream,
             &Reply::TunUp {
@@ -360,6 +368,10 @@ async fn tun_resolves_the_server_before_committing_dns() {
         f.wait_for(Stage::Disconnected).await;
         f.finish().await;
 
+        assert_eq!(
+            config["inbounds"][0]["settings"]["gateway"][1],
+            "fd65:6c65:706f:7274::1/128"
+        );
         let server = &config["outbounds"][0];
         assert_eq!(server["settings"]["servers"][0]["address"], "localhost");
         assert_eq!(
@@ -852,7 +864,7 @@ async fn route_discovery_retries_are_bounded_and_leave_the_actual_error() {
         // Same interface, but the kernel still has the previous gateway.
         f.reject_route(Reply::PhysicalUplink {
             interface: wifi().interface,
-            gateway: Some(wifi().router.into()),
+            gateway: Some(wifi().router),
         })
         .await;
         for _ in 0..2 {
@@ -892,7 +904,7 @@ async fn stale_or_incomplete_default_route_never_reaches_tun_up() {
 
         update(&f.network, Some(ethernet()));
         f.release(old).await;
-        for (interface, gateway) in [("en0", Some(wifi().router.into())), ("en1", None)] {
+        for (interface, gateway) in [("en0", Some(wifi().router)), ("en1", None)] {
             f.reject_route(Reply::PhysicalUplink {
                 interface: interface.into(),
                 gateway,

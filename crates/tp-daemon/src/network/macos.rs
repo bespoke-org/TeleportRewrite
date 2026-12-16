@@ -7,11 +7,13 @@ use core_foundation::{
     runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopRunResult},
     string::CFString,
 };
+use std::net::IpAddr;
 use std::time::Duration;
 use system_configuration::dynamic_store::{SCDynamicStoreBuilder, SCDynamicStoreCallBackContext};
 use tokio::sync::watch;
 
-const GLOBAL: &str = "State:/Network/Global/IPv4";
+const IPV4: &str = "State:/Network/Global/IPv4";
+const IPV6: &str = "State:/Network/Global/IPv6";
 
 fn value(dict: &CFDictionary, key: &str) -> Option<CFType> {
     let value = dict.find(CFString::new(key).as_CFTypeRef())?;
@@ -24,20 +26,38 @@ fn string(value: CFType) -> Option<String> {
 }
 
 fn sample(read: impl Fn(&str) -> Option<CFPropertyList>) -> Option<Uplink> {
-    let global = read(GLOBAL)?.downcast_into::<CFDictionary>()?;
+    let v6 = path(&read, "IPv6");
+    let Some(mut primary) = path(&read, "IPv4") else {
+        return v6;
+    };
+    primary.secondary_ipv6 = v6
+        .filter(|v| v.interface == primary.interface)
+        .map(|v| (v.router, v.address));
+    Some(primary)
+}
+
+fn path(read: impl Fn(&str) -> Option<CFPropertyList>, family: &str) -> Option<Uplink> {
+    let global =
+        read(&format!("State:/Network/Global/{family}"))?.downcast_into::<CFDictionary>()?;
     let interface = string(value(&global, "PrimaryInterface")?)?;
     if interface.starts_with("utun") || interface == "lo0" {
         return None;
     }
-    let key = format!("State:/Network/Interface/{interface}/IPv4");
+    let key = format!("State:/Network/Interface/{interface}/{family}");
     let details = read(&key)?.downcast_into::<CFDictionary>()?;
     let addresses = value(&details, "Addresses")?.downcast_into::<CFArray>()?;
-    // SAFETY: as above, the array owns its property list elements.
-    let first = unsafe { CFType::wrap_under_get_rule(*addresses.get(0)?) };
+    let parse = |raw: CFType| string(raw)?.split('%').next()?.parse::<IpAddr>().ok();
+    // A link-local address can stay unchanged while the routable IPv6 prefix changes.
+    let address = addresses.iter().find_map(|raw| {
+        // SAFETY: the array owns its property list elements.
+        let ip = parse(unsafe { CFType::wrap_under_get_rule(*raw) })?;
+        (!matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())).then_some(ip)
+    })?;
     let uplink = Uplink {
         interface,
-        router: string(value(&global, "Router")?)?.parse().ok()?,
-        address: string(first)?.parse().ok()?,
+        router: parse(value(&global, "Router")?)?,
+        secondary_ipv6: None,
+        address,
     };
     (!uplink.router.is_unspecified() && !uplink.address.is_unspecified()).then_some(uplink)
 }
@@ -89,10 +109,10 @@ fn run(
         .build()
         .ok_or("could not open the SystemConfiguration store")?;
     if !store.set_notification_keys(
-        &CFArray::from_CFTypes(&[CFString::new(GLOBAL)]),
-        &CFArray::from_CFTypes(&[CFString::new("State:/Network/Interface/[^/]+/IPv4")]),
+        &CFArray::from_CFTypes(&[CFString::new(IPV4), CFString::new(IPV6)]),
+        &CFArray::from_CFTypes(&[CFString::new("State:/Network/Interface/[^/]+/IPv[46]")]),
     ) {
-        return Err("could not subscribe to IPv4 changes");
+        return Err("could not subscribe to network changes");
     }
     let network = store
         .create_run_loop_source()
@@ -140,7 +160,7 @@ async fn native_observer_reports_a_new_wake_time_and_stops() {
 }
 
 #[test]
-fn reads_the_primary_ipv4_path_from_the_dynamic_store() {
+fn observes_single_and_dual_stack_paths() {
     use core_foundation::propertylist::CFPropertyListSubClass;
     let global = CFDictionary::from_CFType_pairs(&[
         (CFString::new("PrimaryInterface"), CFString::new("en7")),
@@ -152,14 +172,35 @@ fn reads_the_primary_ipv4_path_from_the_dynamic_store() {
         CFArray::from_CFTypes(&[CFString::new("192.0.2.3")]),
     )])
     .into_untyped();
-    let path = sample(|key| match key {
-        "State:/Network/Global/IPv4" => Some(global.to_CFPropertyList()),
+    let v4 = |key: &str| match key {
+        IPV4 => Some(global.to_CFPropertyList()),
         "State:/Network/Interface/en7/IPv4" => Some(details.to_CFPropertyList()),
         _ => None,
-    })
-    .expect("expected a usable physical interface");
+    };
+    let router = CFDictionary::from_CFType_pairs(&[
+        (CFString::new("PrimaryInterface"), CFString::new("en7")),
+        (CFString::new("Router"), CFString::new("fe80::1%en7")),
+    ])
+    .into_untyped();
+    let addresses = CFDictionary::from_CFType_pairs(&[(
+        CFString::new("Addresses"),
+        CFArray::from_CFTypes(&[CFString::new("fe80::2%en7"), CFString::new("2001:db8::3")]),
+    )])
+    .into_untyped();
+    let v6 = |key: &str| match key {
+        IPV6 => Some(router.to_CFPropertyList()),
+        "State:/Network/Interface/en7/IPv6" => Some(addresses.to_CFPropertyList()),
+        _ => None,
+    };
+    let path = sample(v4).unwrap();
     assert_eq!(path.interface, "en7");
-    assert_eq!(path.router.octets(), [192, 0, 2, 1]);
-    assert_eq!(path.address.octets(), [192, 0, 2, 3]);
+    assert_eq!(path.router, IpAddr::from([192, 0, 2, 1]));
+    assert_eq!(path.address, IpAddr::from([192, 0, 2, 3]));
+    let only = sample(v6).unwrap();
+    assert_eq!(only.router.to_string(), "fe80::1");
+    assert_eq!(only.address.to_string(), "2001:db8::3");
+    let dual = sample(|key| v4(key).or_else(|| v6(key))).unwrap();
+    assert_eq!(dual.router, path.router);
+    assert_eq!(dual.secondary_ipv6, Some((only.router, only.address)));
     assert!(sample(|_| None).is_none());
 }

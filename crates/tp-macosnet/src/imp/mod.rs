@@ -105,19 +105,42 @@ pub(crate) fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
         ))
     })?;
 
+    let ipv6_gateway = if gateway.is_ipv6() {
+        Some(gateway)
+    } else {
+        route::discover_ipv6()?
+            .filter(|v6| v6.interface == physical.interface)
+            .and_then(|v6| v6.gateway)
+    };
+
     let (fd, interface) = utun::create()?;
 
     for addr in &addresses {
         netif::configure_address(&interface, addr, req.mtu)?;
     }
     let mut pending_routes = Vec::new();
-    for destination in bypass {
+    for destination in bypass
+        .into_iter()
+        .filter(|d| d.addr.is_ipv4() == gateway.is_ipv4())
+    {
         let via = RouteVia::Gateway { addr: gateway };
         pending_routes.push(InstalledRoute {
             destination,
             via,
             replaced: None,
         });
+    }
+    let scoped = |destination, addr| InstalledRoute {
+        destination,
+        via: RouteVia::ScopedGateway {
+            addr,
+            interface: physical.interface.clone(),
+        },
+        replaced: None,
+    };
+    // Keep Xray's interface-bound sockets on the uplink before covering both defaults.
+    if let Some(addr) = ipv6_gateway {
+        pending_routes.push(scoped(Cidr::parse("::/0")?, addr));
     }
     for destination in defaults {
         let via = RouteVia::Interface {
@@ -130,17 +153,10 @@ pub(crate) fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
         });
     }
 
-    // The two tunnel routes hide the physical default even from IP_BOUND_IF sockets.
-    // One interface-scoped default covers every probe without bypassing the tunnel for
-    // ordinary connections to those addresses.
-    pending_routes.push(InstalledRoute {
-        destination: Cidr::parse("0.0.0.0/0")?,
-        via: RouteVia::ScopedGateway {
-            addr: gateway,
-            interface: physical.interface.clone(),
-        },
-        replaced: None,
-    });
+    // The optional IPv4 probe route must be last for install_routes.
+    if gateway.is_ipv4() {
+        pending_routes.push(scoped(Cidr::parse("0.0.0.0/0")?, gateway));
+    }
 
     let id = new_session_id();
     let snap = Snapshot {
@@ -232,12 +248,15 @@ fn install_routes(
     existing: impl Fn(&Cidr, &RouteVia) -> Result<Option<RouteVia>, ErrorBody>,
     mut add: impl FnMut(&Cidr, &RouteVia) -> Result<(), ErrorBody>,
 ) -> Result<(), ErrorBody> {
+    let optional_probe = |route: &InstalledRoute| {
+        route.destination.addr.is_ipv4() && matches!(route.via, RouteVia::ScopedGateway { .. })
+    };
     for route in std::mem::take(&mut snap.pending_routes) {
         match existing(&route.destination, &route.via) {
             Ok(None) => snap.installed_routes.push(route),
             Ok(Some(via)) if via == route.via => {} // Already usable and owned by someone else.
             // Leave an optional probe route alone if its ownership is uncertain.
-            _ if matches!(route.via, RouteVia::ScopedGateway { .. }) => {}
+            _ if optional_probe(&route) => {}
             Err(error) => return Err(error),
             Ok(Some(_)) => {
                 // TODO: Support automatic handoff from another VPN or proxy on Connect.
@@ -253,14 +272,11 @@ fn install_routes(
     snapshot::save(snap, dir)?;
     for (index, route) in snap.installed_routes.iter().enumerate() {
         if let Err(error) = add(&route.destination, &route.via) {
-            if !matches!(route.via, RouteVia::ScopedGateway { .. }) {
-                return Err(error);
-            }
-            // The optional probe route is always last. Never tear down a working
-            // tunnel or claim a route installed by a concurrent network change.
+            // Never claim a route installed by a concurrent network change.
+            let optional = optional_probe(route);
             snap.installed_routes.truncate(index);
             snapshot::save(snap, dir)?;
-            break;
+            return if optional { Ok(()) } else { Err(error) };
         }
     }
     Ok(())

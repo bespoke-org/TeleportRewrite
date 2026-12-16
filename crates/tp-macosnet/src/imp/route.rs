@@ -2,11 +2,7 @@
 //!
 //! The implementation follows these rules:
 //!
-//! 1. Cover the default IPv4 route with 0.0.0.0/1 and 128.0.0.0/1.
-//!    Both are more specific than /0 and leave the original default intact. Rollback removes only
-//!    those two routes. The kernel can also remove interface routes when utun disappears after a
-//!    helper crash. The orchestration layer chooses the prefixes; this module translates them into
-//!    route(8) arguments.
+//! 1. Cover each default with two /1 routes. Rollback leaves the original defaults intact.
 //!
 //! 2. Use netstat -rn -f inet or inet6 to find the previous route for an exact network and prefix
 //!    length. route -n get -net uses rtalloc1() longest-prefix matching: it can return 128.0.0.0/1
@@ -47,8 +43,23 @@ use crate::validate::validate_interface_name;
 /// An interface route may have no gateway line, such as a default on a point-to-point interface. Return
 /// None; imp::tun_up handles that case when it needs a gateway.
 pub(crate) fn discover_physical() -> Result<crate::model::PhysicalUplink, ErrorBody> {
-    let out = run(tools::ROUTE, &args(&["-n", "get", "default"])).map_err(unavailable)?;
-    parse_physical_uplink(&out)
+    run(tools::ROUTE, &args(&["-n", "get", "default"]))
+        .map_err(unavailable)
+        .and_then(|out| parse_physical_uplink(&out))
+        .or_else(|error| discover_ipv6()?.ok_or(error))
+}
+
+pub(super) fn discover_ipv6() -> Result<Option<PhysicalUplink>, ErrorBody> {
+    let out = run(tools::ROUTE, &args(&["-n", "get", "-inet6", "default"])).map_err(unavailable)?;
+    // macOS route get succeeds with empty stdout when the route is absent.
+    if out.is_empty() {
+        return Ok(None);
+    }
+    let path = parse_physical_uplink(&out)?;
+    Ok(
+        (!path.interface.starts_with("utun") && matches!(path.gateway, Some(IpAddr::V6(_))))
+            .then_some(path),
+    )
 }
 
 /// Tag a route failure so the menu can distinguish it from a deleted destination.
@@ -83,7 +94,7 @@ fn route_get_fields(output: &str) -> (Option<String>, Option<IpAddr>) {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("gateway:") {
             // An unparseable value such as link#14 yields None.
-            gateway = rest.trim().parse::<IpAddr>().ok();
+            gateway = rest.trim().split('%').next().and_then(|ip| ip.parse().ok());
         } else if let Some(rest) = line.strip_prefix("interface:") {
             interface = Some(rest.trim().to_string());
         }
@@ -157,7 +168,7 @@ fn build_args(action: &str, destination: &Cidr, via: &RouteVia) -> Result<Vec<St
         // -host accepts bare addresses only, without /32 or /128.
         v.push("-host".into());
         v.push(dest.to_string());
-    } else if dest.is_ipv4() && destination.prefix == 0 {
+    } else if destination.prefix == 0 {
         v.extend(["-net".into(), "default".into()]);
     } else {
         v.push("-net".into());
@@ -172,16 +183,20 @@ fn build_args(action: &str, destination: &Cidr, via: &RouteVia) -> Result<Vec<St
             v.push(name.clone());
         }
         RouteVia::Gateway { addr } | RouteVia::ScopedGateway { addr, .. } => {
+            let mut gateway = addr.to_string();
             if let RouteVia::ScopedGateway { interface, .. } = via {
                 validate_interface_name(interface)?;
                 v.extend(["-ifscope".into(), interface.clone()]);
+                if matches!(addr, IpAddr::V6(ip) if ip.is_unicast_link_local()) {
+                    gateway = format!("{addr}%{interface}");
+                }
             }
             if addr.is_ipv4() != dest.is_ipv4() {
                 return Err(bad_request(format!(
                     "Destination {destination} and gateway {addr} have different address families"
                 )));
             }
-            v.push(addr.to_string());
+            v.push(gateway);
         }
     }
     Ok(v)
@@ -267,6 +282,7 @@ fn existing_route_in_netstat(
         };
         if net == want_addr && prefix == want_prefix {
             if flags.contains('G') {
+                let gateway = gateway.split('%').next().unwrap_or(gateway);
                 if let Ok(addr) = gateway.parse::<IpAddr>() {
                     return Some(match scope {
                         Some(interface) => RouteVia::ScopedGateway {
@@ -684,6 +700,27 @@ destination: default
     // -----------------------------------------------------------------------
     // Exact prefix matching (task-85 regression)
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn ipv6_gateway_keeps_its_zone_for_setup_and_rollback() {
+        let path = parse_physical_uplink("gateway: fe80::1%en0\ninterface: en0").unwrap();
+        let via = RouteVia::ScopedGateway {
+            addr: path.gateway.unwrap(),
+            interface: path.interface,
+        };
+        let dest = cidr("::/0");
+        let table = "default fe80::1%en0 UGcg en0\ndefault fe80::1%en0 UGScI en0";
+        assert_eq!(
+            existing_route_in_netstat(table, &dest, Some("en0")),
+            Some(via.clone())
+        );
+        for action in ["add", "delete"] {
+            assert_eq!(
+                build_args(action, &dest, &via).unwrap().join(" "),
+                format!("-n {action} -inet6 -net default -ifscope en0 fe80::1%en0")
+            );
+        }
+    }
 
     #[test]
     fn scoped_gateway_is_distinct_from_the_default_and_other_uplinks() {

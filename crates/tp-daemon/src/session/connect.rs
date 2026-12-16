@@ -23,14 +23,13 @@ use tp_xrayconf::OutboundSpec;
 const STATS_WARMUP_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Default TUN parameters until settings expose them.
-const TUN_ADDRESS: &str = "198.18.0.1/15";
+const TUN_ADDRESSES: [&str; 2] = ["198.18.0.1/15", "fd65:6c65:706f:7274::1/128"];
 const TUN_GATEWAY: &str = "198.18.0.1";
 const TUN_MTU: u16 = 1420;
 // DNS packets follow the TUN route to the selected node. The destination must be a real resolver.
 // TODO: Support split DNS by routing tunnel DNS queries to Xray so it can select a resolver per domain.
 const TUN_DNS_SERVER: &str = "1.1.1.1";
-// TODO: Decide whether to tunnel or block IPv6. These routes leave IPv6 on the uplink.
-const TUN_DEFAULT_ROUTES: &[&str] = &["0.0.0.0/1", "128.0.0.0/1"];
+const TUN_DEFAULT_ROUTES: &[&str] = &["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"];
 
 #[derive(Default)]
 struct ProxyRoutes {
@@ -100,7 +99,7 @@ async fn proxy_routes(
             profile["routing"]["balancers"][0]["fallbackTag"] = members[0]["tag"].clone();
         }
     }
-    // IPv6 is already outside the two IPv4 half-default routes.
+    // Xray's interface-bound sockets use the scoped IPv6 default for every member.
     for address in routes.dns.values().flatten() {
         if let IpAddr::V4(ip) = address {
             if !ip.is_loopback() && !ip.is_link_local() {
@@ -260,9 +259,9 @@ impl Session {
                 let proxy = proxy_routes(&selected, endpoint).await?;
                 let mut helper = HelperClient::connect_for_tun(&self.tun.socket).await?;
                 let (interface, gateway) = helper.discover_physical().await?;
-                if expected.is_some_and(|path| {
-                    path.interface != interface || gateway != Some(IpAddr::V4(path.router))
-                }) {
+                if expected
+                    .is_some_and(|path| path.interface != interface || gateway != Some(path.router))
+                {
                     return Err(ErrorBody::new(
                         ErrorCode::DatapathUnavailable,
                         "The default route does not match the current network",
@@ -292,12 +291,13 @@ impl Session {
         };
         self.shared.log_daemon(LogLevel::Info, uplink).await;
 
+        let addresses = Vec::from(TUN_ADDRESSES.map(str::to_owned));
         let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
             api_listen: api_addr,
             selected,
             proxy_dns: proxy.dns,
             log_level,
-            addresses: vec![TUN_ADDRESS.to_string()],
+            addresses: addresses.clone(),
             gateway: TUN_GATEWAY.to_string(),
             mtu: TUN_MTU,
             dns_server_addr: TUN_DNS_SERVER.to_string(),
@@ -309,7 +309,7 @@ impl Session {
 
         let session = helper
             .tun_up(TunUpArgs {
-                addresses: vec![TUN_ADDRESS.to_string()],
+                addresses,
                 mtu: TUN_MTU,
                 bypass_routes: proxy.bypass,
                 default_routes: TUN_DEFAULT_ROUTES.iter().map(|s| s.to_string()).collect(),
