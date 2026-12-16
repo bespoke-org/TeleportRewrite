@@ -263,29 +263,19 @@ private struct NodeName: View {
         ViewThatFits(in: .horizontal) {
             label
             label.fixedSize()
-                .onGeometryChange(for: CGFloat.self) {
-                    $0.size.width
-                } action: {
-                    textWidth = $0
-                }
+                .onGeometryChange(for: CGFloat.self, of: \.size.width) { textWidth = $0 }
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                .onGeometryChange(for: CGFloat.self) {
-                    $0.size.width
-                } action: {
-                    visibleWidth = $0
-                }
+                .onGeometryChange(for: CGFloat.self, of: \.size.width) { visibleWidth = $0 }
                 .keyframeAnimator(initialValue: CGFloat.zero, repeating: scrolling) {
                     view, offset in
                     view.offset(x: -offset)
                         .mask(Self.fade(left: offset, right: overflow - offset))
                 } keyframes: { _ in
-                    KeyframeTrack {
-                        let duration = overflow / 62
-                        LinearKeyframe(0, duration: 0.45)
-                        LinearKeyframe(overflow, duration: duration)
-                        LinearKeyframe(overflow, duration: 1)
-                        LinearKeyframe(0, duration: duration)
-                    }
+                    let duration = overflow / 62
+                    LinearKeyframe(0, duration: 0.45)
+                    LinearKeyframe(overflow, duration: duration)
+                    LinearKeyframe(overflow, duration: 1)
+                    LinearKeyframe(0, duration: duration)
                 }
                 // Reset immediately when the pointer leaves, even mid-cycle.
                 .id(scrolling)
@@ -293,7 +283,7 @@ private struct NodeName: View {
         }
         .lineLimit(1)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: text))
+        .accessibilityLabel(label)
     }
 
     private nonisolated static func fade(left: CGFloat, right: CGFloat) -> LinearGradient {
