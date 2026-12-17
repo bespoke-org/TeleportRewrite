@@ -149,16 +149,35 @@ private struct DestinationMenu: View {
     let dismiss: () -> Void
     let choose: (String) -> Void
 
+    private enum Panel: Hashable {
+        case subscription(String)
+        case serverActions(String, favourite: Bool)
+        case subscriptionActions(String)
+        case favouriteActions
+    }
+
     @FocusState private var focused: Bool
-    @State private var expanded: String?
+    @State private var panel: Panel?
+    @State private var pointerInside = false
+    @State private var favouritesFrame = CGRect.zero
     @State private var anchor = CGRect.zero
     @State private var copiedID: String?
     private let rowHeight: CGFloat = 24
 
     private var canProbe: Bool { list.capabilities.contains(.probe) }
 
-    private var showingSubscription: Binding<Bool> {
-        Binding(get: { expanded != nil }, set: { if !$0 { expanded = nil } })
+    private var showingPanel: Binding<Bool> {
+        Binding(get: { panel != nil }, set: { if !$0 { panel = nil } })
+    }
+
+    private func show(_ next: Panel, at frame: CGRect) {
+        anchor = frame
+        panel = showingActions && next == panel ? nil : next
+    }
+
+    private var showingActions: Bool {
+        if case .subscription = panel { return false }
+        return panel != nil
     }
 
     var body: some View {
@@ -174,7 +193,16 @@ private struct DestinationMenu: View {
                         if !favourites.isEmpty {
                             heading("Favourites")
                                 .contentShape(.rect)
-                                .contextMenu { checkAll(favourites).labelStyle(.titleAndIcon) }
+                                .onGeometryChange(
+                                    for: CGRect.self, of: { $0.frame(in: .scrollView) }
+                                ) { favouritesFrame = $0 }
+                                .overlay {
+                                    if canProbe {
+                                        SecondaryClick {
+                                            show(.favouriteActions, at: favouritesFrame)
+                                        }
+                                    }
+                                }
                             serverRows(favourites, favouriteSection: true)
                         }
                         if mixed { heading("Standalone") }
@@ -188,19 +216,28 @@ private struct DestinationMenu: View {
                 // An odd row count keeps both edges on whole rows when centering the selection.
                 .frame(height: CGFloat(min(11, count)) * rowHeight)
                 .onScrollPhaseChange { _, phase in
-                    if phase.isScrolling { expanded = nil }
+                    if phase.isScrolling { panel = nil }
                 }
                 // Move one popover between rows. Separate popovers compete for dismissal on hover.
                 .popover(
-                    isPresented: showingSubscription, attachmentAnchor: .rect(.rect(anchor)),
+                    isPresented: showingPanel, attachmentAnchor: .rect(.rect(anchor)),
                     arrowEdge: .trailing
                 ) {
-                    if let source = subscriptions.first(where: { $0.id == expanded }) {
-                        DestinationMenu(
-                            model: model, list: list, title: source.name, nodes: source.nodes,
-                            selectedID: selectedID,
-                            dismiss: { expanded = nil }, choose: selectFromSubscription
-                        ).id(source.id)
+                    if case .subscription(let id) = panel {
+                        if let source = subscriptions.first(where: { $0.id == id }) {
+                            DestinationMenu(
+                                model: model, list: list, title: source.name, nodes: source.nodes,
+                                selectedID: selectedID, dismiss: { panel = nil },
+                                choose: selectFromSubscription
+                            )
+                            .id(id)
+                            // Let a click on the parent’s ellipsis replace its hover-opened list.
+                            .interactiveDismissDisabled(pointerInside)
+                        }
+                    } else if let panel {
+                        PickerActionList(actions: actions(for: panel), height: rowHeight) {
+                            self.panel = nil
+                        }.id(panel)
                     }
                 }
                 .transaction { $0.disablesAnimations = true }
@@ -218,11 +255,9 @@ private struct DestinationMenu: View {
                 }
             }
         }
-        .padding(4)
-        .frame(width: 288)
-        // The side popover has a wider corner curve than the menu bar window.
-        .clipShape(.rect(cornerRadius: 20, style: .continuous).inset(by: 5))
-        .font(.system(size: 13))
+        .frame(width: 280)
+        .pickerPopover()
+        .onHover { pointerInside = $0 }
         .onExitCommand(perform: dismiss)
         .task(id: copiedID) {
             guard copiedID != nil else { return }
@@ -234,7 +269,7 @@ private struct DestinationMenu: View {
     private func selectFromSubscription(_ id: String) {
         // Closing the parent first makes AppKit animate the child out independently.
         withAnimation(nil, completionCriteria: .removed) {
-            expanded = nil
+            panel = nil
         } completion: {
             choose(id)
         }
@@ -257,69 +292,102 @@ private struct DestinationMenu: View {
             let duplicate = (names[node.name]?.count ?? 0) > 1
             let label = duplicate ? node.detailedName : node.name
             let checking = model.destinations.checking[node.id] != nil
+            let target = Panel.serverActions(node.id, favourite: favouriteSection)
             PickerRow(
                 name: label, selected: node.id == selectedID, busy: checking,
                 detail: copiedID == node.id ? "Copied" : list.probes[node.id]?.label,
-                height: rowHeight
+                height: rowHeight, active: panel == target
             ) { _ in
                 choose(node.id)
-            } commands: {
-                let saved = model.portals.favouriteIDs.contains(node.id)
-                Button(
-                    saved ? "Remove from Favourites" : "Add to Favourites",
-                    systemImage: saved ? "bookmark.slash" : "bookmark"
-                ) {
-                    model.portals.toggleFavourite(node.id)
-                }
-                if canProbe {
-                    Button("Check Latency", systemImage: "speedometer") {
-                        model.destinations.checkLatency([node])
-                    }.disabled(checking)
-                }
-                if let address = node.copyableAddress {
-                    Button("Copy Address", systemImage: "doc.on.doc") {
-                        NSPasteboard.general.clearContents()
-                        if NSPasteboard.general.setString(address, forType: .string) {
-                            copiedID = node.id
-                        } else {
-                            model.destinations.notice = "Couldn’t copy the address."
-                        }
-                    }
-                }
+            } showActions: {
+                show(target, at: $0)
             }
-            .onHover { if $0 { expanded = nil } }
+            .onHover { if $0 && !showingActions { panel = nil } }
             .id(favouriteSection ? "favourite." + node.id : node.id)
         }
     }
 
-    @ViewBuilder private func checkAll(_ servers: [Destination]) -> some View {
-        if canProbe {
-            Button("Check All Latencies", systemImage: "speedometer") {
-                model.destinations.checkLatency(servers)
-            }
-            .disabled(servers.allSatisfy { model.destinations.checking[$0.id] != nil })
-        }
-    }
-
     private func subscriptionRow(_ source: DestinationGroups.Subscription) -> some View {
-        let refreshable = source.id != "local" && list.capabilities.contains(.subscriptionFetch)
         let checking = source.nodes.contains { model.destinations.checking[$0.id] != nil }
         return PickerRow(
             name: source.name, selected: source.nodes.contains { $0.id == selectedID },
             busy: checking || model.portals.refreshingID == source.id,
             detail: String(source.nodes.count), height: rowHeight,
-            subscription: true, active: expanded == source.id, hasActions: canProbe || refreshable
+            subscription: true, expandOnHover: !showingActions,
+            active: panel == .subscription(source.id) || panel == .subscriptionActions(source.id),
+            hasActions: canProbe || canRefresh(source.id)
         ) { rect in
-            anchor = rect
-            expanded = source.id
-        } commands: {
-            checkAll(source.nodes)
-            if refreshable {
-                Button("Refresh Subscription", systemImage: "arrow.triangle.2.circlepath") {
-                    Task { await model.refreshSubscription(source.id) }
-                }.disabled(model.portals.busy)
-            }
+            show(.subscription(source.id), at: rect)
+        } showActions: {
+            show(.subscriptionActions(source.id), at: $0)
         }
+    }
+
+    private func canRefresh(_ id: String) -> Bool {
+        id != "local" && list.capabilities.contains(.subscriptionFetch)
+    }
+
+    private func actions(for target: Panel) -> [PickerAction] {
+        switch target {
+        case .serverActions(let id, let favourite):
+            guard let node = (favourite ? favourites : nodes).first(where: { $0.id == id }) else {
+                return []
+            }
+            let saved = model.portals.favouriteIDs.contains(id)
+            var result = [
+                PickerAction(
+                    saved ? "Remove from Favourites" : "Add to Favourites",
+                    saved ? "bookmark.slash" : "bookmark"
+                ) { model.portals.toggleFavourite(id) }
+            ]
+            if canProbe {
+                result.append(
+                    PickerAction(
+                        "Check Latency", "speedometer",
+                        enabled: model.destinations.checking[id] == nil
+                    ) {
+                        model.destinations.checkLatency([node])
+                    })
+            }
+            if let address = node.copyableAddress {
+                result.append(
+                    PickerAction("Copy Address", "doc.on.doc") {
+                        NSPasteboard.general.clearContents()
+                        if NSPasteboard.general.setString(address, forType: .string) {
+                            copiedID = id
+                        } else {
+                            model.destinations.notice = "Couldn’t copy the address."
+                        }
+                    })
+            }
+            return result
+        case .favouriteActions:
+            return checkAll(favourites)
+        case .subscriptionActions(let id):
+            guard let source = subscriptions.first(where: { $0.id == id }) else { return [] }
+            var result = checkAll(source.nodes)
+            if canRefresh(id) {
+                result.append(
+                    PickerAction(
+                        "Refresh Subscription", "arrow.triangle.2.circlepath",
+                        enabled: !model.portals.busy
+                    ) {
+                        Task { await model.refreshSubscription(id) }
+                    })
+            }
+            return result
+        case .subscription: return []
+        }
+    }
+
+    private func checkAll(_ servers: [Destination]) -> [PickerAction] {
+        guard canProbe else { return [] }
+        let enabled = servers.contains { model.destinations.checking[$0.id] == nil }
+        return [
+            PickerAction("Check All Latencies", "speedometer", enabled: enabled) {
+                model.destinations.checkLatency(servers)
+            }
+        ]
     }
 }
 
@@ -394,17 +462,18 @@ private struct MenuDetail: View {
     }
 }
 
-private struct PickerRow<Commands: View>: View {
+private struct PickerRow: View {
     let name: String
     let selected: Bool
     let busy: Bool
     let detail: String?
     let height: CGFloat
     var subscription = false
+    var expandOnHover = false
     var active = false
     var hasActions = true
     let open: (CGRect) -> Void
-    @ViewBuilder let commands: () -> Commands
+    let showActions: (CGRect) -> Void
     @State private var frame = CGRect.zero
     @State private var hovered = false
     private let detailWidth: CGFloat = 46
@@ -442,8 +511,8 @@ private struct PickerRow<Commands: View>: View {
 
             if hasActions {
                 // Only hide the glyph. Hiding the menu itself lets a fast click select the server.
-                Menu {
-                    commands().labelStyle(.titleAndIcon)
+                Button {
+                    showActions(frame)
                 } label: {
                     Group {
                         if hovered {
@@ -453,22 +522,24 @@ private struct PickerRow<Commands: View>: View {
                         }
                     }.frame(width: 24, height: 22).contentShape(.rect)
                 }
-                .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize()
+                .buttonStyle(.plain)
                 .frame(width: 25, height: height)
                 .accessibilityLabel("Actions for \(name)")
                 .padding(.trailing, 12 + detailWidth + 4)
             }
         }
         .modifier(MenuRowHighlight(isPressed: active, foreground: .primary))
-        .contextMenu { commands().labelStyle(.titleAndIcon) }
-        .onGeometryChange(for: CGRect.self) { [subscription] proxy in
-            subscription ? proxy.frame(in: .scrollView) : .zero
+        .overlay {
+            if hasActions { SecondaryClick { showActions(frame) } }
+        }
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .scrollView)
         } action: {
             frame = $0
         }
         .onHover {
             hovered = $0
-            if subscription && $0 { open(frame) }
+            if expandOnHover && $0 { open(frame) }
         }
     }
 }
