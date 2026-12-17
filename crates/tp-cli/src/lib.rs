@@ -509,7 +509,12 @@ async fn change_connection(
                     }
                     match (&target, view.stage) {
                         (None, Stage::Disconnected) => return Ok(view),
-                        (Some(_), Stage::Connected) if view.node_id == target => return Ok(view),
+                        (Some(_), Stage::Connected) if view.node_id == target => {
+                            if view.mode != Some(CONNECT_MODE) {
+                                return Err(conflict("The destination is connected without a VPN"));
+                            }
+                            return Ok(view);
+                        }
                         (Some(_), Stage::Disconnected) => {
                             return Err(view.last_error.unwrap_or_else(|| {
                                 conflict(format!("Disconnected before {what} completed"))
@@ -894,12 +899,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tp-cli-switch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
-        for (action, cancelled) in [
-            ("switch", true),
-            ("switch", false),
-            ("connect", true),
-            ("connect", false),
+        for (action, outcome) in [
+            ("switch", None),
+            ("switch", Some(RunMode::Tun)),
+            ("switch", Some(RunMode::Proxy)),
+            ("connect", None),
+            ("connect", Some(RunMode::Tun)),
+            ("connect", Some(RunMode::Proxy)),
         ] {
+            let cancelled = outcome.is_none();
             let mut cli = parse(&["tp", action, "b", "--timeout-ms", "1000"]);
             cli.socket = Some(server.path().to_owned());
             let daemon = async {
@@ -923,6 +931,7 @@ mod tests {
                 };
                 let connected = ConnectionView {
                     stage: Stage::Connected,
+                    mode: outcome,
                     ..starting.clone()
                 };
                 let views = match (action, cancelled) {
@@ -947,18 +956,22 @@ mod tests {
                 else {
                     panic!("expected status")
                 };
-                let current = if cancelled { idle } else { starting };
+                let current = match outcome {
+                    None => idle,
+                    Some(RunMode::Tun) => starting,
+                    Some(RunMode::Proxy) => connected.clone(),
+                };
                 conn.send(Frame::response(id, Outcome::ok(Response::Status(current))))
                     .await
                     .unwrap();
-                if !cancelled {
+                if outcome == Some(RunMode::Tun) {
                     conn.send(Frame::event(2, Event::State { view: connected }))
                         .await
                         .unwrap();
                 }
             };
             let (result, ()) = tokio::join!(execute(cli), daemon);
-            if cancelled {
+            if outcome != Some(RunMode::Tun) {
                 assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
             } else {
                 result.unwrap();
