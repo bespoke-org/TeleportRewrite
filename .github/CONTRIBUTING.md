@@ -18,6 +18,18 @@ On Linux, run `cargo test --workspace --locked` for the Rust workspace. `just te
 
 For manual testing, use [standalone mode](../docs/ipc.md#standalone-mode) with temporary state, a private socket and synthetic portals. Set `TP_SOCKET` before using `just cli`. The app still uses your macOS preferences, so use a separate test account for UI work. A standalone daemon does not isolate system routes or DNS. Leave Connect off unless you intend to change the machine’s network.
 
+## Inspect Rust coverage locally
+
+Install the optional tools once, then run `just coverage` whenever you want to find untested code.
+
+```sh
+rustup component add llvm-tools-preview
+cargo install cargo-llvm-cov --locked
+just coverage
+```
+
+The command runs the Rust workspace tests and opens an HTML report in your browser. It skips Swift and the tests that require Xray or the packaged LaunchAgent. Inline test modules count toward the totals, so check the highlighted lines in each file.
+
 ## Send a pull request
 
 - Branch from `main` and target `main`. Keep the change focused and include a regression test for bug fixes.
