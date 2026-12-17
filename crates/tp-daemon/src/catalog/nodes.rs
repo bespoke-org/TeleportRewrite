@@ -37,14 +37,20 @@ impl Catalog {
     }
 
     fn ordered(&self) -> impl Iterator<Item = (&NodeSource, &[ParsedNode])> {
-        self.order.iter().map(|source| {
-            let nodes = match source {
-                NodeSource::Manual => &self.manual,
-                NodeSource::Subscription { id } => {
-                    &self.subscription(id).expect("registered source").nodes
-                }
+        // Join the two orders in one pass. A repeated saved ID historically
+        // used the last nonempty record without discarding earlier rows on disk.
+        let mut nodes = HashMap::new();
+        for record in &self.subscriptions {
+            if !record.nodes.is_empty() {
+                nodes.insert(record.id.as_str(), record.nodes.as_slice());
+            }
+        }
+        self.order.iter().filter_map(move |source| {
+            let entries = match source {
+                NodeSource::Manual => self.manual.as_slice(),
+                NodeSource::Subscription { id } => *nodes.get(id.as_str())?,
             };
-            (source, nodes.as_slice())
+            Some((source, entries))
         })
     }
 
@@ -343,6 +349,18 @@ mod tests {
         NodeSource::Subscription {
             id: SubscriptionId::new(id),
         }
+    }
+
+    #[test]
+    fn duplicate_saved_subscription_ids_use_the_last_nonempty_record() {
+        let first = parsed("vless", "first.example", "first");
+        let last = parsed("vless", "last.example", "last");
+        let mut catalog = Catalog::default();
+        catalog.add_subscription(subscription("same", vec![first]));
+        catalog.add_subscription(subscription("same", vec![last.clone()]));
+        catalog.add_subscription(subscription("same", vec![]));
+        assert_eq!(catalog.unique_nodes().collect::<Vec<_>>(), [&last]);
+        assert_eq!(catalog.subscriptions().len(), 3);
     }
 
     #[test]
