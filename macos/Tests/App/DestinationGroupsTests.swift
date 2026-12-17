@@ -152,12 +152,14 @@ struct DestinationGroupsTests {
         let home = Destination(id: "home", name: "Original")
         let west = Destination(id: "west", name: "West", source: .subscription("s"))
         store.rename(home.nameKey, to: "Work")
+        store.rename(west.nameKey, to: "Old standalone name")
         for id in ["west", "gone", "home"] { store.toggleFavourite(id) }
         let restored = PortalStore(client: nil, defaults: defaults)
         let list = DestinationList(nodes: [home, west], savedNodeID: west.id)
         let groups = DestinationGroups(
             list, names: restored.names, favouriteIDs: restored.favouriteIDs)
         #expect(groups.favourites.map(\.name) == ["West", "Work"])
+        #expect(DestinationGroups(list, favouriteIDs: ["west", "west"]).favourites == [west])
         #expect(groups.standalone.map(\.id) == ["home"])
         #expect(groups.subscriptions.first?.nodes == [west])
         restored.toggleFavourite(west.id)

@@ -1,7 +1,7 @@
 import Foundation
 
 package enum DaemonProtocolError: Error {
-    case invalidLength, unexpectedFrame, handshakeTimeout, unsupportedOperation
+    case invalidLength, unexpectedFrame, timeout, unsupportedOperation
 }
 
 struct DaemonRequest: Encodable, Sendable {

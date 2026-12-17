@@ -36,11 +36,39 @@ struct DaemonClientTests {
             }
             group.addTask {
                 try await Task.sleep(for: .seconds(8))
-                throw DaemonProtocolError.handshakeTimeout
+                throw DaemonProtocolError.timeout
             }
             defer { group.cancelAll() }
             _ = try await group.next()
         }
+    }
+
+    @Test func queuedProbeWaitsWhileOtherBatchesMakeProgress() async throws {
+        let daemon = TestDaemon()
+        daemon.probeEventInterval = .milliseconds(300)
+        daemon.probeEvents = ["a", "b", "c", "d", "oslo"].map {
+            #"{"node_id":"\#($0)","ttfb_ms":17}"#
+        }
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        try await confirmation("Queued result delivered once") { received in
+            try await daemon.client.probe(["oslo"], idleTimeout: .seconds(1)) { result in
+                #expect(result.nodeID == "oslo")
+                #expect(result.milliseconds == 17)
+                received()
+            }
+        }
+    }
+
+    @Test func silentProbeQueueTimesOut() async throws {
+        let daemon = TestDaemon()
+        daemon.probeEvents = []
+        try await daemon.start(snapshot: #""stage":"disconnected""#, holdAcknowledgement: true)
+        await #expect(throws: DaemonProtocolError.timeout) {
+            try await daemon.client.probe(["oslo"], idleTimeout: .milliseconds(100)) { _ in
+                Issue.record("Unexpected measurement")
+            }
+        }
+        #expect(daemon.commands == ["probe_nodes"])
     }
 
     @Test func deletionAndSharingRequireDaemonSupport() async throws {

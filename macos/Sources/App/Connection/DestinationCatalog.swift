@@ -94,7 +94,10 @@ final class DestinationStore {
                 // A completed row may already be part of a newer check.
                 guard let self else { return }
                 checking = checking.filter { $0.value != batch }
-                notice = "Couldn’t finish checking latency. Try again."
+                notice =
+                    error as? DaemonProtocolError == .timeout
+                    ? "Timed out waiting for latency results. Checks may still be running."
+                    : "Couldn’t finish checking latency. Try again."
             }
         }
     }

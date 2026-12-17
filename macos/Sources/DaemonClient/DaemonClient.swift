@@ -92,7 +92,8 @@ package struct DaemonClient: Sendable {
 
     @concurrent
     package func probe(
-        _ ids: [String], publish: @escaping @Sendable (ProbeResult) async -> Void
+        _ ids: [String], idleTimeout: Duration = .seconds(120),
+        publish: @escaping @Sendable (ProbeResult) async -> Void
     ) async throws {
         guard !ids.isEmpty else { return }
         let (connection, _) = try await open { connection, capabilities in
@@ -104,22 +105,22 @@ package struct DaemonClient: Sendable {
             else { throw DaemonProtocolError.unexpectedFrame }
         }
 
-        // Groups run serially. Limit time without progress instead of total subscription size.
+        // All requests share one queue. Other batches can make progress while ours waits.
+        // Bound the wait for each matching result in case the event stream dropped one.
         var pending = Set(ids)
+        var lastMatch = ContinuousClock.now
         while !pending.isEmpty {
-            let result = try await withTimeout(.seconds(120)) { [pending] in
-                while true {
-                    try Task.checkCancellation()
-                    let frame = try await readFrame(connection)
-                    if case .probe(let result) = try frame.subscriptionEvent(),
-                        pending.contains(result.nodeID)
-                    {
-                        return result
-                    }
-                }
+            try Task.checkCancellation()
+            let remaining = Duration.seconds(600) - lastMatch.duration(to: .now)
+            guard remaining > .zero else { throw DaemonProtocolError.timeout }
+            let event = try await withTimeout(min(idleTimeout, remaining)) {
+                try await readFrame(connection).subscriptionEvent()
             }
-            pending.remove(result.nodeID)
+            guard case .probe(let result) = event, pending.remove(result.nodeID) != nil else {
+                continue
+            }
             await publish(result)
+            lastMatch = .now
         }
     }
 
@@ -214,7 +215,7 @@ package struct DaemonClient: Sendable {
             }
             group.addTask {
                 try await Task.sleep(for: timeout)
-                throw DaemonProtocolError.handshakeTimeout
+                throw DaemonProtocolError.timeout
             }
             defer { group.cancelAll() }
             return try await group.next()!

@@ -95,16 +95,25 @@ struct DestinationGroups {
     let subscriptions: [Subscription]
 
     init(_ list: DestinationList, names: [String: String] = [:], favouriteIDs: [String] = []) {
-        var groups = Dictionary(grouping: list.nodes, by: { $0.source?.id })
-        standalone = (groups.removeValue(forKey: nil) ?? []).map { node in
-            var displayed = node
-            displayed.name = node.displayName(names)
-            return displayed
+        let wanted = Set(favouriteIDs)
+        var byID: [String: Destination] = [:]
+        var standalone: [Destination] = []
+        var groups: [String: [Destination]] = [:]
+        for var node in list.nodes {
+            if let id = node.source?.id {
+                groups[id, default: []].append(node)
+            } else {
+                node.name = node.displayName(names)
+                standalone.append(node)
+            }
+            if wanted.contains(node.id) { byID[node.id] = node }
         }
+        self.standalone = standalone
+        favourites = favouriteIDs.compactMap { byID.removeValue(forKey: $0) }
+
         var defaults = [String: String]()
         for source in list.subscriptions { defaults[source.id] = source.defaultName }
-        subscriptions = groups.compactMap { id, nodes -> Subscription? in
-            guard let id else { return nil }
+        subscriptions = groups.map { id, nodes in
             let name =
                 names[PortalSubscription.nameKey(id)] ?? defaults[id]
                 ?? PortalSubscription.fallbackName(id)
@@ -113,13 +122,6 @@ struct DestinationGroups {
             let order = $0.name.localizedStandardCompare($1.name)
             return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
         }
-        let wanted = Set(favouriteIDs)
-        var byID: [String: Destination] = [:]
-        for node in standalone where wanted.contains(node.id) { byID[node.id] = node }
-        for source in subscriptions {
-            for node in source.nodes where wanted.contains(node.id) { byID[node.id] = node }
-        }
-        favourites = favouriteIDs.compactMap { byID.removeValue(forKey: $0) }
     }
 }
 
@@ -194,18 +196,7 @@ private struct DestinationMenu: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         if !favourites.isEmpty {
-                            heading("Favourites")
-                                .contentShape(.rect)
-                                .onGeometryChange(
-                                    for: CGRect.self, of: { $0.frame(in: .scrollView) }
-                                ) { favouritesFrame = $0 }
-                                .overlay {
-                                    if canProbe {
-                                        SecondaryClick(frame: favouritesFrame) {
-                                            show(.favouriteActions, at: $0)
-                                        }
-                                    }
-                                }
+                            favouritesHeading
                             serverRows(favourites, favouriteSection: true)
                         }
                         if mixed { heading("Standalone") }
@@ -291,6 +282,30 @@ private struct DestinationMenu: View {
             panel = nil
         } completion: {
             choose(id)
+        }
+    }
+
+    @ViewBuilder private var favouritesHeading: some View {
+        if canProbe {
+            let openActions = { show(.favouriteActions, at: favouritesFrame) }
+            Button(action: openActions) {
+                heading("Favourites").contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .focusable()
+            .onKeyPress(keys: [.return, .space]) { _ in
+                openActions()
+                return .handled
+            }
+            .accessibilityLabel("Actions for Favourites")
+            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .scrollView) }) {
+                favouritesFrame = $0
+            }
+            .overlay {
+                SecondaryClick(frame: favouritesFrame) { show(.favouriteActions, at: $0) }
+            }
+        } else {
+            heading("Favourites")
         }
     }
 
@@ -498,7 +513,7 @@ private struct PickerRow: View {
     private var detailOpacity: Double { contrast == .increased ? 1 : 0.5 }
 
     private var showsDots: Bool {
-        hasActions && hovered && !busy && !copied
+        hasActions && hovered
     }
 
     private var trailingDetail: some View {

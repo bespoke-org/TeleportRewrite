@@ -67,14 +67,20 @@ struct ConnectionModelTests {
         }
     }
 
-    @Test func manualResultSurvivesOverlappingCatalogRead() async throws {
+    @Test func manualResultSurvivesOverlappingSubscriptionRefresh() async throws {
         let daemon = TestDaemon()
         daemon.cachedProbes = #"[{"node_id":"oslo","ttfb_ms":42}]"#
         daemon.probeEvents = [#"{"node_id":"oslo","ttfb_ms":17}"#]
-        let model = try await openPanel(daemon)
+        daemon.supportsRefresh = true
+        let model = try await openPanel(daemon, holdAcknowledgement: true)
         let node = try #require(model.catalog.list?.nodes.first)
+        #expect(model.catalog.list?.probes[node.id]?.label == "42 ms")
         model.destinations.checkLatency([node])
-        model.destinations.refresh()
+        try await waitUntil { daemon.commands == ["probe_nodes"] }
+        daemon.savedDestination("oslo")
+        await model.refreshSubscription("north")
+        #expect(daemon.commands == ["probe_nodes", "refresh_subscription"])
+        daemon.acknowledge()
         try await waitUntil { model.destinations.checking.isEmpty }
         daemon.savedDestination("warsaw")
         try await waitUntil { model.catalog.list?.savedNodeID == "warsaw" }

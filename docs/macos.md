@@ -98,7 +98,7 @@ To remove a standalone portal or remote subscription, click the trash button and
 Open the destination list and hover over a subscription to browse its servers. Right-click a row or click **•••** beside the latency or server count to open its actions. These actions leave the selected server unchanged.
 
 - **Add to Favourites** puts a shortcut at the top of the list. **Remove from Favourites** removes only the shortcut. Teleport remembers favourites on this Mac in the order you added them. If a server disappears, its shortcut stays hidden until the same server ID returns.
-- **Check Latency** requests a fresh measurement. Right-click **Favourites** or open a subscription’s actions and choose **Check All Latencies** to check the servers listed there. [Latency checks](ipc.md#portal-latency) contact each server directly, even when the VPN is connected.
+- **Check Latency** requests a fresh measurement. To check a whole group, open the actions for **Favourites** or a subscription and choose **Check All Latencies**. You can click or right-click **Favourites**, or focus the heading with Tab and press Space or Return. [Latency checks](ipc.md#portal-latency) contact each server directly, even when the VPN is connected.
 - **Copy Address** copies the server host and port. Groups with multiple endpoints have no single address to copy.
 - **Refresh Subscription** retrieves the latest list from a remote subscription.
 
