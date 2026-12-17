@@ -24,12 +24,13 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
+use tp_contract::model::now_ms;
 use tp_contract::model::{NodeId, ProbeResult};
 
 /// Default target: Cloudflare's generate_204 endpoint, which returns an empty body.
@@ -513,14 +514,6 @@ fn early_exit_error(code: Option<i32>, recent: &[String]) -> ErrorBody {
         "exit_code": code,
         "recent_output": recent,
     }))
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-        .max(1)
 }
 
 #[cfg(test)]

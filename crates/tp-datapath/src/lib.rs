@@ -15,12 +15,13 @@ use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
 use tp_contract::error::{xray_unavailable, ErrorBody, ErrorCode};
+use tp_contract::model::now_ms;
 use tp_contract::model::{LogLevel, LogLine};
 
 /// Default deadline for readiness. A live listener timeout is DatapathUnavailable, distinct from
@@ -615,14 +616,6 @@ async fn read_version(xray_bin: &Path) -> Result<String, ErrorBody> {
         )));
     }
     Ok(first.to_string())
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-        .max(1)
 }
 
 /// Runs after fork in the child. Leave error formatting to the parent when spawn returns.

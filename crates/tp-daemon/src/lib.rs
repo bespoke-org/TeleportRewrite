@@ -35,11 +35,11 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Mutex;
 use tp_bus::Bus;
 use tp_contract::error::{internal, xray_unavailable, ErrorBody, ErrorCode};
+use tp_contract::model::now_ms;
 use tp_contract::model::{LogLevel, LogLine, NoticeSeverity, SettingsPatch, SettingsView};
 use tp_ipc::Server;
 use tp_nodes::Catalog;
@@ -114,14 +114,6 @@ struct Shared {
     probe_interface: Mutex<Option<String>>,
     subscriptions: Mutex<Vec<subs::SubscriptionRecord>>,
     started_at_ms: u64,
-}
-
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-        .max(1)
 }
 
 impl Shared {
