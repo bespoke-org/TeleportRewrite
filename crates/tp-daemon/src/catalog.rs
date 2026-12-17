@@ -132,16 +132,11 @@ impl Shared {
                         "File subscriptions are managed outside Teleport",
                     ));
                 }
-                let mut remaining: Vec<_> = catalog.subscriptions().iter().collect();
-                let index = remaining
-                    .iter()
-                    .position(|record| record.id == id.as_str())
-                    .ok_or_else(|| not_found("Subscription not found"))?;
-                remaining.remove(index);
                 self.clear_selection_if_last_source(&catalog, &target)
                     .await?;
-                write_json(&self.config.subscriptions_path(), &remaining)?;
-                catalog.remove_subscription(index);
+                catalog.remove_subscription(id, |records| {
+                    write_json(&self.config.subscriptions_path(), records)
+                })?;
             }
         }
         Ok(())

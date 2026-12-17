@@ -121,15 +121,31 @@ impl Catalog {
         self.prune_probes();
     }
 
-    pub fn remove_subscription(&mut self, index: usize) {
+    fn subscription_index(&self, id: &SubscriptionId) -> Option<usize> {
+        self.subscriptions.iter().position(|r| r.id == id.as_str())
+    }
+
+    pub fn remove_subscription(
+        &mut self,
+        id: &SubscriptionId,
+        save: impl FnOnce(&[SubscriptionRecord]) -> Result<(), ErrorBody>,
+    ) -> Result<(), ErrorBody> {
+        let index = self
+            .subscription_index(id)
+            .ok_or_else(|| not_found("Subscription not found"))?;
         let removed = self.subscriptions.remove(index);
+        if let Err(error) = save(&self.subscriptions) {
+            self.subscriptions.insert(index, removed);
+            return Err(error);
+        }
         self.order.retain_mut(|(key, slot)| {
             if *slot > index {
                 *slot -= 1;
             }
-            !matches!(key, NodeSource::Subscription {id} if id.as_str() == removed.id)
+            !matches!(key, NodeSource::Subscription {id: source} if source == id)
         });
         self.prune_probes();
+        Ok(())
     }
 
     // Recheck the ID after the fetch. The caller holds the catalog lock through the save.
@@ -140,9 +156,7 @@ impl Catalog {
         save: impl FnOnce(&[SubscriptionRecord]) -> Result<(), ErrorBody>,
     ) -> Result<(usize, Option<String>), ErrorBody> {
         let index = self
-            .subscriptions
-            .iter()
-            .position(|r| r.id == id.as_str())
+            .subscription_index(id)
             .ok_or_else(|| not_found(format!("Subscription {id} does not exist")))?;
         let current = &mut self.subscriptions[index];
         match result {
@@ -330,7 +344,9 @@ mod tests {
         assert!(!catalog.record_probe(&spec, &result));
         let current = catalog.outbound_spec(&node.id).unwrap();
         assert!(catalog.record_probe(&current, &result));
-        catalog.remove_subscription(1);
+        catalog
+            .remove_subscription(&SubscriptionId::new("second"), |_| Ok(()))
+            .unwrap();
         assert_eq!(catalog.probe(&node.id), Some(&result));
     }
 
@@ -355,7 +371,20 @@ mod tests {
             assert_eq!(catalog.get_parsed(&node.id), Some(&node));
             assert_eq!(catalog.probe(&node.id), Some(&result));
         }
-        catalog.remove_subscription(0);
+        let error = catalog
+            .remove_subscription(&id, |remaining| {
+                assert_eq!(remaining.len(), 1);
+                assert_eq!(remaining[0].id, "second");
+                Err(ErrorBody::new(ErrorCode::Io, "write failed"))
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Io);
+        assert_eq!(catalog.subscriptions()[0].id, "first");
+        assert_eq!(catalog.subscriptions()[1].id, "second");
+        assert_eq!(catalog.list(None)[0].source, Some(sub_source("first")));
+        assert_eq!(catalog.probe(&node.id), Some(&result));
+
+        catalog.remove_subscription(&id, |_| Ok(())).unwrap();
         let error = catalog
             .refresh(&id, replacement(), |_| panic!("deleted subscription"))
             .unwrap_err();
