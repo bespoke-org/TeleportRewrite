@@ -1,4 +1,4 @@
-//! tp-stats reads actual traffic counters from Xray's StatsService.
+//! Read traffic counters from Xray's StatsService.
 //!
 //! # Why StatsService?
 //!
@@ -17,8 +17,9 @@
 mod proto;
 
 use std::net::SocketAddr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use crate::now_ms;
 use bytes::Bytes;
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::StatsView;
@@ -240,15 +241,6 @@ fn parse_traffic_counter(name: &str) -> Option<CounterParts<'_>> {
         tag,
         flow,
     })
-}
-
-/// Epoch milliseconds, clamped to at least 1 for the sampled_at_ms contract.
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-        .max(1)
 }
 
 #[cfg(test)]

@@ -7,8 +7,8 @@
 //!
 //! # Responsibilities
 //!
-//! `tp-state` handles state transitions, `tp-nodes` owns the node catalog, `tp-xrayconf` generates
-//! configuration, `tp-datapath` manages the core process, and `tp-stats` supplies the byte counts.
+//! `tp-state` handles state transitions, the daemon owns the node catalog, `tp-xrayconf` generates
+//! configuration, and `tp-xray` runs the core and supplies measurements.
 //! The daemon wires these crates together, translates observed events into state transitions and
 //! publishes the results to subscribers.
 //!
@@ -35,15 +35,18 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use catalog::Catalog;
 use tokio::sync::Mutex;
 use tp_bus::Bus;
 use tp_contract::error::{internal, xray_unavailable, ErrorBody, ErrorCode};
 use tp_contract::model::{LogLevel, LogLine, NoticeSeverity, SettingsPatch, SettingsView};
 use tp_ipc::Server;
-use tp_nodes::Catalog;
 use tp_settings::Settings;
+
+fn now_ms() -> u64 {
+    tp_contract::model::timestamp_ms(std::time::SystemTime::now())
+}
 
 /// Inputs needed to start a daemon instance.
 #[derive(Clone, Debug)]
@@ -112,16 +115,7 @@ struct Shared {
     logs: Mutex<VecDeque<LogLine>>,
     probe_lock: Mutex<()>,
     probe_interface: Mutex<Option<String>>,
-    subscriptions: Mutex<Vec<subs::SubscriptionRecord>>,
     started_at_ms: u64,
-}
-
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-        .max(1)
 }
 
 impl Shared {
@@ -183,8 +177,20 @@ impl Daemon {
             settings.log_level = config.log_level;
         }
 
-        let (catalog, subscriptions) = catalog::load(&config).await;
-        let node_count = catalog.list().len();
+        let catalog = catalog::load(&config).await;
+        let node_count = catalog.unique_nodes().count();
+        let broken: Vec<_> = catalog
+            .subscriptions()
+            .iter()
+            .filter_map(|record| {
+                let error = record.last_error.as_ref()?;
+                Some(format!(
+                    "Subscription {} has an error: {}",
+                    subs::redact_url(&record.url),
+                    error.message
+                ))
+            })
+            .collect();
         let shared = Arc::new(Shared {
             _state_dir_lock: directory,
             config,
@@ -194,7 +200,6 @@ impl Daemon {
             logs: Mutex::new(VecDeque::new()),
             probe_lock: Mutex::new(()),
             probe_interface: Mutex::new(None),
-            subscriptions: Mutex::new(subscriptions),
             started_at_ms: now_ms(),
         });
 
@@ -204,23 +209,6 @@ impl Daemon {
                 format!("Daemon initialized with {node_count} nodes"),
             )
             .await;
-        // Collect messages under the lock, then log after releasing it. log_daemon also acquires
-        // locks.
-        let broken: Vec<String> = {
-            let records = shared.subscriptions.lock().await;
-            records
-                .iter()
-                .filter_map(|record| {
-                    record.last_error.as_ref().map(|error| {
-                        format!(
-                            "Subscription {} has an error: {}",
-                            subs::redact_url(&record.url),
-                            error.message
-                        )
-                    })
-                })
-                .collect()
-        };
         for line in broken {
             shared.log_daemon(LogLevel::Error, line).await;
         }

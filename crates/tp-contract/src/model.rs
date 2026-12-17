@@ -5,6 +5,14 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Epoch milliseconds, clamped to meet the positive sample timestamp requirement.
+pub fn timestamp_ms(time: std::time::SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+        .max(1)
+}
+
 /// Kernel default routers on the single interface used by Xray and the helper.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicalUplink {

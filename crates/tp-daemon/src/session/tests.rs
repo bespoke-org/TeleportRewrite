@@ -118,9 +118,8 @@ sys.exit(1)
             .catalog
             .lock()
             .await
-            .list()
-            .into_iter()
-            .map(|n| n.id)
+            .unique_nodes()
+            .map(|n| n.id.clone())
             .collect::<Vec<_>>();
         let listener = UnixListener::bind(&socket).unwrap();
         let bound = daemon.bind().await.unwrap();

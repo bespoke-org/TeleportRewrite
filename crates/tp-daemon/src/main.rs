@@ -39,7 +39,7 @@ struct Cli {
     subscription_file: Option<PathBuf>,
 
     /// Probe target URL. Use a loopback address for offline tests.
-    #[arg(long, default_value = tp_probe::DEFAULT_PROBE_URL)]
+    #[arg(long, default_value = tp_xray::probe::DEFAULT_PROBE_URL)]
     probe_url: String,
 }
 

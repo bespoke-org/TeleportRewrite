@@ -22,7 +22,7 @@
 //!
 //! # Modules
 //!
-//! * [`server`] implements the AF_UNIX listener, connection loop and cancellation-safe frame I/O.
+//! * [`server`] implements the AF_UNIX listener, connection loop and sequential frame I/O.
 //! * [`dispatch`] maps protocol requests to `tp_macosnet` operations and maintains session state.
 //! * [`fdpass`] transfers descriptors using `SCM_RIGHTS` and reads peer credentials and audit tokens.
 //! * [`trust`] checks the caller's signature or pinned cdhash and denies access on failure.

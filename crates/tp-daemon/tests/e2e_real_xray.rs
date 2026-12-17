@@ -19,7 +19,7 @@ use tp_contract::model::{
 };
 use tp_contract::protocol::{Event, PortalTarget, Request, Response};
 use tp_daemon::{Daemon, DaemonConfig};
-use tp_datapath::DatapathSpec;
+use tp_xray::DatapathSpec;
 
 /// Return 64 KiB to span multiple Xray copies and verify the full count.
 const PAYLOAD_LEN: usize = 64 * 1024;
@@ -604,6 +604,40 @@ async fn list_subscriptions(client: &tp_ipc::Client) -> Vec<SubscriptionView> {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn probe_measures_through_xray_with_logging_disabled() {
+    let (origin, server) = start_origin().await;
+    let port = free_port_pair();
+    let plan = tp_xray::probe::ProbePlan {
+        xray_bin: which::which(xray_bin()).unwrap(),
+        working_dir: temp_dir("probe-quiet"),
+        config_json: serde_json::json!({
+            "log": {"loglevel": "none"},
+            "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks"}],
+            "outbounds": [{"protocol": "freedom"}]
+        })
+        .to_string(),
+        targets: vec![tp_xray::probe::ProbeTarget {
+            node_id: NodeId::new("local"),
+            socks_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+        }],
+    };
+    let mut samples = Vec::new();
+    tp_xray::probe::Prober::new(&format!("http://{origin}/"))
+        .unwrap()
+        .run(&plan, |sample| {
+            samples.push(sample);
+            async {}
+        })
+        .await
+        .unwrap();
+    assert_eq!(samples.len(), 1);
+    assert!(samples[0].ttfb_ms.is_some(), "{samples:?}");
+    server.abort();
+    std::fs::remove_dir(plan.working_dir).unwrap();
+}
+
 /// Send more than a pipe buffer and put the invalid outbound at the end. Xray can report that
 /// protocol only after it has received the whole config and EOF.
 #[tokio::test]
@@ -614,16 +648,16 @@ async fn probe_reports_xray_diagnostic_for_config_on_stdin() {
     std::fs::remove_dir(&dir).unwrap();
     let mut config_json = " ".repeat(1024 * 1024);
     config_json.push_str(r#"{"outbounds":[{"protocol":"unknown-probe-protocol"}]}"#);
-    let plan = tp_probe::ProbePlan {
+    let plan = tp_xray::probe::ProbePlan {
         xray_bin: which::which(xray_bin()).expect("locate the test Xray executable"),
         working_dir: dir.clone(),
         config_json,
-        targets: vec![tp_probe::ProbeTarget {
+        targets: vec![tp_xray::probe::ProbeTarget {
             node_id: NodeId::new("local"),
             socks_addr: "127.0.0.1:0".parse().unwrap(),
         }],
     };
-    let error = tp_probe::Prober::new("http://127.0.0.1/")
+    let error = tp_xray::probe::Prober::new("http://127.0.0.1/")
         .unwrap()
         .run(&plan, |_| async {
             panic!("invalid core produced a result")
@@ -659,11 +693,11 @@ async fn start_server(
     config: serde_json::Value,
     port: u16,
     additional_ports: &[u16],
-) -> tp_datapath::RunningDatapath {
+) -> tp_xray::RunningDatapath {
     let config_path = dir.join("server.json");
     std::fs::write(&config_path, config.to_string()).unwrap();
     let local = |port| SocketAddr::from(([127, 0, 0, 1], port));
-    let mut server = tp_datapath::start(&DatapathSpec {
+    let mut server = tp_xray::start(&DatapathSpec {
         xray_bin: which::which(xray_bin()).expect("locate the test Xray server executable"),
         config_path,
         socks_addr: local(port),
@@ -1580,6 +1614,36 @@ async fn remote_subscription_add_list_and_refresh() {
 }
 
 #[tokio::test]
+async fn refresh_keeps_a_missing_selection_without_choosing_another_node() {
+    let (origin, _) = subscription_responses(|index| {
+        let host = if index == 0 { "old" } else { "new" };
+        format!("200 OK\r\n\r\ntrojan://fake@{host}.example:443#Portal")
+    });
+    let harness = ControlHarness::start("missing-selection", None).await;
+    let client = &harness.client;
+    let id = add_subscription(client, &format!("http://{origin}/sub")).await;
+    let selected = list_nodes(client).await[0].id.clone();
+    client.request(select_node(&selected)).await.unwrap();
+
+    client
+        .request(Request::RefreshSubscription { id })
+        .await
+        .unwrap();
+    let nodes = list_nodes(client).await;
+    assert_eq!(nodes.len(), 1);
+    assert_ne!(nodes[0].id, selected);
+    let error = client.request(select_node(&selected)).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::NotFound);
+    let Response::Settings(settings) = client.request(Request::GetSettings).await.unwrap() else {
+        panic!("expected settings")
+    };
+    assert_eq!(settings.selected_node, Some(selected));
+    let saved = tp_settings::load(&harness.dir.join("settings.json")).unwrap();
+    assert_eq!(saved.selected_node, settings.selected_node);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
     let (origin, _) = subscription_responses(|index| {
         let first = profile("First", UUID_1, 443);
@@ -1872,6 +1936,47 @@ async fn failed_startup_reads_protect_both_files_until_they_can_be_loaded() {
         assert_eq!(records.len(), count);
     }
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn shared_ids_follow_source_order_independently_of_subscription_listing() {
+    let harness = ControlHarness::start("priority", None).await;
+    let client = &harness.client;
+    let link = |password: &str| format!("trojan://{password}@shared.example:443#Shared");
+    client
+        .request(Request::ImportNodes {
+            payload: link("manual"),
+        })
+        .await
+        .unwrap();
+    let (origin, _) = start_subscription_server(link("remote"));
+    let id = add_subscription(client, &format!("http://{origin}/sub")).await;
+    assert_eq!(list_nodes(client).await[0].source, Some(NodeSource::Manual));
+    client
+        .request(Request::RefreshSubscription { id: id.clone() })
+        .await
+        .unwrap();
+    assert_eq!(list_nodes(client).await[0].source, Some(NodeSource::Manual));
+
+    let saved = temp_dir("priority-restart");
+    for file in ["imported-nodes.json", "subscriptions.json"] {
+        std::fs::copy(harness.dir.join(file), saved.join(file)).unwrap();
+    }
+    harness.shutdown().await;
+    std::fs::write(saved.join("subscription.txt"), link("local")).unwrap();
+    let restarted = ControlHarness::start_in(saved).await;
+    let subscriptions = list_subscriptions(&restarted.client).await;
+    assert_eq!(subscriptions[0].id, id);
+    assert_eq!(subscriptions[1].id.as_str(), "local");
+    let nodes = list_nodes(&restarted.client).await;
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        nodes[0].source,
+        Some(NodeSource::Subscription {
+            id: SubscriptionId::new("local")
+        })
+    );
+    restarted.shutdown().await;
 }
 
 #[tokio::test]

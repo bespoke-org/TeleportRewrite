@@ -21,19 +21,23 @@ tp ──────────────┘                       │
 | macOS service registration and approval | [Services](../macos/Sources/App/Services/) |
 | Daemon requests, replies and events | [DaemonClient](../macos/Sources/DaemonClient/), [tp-cli](../crates/tp-cli/), tp-contract, tp-ipc, tp-bus |
 | Session ownership and transitions | [Session task](../crates/tp-daemon/src/session/mod.rs), [tp-state](../crates/tp-state/src/lib.rs) |
-| Settings, imported nodes and subscriptions | [Catalog](../crates/tp-daemon/src/catalog.rs), [storage](../crates/tp-daemon/src/storage.rs), tp-settings, tp-nodes, tp-subs |
-| Xray configuration, process management, traffic and probes | tp-xrayconf, tp-datapath, tp-stats, tp-probe |
+| Settings, imported nodes and subscriptions | [Catalog](../crates/tp-daemon/src/catalog.rs), [storage](../crates/tp-daemon/src/storage.rs), tp-settings, tp-subs |
+| Xray configuration, process management, traffic and probes | tp-xrayconf, [tp-xray](../crates/tp-xray/src/) |
 | Privileged operations | tp-helperproto, tp-helperd, tp-macosnet |
 
 Swift owns presentation and registration. The daemon starts Xray as the user. Only the helper changes routes, interfaces and DNS. The helper accepts a closed set of commands and verifies the daemon's identity.
 
 ## Inside the daemon
 
-[Bootstrap](../crates/tp-daemon/src/lib.rs) locks the state directory and finishes any recorded TUN cleanup before accepting clients. A single Tokio task then owns the connection state, Xray child, log forwarding task, statistics and TUN cleanup record. [Probes](../crates/tp-daemon/src/probe.rs) run in a separate process and leave the session alone.
+[Bootstrap](../crates/tp-daemon/src/lib.rs) locks the state directory and finishes any recorded TUN cleanup before accepting clients. A single Tokio task then owns the connection state, Xray child, log forwarding task, statistics and TUN cleanup record. [Probes](../crates/tp-daemon/src/probe.rs) run in a separate process and leave the session alone. Both use [tp-xray](../crates/tp-xray/src/process.rs) to launch Xray and check every required listener independently of log output. Probe configurations go through stdin and probe diagnostics stay out of the session logs.
 
 [IPC handlers](../crates/tp-daemon/src/ipc.rs) send commands over a bounded channel. The session task checks each connect or switch against its current state and saves the selection before acknowledging it. It rejects overlapping starts, except that a switch can change the destination during [tunnel recovery](ipc.md#tunnel-recovery). Clients can still read the latest connection view from a watch channel. Only the internal proxy mode asks the session to sample traffic on a status request.
 
 `tp-state` computes the next state from observed signals. The session task performs [startup](../crates/tp-daemon/src/session/connect.rs) and [teardown](../crates/tp-daemon/src/session/cleanup.rs), updates the watch channel and broadcasts state events. A separate shutdown signal can interrupt startup or wake a cleanup retry even when the command queue is full.
+
+The daemon keeps the saved destination in `tp-settings`. The catalog resolves node IDs against the current sources. If a refresh removes the saved destination, its ID stays in settings and the daemon never substitutes another node.
+
+The [catalog](../crates/tp-daemon/src/catalog/nodes.rs) owns each subscription's nodes and metadata under one lock. It keeps lookup order separate from the subscription list. On startup the local file takes precedence, followed by saved remote subscriptions and manual imports. New sources join the end of the lookup order. Refresh fetches outside the lock, rechecks the subscription ID and saves before exposing the new nodes.
 
 ## Connection rules
 

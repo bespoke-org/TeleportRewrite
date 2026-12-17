@@ -8,7 +8,7 @@
 //! bounds the wait. A timeout returns an `ErrorBody` and a nonzero exit status. A lagged stream also
 //! returns an error because the missing frames may include the final state.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -127,10 +127,11 @@ pub async fn run(cli: Cli) -> i32 {
         eprintln!("--socket <path> is required (see --help)");
         return 2;
     }
-    match execute(&cli).await {
-        Ok(code) => code,
+    let json = cli.json;
+    match execute(cli).await {
+        Ok(()) => 0,
         Err(error) => {
-            report_error(&error, cli.json);
+            report_error(&error, json);
             match error.code {
                 ErrorCode::Unsupported => 2,
                 _ => 1,
@@ -155,11 +156,13 @@ fn report_error(error: &ErrorBody, json: bool) {
     }
 }
 
-async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
-    match &cli.command {
-        // Subscriptions from local source text are supported. Send a real request, as the UI does.
+async fn execute(cli: Cli) -> Result<(), ErrorBody> {
+    // Each command finishes local input before opening its one daemon connection.
+    let open = |required| connect(cli.socket.as_deref(), required);
+    let client;
+    match cli.command {
         CliCommand::Subscriptions => {
-            let client = connect(cli).await?;
+            client = open(Some(Capability::Subscriptions)).await?;
             let subscriptions = match client.request(Request::ListSubscriptions).await? {
                 Response::Subscriptions { subscriptions } => subscriptions,
                 _ => return Err(unexpected("subscriptions")),
@@ -186,14 +189,10 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                     println!();
                 }
             }
-            client.close().await;
-            Ok(0)
         }
         CliCommand::AddSubscription { url } => {
-            let client = connect(cli).await?;
-            let reply = client
-                .request(Request::AddSubscription { url: url.clone() })
-                .await?;
+            client = open(Some(Capability::SubscriptionFetch)).await?;
+            let reply = client.request(Request::AddSubscription { url }).await?;
             let Response::SubscriptionAdded { id } = &reply else {
                 return Err(unexpected("add-subscription"));
             };
@@ -202,11 +201,9 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             } else {
                 println!("Added subscription {id}.");
             }
-            client.close().await;
-            Ok(0)
         }
         CliCommand::RefreshSubscription { id } => {
-            let client = connect(cli).await?;
+            client = open(Some(Capability::SubscriptionFetch)).await?;
             let outcome = client
                 .request(Request::RefreshSubscription {
                     id: SubscriptionId::new(id.clone()),
@@ -214,30 +211,26 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                 .await?;
             expect_ok(outcome)?;
             println!("Refreshed subscription {id}. Use `tp subscriptions` to see its node count.");
-            client.close().await;
-            Ok(0)
         }
         CliCommand::DeleteNode { node } => {
-            delete(
-                cli,
-                Request::DeleteNode {
-                    node_id: NodeId::new(node.clone()),
-                },
-            )
-            .await
+            client = open(Some(Capability::PortalDeletion)).await?;
+            let node_id = NodeId::new(node);
+            expect_ok(client.request(Request::DeleteNode { node_id }).await?)?;
+            if cli.json {
+                print_json(&Response::Ok)?;
+            }
         }
         CliCommand::DeleteSubscription { id } => {
-            delete(
-                cli,
-                Request::DeleteSubscription {
-                    id: SubscriptionId::new(id.clone()),
-                },
-            )
-            .await
+            client = open(Some(Capability::PortalDeletion)).await?;
+            let id = SubscriptionId::new(id);
+            expect_ok(client.request(Request::DeleteSubscription { id }).await?)?;
+            if cli.json {
+                print_json(&Response::Ok)?;
+            }
         }
-        CliCommand::ImportNodes { payload } => {
-            let payload = read_payload(payload)?;
-            let client = connect(cli).await?;
+        CliCommand::ImportNodes { mut payload } => {
+            read_payload(&mut payload)?;
+            client = open(Some(Capability::NodeImport)).await?;
             let reply = client.request(Request::ImportNodes { payload }).await?;
             let Response::NodesImported { ids } = &reply else {
                 return Err(unexpected("import-nodes"));
@@ -247,14 +240,12 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             } else {
                 println!("New nodes imported: {}", ids.len());
             }
-            client.close().await;
-            Ok(0)
         }
         CliCommand::Hello => {
-            let client = connect(cli).await?;
-            let hello = client.hello().clone();
+            client = open(None).await?;
+            let hello = client.hello();
             if cli.json {
-                print_json(&hello)?;
+                print_json(hello)?;
             } else {
                 println!("daemon_version: {}", hello.daemon_version);
                 println!("protocol_version: {}", hello.protocol_version);
@@ -267,21 +258,17 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                     .collect();
                 println!("capabilities: {}", capabilities.join(", "));
             }
-            client.close().await;
-            Ok(0)
         }
         CliCommand::Status => {
-            let client = connect(cli).await?;
+            client = open(None).await?;
             let view = match client.request(Request::Status).await? {
                 Response::Status(view) => view,
                 _ => return Err(unexpected("status")),
             };
             print_view(&view, cli.json)?;
-            client.close().await;
-            Ok(0)
         }
         CliCommand::Nodes => {
-            let client = connect(cli).await?;
+            client = open(None).await?;
             let nodes = match client.request(Request::ListNodes { source: None }).await? {
                 Response::Nodes { nodes } => nodes,
                 _ => return Err(unexpected("nodes")),
@@ -298,37 +285,38 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                     );
                 }
             }
-            client.close().await;
-            Ok(0)
         }
-        CliCommand::Connect { node } => {
-            let client = connect(cli).await?;
-            let node_id = NodeId::new(node.clone());
-            // Subscribe before sending the intent so an immediate completion event cannot be missed.
-            let events = client.events();
-            match client
-                .request(Request::Connect {
-                    node_id: node_id.clone(),
-                    mode: CONNECT_MODE,
-                })
-                .await?
-            {
-                Response::Accepted => {}
-                _ => return Err(unexpected("connect")),
-            }
+        CliCommand::Connect { ref node } | CliCommand::Switch { ref node } => {
+            client = open(Some(Capability::TunMode)).await?;
+            let node_id = NodeId::new(node.as_str());
+            let (request, action) = if matches!(cli.command, CliCommand::Connect { .. }) {
+                (
+                    Request::Connect {
+                        node_id: node_id.clone(),
+                        mode: CONNECT_MODE,
+                    },
+                    "connect",
+                )
+            } else {
+                (
+                    Request::SwitchNode {
+                        node_id: node_id.clone(),
+                    },
+                    "switch",
+                )
+            };
+            let events = submit(&client, request, action).await?;
             let view = wait_for_state(
                 events,
                 cli.timeout_ms,
                 Terminal::Connected { node: &node_id },
-                "connect",
+                action,
             )
             .await?;
             print_view(&view, cli.json)?;
-            client.close().await;
-            Ok(0)
         }
         CliCommand::Disconnect => {
-            let client = connect(cli).await?;
+            client = open(None).await?;
             // Read the current state first to avoid issuing a disconnect when already disconnected.
             let current = match client.request(Request::Status).await? {
                 Response::Status(view) => view,
@@ -336,60 +324,28 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
             };
             if current.stage == Stage::Disconnected {
                 println!("Already disconnected (no disconnect request sent)");
-                client.close().await;
-                return Ok(0);
+            } else {
+                let events = submit(&client, Request::Disconnect, "disconnect").await?;
+                let view =
+                    wait_for_state(events, cli.timeout_ms, Terminal::Disconnected, "disconnect")
+                        .await?;
+                print_view(&view, cli.json)?;
             }
-            let events = client.events();
-            match client.request(Request::Disconnect).await? {
-                Response::Accepted => {}
-                _ => return Err(unexpected("disconnect")),
-            }
-            let view = wait_for_state(events, cli.timeout_ms, Terminal::Disconnected, "disconnect")
-                .await?;
-            print_view(&view, cli.json)?;
-            client.close().await;
-            Ok(0)
-        }
-        CliCommand::Switch { node } => {
-            let client = connect(cli).await?;
-            let node_id = NodeId::new(node.clone());
-            let events = client.events();
-            match client
-                .request(Request::SwitchNode {
-                    node_id: node_id.clone(),
-                })
-                .await?
-            {
-                Response::Accepted => {}
-                _ => return Err(unexpected("switch")),
-            }
-            let view = wait_for_state(
-                events,
-                cli.timeout_ms,
-                Terminal::Connected { node: &node_id },
-                "switch",
-            )
-            .await?;
-            print_view(&view, cli.json)?;
-            client.close().await;
-            Ok(0)
         }
         CliCommand::Probe { ids } => {
             if ids.is_empty() {
                 return Err(bad_request("probe requires at least one node ID"));
             }
-            let client = connect(cli).await?;
-            let node_ids: Vec<NodeId> = ids.iter().map(NodeId::new).collect();
-            let events = client.events();
-            match client
-                .request(Request::ProbeNodes {
+            client = open(Some(Capability::Probe)).await?;
+            let node_ids: Vec<NodeId> = ids.into_iter().map(NodeId::new).collect();
+            let events = submit(
+                &client,
+                Request::ProbeNodes {
                     node_ids: node_ids.clone(),
-                })
-                .await?
-            {
-                Response::Accepted => {}
-                _ => return Err(unexpected("probe")),
-            }
+                },
+                "probe",
+            )
+            .await?;
             let results = wait_for_probes(events, cli.timeout_ms, node_ids).await?;
             if cli.json {
                 print_json(&results)?;
@@ -410,11 +366,9 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                     }
                 }
             }
-            client.close().await;
-            Ok(0)
         }
         CliCommand::Events => {
-            let client = connect(cli).await?;
+            client = open(None).await?;
             let mut events = client.events();
             loop {
                 tokio::select! {
@@ -432,14 +386,14 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                     signal = tokio::signal::ctrl_c() => {
                         signal.map_err(|err| ErrorBody::new(ErrorCode::Io, format!("Failed to listen for Ctrl-C: {err}")))?;
                         eprintln!("Received Ctrl-C; ending event output");
-                        return Ok(0);
+                        break;
                     }
                 }
             }
         }
         CliCommand::TailLogs { lines } => {
-            let client = connect(cli).await?;
-            let logs = match client.request(Request::TailLogs { lines: *lines }).await? {
+            client = open(None).await?;
+            let logs = match client.request(Request::TailLogs { lines }).await? {
                 Response::Logs { logs } => logs,
                 _ => return Err(unexpected("tail-logs")),
             };
@@ -456,18 +410,14 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                     );
                 }
             }
-            client.close().await;
-            Ok(0)
         }
         CliCommand::GetSettings => {
-            let client = connect(cli).await?;
+            client = open(None).await?;
             let settings = match client.request(Request::GetSettings).await? {
                 Response::Settings(settings) => settings,
                 _ => return Err(unexpected("get-settings")),
             };
             print_settings(&settings, cli.json)?;
-            client.close().await;
-            Ok(0)
         }
         CliCommand::PatchSettings {
             socks_listen,
@@ -479,31 +429,32 @@ async fn execute(cli: &Cli) -> Result<i32, ErrorBody> {
                     "patch-settings requires at least one field to change",
                 ));
             }
+            let log_level = log_level.as_deref().map(parse_log_level).transpose()?;
+            client = open(None).await?;
             let patch = SettingsPatch {
-                socks_listen: socks_listen.clone(),
-                selected_node: selected_node.clone().map(NodeId::new),
-                log_level: match log_level {
-                    Some(text) => Some(parse_log_level(text)?),
-                    None => None,
-                },
+                socks_listen,
+                selected_node: selected_node.map(NodeId::new),
+                log_level,
             };
-            let client = connect(cli).await?;
             expect_ok(client.request(Request::PatchSettings { patch }).await?)?;
             println!("Settings updated");
-            client.close().await;
-            Ok(0)
         }
     }
+    client.close().await;
+    Ok(())
 }
 
-async fn delete(cli: &Cli, request: Request) -> Result<i32, ErrorBody> {
-    let client = connect(cli).await?;
-    expect_ok(client.request(request).await?)?;
-    if cli.json {
-        print_json(&Response::Ok)?;
+// Subscribe before submission so an immediate completion event cannot be missed.
+async fn submit(
+    client: &Client,
+    request: Request,
+    action: &str,
+) -> Result<broadcast::Receiver<Event>, ErrorBody> {
+    let events = client.events();
+    match client.request(request).await? {
+        Response::Accepted => Ok(events),
+        _ => Err(unexpected(action)),
     }
-    client.close().await;
-    Ok(0)
 }
 
 #[cfg(target_os = "macos")]
@@ -521,26 +472,16 @@ async fn connect_managed(socket: std::io::Result<PathBuf>) -> Result<Client, Err
         })
 }
 
-async fn connect(cli: &Cli) -> Result<Client, ErrorBody> {
-    let client = match &cli.socket {
+async fn connect(socket: Option<&Path>, required: Option<Capability>) -> Result<Client, ErrorBody> {
+    let client = match socket {
         Some(path) => Client::connect(path, CLIENT_VERSION).await?,
         #[cfg(target_os = "macos")]
         None => connect_managed(tp_ipc::service_socket()).await?,
         #[cfg(not(target_os = "macos"))]
         None => return Err(bad_request("--socket <path> is required")),
     };
-    let required = match cli.command {
-        CliCommand::Connect { .. } | CliCommand::Switch { .. } => Capability::TunMode,
-        CliCommand::Probe { .. } => Capability::Probe,
-        CliCommand::Subscriptions => Capability::Subscriptions,
-        CliCommand::AddSubscription { .. } | CliCommand::RefreshSubscription { .. } => {
-            Capability::SubscriptionFetch
-        }
-        CliCommand::ImportNodes { .. } => Capability::NodeImport,
-        CliCommand::DeleteNode { .. } | CliCommand::DeleteSubscription { .. } => {
-            Capability::PortalDeletion
-        }
-        _ => return Ok(client),
+    let Some(required) = required else {
+        return Ok(client);
     };
     if !client.hello().capabilities.contains(&required) {
         return Err(unsupported(format!(
@@ -688,16 +629,15 @@ fn expect_ok(response: Response) -> Result<(), ErrorBody> {
 }
 
 /// Use the supplied payload or read from stdin if the argument is `-`.
-fn read_payload(payload: &str) -> Result<String, ErrorBody> {
-    if payload != "-" {
-        return Ok(payload.to_string());
-    }
+fn read_payload(payload: &mut String) -> Result<(), ErrorBody> {
     use std::io::Read;
-    let mut body = String::new();
-    std::io::stdin()
-        .read_to_string(&mut body)
-        .map_err(|err| internal(format!("Failed to read node definitions from stdin: {err}")))?;
-    Ok(body)
+    if payload == "-" {
+        payload.clear();
+        std::io::stdin().read_to_string(payload).map_err(|err| {
+            internal(format!("Failed to read node definitions from stdin: {err}"))
+        })?;
+    }
+    Ok(())
 }
 
 fn unexpected(what: &str) -> ErrorBody {
@@ -1005,10 +945,9 @@ mod tests {
 
     #[test]
     fn read_payload_passes_literal_through_and_only_dash_means_stdin() {
-        assert_eq!(
-            read_payload("vless://a@b:443").expect("direct input"),
-            "vless://a@b:443"
-        );
+        let mut payload = String::from("vless://a@b:443");
+        read_payload(&mut payload).unwrap();
+        assert_eq!(payload, "vless://a@b:443");
     }
 
     #[test]
@@ -1031,20 +970,28 @@ mod tests {
             ["tp", "--socket", path, "status"],
             ["tp", "status", "--socket", path],
         ] {
-            let cli = parse(&args);
-            let error = connect(&cli).await.err().unwrap();
+            let error = execute(parse(&args)).await.unwrap_err();
             assert_eq!(error.code, ErrorCode::Io);
             assert!(error.message.contains(path));
             assert!(!error.message.contains("Open Teleport"));
-            assert_eq!(run(cli).await, 1);
+            assert_eq!(run(parse(&args)).await, 1);
         }
     }
 
-    #[test]
-    fn patch_settings_without_any_field_is_a_usage_error() {
-        let cli = parse(&["tp", "--socket", "/tmp/x.sock", "patch-settings"]);
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        let code = runtime.block_on(run(cli));
-        assert_eq!(code, 1);
+    #[tokio::test]
+    async fn local_input_errors_take_precedence_over_a_missing_socket() {
+        let path = std::env::temp_dir().join(format!("tp-cli-missing-{}.sock", std::process::id()));
+        for args in [
+            &["patch-settings"][..],
+            &["patch-settings", "--log-level", "loud"],
+            &["probe"],
+        ] {
+            let args = [&["tp", "--socket", path.to_str().unwrap()][..], args].concat();
+            assert_eq!(
+                execute(parse(&args)).await.unwrap_err().code,
+                ErrorCode::InvalidRequest
+            );
+            assert_eq!(run(parse(&args)).await, 1);
+        }
     }
 }
