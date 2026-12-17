@@ -23,145 +23,43 @@
 //! `SecCodeCopyGuestWithAttributes(kSecGuestAttributePid)` looks up a process by PID, which could
 //! be reassigned before the signing check. [`crate::fdpass::peer_audit_token`] obtains the
 //! kernel-supplied identity of the peer from the connected socket.
-//!
-//! # Checks that still require a Mac
-//!
-//! 1. The `Security.framework` and `CoreFoundation` FFI declarations have been type-checked.
-//!    Verify the behavior and constants for `SecCodeCopyGuestWithAttributes`, `SecCodeCheckValidity`,
-//!    `SecCodeCopySigningInformation` and `kSecCodeInfoUnique` on hardware.
-//! 2. Testing successful authorization requires an installed, signed app whose daemon connects
-//!    to the helper. The development machine lacked that app. Test denial of an unauthorized
-//!    peer using `SecCodeCopySelf` on a Mac.
-//! 3. [`INSTALLED_APP_BINARY`] and the bundle ID are placeholders until S3/S4 packaging. Match
-//!    them exactly to the packaged app or cdhash and requirement checks will reject valid peers.
-//! 4. Verify that `getsockopt` returns 32 bytes for `LOCAL_PEERTOKEN` on macOS. The code checks
-//!    the returned length at runtime.
 
-use std::ffi::c_void;
+use core_foundation::{
+    array::CFArray,
+    base::{CFType, TCFType},
+    data::CFData,
+    dictionary::{CFDictionary, CFDictionaryRef},
+    string::CFStringRef,
+    url::CFURL,
+};
+use security_framework::os::macos::code_signing::{
+    Flags, GuestAttributes, SecCode, SecRequirement, SecStaticCode,
+};
+use security_framework_sys::code_signing::{SecCodeRef, SecStaticCodeRef};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
-
 use tp_contract::error::{ErrorBody, ErrorCode};
 
-// CoreFoundation and Security opaque pointer aliases.
-
-type CFAllocatorRef = *const c_void;
-type CFDataRef = *const c_void;
-type CFArrayRef = *const c_void;
-type CFDictionaryRef = *const c_void;
-type CFRawStringRef = *const c_void;
-type CFURLRef = *const c_void;
-type CFIndex = isize;
-type OSStatus = i32;
-type SecCodeRef = *const c_void;
-type SecStaticCodeRef = *const c_void;
-type SecRequirementRef = *const c_void;
-type SecCSFlags = u32;
-
-/// Security.framework reads audit_token_t as a C struct of eight u32 values, exactly 32 bytes
-/// without padding.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AuditToken {
     val: [u32; 8],
 }
 
-/// `kSecCSDefaultFlags`.
-const K_SEC_CS_DEFAULT_FLAGS: SecCSFlags = 0;
-/// Signing information flag for SecCodeCopySigningInformation, including cdhash.
-const K_SEC_CS_SIGNING_INFORMATION: SecCSFlags = 1 << 1;
-/// CoreFoundation exports callback structures. Their addresses alone are needed for
-/// CFDictionaryCreate, so declare zero-sized placeholders.
-#[repr(C)]
-struct OpaqueCallbacks {
-    _private: [u8; 0],
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-extern "C" {
-    static kCFTypeDictionaryKeyCallBacks: OpaqueCallbacks;
-    static kCFTypeDictionaryValueCallBacks: OpaqueCallbacks;
-
-    fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
-    fn CFDataGetBytePtr(data: CFDataRef) -> *const u8;
-    fn CFDataGetLength(data: CFDataRef) -> CFIndex;
-    fn CFArrayGetCount(array: CFArrayRef) -> CFIndex;
-    fn CFArrayGetValueAtIndex(array: CFArrayRef, index: CFIndex) -> *const c_void;
-    fn CFDictionaryCreate(
-        allocator: CFAllocatorRef,
-        keys: *const *const c_void,
-        values: *const *const c_void,
-        num_values: CFIndex,
-        key_callbacks: *const OpaqueCallbacks,
-        value_callbacks: *const OpaqueCallbacks,
-    ) -> CFDictionaryRef;
-    fn CFDictionaryGetValue(dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
-    /// Create a CFURL to read a binary's cdhash from disk.
-    fn CFURLCreateFromFileSystemRepresentation(
-        allocator: CFAllocatorRef,
-        buffer: *const u8,
-        buf_len: CFIndex,
-        is_directory: bool,
-    ) -> CFURLRef;
-    fn CFStringCreateWithBytes(
-        allocator: CFAllocatorRef,
-        bytes: *const u8,
-        num_bytes: CFIndex,
-        encoding: u32,
-        is_external: bool,
-    ) -> CFRawStringRef;
-    fn CFRelease(cf: *const c_void);
-}
-
 #[link(name = "Security", kind = "framework")]
 extern "C" {
-    /// Audit-token attribute for looking up the peer.
-    static kSecGuestAttributeAudit: CFRawStringRef;
-    /// The unique cdhash (CFData) derives from the signed binary's bytes, including ad-hoc
-    /// signatures.
-    static kSecCodeInfoUnique: CFRawStringRef;
-    /// Per-architecture cdhash array. For a universal binary, kSecCodeInfoUnique alone can identify
-    /// a different slice from the running process.
-    static kSecCodeInfoCdHashes: CFRawStringRef;
-
-    fn SecRequirementCreateWithString(
-        text: CFRawStringRef,
-        flags: SecCSFlags,
-        requirement: *mut SecRequirementRef,
-    ) -> OSStatus;
-    fn SecCodeCopyGuestWithAttributes(
-        guest: SecCodeRef,
-        attributes: CFDictionaryRef,
-        flags: SecCSFlags,
-        code: *mut SecCodeRef,
-    ) -> OSStatus;
-    /// Create SecCode directly from the kernel audit token. This securityd API avoids assembling an
-    /// attribute dictionary for generic lookup.
+    static kSecCodeInfoUnique: CFStringRef;
+    static kSecCodeInfoCdHashes: CFStringRef;
     fn SecCodeCreateWithAuditToken(
         audit: *const AuditToken,
-        flags: SecCSFlags,
+        flags: u32,
         code: *mut SecCodeRef,
-    ) -> OSStatus;
-    fn SecCodeCopyStaticCode(
-        code: SecCodeRef,
-        flags: SecCSFlags,
-        static_code: *mut SecStaticCodeRef,
-    ) -> OSStatus;
+    ) -> i32;
+    fn SecCodeCopyStaticCode(code: SecCodeRef, flags: u32, out: *mut SecStaticCodeRef) -> i32;
     fn SecCodeCopySigningInformation(
         code: SecStaticCodeRef,
-        flags: SecCSFlags,
-        information: *mut CFDictionaryRef,
-    ) -> OSStatus;
-    fn SecStaticCodeCreateWithPath(
-        path: CFURLRef,
-        flags: SecCSFlags,
-        code: *mut SecStaticCodeRef,
-    ) -> OSStatus;
-    fn SecCodeCheckValidity(
-        code: SecCodeRef,
-        flags: SecCSFlags,
-        requirement: SecRequirementRef,
-    ) -> OSStatus;
+        flags: u32,
+        info: *mut CFDictionaryRef,
+    ) -> i32;
 }
 
 // Identity and policy.
@@ -322,272 +220,118 @@ fn identify(fd: RawFd) -> Result<PeerIdentity, ErrorBody> {
 
 // Signature verification.
 
-/// Return SecCode for the peer. The caller must call CFRelease.
-/// On 2026-10-17, SecCodeCopyGuestWithAttributes returned errSecCSBadObjectFormat (-67049) for a
-/// valid peer on a real Mac. First call SecCodeCreateWithAuditToken directly, then try generic
-/// lookup using the audit-token dictionary. Both identify the same socket peer. Preserve each
-/// OSStatus to distinguish framework errors from mismatched signatures.
-fn peer_guest(fd: RawFd) -> Result<SecCodeRef, ErrorBody> {
-    let token = crate::fdpass::peer_audit_token(fd)
+/// Retain the direct lookup and the dictionary fallback. On some macOS builds
+/// the latter alone failed to identify a valid ad-hoc signed peer.
+fn peer_guest(fd: RawFd) -> Result<SecCode, ErrorBody> {
+    let val = crate::fdpass::peer_audit_token(fd)
         .map_err(|e| unauthorized(format!("Could not read peer audit token: {e}")))?;
-
-    let mut attempts = Vec::new();
-
-    match peer_guest_with_audit_token(&token) {
-        Ok(guest) => return Ok(guest),
-        Err(error) => attempts.push(format!("SecCodeCreateWithAuditToken: {error}")),
+    let token = AuditToken { val };
+    let mut guest = std::ptr::null_mut();
+    // SAFETY: token has the kernel audit_token_t layout. Create transfers ownership.
+    let status = unsafe { SecCodeCreateWithAuditToken(&token, 0, &mut guest) };
+    if status == 0 && !guest.is_null() {
+        return Ok(unsafe { SecCode::wrap_under_create_rule(guest) });
     }
-    match peer_guest_with_audit_attributes(&token) {
-        Ok(guest) => return Ok(guest),
-        Err(error) => attempts.push(format!("SecCodeCopyGuestWithAttributes(audit): {error}")),
-    }
-
-    Err(unauthorized(format!(
-        "Could not obtain peer SecCode by audit token: {}",
-        attempts.join("; ")
-    )))
-}
-
-/// Preferred lookup via SecCodeCreateWithAuditToken.
-fn peer_guest_with_audit_token(token: &[u32; 8]) -> Result<SecCodeRef, ErrorBody> {
-    let audit = AuditToken { val: *token };
-    let mut guest: SecCodeRef = std::ptr::null();
-    // SAFETY: audit lives through the call. Security.framework reads it and writes to the supplied
-    // guest pointer.
-    let status = unsafe { SecCodeCreateWithAuditToken(&audit, K_SEC_CS_DEFAULT_FLAGS, &mut guest) };
-    if status != 0 || guest.is_null() {
-        return Err(unauthorized(format!("OSStatus {status}")));
-    }
-    Ok(guest)
-}
-
-/// Compatibility lookup via the generic API and a dictionary containing kSecGuestAttributeAudit and
-/// CFData(token).
-fn peer_guest_with_audit_attributes(token: &[u32; 8]) -> Result<SecCodeRef, ErrorBody> {
-    // SAFETY: token lives until CFDataCreate returns. Release the temporary CFData and dictionary
-    // below. The caller releases the returned SecCode.
-    unsafe {
-        let token_data = CFDataCreate(
-            std::ptr::null(),
-            token.as_ptr() as *const u8,
-            std::mem::size_of_val(token) as CFIndex,
-        );
-        if token_data.is_null() {
-            return Err(internal_error("CFDataCreate failed"));
-        }
-
-        let keys: [*const c_void; 1] = [kSecGuestAttributeAudit];
-        let values: [*const c_void; 1] = [token_data];
-        let attributes = CFDictionaryCreate(
-            std::ptr::null(),
-            keys.as_ptr(),
-            values.as_ptr(),
-            1,
-            &kCFTypeDictionaryKeyCallBacks,
-            &kCFTypeDictionaryValueCallBacks,
-        );
-        if attributes.is_null() {
-            CFRelease(token_data);
-            return Err(internal_error("CFDictionaryCreate failed"));
-        }
-
-        let mut guest: SecCodeRef = std::ptr::null();
-        let status = SecCodeCopyGuestWithAttributes(
-            std::ptr::null(),
-            attributes,
-            K_SEC_CS_DEFAULT_FLAGS,
-            &mut guest,
-        );
-        CFRelease(attributes);
-        CFRelease(token_data);
-        if status != 0 || guest.is_null() {
-            return Err(unauthorized(format!("OSStatus {status}")));
-        }
-        Ok(guest)
-    }
+    let bytes = val.map(u32::to_ne_bytes);
+    let data = CFData::from_buffer(bytes.as_flattened());
+    let mut attrs = GuestAttributes::new();
+    attrs.set_audit_token(data.as_concrete_TypeRef());
+    SecCode::copy_guest_with_attribues(None, &attrs, Flags::empty()).map_err(|e| {
+        unauthorized(format!(
+            "Could not obtain peer SecCode by audit token: SecCodeCreateWithAuditToken OSStatus {status}, SecCodeCopyGuestWithAttributes OSStatus {}",
+            e.code()
+        ))
+    })
 }
 
 fn verify_signature(fd: RawFd, requirement: &str) -> Result<(), ErrorBody> {
     let guest = peer_guest(fd)?;
-    let verdict = sec_code_satisfies(guest, requirement);
-    // SAFETY: release the Security object returned by peer_guest.
-    unsafe { CFRelease(guest) };
-    verdict
+    let req = requirement.parse::<SecRequirement>().map_err(|e| {
+        unauthorized(format!(
+            "Invalid code signing requirement (OSStatus {}): {requirement}",
+            e.code()
+        ))
+    })?;
+    guest.check_validity(Flags::empty(), &req).map_err(|e| {
+        unauthorized(format!(
+            "SecCodeCheckValidity returned {} (peer is not a trusted Teleport build)",
+            e.code()
+        ))
+    })
 }
 
-/// Check a SecCode against the requirement and return a readable failure reason.
-fn sec_code_satisfies(code: SecCodeRef, requirement: &str) -> Result<(), ErrorBody> {
-    if code.is_null() {
-        return Err(internal_error(
-            "SecCode is null (kernel returned no peer code object)",
-        ));
-    }
-    // SAFETY: release the CFString and SecRequirement created within this function.
-    unsafe {
-        let text = cfstring(requirement);
-        if text.is_null() {
-            return Err(internal_error("Could not create CFString"));
-        }
-        let mut req: SecRequirementRef = std::ptr::null();
-        let status = SecRequirementCreateWithString(text, K_SEC_CS_DEFAULT_FLAGS, &mut req);
-        CFRelease(text);
-        if status != 0 || req.is_null() {
-            return Err(unauthorized(format!(
-                "Invalid code signing requirement (OSStatus {status}): {requirement}"
-            )));
-        }
-
-        let status = SecCodeCheckValidity(code, K_SEC_CS_DEFAULT_FLAGS, req);
-        CFRelease(req);
-        if status != 0 {
-            return Err(unauthorized(format!(
-                "SecCodeCheckValidity returned {status} (peer is not a trusted Teleport build)"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Construct a CFString from UTF-8 bytes, returning null on failure.
-fn cfstring(s: &str) -> CFRawStringRef {
-    // kCFStringEncodingUTF8 = 0x08000100
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    // SAFETY: the bytes of s remain valid during the call. The input is not an external
-    // representation.
-    unsafe {
-        CFStringCreateWithBytes(
-            std::ptr::null(),
-            s.as_ptr(),
-            s.len() as CFIndex,
-            K_CF_STRING_ENCODING_UTF8,
-            false,
-        )
-    }
-}
-
-// Identity binding via cdhash without a Developer ID certificate.
-
-/// Copy CFData bytes. Null or empty data yields None.
-fn cfdata_bytes(data: CFDataRef) -> Option<Vec<u8>> {
-    if data.is_null() {
-        return None;
-    }
-    // SAFETY: the buffer is readable for the CFData object's lifetime. Copy it before returning.
-    unsafe {
-        let len = CFDataGetLength(data);
-        if len <= 0 {
-            return None;
-        }
-        let ptr = CFDataGetBytePtr(data);
-        if ptr.is_null() {
-            return None;
-        }
-        Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
-    }
-}
-
-/// Get cdhashes for every architecture from a dynamic SecCode.
-/// Convert the dynamic SecCode to SecStaticCode as required by SecCodeCopySigningInformation.
-fn code_cdhashes(code: SecCodeRef) -> Result<Vec<Vec<u8>>, ErrorBody> {
-    if code.is_null() {
-        return Err(internal_error("SecCode is null"));
-    }
-    // SAFETY: SecCodeCopyStaticCode reads code and writes the supplied static_code. We release its
-    // returned object.
-    let mut static_code: SecStaticCodeRef = std::ptr::null();
-    let status = unsafe { SecCodeCopyStaticCode(code, K_SEC_CS_DEFAULT_FLAGS, &mut static_code) };
-    if status != 0 || static_code.is_null() {
+fn code_cdhashes(code: SecCode) -> Result<Vec<Vec<u8>>, ErrorBody> {
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: code remains live through the call and Copy transfers ownership.
+    let status = unsafe { SecCodeCopyStaticCode(code.as_concrete_TypeRef(), 0, &mut raw) };
+    if status != 0 || raw.is_null() {
         return Err(unauthorized(format!(
             "SecCodeCopyStaticCode failed (OSStatus {status})"
         )));
     }
-    let result = code_cdhashes_from_static(static_code);
-    // SAFETY: release the retained Security object returned above.
-    unsafe { CFRelease(static_code) };
-    result
+    code_cdhashes_from_static(unsafe { SecStaticCode::wrap_under_create_rule(raw) })
 }
 
-/// Get the cdhash for each architecture from a SecStaticCode.
-/// kSecCodeInfoUnique provides a single cdhash and can identify a different universal slice. Read
-/// kSecCodeInfoCdHashes for all architectures and require the two sets to overlap.
-fn code_cdhashes_from_static(code: SecStaticCodeRef) -> Result<Vec<Vec<u8>>, ErrorBody> {
-    if code.is_null() {
-        return Err(internal_error("SecStaticCode is null"));
+fn code_cdhashes_from_static(code: SecStaticCode) -> Result<Vec<Vec<u8>>, ErrorBody> {
+    const SIGNING_INFORMATION: u32 = 1 << 1;
+    let mut raw = std::ptr::null();
+    // SAFETY: code remains live through the call and Copy returns an owned dictionary.
+    let status = unsafe {
+        SecCodeCopySigningInformation(code.as_concrete_TypeRef(), SIGNING_INFORMATION, &mut raw)
+    };
+    if status != 0 || raw.is_null() {
+        return Err(unauthorized(format!(
+            "Could not obtain signing information (OSStatus {status}). The peer may be unsigned."
+        )));
     }
-    // SAFETY: read info and unique within this scope and copy the bytes before releasing the owning
-    // object.
-    unsafe {
-        let mut info: CFDictionaryRef = std::ptr::null();
-        let status = SecCodeCopySigningInformation(code, K_SEC_CS_SIGNING_INFORMATION, &mut info);
-        if status != 0 || info.is_null() {
-            return Err(unauthorized(format!(
-                "Could not obtain signing information (OSStatus {status}). The peer may be unsigned."
-            )));
-        }
-
-        let mut hashes = Vec::new();
-        let unique = CFDictionaryGetValue(info, kSecCodeInfoUnique) as CFDataRef;
-        if let Some(bytes) = cfdata_bytes(unique) {
-            hashes.push(bytes);
-        }
-        let array = CFDictionaryGetValue(info, kSecCodeInfoCdHashes) as CFArrayRef;
-        if !array.is_null() {
-            let count = CFArrayGetCount(array);
-            for index in 0..count {
-                let value = CFArrayGetValueAtIndex(array, index) as CFDataRef;
-                if let Some(bytes) = cfdata_bytes(value) {
-                    if !hashes.contains(&bytes) {
-                        hashes.push(bytes);
-                    }
-                }
+    let info: CFDictionary = unsafe { CFDictionary::wrap_under_create_rule(raw) };
+    let field = |key: CFStringRef| {
+        let item = info.find(key.cast::<std::ffi::c_void>())?;
+        // SAFETY: values in the signing dictionary are retained CoreFoundation objects.
+        Some(unsafe { CFType::wrap_under_get_rule(*item) })
+    };
+    let mut hashes = Vec::new();
+    let mut add = |item: CFType| {
+        if let Some(data) = item.downcast_into::<CFData>() {
+            if !data.is_empty()
+                && !hashes
+                    .iter()
+                    .any(|h: &Vec<u8>| h.as_slice() == data.bytes())
+            {
+                hashes.push(data.bytes().to_vec());
             }
         }
-        CFRelease(info);
-        if hashes.is_empty() {
-            return Err(unauthorized(
-                "Signing information has no cdhash (kSecCodeInfoUnique / kSecCodeInfoCdHashes)",
-            ));
-        }
-        Ok(hashes)
-    }
-}
-
-/// Read the cdhashes for all architectures in the installed file.
-fn static_cdhashes(path: &Path) -> Result<Vec<Vec<u8>>, ErrorBody> {
-    use std::os::unix::ffi::OsStrExt;
-
-    let bytes = path.as_os_str().as_bytes();
-    // SAFETY: follow CoreFoundation create/release ownership rules.
+    };
+    // SAFETY: Security provides both constant keys. The array holds CFData for the signed digest algorithms.
     unsafe {
-        let url = CFURLCreateFromFileSystemRepresentation(
-            std::ptr::null(),
-            bytes.as_ptr(),
-            bytes.len() as CFIndex,
-            false,
-        );
-        if url.is_null() {
-            return Err(internal_error(
-                "CFURLCreateFromFileSystemRepresentation failed",
-            ));
+        if let Some(unique) = field(kSecCodeInfoUnique) {
+            add(unique);
         }
-        let mut code: SecStaticCodeRef = std::ptr::null();
-        let status = SecStaticCodeCreateWithPath(url, K_SEC_CS_DEFAULT_FLAGS, &mut code);
-        CFRelease(url);
-        if status != 0 || code.is_null() {
-            return Err(unauthorized(format!(
-                "Could not read the code signature for {} (OSStatus {status})",
-                path.display()
-            )));
+        if let Some(all) = field(kSecCodeInfoCdHashes).and_then(|v| v.downcast_into::<CFArray>()) {
+            for item in all.iter() {
+                add(CFType::wrap_under_get_rule(*item));
+            }
         }
-        let hashes = code_cdhashes_from_static(code);
-        CFRelease(code);
-        hashes
     }
+    if hashes.is_empty() {
+        return Err(unauthorized(
+            "Signing information has no cdhash (kSecCodeInfoUnique / kSecCodeInfoCdHashes)",
+        ));
+    }
+    Ok(hashes)
 }
 
-/// Compare cdhash bytes. Empty or differently sized hashes never match.
-fn cdhashes_match(a: &[u8], b: &[u8]) -> bool {
-    !a.is_empty() && a == b
+fn static_cdhashes(path: &Path) -> Result<Vec<Vec<u8>>, ErrorBody> {
+    let url = CFURL::from_path(path, false)
+        .ok_or_else(|| internal_error("CFURLCreateFromFileSystemRepresentation failed"))?;
+    let code = SecStaticCode::from_path(&url, Flags::empty()).map_err(|e| {
+        unauthorized(format!(
+            "Could not read the code signature for {} (OSStatus {})",
+            path.display(),
+            e.code()
+        ))
+    })?;
+    code_cdhashes_from_static(code)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -602,21 +346,13 @@ fn hex_all(hashes: &[Vec<u8>]) -> String {
         .join(",")
 }
 
-/// Require at least one matching architecture slice between the running peer and installed binary.
-/// A universal binary can return a different kSecCodeInfoUnique slice for its static file and its
-/// running process. Comparing all architecture hashes identifies a matching slice.
+/// Compare the nonempty hashes returned for the available digest algorithms.
 fn verify_installed_app_cdhash(fd: RawFd, app_binary: &Path) -> Result<(), ErrorBody> {
     // Read the expected identity first. Reject if it cannot be read.
     let want = static_cdhashes(app_binary)?;
     let guest = peer_guest(fd)?;
-    let got = code_cdhashes(guest);
-    // SAFETY: peer_guest returns a Security object that we must release.
-    unsafe { CFRelease(guest) };
-    let got = got?;
-    if !got
-        .iter()
-        .any(|hash| want.iter().any(|want_hash| cdhashes_match(hash, want_hash)))
-    {
+    let got = code_cdhashes(guest)?;
+    if !got.iter().any(|hash| want.contains(hash)) {
         return Err(unauthorized(format!(
             "cdhash mismatch: peer {}, installed component {} ({})",
             hex_all(&got),
@@ -678,7 +414,13 @@ mod tests {
         let peer = dir.join("tp-adhoc-peer");
         std::fs::copy(&source, &peer).expect("copy test executable");
         let signed = Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-"])
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                "dev.bespoke.teleport.test-peer",
+            ])
             .arg(&peer)
             .output()
             .expect("run codesign");
@@ -688,8 +430,6 @@ mod tests {
             String::from_utf8_lossy(&signed.stdout),
             String::from_utf8_lossy(&signed.stderr)
         );
-        let want = static_cdhashes(&peer).expect("signed file on disk must have a readable cdhash");
-
         let socket = dir.join("peer.sock");
         let listener = UnixListener::bind(&socket).expect("bind test socket");
         let (tx, rx) = mpsc::channel();
@@ -708,25 +448,24 @@ mod tests {
             .spawn()
             .expect("start ad-hoc-signed peer");
 
-        let (stream, _) = rx
-            .recv_timeout(Duration::from_secs(15))
-            .expect("peer did not connect within 15 seconds")
-            .expect("accept failed");
-        let guest =
-            peer_guest(stream.as_raw_fd()).expect("must locate the valid ad-hoc-signed peer");
-        let got = code_cdhashes(guest).expect("peer cdhash must be readable");
-        unsafe { CFRelease(guest) };
-        assert!(
-            got.iter()
-                .any(|hash| want.iter().any(|want_hash| cdhashes_match(hash, want_hash))),
-            "the running slice must belong to the signed file: got={} want={}",
-            hex_all(&got),
-            hex_all(&want)
-        );
-
+        let peer_checks = rx.recv_timeout(Duration::from_secs(15)).map(|accepted| {
+            let (stream, _) = accepted.expect("accept failed");
+            let fd = stream.as_raw_fd();
+            (
+                verify_signature(fd, r#"identifier "dev.bespoke.teleport.test-peer""#),
+                verify_signature(fd, r#"identifier "dev.invalid.wrong""#),
+                verify_installed_app_cdhash(fd, &peer),
+                verify_installed_app_cdhash(fd, &source),
+            )
+        });
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
+        let (matching, wrong, installed, different) = peer_checks.expect("peer did not connect");
+        matching.unwrap();
+        assert_eq!(wrong.unwrap_err().code, ErrorCode::PermissionDenied);
+        installed.unwrap();
+        assert_eq!(different.unwrap_err().code, ErrorCode::PermissionDenied);
     }
 
     #[test]
