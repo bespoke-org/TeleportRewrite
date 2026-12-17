@@ -264,9 +264,10 @@ private struct DestinationMenu: View {
             ) { _ in
                 choose(node.id)
             } commands: {
+                let saved = model.portals.favouriteIDs.contains(node.id)
                 Button(
-                    model.portals.favouriteIDs.contains(node.id)
-                        ? "Remove from Favourites" : "Add to Favourites"
+                    saved ? "Remove from Favourites" : "Add to Favourites",
+                    systemImage: saved ? "bookmark.slash" : "bookmark"
                 ) {
                     model.portals.toggleFavourite(node.id)
                 }
@@ -276,7 +277,6 @@ private struct DestinationMenu: View {
                     }.disabled(checking)
                 }
                 if let address = node.copyableAddress {
-                    Divider()
                     Button("Copy Address", systemImage: "doc.on.doc") {
                         NSPasteboard.general.clearContents()
                         if NSPasteboard.general.setString(address, forType: .string) {
