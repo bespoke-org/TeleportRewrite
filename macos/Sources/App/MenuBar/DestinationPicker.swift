@@ -174,7 +174,7 @@ private struct DestinationMenu: View {
                         if !favourites.isEmpty {
                             heading("Favourites")
                                 .contentShape(.rect)
-                                .contextMenu { checkAll(favourites) }
+                                .contextMenu { checkAll(favourites).labelStyle(.titleAndIcon) }
                             serverRows(favourites, favouriteSection: true)
                         }
                         if mixed { heading("Standalone") }
@@ -442,7 +442,9 @@ private struct PickerRow<Commands: View>: View {
 
             if hasActions {
                 // Only hide the glyph. Hiding the menu itself lets a fast click select the server.
-                Menu(content: commands) {
+                Menu {
+                    commands().labelStyle(.titleAndIcon)
+                } label: {
                     Group {
                         if hovered {
                             Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold))
@@ -458,7 +460,7 @@ private struct PickerRow<Commands: View>: View {
             }
         }
         .modifier(MenuRowHighlight(isPressed: active, foreground: .primary))
-        .contextMenu(menuItems: commands)
+        .contextMenu { commands().labelStyle(.titleAndIcon) }
         .onGeometryChange(for: CGRect.self) { [subscription] proxy in
             subscription ? proxy.frame(in: .scrollView) : .zero
         } action: {
