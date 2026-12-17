@@ -166,8 +166,11 @@ private struct DestinationMenu: View {
 
     private var canProbe: Bool { list.capabilities.contains(.probe) }
 
-    private var showingPanel: Binding<Bool> {
-        Binding(get: { panel != nil }, set: { if !$0 { panel = nil } })
+    private var showingSubscription: Binding<Bool> {
+        Binding(
+            get: { panel != nil && !showingActions },
+            set: { if !$0 && !showingActions { panel = nil } }
+        )
     }
 
     private func show(_ next: Panel, at frame: CGRect) {
@@ -218,10 +221,19 @@ private struct DestinationMenu: View {
                 .onScrollPhaseChange { _, phase in
                     if phase.isScrolling { panel = nil }
                 }
+                .background {
+                    if showingActions, let panel {
+                        let list = PickerActionList(actions: actions(for: panel), height: rowHeight)
+                        {
+                            self.panel = nil
+                        }
+                        PickerActionPanel(anchor: anchor, content: list).id(panel)
+                    }
+                }
                 // Move one popover between rows. Separate popovers compete for dismissal on hover.
                 .popover(
-                    isPresented: showingPanel, attachmentAnchor: .rect(.rect(anchor)),
-                    arrowEdge: showingActions ? .bottom : .trailing
+                    isPresented: showingSubscription, attachmentAnchor: .rect(.rect(anchor)),
+                    arrowEdge: .trailing
                 ) {
                     if case .subscription(let id) = panel {
                         if let source = subscriptions.first(where: { $0.id == id }) {
@@ -234,10 +246,6 @@ private struct DestinationMenu: View {
                             // Let a click on the parent’s ellipsis replace its hover-opened list.
                             .interactiveDismissDisabled(pointerInside)
                         }
-                    } else if let panel {
-                        PickerActionList(actions: actions(for: panel), height: rowHeight) {
-                            self.panel = nil
-                        }.id(panel)
                     }
                 }
                 .transaction { $0.disablesAnimations = true }

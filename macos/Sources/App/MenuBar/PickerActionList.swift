@@ -58,6 +58,7 @@ struct PickerActionList: View {
         }
         .fixedSize()
         .pickerPopover()
+        .glassEffect(.regular, in: .rect(cornerRadius: 16))
         .focusable()
         .focusEffectDisabled()
         .focused($focused)
