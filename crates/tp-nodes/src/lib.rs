@@ -4,21 +4,59 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use tp_contract::error::{not_found, ErrorBody};
-use tp_contract::model::{NodeId, NodeSource, NodeView, ProbeResult};
+use tp_contract::model::{
+    NodeId, NodeSource, NodeView, ProbeResult, SubscriptionId, SubscriptionUsage,
+};
 use tp_subs::ParsedNode;
 use tp_xrayconf::OutboundSpec;
 
-/// Nodes from one source, either a subscription or a manual import.
-#[derive(Clone, Debug)]
-struct SourceNodes {
-    source: NodeSource,
-    nodes: Vec<ParsedNode>,
+/// Full on-disk subscription record.
+/// The URL may contain tokens. Keep it within the state file, memory and SubscriptionView. Use
+/// redact_url for all logs and errors.
+#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SubscriptionRecord {
+    pub id: String,
+    /// Original user-supplied URL, including any tokens.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announcement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<SubscriptionUsage>,
+    /// Last successful fetch timestamp, or None if a fetch has never succeeded.
+    #[serde(default)]
+    pub fetched_at_ms: Option<u64>,
+    /// Persist fetched nodes so the catalog is available offline after startup.
+    #[serde(default)]
+    pub nodes: Vec<ParsedNode>,
+    /// Most recent fetch error, cleared on success.
+    #[serde(default)]
+    pub last_error: Option<ErrorBody>,
 }
 
-/// Catalog grouped by source, in lookup order.
-#[derive(Clone, Debug, Default)]
+impl SubscriptionRecord {
+    pub fn fetched(id: &SubscriptionId, url: &str, parsed: tp_subs::Subscription) -> Self {
+        Self {
+            id: id.to_string(),
+            url: url.to_owned(),
+            fetched_at_ms: Some(tp_contract::model::now_ms()),
+            announcement: parsed.announcement,
+            profile_title: parsed.profile_title,
+            usage: parsed.usage,
+            nodes: parsed.nodes,
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct Catalog {
-    sources: Vec<SourceNodes>,
+    subscriptions: Vec<SubscriptionRecord>,
+    manual: Vec<ParsedNode>,
+    // Source precedence differs from subscription display order. Store only the
+    // slot in subscriptions, never another copy of a provider's nodes.
+    order: Vec<(NodeSource, usize)>,
     probes: HashMap<NodeId, (u64, ProbeResult)>,
 }
 
@@ -34,30 +72,100 @@ impl Catalog {
         Self::default()
     }
 
-    /// Replace every node belonging to a source, for both subscription refreshes and manual imports.
-    ///
-    /// Replacing the whole group ensures nodes removed upstream disappear from the catalog.
-    pub fn replace_source(&mut self, source: NodeSource, nodes: Vec<ParsedNode>) {
-        match self.sources.iter_mut().find(|entry| entry.source == source) {
-            Some(entry) => entry.nodes = nodes,
-            None => self.sources.push(SourceNodes { source, nodes }),
+    pub fn subscriptions(&self) -> &[SubscriptionRecord] {
+        &self.subscriptions
+    }
+
+    pub fn manual(&self) -> &[ParsedNode] {
+        &self.manual
+    }
+
+    fn ordered(&self) -> impl Iterator<Item = (&NodeSource, &[ParsedNode])> {
+        self.order.iter().map(|(key, index)| {
+            let nodes = match key {
+                NodeSource::Manual => &self.manual,
+                NodeSource::Subscription { .. } => &self.subscriptions[*index].nodes,
+            };
+            (key, nodes.as_slice())
+        })
+    }
+
+    pub fn set_manual(&mut self, nodes: Vec<ParsedNode>) {
+        if !self.order.iter().any(|(key, _)| *key == NodeSource::Manual) {
+            self.order.push((NodeSource::Manual, 0));
+        }
+        self.manual = nodes;
+        self.prune_probes();
+    }
+
+    pub fn add_subscription(&mut self, record: SubscriptionRecord) {
+        self.subscriptions.push(record);
+        self.index_subscription(self.subscriptions.len() - 1);
+    }
+
+    fn index_subscription(&mut self, index: usize) {
+        let record = &self.subscriptions[index];
+        if record.nodes.is_empty() {
+            return;
+        }
+        let key = NodeSource::Subscription {
+            id: SubscriptionId::new(&record.id),
+        };
+        if let Some((_, slot)) = self.order.iter_mut().find(|(source, _)| *source == key) {
+            *slot = index;
+        } else if record.id == "local" {
+            self.order.insert(0, (key, index));
+        } else {
+            self.order.push((key, index));
         }
         self.prune_probes();
     }
 
-    /// Remove a source when its subscription is deleted.
-    pub fn remove_source(&mut self, source: &NodeSource) {
-        self.sources.retain(|entry| entry.source != *source);
+    pub fn remove_subscription(&mut self, index: usize) {
+        let removed = self.subscriptions.remove(index);
+        self.order.retain_mut(|(key, slot)| {
+            if *slot > index {
+                *slot -= 1;
+            }
+            !matches!(key, NodeSource::Subscription {id} if id.as_str() == removed.id)
+        });
         self.prune_probes();
     }
 
-    /// Borrow this source's full connection configs, which may contain credentials.
-    /// Use [`Self::list_from`] for IPC responses.
-    pub fn parsed_nodes_from(&self, source: &NodeSource) -> &[ParsedNode] {
-        self.sources
+    // Recheck the ID after the fetch. The caller holds the catalog lock through the save.
+    pub fn refresh(
+        &mut self,
+        id: &SubscriptionId,
+        result: Result<tp_subs::Subscription, ErrorBody>,
+        save: impl FnOnce(&[SubscriptionRecord]) -> Result<(), ErrorBody>,
+    ) -> Result<(usize, Option<String>), ErrorBody> {
+        let index = self
+            .subscriptions
             .iter()
-            .find(|entry| &entry.source == source)
-            .map_or(&[], |entry| entry.nodes.as_slice())
+            .position(|r| r.id == id.as_str())
+            .ok_or_else(|| not_found(format!("Subscription {id} does not exist")))?;
+        let current = &mut self.subscriptions[index];
+        match result {
+            Ok(mut parsed) => {
+                let info = (parsed.nodes.len(), parsed.warning.take());
+                let record = SubscriptionRecord::fetched(id, &current.url, parsed);
+                let previous = std::mem::replace(current, record);
+                if let Err(error) = save(&self.subscriptions) {
+                    self.subscriptions[index] = previous;
+                    return Err(error);
+                }
+                self.index_subscription(index);
+                Ok(info)
+            }
+            Err(error) => {
+                let previous = current.last_error.replace(error.clone());
+                if let Err(save_error) = save(&self.subscriptions) {
+                    self.subscriptions[index].last_error = previous;
+                    return Err(save_error);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Find every source containing this node, in catalog order.
@@ -67,33 +175,24 @@ impl Catalog {
         id: &'id NodeId,
     ) -> impl Iterator<Item = (&'catalog NodeSource, &'catalog ParsedNode)> + use<'catalog, 'id>
     {
-        self.sources.iter().filter_map(move |entry| {
-            let node = entry.nodes.iter().find(|node| &node.id == id)?;
-            Some((&entry.source, node))
+        self.ordered().filter_map(move |(source, nodes)| {
+            let node = nodes.iter().find(|node| &node.id == id)?;
+            Some((source, node))
         })
     }
 
-    /// Return one display summary per node ID, using the first source in catalog order.
-    pub fn list(&self) -> Vec<NodeView> {
-        self.collect_views(None)
-    }
-
-    /// Return one display summary per node ID in this source, including IDs shared with other sources.
-    pub fn list_from(&self, source: &NodeSource) -> Vec<NodeView> {
-        self.collect_views(Some(source))
-    }
-
-    fn collect_views(&self, filter: Option<&NodeSource>) -> Vec<NodeView> {
+    /// Filter by source before deduplicating IDs so shared portals remain manageable.
+    pub fn list(&self, filter: Option<&NodeSource>) -> Vec<NodeView> {
         // Replace the redundant source with the smaller sharing hint so a list that
         // fit in one IPC frame before sharing still fits.
         let manual_only = filter == Some(&NodeSource::Manual);
         let mut seen = std::collections::HashSet::new();
         let mut views = Vec::new();
-        for entry in &self.sources {
-            if filter.is_some_and(|source| source != &entry.source) {
+        for (key, nodes) in self.ordered() {
+            if filter.is_some_and(|source| source != key) {
                 continue;
             }
-            for node in &entry.nodes {
+            for node in nodes {
                 if !seen.insert(&node.id) {
                     continue;
                 }
@@ -102,7 +201,7 @@ impl Catalog {
                     name: node.name.clone(),
                     protocol: node.protocol.clone(),
                     endpoint: node.endpoint.clone(),
-                    source: (!manual_only).then(|| entry.source.clone()),
+                    source: (!manual_only).then(|| key.clone()),
                     shareable: manual_only && node.original_link.is_some(),
                     probe: None,
                 });
@@ -113,9 +212,8 @@ impl Catalog {
 
     pub fn unique_nodes(&self) -> impl Iterator<Item = &ParsedNode> {
         let mut seen = std::collections::HashSet::new();
-        self.sources
-            .iter()
-            .flat_map(|s| &s.nodes)
+        self.ordered()
+            .flat_map(|(_, nodes)| nodes)
             .filter(move |n| seen.insert(&n.id))
     }
 
@@ -177,7 +275,14 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tp_contract::error::ErrorCode;
-    use tp_contract::model::SubscriptionId;
+
+    fn subscription(id: &str, nodes: Vec<ParsedNode>) -> SubscriptionRecord {
+        SubscriptionRecord {
+            id: id.into(),
+            nodes,
+            ..Default::default()
+        }
+    }
 
     fn parsed(protocol: &str, host: &str, name: &str) -> ParsedNode {
         // Create fixtures with the real parser to match production data.
@@ -192,14 +297,14 @@ mod tests {
     fn refresh_discards_obsolete_probes_even_with_the_same_id() {
         let mut catalog = Catalog::new();
         let mut node = parsed("vless", "example.test", "test");
-        catalog.replace_source(NodeSource::Manual, vec![node.clone()]);
+        catalog.set_manual(vec![node.clone()]);
         let spec = catalog.outbound_spec(&node.id).unwrap();
         let result = ProbeResult::measured(node.id.clone(), 42, 1);
         assert!(catalog.record_probe(&spec, &result));
-        catalog.replace_source(NodeSource::Manual, vec![node.clone()]);
+        catalog.set_manual(vec![node.clone()]);
         assert_eq!(catalog.probe(&spec.node_id), Some(&result));
         node.outbound["settings"] = json!({});
-        catalog.replace_source(NodeSource::Manual, vec![node]);
+        catalog.set_manual(vec![node]);
         assert!(!catalog.record_probe(&spec, &result));
         assert!(catalog.probe(&spec.node_id).is_none());
     }
@@ -207,20 +312,55 @@ mod tests {
     #[test]
     fn probe_follows_the_first_source_for_a_shared_id() {
         let mut catalog = Catalog::new();
-        let mut node = parsed("vless", "example.test", "shared");
-        catalog.replace_source(sub_source("first"), vec![]);
-        catalog.replace_source(sub_source("second"), vec![node.clone()]);
+        let node = parsed("vless", "example.test", "shared");
+        catalog.add_subscription(subscription(
+            "first",
+            vec![parsed("vless", "other.example", "other")],
+        ));
+        catalog.add_subscription(subscription("second", vec![node.clone()]));
         let spec = catalog.outbound_spec(&node.id).unwrap();
         let result = ProbeResult::measured(node.id.clone(), 42, 1);
         assert!(catalog.record_probe(&spec, &result));
-        node.outbound["settings"] = json!({});
-        catalog.replace_source(sub_source("first"), vec![node.clone()]);
+        let changed =
+            tp_subs::parse("vless://other@example.test:443?encryption=none&security=none#shared");
+        catalog
+            .refresh(&SubscriptionId::new("first"), changed, |_| Ok(()))
+            .unwrap();
         assert!(catalog.probe(&node.id).is_none());
         assert!(!catalog.record_probe(&spec, &result));
         let current = catalog.outbound_spec(&node.id).unwrap();
         assert!(catalog.record_probe(&current, &result));
-        catalog.remove_source(&sub_source("second"));
+        catalog.remove_subscription(1);
         assert_eq!(catalog.probe(&node.id), Some(&result));
+    }
+
+    #[test]
+    fn failed_save_or_late_refresh_cannot_replace_the_active_source() {
+        let mut catalog = Catalog::new();
+        let node = parsed("vless", "example.test", "shared");
+        let id = SubscriptionId::new("first");
+        catalog.add_subscription(subscription("first", vec![node.clone()]));
+        catalog.add_subscription(subscription("second", vec![node.clone()]));
+        let spec = catalog.outbound_spec(&node.id).unwrap();
+        let result = ProbeResult::measured(node.id.clone(), 10, 1);
+        assert!(catalog.record_probe(&spec, &result));
+        let replacement = || tp_subs::parse("trojan://fake@new.example:443#NEW");
+        for fetch in [replacement(), tp_subs::parse("")] {
+            let failure = ErrorBody::new(ErrorCode::Io, "write failed");
+            let error = catalog
+                .refresh(&id, fetch, |_| Err(failure.clone()))
+                .unwrap_err();
+            assert_eq!(error, failure);
+            assert!(catalog.subscriptions()[0].last_error.is_none());
+            assert_eq!(catalog.get_parsed(&node.id), Some(&node));
+            assert_eq!(catalog.probe(&node.id), Some(&result));
+        }
+        catalog.remove_subscription(0);
+        let error = catalog
+            .refresh(&id, replacement(), |_| panic!("deleted subscription"))
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(catalog.list(None)[0].source, Some(sub_source("second")));
     }
 
     fn sub_source(id: &str) -> NodeSource {
@@ -232,16 +372,13 @@ mod tests {
     #[test]
     fn replace_and_list_keeps_source_attribution() {
         let mut catalog = Catalog::new();
-        catalog.replace_source(
-            sub_source("s1"),
+        catalog.add_subscription(subscription(
+            "s1",
             vec![parsed("vless", "a.example.com", "A")],
-        );
-        catalog.replace_source(
-            NodeSource::Manual,
-            vec![parsed("trojan", "b.example.com", "B")],
-        );
+        ));
+        catalog.set_manual(vec![parsed("trojan", "b.example.com", "B")]);
 
-        let views = catalog.list();
+        let views = catalog.list(None);
         assert_eq!(views.len(), 2);
         assert_eq!(views[0].source, Some(sub_source("s1")));
         assert_eq!(
@@ -255,14 +392,14 @@ mod tests {
     fn filters_sources_before_deduplicating_nodes() {
         let mut catalog = Catalog::new();
         let node = parsed("vless", "a.example.com", "A");
-        catalog.replace_source(sub_source("s1"), vec![node.clone()]);
-        catalog.replace_source(NodeSource::Manual, vec![node]);
-        let all = catalog.list();
+        catalog.add_subscription(subscription("s1", vec![node.clone()]));
+        catalog.set_manual(vec![node]);
+        let all = catalog.list(None);
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].source, Some(sub_source("s1")));
-        assert_eq!(catalog.list_from(&sub_source("s1")), all);
-        assert!(catalog.list_from(&sub_source("missing")).is_empty());
-        let manual = catalog.list_from(&NodeSource::Manual);
+        assert_eq!(catalog.list(Some(&sub_source("s1"))), all);
+        assert!(catalog.list(Some(&sub_source("missing"))).is_empty());
+        let manual = catalog.list(Some(&NodeSource::Manual));
         assert_eq!(manual.len(), 1);
         assert_eq!(manual[0].id, all[0].id);
         assert_eq!(manual[0].source, None);
@@ -272,13 +409,13 @@ mod tests {
     fn outbound_spec_rejects_a_node_removed_by_refresh() {
         let mut catalog = Catalog::new();
         let old = parsed("vless", "old.example.com", "OLD");
-        catalog.replace_source(sub_source("s1"), vec![old.clone()]);
+        catalog.add_subscription(subscription("s1", vec![old.clone()]));
         assert!(catalog.outbound_spec(&old.id).is_ok());
 
-        catalog.replace_source(
-            sub_source("s1"),
-            vec![parsed("vless", "new.example.com", "NEW")],
-        );
+        let changed = tp_subs::parse("trojan://fake@new.example:443#NEW");
+        catalog
+            .refresh(&SubscriptionId::new("s1"), changed, |_| Ok(()))
+            .unwrap();
         let error = catalog.outbound_spec(&old.id).unwrap_err();
         assert_eq!(error.code, ErrorCode::NotFound);
     }
@@ -287,7 +424,7 @@ mod tests {
     fn outbound_spec_carries_node_id_and_content_without_tag() {
         let mut catalog = Catalog::new();
         let node = parsed("vless", "a.example.com", "A");
-        catalog.replace_source(sub_source("s1"), vec![node.clone()]);
+        catalog.add_subscription(subscription("s1", vec![node.clone()]));
         let spec = catalog
             .outbound_spec(&node.id)
             .expect("convert to OutboundSpec");

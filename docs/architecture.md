@@ -37,6 +37,8 @@ Swift owns presentation and registration. The daemon starts Xray as the user. On
 
 The daemon keeps the saved destination in `tp-settings`. The catalog resolves node IDs against the current sources. If a refresh removes the saved destination, its ID stays in settings and the daemon never substitutes another node.
 
+The [catalog](../crates/tp-nodes/src/lib.rs) owns each subscription's nodes and metadata under one lock. It keeps lookup order separate from the subscription list. On startup the local file takes precedence, followed by saved remote subscriptions and manual imports. New sources join the end of the lookup order. Refresh fetches outside the lock, rechecks the subscription ID and saves before exposing the new nodes.
+
 ## Connection rules
 
 - The app and CLI request TUN. The internal SOCKS mode supports loopback tests. A failed TUN connection must never silently start a proxy or select a different node.

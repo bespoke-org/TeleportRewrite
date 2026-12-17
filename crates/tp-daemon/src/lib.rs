@@ -112,7 +112,6 @@ struct Shared {
     logs: Mutex<VecDeque<LogLine>>,
     probe_lock: Mutex<()>,
     probe_interface: Mutex<Option<String>>,
-    subscriptions: Mutex<Vec<subs::SubscriptionRecord>>,
     started_at_ms: u64,
 }
 
@@ -175,8 +174,20 @@ impl Daemon {
             settings.log_level = config.log_level;
         }
 
-        let (catalog, subscriptions) = catalog::load(&config).await;
-        let node_count = catalog.list().len();
+        let catalog = catalog::load(&config).await;
+        let node_count = catalog.unique_nodes().count();
+        let broken: Vec<_> = catalog
+            .subscriptions()
+            .iter()
+            .filter_map(|record| {
+                let error = record.last_error.as_ref()?;
+                Some(format!(
+                    "Subscription {} has an error: {}",
+                    subs::redact_url(&record.url),
+                    error.message
+                ))
+            })
+            .collect();
         let shared = Arc::new(Shared {
             _state_dir_lock: directory,
             config,
@@ -186,7 +197,6 @@ impl Daemon {
             logs: Mutex::new(VecDeque::new()),
             probe_lock: Mutex::new(()),
             probe_interface: Mutex::new(None),
-            subscriptions: Mutex::new(subscriptions),
             started_at_ms: now_ms(),
         });
 
@@ -196,23 +206,6 @@ impl Daemon {
                 format!("Daemon initialized with {node_count} nodes"),
             )
             .await;
-        // Collect messages under the lock, then log after releasing it. log_daemon also acquires
-        // locks.
-        let broken: Vec<String> = {
-            let records = shared.subscriptions.lock().await;
-            records
-                .iter()
-                .filter_map(|record| {
-                    record.last_error.as_ref().map(|error| {
-                        format!(
-                            "Subscription {} has an error: {}",
-                            subs::redact_url(&record.url),
-                            error.message
-                        )
-                    })
-                })
-                .collect()
-        };
         for line in broken {
             shared.log_daemon(LogLevel::Error, line).await;
         }

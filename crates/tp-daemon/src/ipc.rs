@@ -139,14 +139,9 @@ async fn dispatch(
             Response::Subscribed { topics }
         }
         Request::Status => Response::Status(session.status().await),
-        Request::ListNodes { source } => {
-            let catalog = shared.catalog.lock().await;
-            let nodes = match source {
-                Some(source) => catalog.list_from(&source),
-                None => catalog.list(),
-            };
-            Response::Nodes { nodes }
-        }
+        Request::ListNodes { source } => Response::Nodes {
+            nodes: shared.catalog.lock().await.list(source.as_ref()),
+        },
         Request::Connect { node_id, mode } => {
             session.start(node_id, Intent::Connect(mode)).await?;
             Response::Accepted
@@ -192,9 +187,10 @@ async fn dispatch(
         }
         Request::ListSubscriptions => Response::Subscriptions {
             subscriptions: shared
-                .subscriptions
+                .catalog
                 .lock()
                 .await
+                .subscriptions()
                 .iter()
                 .map(subs::view)
                 .collect(),

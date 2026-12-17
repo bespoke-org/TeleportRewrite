@@ -866,6 +866,7 @@ dependencies = [
 name = "tp-nodes"
 version = "0.7.0"
 dependencies = [
+ "serde",
  "serde_json",
  "tp-contract",
  "tp-subs",

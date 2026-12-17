@@ -27,8 +27,8 @@
 //! server, so CI can run them without public internet access.
 
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
-use tp_contract::model::{SubscriptionId, SubscriptionUsage, SubscriptionView};
-use tp_subs::ParsedNode;
+use tp_contract::model::{SubscriptionId, SubscriptionView};
+use tp_nodes::SubscriptionRecord;
 
 /// Use an absolute path because GUI launches can have a different PATH.
 const CURL_BIN: &str = "/usr/bin/curl";
@@ -38,46 +38,6 @@ const FETCH_TIMEOUT_SECS: u64 = 20;
 const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 /// Identify the client to subscription providers.
 const USER_AGENT: &str = concat!("Teleport/", env!("CARGO_PKG_VERSION"));
-
-/// Full on-disk subscription record.
-/// The URL may contain tokens. Keep it within the state file, memory and SubscriptionView. Use
-/// redact_url for all logs and errors.
-#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct SubscriptionRecord {
-    pub(crate) id: String,
-    /// Original user-supplied URL, including any tokens.
-    pub(crate) url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) announcement: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) profile_title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) usage: Option<SubscriptionUsage>,
-    /// Last successful fetch timestamp, or None if a fetch has never succeeded.
-    #[serde(default)]
-    pub(crate) fetched_at_ms: Option<u64>,
-    /// Persist fetched nodes so the catalog is available offline after startup.
-    #[serde(default)]
-    pub(crate) nodes: Vec<ParsedNode>,
-    /// Most recent fetch error, cleared on success.
-    #[serde(default)]
-    pub(crate) last_error: Option<ErrorBody>,
-}
-
-impl SubscriptionRecord {
-    pub(super) fn fetched(id: &SubscriptionId, url: &str, parsed: &tp_subs::Subscription) -> Self {
-        Self {
-            id: id.to_string(),
-            url: url.to_owned(),
-            fetched_at_ms: Some(crate::now_ms()),
-            announcement: parsed.announcement.clone(),
-            profile_title: parsed.profile_title.clone(),
-            usage: parsed.usage.clone(),
-            nodes: parsed.nodes.clone(),
-            last_error: None,
-        }
-    }
-}
 
 /// Build the UI view and derive the count from the stored nodes.
 pub(crate) fn view(record: &SubscriptionRecord) -> SubscriptionView {
@@ -257,12 +217,7 @@ mod tests {
         SubscriptionRecord {
             id: id.to_string(),
             url: url.to_string(),
-            announcement: None,
-            profile_title: None,
-            usage: None,
-            fetched_at_ms: None,
-            nodes: Vec::new(),
-            last_error: None,
+            ..Default::default()
         }
     }
 
