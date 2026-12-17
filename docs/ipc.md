@@ -20,6 +20,8 @@ Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-
 4. For `connect`, `switch_node` and `disconnect`, an `accepted` reply starts the wait for completion. Swift sends commands on separate connections, so the matching state can arrive first. Confirm the desired node and TUN mode for connect and switch.
 5. After losing the observation socket, reconnect, subscribe and fetch a fresh snapshot. Never replay a command merely because its reply was lost.
 
+The CLI subscribes to `state` and `notice` for connection changes, to `probe` for `tp probe`, and to all topics for `tp events`. Other commands skip subscription. The Rust client reserves room for a recovered snapshot plus the daemon’s full backlog when subscribing to `state`.
+
 The daemon assigns sequence numbers after filtering events for each client. Overflow in the shared buffer therefore leaves no sequence gap. If a subscriber to `state` missed the latest connection state, the daemon sends that snapshot before the retained events. All retained events keep their original order. Earlier lost transitions, logs, notices and probe results cannot be replayed.
 
 During a manual switch the daemon reports `disconnecting` on the old node, then `connecting` on the replacement. It publishes `disconnected` after cancellation or failure once cleanup finishes. Events can already be queued when a command is accepted. Check a fresh `status` before treating an unexpected clean disconnect as an interrupted switch.

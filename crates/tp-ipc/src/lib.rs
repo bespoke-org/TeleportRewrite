@@ -20,9 +20,9 @@ use tp_contract::model::{DaemonHello, Notice, NoticeSeverity, Topic, ALL_TOPICS}
 use tp_contract::protocol::{Event, EventSeq, Frame, Outcome, Request, RequestId, Response};
 use tp_contract::MAX_FRAME_BYTES;
 
-/// Per-client event buffer. Slow consumers lose only their own events. Sequence checks report gaps
-/// without blocking the daemon.
-const CLIENT_EVENT_CAPACITY: usize = 256;
+/// Number of events retained by the daemon's broadcast channel. Keep this a power
+/// of two because Tokio rounds channel capacities up to the next power of two.
+pub const EVENT_BACKLOG: usize = 256;
 
 /// Reserve the first two request IDs for the handshake.
 const HELLO_REQUEST_ID: RequestId = 1;
@@ -261,16 +261,24 @@ struct ClientInner {
     next_request_id: AtomicU64,
     pending: Mutex<HashMap<RequestId, oneshot::Sender<Result<Response, ErrorBody>>>>,
     events: broadcast::Sender<Event>,
-    topics: Vec<Topic>,
     last_seq: Mutex<Option<EventSeq>>,
     /// None means the connection closed. Further requests immediately return Io.
     writer: Mutex<Option<OwnedWriteHalf>>,
 }
 
 impl Client {
-    /// Connect and complete the handshake. client_version identifies the client for display. Reject
-    /// versions that differ from tp_contract::PROTOCOL_VERSION.
+    /// Connect and subscribe to all event topics.
     pub async fn connect(path: &Path, client_version: &str) -> Result<Client, ErrorBody> {
+        Self::connect_with_topics(path, client_version, &ALL_TOPICS).await
+    }
+
+    /// Subscribe during the handshake so unrelated events never enter the client queue.
+    /// An empty list skips the subscription for request-only clients.
+    pub async fn connect_with_topics(
+        path: &Path,
+        client_version: &str,
+        topics: &[Topic],
+    ) -> Result<Client, ErrorBody> {
         let stream = UnixStream::connect(path)
             .await
             .map_err(|e| io_error(format!("Could not connect to {}", path.display()), e))?;
@@ -302,31 +310,31 @@ impl Client {
             )));
         }
 
-        // Subscribe to all topics on connect because events() has no topic argument. The server
-        // filters topics and the read loop checks them again.
-        let topics = ALL_TOPICS.to_vec();
-        write_frame(
-            &mut writer,
-            &Frame::request(
-                SUBSCRIBE_REQUEST_ID,
-                Request::Subscribe {
-                    topics: topics.clone(),
-                },
-            ),
-        )
-        .await?;
-        match expect_response(&mut reader, SUBSCRIBE_REQUEST_ID, "subscribe").await? {
-            Response::Subscribed { .. } => {}
-            _ => return Err(internal("Unexpected response for subscribe")),
+        if !topics.is_empty() {
+            write_frame(
+                &mut writer,
+                &Frame::request(
+                    SUBSCRIBE_REQUEST_ID,
+                    Request::Subscribe {
+                        topics: topics.to_vec(),
+                    },
+                ),
+            )
+            .await?;
+            match expect_response(&mut reader, SUBSCRIBE_REQUEST_ID, "subscribe").await? {
+                Response::Subscribed { .. } => {}
+                _ => return Err(internal("Unexpected response for subscribe")),
+            }
         }
 
-        let (events, _) = broadcast::channel(CLIENT_EVENT_CAPACITY);
+        // A state subscriber can receive a recovered snapshot before the full backlog.
+        let capacity = EVENT_BACKLOG + usize::from(topics.contains(&Topic::State));
+        let (events, _) = broadcast::channel(capacity);
         let inner = Arc::new(ClientInner {
             hello,
             next_request_id: AtomicU64::new(FIRST_REQUEST_ID),
             pending: Mutex::new(HashMap::new()),
             events,
-            topics,
             last_seq: Mutex::new(None),
             writer: Mutex::new(Some(writer)),
         });
@@ -426,9 +434,6 @@ impl ClientInner {
     }
 
     async fn deliver_event(&self, seq: EventSeq, event: Event) {
-        if !self.topics.contains(&event.topic()) {
-            return;
-        }
         let gap = {
             let mut last = self.last_seq.lock().await;
             let gap = last

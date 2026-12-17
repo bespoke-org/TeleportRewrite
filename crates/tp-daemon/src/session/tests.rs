@@ -961,14 +961,11 @@ async fn lagged_state_subscriber_recovers_the_current_view() {
     let bound = daemon.bind().await.unwrap();
     let (stop, stopping) = oneshot::channel();
     let task = tokio::spawn(bound.serve_with_network(stopping, Network::default));
-    let client = Client::connect(&config.socket_path, "test").await.unwrap();
+    let client =
+        Client::connect_with_topics(&config.socket_path, "test", &[Topic::State, Topic::Notice])
+            .await
+            .unwrap();
     let mut events = client.events();
-    client
-        .request(Request::Subscribe {
-            topics: vec![Topic::State, Topic::Notice],
-        })
-        .await
-        .unwrap();
 
     let connected = ConnectionView {
         stage: Stage::Connected,
