@@ -678,6 +678,31 @@ struct ConnectionModelTests {
         #expect(daemon.commands == ["connect", "disconnect"])
     }
 
+    @Test func observationReconnectsDoNotExtendTheCommandDeadline() async throws {
+        let daemon = TestDaemon()
+        let model = try await openPanel(daemon, timeout: .milliseconds(650))
+        model.toggleConnection()
+        try await waitUntil { daemon.commands == ["connect"] }
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"connecting","mode":"tun","node_id":"oslo"}}"#)
+        try await waitUntil { model.canCancelConnection }
+
+        // Another client cancelled startup. Only snapshots reveal the missed disconnect.
+        daemon.setSnapshot(#""stage":"disconnected""#)
+        for _ in 0..<5 {
+            let reads = daemon.statusReads
+            daemon.dropObservation()
+            daemon.savedDestination("oslo")
+            try await waitUntil {
+                daemon.statusReads > reads && model.status.stage == .disconnected
+            }
+            if model.pendingChange == nil { break }
+        }
+        #expect(model.pendingChange == nil)
+        #expect(model.connectionMessage == .unconfirmed(.connect("oslo")))
+        #expect(daemon.commands == ["connect"])
+    }
+
     @Test func slowStartupRechecksUntilItFindsTheMissedCompletion() async throws {
         let daemon = TestDaemon()
         let model = try await openPanel(daemon, timeout: .milliseconds(200))

@@ -292,7 +292,7 @@ final class ConnectionModel {
             finishChange()
         } else {
             // The observation socket may already have delivered the result.
-            command = .confirming(change)
+            waitForConfirmation(change)
             reconcile(from: nil)
         }
     }
@@ -345,7 +345,6 @@ final class ConnectionModel {
                 // A queued event can belong to an earlier session.
                 return recheck(.checking(change))
             }
-            if previous == nil { waitForConfirmation(change) }
             return
         }
         if stage == .disconnecting || stage == .connecting && change != .disconnect {
