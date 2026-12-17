@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
-use tp_contract::error::{not_found, ErrorBody};
+use tp_contract::error::{conflict, not_found, ErrorBody};
 use tp_contract::model::{NodeId, NodeSource, NodeView, ProbeResult, SubscriptionId};
 use tp_subs::ParsedNode;
 use tp_xrayconf::OutboundSpec;
@@ -83,8 +83,29 @@ impl Catalog {
         self.subscription_index(id).map(|i| &self.subscriptions[i])
     }
 
+    // Match ordered() even if a saved file has more than one row for an ID.
+    fn populated_rows<'a>(
+        &'a self,
+        id: &'a SubscriptionId,
+    ) -> impl Iterator<Item = (usize, &'a SubscriptionRecord)> {
+        self.subscriptions
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(move |(_, record)| record.id == id.as_str() && !record.nodes.is_empty())
+    }
+
     fn subscription_index(&self, id: &SubscriptionId) -> Option<usize> {
-        self.subscriptions.iter().position(|r| r.id == id.as_str())
+        self.populated_rows(id)
+            .next()
+            .map(|(i, _)| i)
+            .or_else(|| self.subscriptions.iter().position(|r| r.id == id.as_str()))
+    }
+
+    pub(super) fn fallback_contains(&self, id: &SubscriptionId, node: &NodeId) -> bool {
+        self.populated_rows(id)
+            .nth(1)
+            .is_some_and(|(_, row)| row.nodes.iter().any(|n| &n.id == node))
     }
 
     pub(super) fn remove_subscription(
@@ -99,16 +120,20 @@ impl Catalog {
         remaining.remove(index);
         write_json(path, &remaining)?;
         self.subscriptions.remove(index);
-        self.order
-            .retain(|source| !matches!(source, NodeSource::Subscription { id: key } if key == id));
+        if self.populated_rows(id).next().is_none() {
+            self.order.retain(
+                |source| !matches!(source, NodeSource::Subscription { id: key } if key == id),
+            );
+        }
         self.prune_probes();
         Ok(())
     }
 
-    // Recheck the ID after the fetch. The caller holds the catalog lock through the save.
+    // Deletion during a fetch can expose a different URL under the same saved ID.
     pub(super) fn refresh(
         &mut self,
         id: &SubscriptionId,
+        url: &str,
         result: Result<tp_subs::Subscription, ErrorBody>,
         path: &Path,
     ) -> Result<(usize, Option<String>), ErrorBody> {
@@ -116,10 +141,13 @@ impl Catalog {
             .subscription_index(id)
             .ok_or_else(|| not_found(format!("Subscription {id} does not exist")))?;
         let current = &mut self.subscriptions[index];
+        if current.url != url {
+            return Err(conflict("Subscription changed during refresh"));
+        }
         match result {
             Ok(mut parsed) => {
                 let info = (parsed.nodes.len(), parsed.warning.take());
-                let record = SubscriptionRecord::fetched(id, &current.url, parsed);
+                let record = SubscriptionRecord::fetched(id, url, parsed);
                 let previous = std::mem::replace(current, record);
                 if let Err(error) = write_json(path, &self.subscriptions) {
                     self.subscriptions[index] = previous;
@@ -296,7 +324,7 @@ mod tests {
         let changed =
             tp_subs::parse("vless://other@example.test:443?encryption=none&security=none#shared");
         catalog
-            .refresh(&SubscriptionId::new("first"), changed, &path)
+            .refresh(&SubscriptionId::new("first"), "", changed, &path)
             .unwrap();
         assert!(catalog.probe(&node.id).is_none());
         assert!(!catalog.record_probe(&spec, &result));
@@ -323,7 +351,7 @@ mod tests {
         let replacement = || tp_subs::parse("trojan://fake@new.example:443#NEW");
         for fetch in [replacement(), tp_subs::parse("")] {
             let missing = path.join("subscriptions.json");
-            let error = catalog.refresh(&id, fetch, &missing).unwrap_err();
+            let error = catalog.refresh(&id, "", fetch, &missing).unwrap_err();
             assert_eq!(error.code, ErrorCode::Io);
             assert!(catalog.subscriptions()[0].last_error.is_none());
             assert_eq!(catalog.get_parsed(&node.id), Some(&node));
@@ -339,7 +367,7 @@ mod tests {
         assert_eq!(catalog.probe(&node.id), Some(&result));
 
         catalog.remove_subscription(&id, &path).unwrap();
-        let error = catalog.refresh(&id, replacement(), &path).unwrap_err();
+        let error = catalog.refresh(&id, "", replacement(), &path).unwrap_err();
         assert_eq!(error.code, ErrorCode::NotFound);
         assert_eq!(catalog.list(None)[0].source, Some(sub_source("second")));
         std::fs::remove_file(path).unwrap();
@@ -364,6 +392,48 @@ mod tests {
     }
 
     #[test]
+    fn refresh_and_delete_follow_the_active_duplicate_across_restart() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let id = SubscriptionId::new("same");
+        let node = parsed("vless", "example.test", "shared");
+        let mut catalog = Catalog::default();
+        for url in ["https://first.example", "https://last.example"] {
+            let mut record = subscription("same", vec![node.clone()]);
+            record.url = url.into();
+            catalog.add_subscription(record);
+        }
+        let spec = catalog.outbound_spec(&node.id).unwrap();
+        let sample = ProbeResult::measured(node.id.clone(), 42, 1);
+        assert!(catalog.record_probe(&spec, &sample));
+        let changed = || {
+            tp_subs::parse("vless://other@example.test:443?encryption=none&security=none#shared")
+        };
+        let url = "https://last.example";
+        assert_eq!(catalog.subscription(&id).unwrap().url, url);
+        catalog.refresh(&id, url, changed(), &path).unwrap();
+        assert!(catalog.probe(&node.id).is_none());
+        let updated = catalog.get_parsed(&node.id).unwrap();
+        assert_ne!(updated.outbound, spec.outbound);
+        let saved: Vec<SubscriptionRecord> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut restarted = Catalog::default();
+        for record in saved {
+            restarted.add_subscription(record);
+        }
+        assert_eq!(restarted.get_parsed(&node.id), Some(updated));
+        assert!(restarted.fallback_contains(&id, &node.id));
+        restarted.remove_subscription(&id, &path).unwrap();
+        let stale = restarted.refresh(&id, url, changed(), &path).unwrap_err();
+        assert_eq!(stale.code, ErrorCode::Conflict);
+        assert_eq!(
+            restarted.subscription(&id).unwrap().url,
+            "https://first.example"
+        );
+        assert_eq!(restarted.get_parsed(&node.id), Some(&node));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn first_successful_refresh_joins_after_manual_without_reordering_the_saved_list() {
         let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let mut catalog = Catalog::default();
@@ -375,7 +445,7 @@ mod tests {
         let fetched =
             tp_subs::parse("vless://other@example.test:443?encryption=none&security=none#shared");
         catalog
-            .refresh(&SubscriptionId::new("empty"), fetched, &path)
+            .refresh(&SubscriptionId::new("empty"), "", fetched, &path)
             .unwrap();
         let sources: Vec<_> = catalog
             .entries_for(&node.id)
@@ -443,7 +513,7 @@ mod tests {
 
         let changed = tp_subs::parse("trojan://fake@new.example:443#NEW");
         catalog
-            .refresh(&SubscriptionId::new("s1"), changed, &path)
+            .refresh(&SubscriptionId::new("s1"), "", changed, &path)
             .unwrap();
         std::fs::remove_file(path).unwrap();
         let error = catalog.outbound_spec(&old.id).unwrap_err();

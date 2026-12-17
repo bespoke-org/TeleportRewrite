@@ -156,6 +156,7 @@ impl Shared {
                 return false;
             };
             entries.next().is_none() && &PortalTarget::for_node(id, source) == target
+                && !matches!(target, PortalTarget::Subscription(sub) if catalog.fallback_contains(sub, id))
         });
         if should_clear {
             let mut next = settings.clone();
@@ -226,11 +227,12 @@ impl Shared {
             .url
             .clone();
         let result = subs::fetch(&url).await;
-        let (node_count, warning) =
-            self.catalog
-                .lock()
-                .await
-                .refresh(&id, result, &self.config.subscriptions_path())?;
+        let (node_count, warning) = self.catalog.lock().await.refresh(
+            &id,
+            &url,
+            result,
+            &self.config.subscriptions_path(),
+        )?;
         self.report_skipped_profiles(warning).await;
         self.log_daemon(
             LogLevel::Info,
