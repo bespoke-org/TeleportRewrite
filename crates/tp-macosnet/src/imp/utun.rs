@@ -19,70 +19,14 @@
 //!    traffic.
 //! 3. sc_unit is the interface number plus one. Zero asks the kernel to choose a free unit.
 //!    [`create`] uses this choice to avoid collisions; read UTUN_OPT_IFNAME for the assigned name.
-//!
-//! Two additional ABI requirements:
-//!
-//! CTLIOCGINFO is 0xc0644e03 (IOC_INOUT). Using the value derived for IOC_IN causes ENOTSUP (45) instead of
-//! the expected EPERM. sockaddr_ctl occupies 32 bytes and ctl_info 100. Assert both sizes in tests because
-//! a layout mismatch can produce a misleading syscall error.
 
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
+use libc::{ctl_info, sockaddr_ctl, CTLIOCGINFO, PF_SYSTEM, SYSPROTO_CONTROL, UTUN_OPT_IFNAME};
 use tp_contract::error::{ErrorBody, ErrorCode};
 
-/// Darwin uses 32 for PF_SYSTEM and AF_SYSTEM.
-///
-/// Define the value locally so it remains available across libc versions.
-const PF_SYSTEM: libc::c_int = 32;
-const AF_SYSTEM: u8 = 32;
-
-/// SYSPROTO_CONTROL is the third socket() argument and the getsockopt level.
-const SYSPROTO_CONTROL: libc::c_int = 2;
-
-/// Value for struct sockaddr_ctl.ss_sysaddr.
-const AF_SYS_CONTROL: u16 = 2;
-
-/// getsockopt option for reading the kernel-assigned interface name.
-const UTUN_OPT_IFNAME: libc::c_int = 2;
-
-/// The utun control name must end in a NUL byte because ctl_name is a C string.
 const UTUN_CONTROL_NAME: &[u8] = b"com.apple.net.utun_control\0";
-
-/// _IOW('N', 3, struct ctl_info) resolves the control name to its ID.
-///
-/// The system header gives this value:
-///
-/// ```text
-/// $ cc -E - <<< '#include <sys/kern_control.h>'   →  CTLIOCGINFO = 0xc0644e03
-///   sizeof(struct ctl_info) = 100, MAX_KCTL_NAME = 96
-/// ```
-///
-/// The BSD IOC_IN value 0x80000000 would yield 0x80644e03. Darwin actually uses IOC_INOUT (0xc0000000).
-/// Using the other encoding produces a misleading ENOTSUP (45).
-const CTLIOCGINFO: libc::c_ulong = 0xc064_4e03;
-
-/// `struct ctl_info`: `{ u_int32_t ctl_id; char ctl_name[MAX_KCTL_NAME]; }`,
-/// MAX_KCTL_NAME is 96, giving a size of 100.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CtlInfo {
-    ctl_id: u32,
-    ctl_name: [libc::c_char; 96],
-}
-
-/// `struct sockaddr_ctl`: u8 + u8 + u16 + u32 + u32 + u32[5], sizeof = 32.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SockaddrCtl {
-    sc_len: u8,
-    sc_family: u8,
-    ss_sysaddr: u16,
-    sc_id: u32,
-    /// Zero asks the kernel to pick a unit. N + 1 requests utunN.
-    sc_unit: u32,
-    sc_reserved: [u32; 5],
-}
 
 /// Create a utun with a kernel-selected unit number (sc_unit = 0).
 ///
@@ -108,19 +52,19 @@ pub(crate) fn create() -> Result<(OwnedFd, String), ErrorBody> {
         set_cloexec(fd)?;
 
         // Copy the NUL-terminated control name into the zero-initialized fixed-size array.
-        let mut info = CtlInfo {
+        let mut info = ctl_info {
             ctl_id: 0,
-            ctl_name: [0; 96],
+            ctl_name: [0; libc::MAX_KCTL_NAME],
         };
         for (slot, byte) in info.ctl_name.iter_mut().zip(UTUN_CONTROL_NAME) {
             *slot = *byte as libc::c_char;
         }
 
-        // SAFETY: info points to a valid CtlInfo matching CTLIOCGINFO's argument type.
+        // SAFETY: info points to a valid ctl_info matching CTLIOCGINFO's argument type.
         if libc::ioctl(
             fd,
             CTLIOCGINFO,
-            &mut info as *mut CtlInfo as *mut libc::c_void,
+            &mut info as *mut ctl_info as *mut libc::c_void,
         ) < 0
         {
             return Err(syscall_err(
@@ -129,10 +73,10 @@ pub(crate) fn create() -> Result<(OwnedFd, String), ErrorBody> {
             ));
         }
 
-        let addr = SockaddrCtl {
-            sc_len: std::mem::size_of::<SockaddrCtl>() as u8,
-            sc_family: AF_SYSTEM,
-            ss_sysaddr: AF_SYS_CONTROL,
+        let addr = sockaddr_ctl {
+            sc_len: std::mem::size_of::<sockaddr_ctl>() as u8,
+            sc_family: libc::AF_SYSTEM as u8,
+            ss_sysaddr: libc::AF_SYS_CONTROL as u16,
             sc_id: info.ctl_id,
             // Zero lets the kernel assign the unit.
             sc_unit: 0,
@@ -142,8 +86,8 @@ pub(crate) fn create() -> Result<(OwnedFd, String), ErrorBody> {
         // SAFETY: addr has Darwin's sockaddr_ctl layout and the length is its size.
         if libc::connect(
             fd,
-            &addr as *const SockaddrCtl as *const libc::sockaddr,
-            std::mem::size_of::<SockaddrCtl>() as libc::socklen_t,
+            &addr as *const sockaddr_ctl as *const libc::sockaddr,
+            std::mem::size_of::<sockaddr_ctl>() as libc::socklen_t,
         ) < 0
         {
             let e = io::Error::last_os_error();
@@ -249,7 +193,7 @@ mod tests {
     fn ctl_info_layout_matches_darwin() {
         // 4 + MAX_KCTL_NAME (96) = 100, as required by the CTLIOCGINFO encoding.
         assert_eq!(
-            std::mem::size_of::<CtlInfo>(),
+            std::mem::size_of::<ctl_info>(),
             100,
             "struct ctl_info must occupy 4 + 96 bytes"
         );
@@ -258,7 +202,7 @@ mod tests {
     #[test]
     fn sockaddr_ctl_layout_matches_darwin() {
         // u_char + u_char + u_int16_t + u_int32_t + u_int32_t + u_int32_t[5]
-        assert_eq!(std::mem::size_of::<SockaddrCtl>(), 32);
+        assert_eq!(std::mem::size_of::<sockaddr_ctl>(), 32);
     }
 
     #[test]
