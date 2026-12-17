@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use tokio::sync::broadcast;
-use tp_contract::error::{bad_request, internal, unsupported, ErrorBody, ErrorCode};
+use tp_contract::error::{bad_request, conflict, internal, unsupported, ErrorBody, ErrorCode};
 use tp_contract::model::{
     Capability, ConnectionView, LogLevel, NodeId, NoticeSeverity, ProbeResult, RunMode,
     SettingsPatch, SettingsView, Stage, SubscriptionId,
@@ -261,10 +261,7 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
         }
         CliCommand::Status => {
             client = open(None).await?;
-            let view = match client.request(Request::Status).await? {
-                Response::Status(view) => view,
-                _ => return Err(unexpected("status")),
-            };
+            let view = status(&client).await?;
             print_view(&view, cli.json)?;
         }
         CliCommand::Nodes => {
@@ -289,46 +286,25 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
         CliCommand::Connect { ref node } | CliCommand::Switch { ref node } => {
             client = open(Some(Capability::TunMode)).await?;
             let node_id = NodeId::new(node.as_str());
-            let (request, action) = if matches!(cli.command, CliCommand::Connect { .. }) {
-                (
-                    Request::Connect {
-                        node_id: node_id.clone(),
-                        mode: CONNECT_MODE,
-                    },
-                    "connect",
-                )
+            let request = if matches!(cli.command, CliCommand::Connect { .. }) {
+                Request::Connect {
+                    node_id,
+                    mode: CONNECT_MODE,
+                }
             } else {
-                (
-                    Request::SwitchNode {
-                        node_id: node_id.clone(),
-                    },
-                    "switch",
-                )
+                Request::SwitchNode { node_id }
             };
-            let events = submit(&client, request, action).await?;
-            let view = wait_for_state(
-                events,
-                cli.timeout_ms,
-                Terminal::Connected { node: &node_id },
-                action,
-            )
-            .await?;
+            let view = change_connection(&client, request, cli.timeout_ms).await?;
             print_view(&view, cli.json)?;
         }
         CliCommand::Disconnect => {
             client = open(None).await?;
             // Read the current state first to avoid issuing a disconnect when already disconnected.
-            let current = match client.request(Request::Status).await? {
-                Response::Status(view) => view,
-                _ => return Err(unexpected("status")),
-            };
+            let current = status(&client).await?;
             if current.stage == Stage::Disconnected {
                 println!("Already disconnected (no disconnect request sent)");
             } else {
-                let events = submit(&client, Request::Disconnect, "disconnect").await?;
-                let view =
-                    wait_for_state(events, cli.timeout_ms, Terminal::Disconnected, "disconnect")
-                        .await?;
+                let view = change_connection(&client, Request::Disconnect, cli.timeout_ms).await?;
                 print_view(&view, cli.json)?;
             }
         }
@@ -444,6 +420,13 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
     Ok(())
 }
 
+async fn status(client: &Client) -> Result<ConnectionView, ErrorBody> {
+    match client.request(Request::Status).await? {
+        Response::Status(view) => Ok(view),
+        _ => Err(unexpected("status")),
+    }
+}
+
 // Subscribe before submission so an immediate completion event cannot be missed.
 async fn submit(
     client: &Client,
@@ -492,42 +475,54 @@ async fn connect(socket: Option<&Path>, required: Option<Capability>) -> Result<
     Ok(client)
 }
 
-/// Final-state criteria. Wait until one of these outcomes completes the intent.
-#[derive(Clone, Copy)]
-enum Terminal<'a> {
-    /// Connected or switched to the requested node.
-    Connected { node: &'a NodeId },
-    /// Disconnected.
-    Disconnected,
-}
-
-/// Wait for the final-state event. A timeout means the daemon reported neither success nor failure; surface
-/// that outcome.
-async fn wait_for_state(
-    mut events: broadcast::Receiver<Event>,
+/// Acceptance starts the deadline. The daemon reports completion on the shared event stream.
+async fn change_connection(
+    client: &Client,
+    request: Request,
     timeout_ms: u64,
-    terminal: Terminal<'_>,
-    what: &str,
 ) -> Result<ConnectionView, ErrorBody> {
+    let (what, target) = match &request {
+        Request::Connect { node_id, .. } => ("connect", Some(node_id.clone())),
+        Request::SwitchNode { node_id } => ("switch", Some(node_id.clone())),
+        Request::Disconnect => ("disconnect", None),
+        _ => return Err(internal("Expected a connection command")),
+    };
+    // Connect is accepted while still idle. Switch requires an existing session.
+    let mut started = matches!(request, Request::SwitchNode { .. });
+    let mut events = submit(client, request, what).await?;
     let waiting = async {
         loop {
             match events.recv().await {
-                Ok(Event::State { view }) => match (terminal, view.stage) {
-                    (Terminal::Connected { node }, Stage::Connected)
-                        if view.node_id.as_ref() == Some(node) =>
-                    {
-                        return Ok(view);
+                Ok(Event::State { mut view }) => {
+                    if view.stage == Stage::Connecting && view.node_id == target {
+                        started = true;
                     }
-                    (Terminal::Connected { .. }, Stage::Disconnected)
-                        if view.last_error.is_some() =>
+                    // An idle event can already be queued when the command is accepted.
+                    if target.is_some()
+                        && view.stage == Stage::Disconnected
+                        && view.last_error.is_none()
                     {
-                        return Err(view.last_error.clone().unwrap_or_else(|| {
-                            internal("Disconnected with no last_error; protocol violation")
-                        }));
+                        if !started {
+                            continue;
+                        }
+                        view = status(client).await?;
                     }
-                    (Terminal::Disconnected, Stage::Disconnected) => return Ok(view),
-                    _ => continue,
-                },
+                    match (&target, view.stage) {
+                        (None, Stage::Disconnected) => return Ok(view),
+                        (Some(_), Stage::Connected) if view.node_id == target => {
+                            if view.mode != Some(CONNECT_MODE) {
+                                return Err(conflict("The destination is connected without a VPN"));
+                            }
+                            return Ok(view);
+                        }
+                        (Some(_), Stage::Disconnected) => {
+                            return Err(view.last_error.unwrap_or_else(|| {
+                                conflict(format!("Disconnected before {what} completed"))
+                            }))
+                        }
+                        _ => continue,
+                    }
+                }
                 Ok(Event::Notice { notice }) if notice.severity == NoticeSeverity::Error => {
                     return Err(ErrorBody::new(
                         notice.code,
@@ -867,11 +862,126 @@ mod tests {
         assert!(parse_log_level("loud").is_err());
     }
 
-    #[tokio::test]
-    async fn unsupported_commands_stop_after_handshake_and_exit_with_two() {
+    async fn handshake(
+        server: &tp_ipc::Server,
+        capabilities: Vec<Capability>,
+    ) -> tp_ipc::Connection {
         use tp_contract::model::{DaemonHello, ALL_TOPICS};
         use tp_contract::protocol::{Frame, Outcome};
 
+        let mut conn = server.accept().await.unwrap();
+        for reply in [
+            Response::Hello(DaemonHello {
+                daemon_version: "test".into(),
+                protocol_version: tp_contract::PROTOCOL_VERSION,
+                capabilities,
+                pid: 1,
+                started_at_ms: 1,
+            }),
+            Response::Subscribed {
+                topics: ALL_TOPICS.to_vec(),
+            },
+        ] {
+            let Frame::Request { id, .. } = conn.next_frame().await.unwrap() else {
+                panic!("expected handshake request")
+            };
+            conn.send(Frame::response(id, Outcome::ok(reply)))
+                .await
+                .unwrap();
+        }
+        conn
+    }
+
+    #[tokio::test]
+    async fn clean_disconnect_requires_an_active_attempt_and_a_fresh_status() {
+        use tp_contract::protocol::{Frame, Outcome};
+
+        let dir = std::env::temp_dir().join(format!("tp-cli-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
+        for (action, outcome) in [
+            ("switch", None),
+            ("switch", Some(RunMode::Tun)),
+            ("switch", Some(RunMode::Proxy)),
+            ("connect", None),
+            ("connect", Some(RunMode::Tun)),
+            ("connect", Some(RunMode::Proxy)),
+        ] {
+            let cancelled = outcome.is_none();
+            let mut cli = parse(&["tp", action, "b", "--timeout-ms", "1000"]);
+            cli.socket = Some(server.path().to_owned());
+            let daemon = async {
+                let mut conn = handshake(&server, vec![Capability::TunMode]).await;
+                let Frame::Request { id, request } = conn.next_frame().await.unwrap() else {
+                    panic!("expected command")
+                };
+                let node_id = match request {
+                    Request::SwitchNode { node_id } | Request::Connect { node_id, .. } => node_id,
+                    _ => panic!("expected connect or switch"),
+                };
+                conn.send(Frame::response(id, Outcome::ok(Response::Accepted)))
+                    .await
+                    .unwrap();
+                let idle = ConnectionView::default();
+                let starting = ConnectionView {
+                    stage: Stage::Connecting,
+                    node_id: Some(node_id),
+                    mode: Some(RunMode::Tun),
+                    ..Default::default()
+                };
+                let connected = ConnectionView {
+                    stage: Stage::Connected,
+                    mode: outcome,
+                    ..starting.clone()
+                };
+                let views = match (action, cancelled) {
+                    ("connect", false) => vec![idle.clone(), starting.clone(), connected.clone()],
+                    ("connect", true) => vec![idle.clone(), starting.clone(), idle.clone()],
+                    _ => vec![idle.clone()],
+                };
+                for (index, view) in views.into_iter().enumerate() {
+                    conn.send(Frame::event(index as u64 + 1, Event::State { view }))
+                        .await
+                        .unwrap();
+                }
+                if action == "connect" && !cancelled {
+                    // Ignore the old idle event before startup, even if a status would still be idle.
+                    assert!(conn.next_frame().await.is_err());
+                    return;
+                }
+                let Frame::Request {
+                    id,
+                    request: Request::Status,
+                } = conn.next_frame().await.unwrap()
+                else {
+                    panic!("expected status")
+                };
+                let current = match outcome {
+                    None => idle,
+                    Some(RunMode::Tun) => starting,
+                    Some(RunMode::Proxy) => connected.clone(),
+                };
+                conn.send(Frame::response(id, Outcome::ok(Response::Status(current))))
+                    .await
+                    .unwrap();
+                if outcome == Some(RunMode::Tun) {
+                    conn.send(Frame::event(2, Event::State { view: connected }))
+                        .await
+                        .unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(execute(cli), daemon);
+            if outcome != Some(RunMode::Tun) {
+                assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
+            } else {
+                result.unwrap();
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsupported_commands_stop_after_handshake_and_exit_with_two() {
         let dir = std::env::temp_dir().join(format!("tp-cli-caps-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
@@ -894,26 +1004,7 @@ mod tests {
             let mut cli = parse(args);
             cli.socket = Some(server.path().to_owned());
             let handshake = async {
-                let mut conn = server.accept().await.unwrap();
-                for reply in [
-                    Response::Hello(DaemonHello {
-                        daemon_version: "test".into(),
-                        protocol_version: tp_contract::PROTOCOL_VERSION,
-                        capabilities: vec![],
-                        pid: 1,
-                        started_at_ms: 1,
-                    }),
-                    Response::Subscribed {
-                        topics: ALL_TOPICS.to_vec(),
-                    },
-                ] {
-                    let Frame::Request { id, .. } = conn.next_frame().await.unwrap() else {
-                        panic!("expected handshake request")
-                    };
-                    conn.send(Frame::response(id, Outcome::ok(reply)))
-                        .await
-                        .unwrap();
-                }
+                let mut conn = handshake(&server, vec![]).await;
                 assert!(
                     conn.next_frame().await.is_err(),
                     "unexpected command {args:?}"

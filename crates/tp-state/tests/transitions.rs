@@ -281,7 +281,14 @@ fn tun_connect_requires_routes_before_connected() {
     let t = apply(&t, Signal::CoreStarted { pid: 11 }, 2).unwrap();
     let t = apply(&t, Signal::CoreReady { at_ms: 111 }, 3).unwrap();
     assert_eq!(tag(&t), "committing_routes");
-    assert_ne!(t.stage(), Stage::Connected);
+    let pending = to_view(&t, None, None);
+    assert_eq!(pending.stage, Stage::Connecting);
+    assert_eq!(pending.phase, Some(ConnectPhase::CommittingRoutes));
+    assert_eq!(pending.mode, Some(RunMode::Tun));
+    assert_eq!(pending.node_id, Some(node("n2")));
+    assert_eq!(pending.datapath.pid, Some(11));
+    assert_eq!(pending.datapath.ready_at_ms, Some(111));
+    assert_eq!(pending.connected_since_ms, None);
 
     let t = apply(&t, Signal::RoutesCommitted, 777).unwrap();
     assert_eq!(

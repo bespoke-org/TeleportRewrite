@@ -20,6 +20,8 @@ Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-
 4. For `connect`, `switch_node` and `disconnect`, an `accepted` reply starts the wait for completion. Swift sends commands on separate connections, so the matching state can arrive first. Confirm the desired node and TUN mode for connect and switch.
 5. After losing the observation socket, reconnect, subscribe and fetch a fresh snapshot. Never replay a command merely because its reply was lost.
 
+During a manual switch the daemon reports `disconnecting` on the old node, then `connecting` on the replacement. It publishes `disconnected` after cancellation or failure once cleanup finishes. Events can already be queued when a command is accepted. Check a fresh `status` before treating an unexpected clean disconnect as an interrupted switch.
+
 Notices are broadcasts and omit the originating request ID. The Swift client checks the capabilities required for portal changes. It does not check sequence gaps. The [Rust client](../crates/tp-ipc/src/lib.rs) checks event sequences.
 
 A `datapath_unavailable` error with `detail.reason` set to `xray_unavailable` means the daemon could not find or use the Xray executable. Other datapath failures, such as a DNS lookup failure, do not imply a damaged installation.

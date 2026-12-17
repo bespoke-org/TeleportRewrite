@@ -94,13 +94,9 @@ extension DestinationList {
         return savedNodeID
     }
 
-    func selectedID(for status: DaemonStatus, pendingChange: ConnectionChange? = nil) -> String? {
+    func selectedID(for status: DaemonStatus) -> String? {
         guard case .reported(let snapshot) = status else { return nil }
-        guard snapshot.stage == .disconnected else { return snapshot.nodeID }
-        // A switch goes through Disconnected between stopping the old node and starting the chosen
-        // one.
-        if case .switchTo(let target) = pendingChange { return target }
-        return savedNodeID
+        return snapshot.stage == .disconnected ? savedNodeID : snapshot.nodeID
     }
 
     func change(to nodeID: String, status: DaemonStatus) -> ConnectionChange? {

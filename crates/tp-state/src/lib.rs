@@ -6,9 +6,7 @@
 //! Test the whole transition matrix without real processes, sockets or clocks.
 
 use tp_contract::error::{conflict, internal, ErrorBody};
-use tp_contract::model::{
-    ConnectPhase, ConnectionView, DatapathView, NodeId, RunMode, Stage, StatsView,
-};
+use tp_contract::model::{ConnectPhase, ConnectionView, NodeId, RunMode, Stage, StatsView};
 
 /// The daemon reads public state fields to perform effects. Transitions go through [`begin_connect`],
 /// [`begin_switch`] or [`apply`]. There is no setter that can declare the connection ready without
@@ -132,105 +130,19 @@ pub fn begin_switch(state: &State, node_id: NodeId) -> Result<State, ErrorBody> 
 pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<State, ErrorBody> {
     use ConnectPhase::{AwaitingReady, CommittingRoutes, PreparingConfig, StartingCore};
 
-    // Borrow the signal so the error branch can include it.
+    let invalid = || {
+        conflict(format!(
+            "Invalid transition: state {} cannot accept signal {}",
+            state.stage().as_str(),
+            signal_str(&signal)
+        ))
+    };
     match (state, &signal) {
-        // Connection progress: each edge has a single predecessor.
-        (
-            State::Connecting {
-                phase: PreparingConfig,
-                mode,
-                node_id,
-                pid,
-                ready_at_ms,
-            },
-            Signal::ConfigReady,
-        ) => Ok(State::Connecting {
-            phase: StartingCore,
-            mode: *mode,
-            node_id: node_id.clone(),
-            pid: *pid,
-            ready_at_ms: *ready_at_ms,
-        }),
-        (
-            State::Connecting {
-                phase: StartingCore,
-                mode,
-                node_id,
-                ready_at_ms,
-                ..
-            },
-            Signal::CoreStarted { pid },
-        ) => Ok(State::Connecting {
-            phase: AwaitingReady,
-            mode: *mode,
-            node_id: node_id.clone(),
-            pid: Some(*pid),
-            ready_at_ms: *ready_at_ms,
-        }),
-        (
-            State::Connecting {
-                phase: AwaitingReady,
-                mode: RunMode::Proxy,
-                node_id,
-                pid,
-                ..
-            },
-            Signal::CoreReady { at_ms },
-        ) => {
-            let pid = *pid;
-            Ok(State::Connected {
-                mode: RunMode::Proxy,
-                node_id: node_id.clone(),
-                pid: pid.ok_or_else(pid_missing)?,
-                ready_at_ms: *at_ms,
-                connected_since_ms: *at_ms,
-            })
-        }
-        (
-            State::Connecting {
-                phase: AwaitingReady,
-                mode: RunMode::Tun,
-                node_id,
-                pid,
-                ..
-            },
-            Signal::CoreReady { at_ms },
-        ) => Ok(State::Connecting {
-            phase: CommittingRoutes,
-            mode: RunMode::Tun,
-            node_id: node_id.clone(),
-            pid: *pid,
-            ready_at_ms: Some(*at_ms),
-        }),
-        (
-            State::Connecting {
-                phase: CommittingRoutes,
-                mode,
-                node_id,
-                pid,
-                ready_at_ms,
-            },
-            Signal::RoutesCommitted,
-        ) => {
-            let pid = *pid;
-            let ready_at_ms = *ready_at_ms;
-            Ok(State::Connected {
-                mode: *mode,
-                node_id: node_id.clone(),
-                pid: pid.ok_or_else(pid_missing)?,
-                ready_at_ms: ready_at_ms.ok_or_else(ready_missing)?,
-                connected_since_ms: now_ms,
-            })
-        }
-
-        // Failures enter Disconnected with their actual cause.
-        (State::Connecting { .. }, Signal::CoreExited { error })
-        | (State::Disconnecting { .. }, Signal::CoreExited { error })
-        | (State::Connected { .. }, Signal::CoreExited { error }) => Ok(State::Disconnected {
+        (State::Disconnected { .. }, _) => Err(invalid()),
+        (_, Signal::CoreExited { error }) => Ok(State::Disconnected {
             last_error: Some(error.clone()),
         }),
-
-        // Disconnect enters Disconnecting before Disconnected.
+        (State::Disconnecting { .. }, Signal::Disconnected) => Ok(State::disconnected()),
         (
             State::Connected {
                 mode, node_id, pid, ..
@@ -243,24 +155,54 @@ pub fn apply(state: &State, signal: Signal, now_ms: u64) -> Result<State, ErrorB
         }),
         (
             State::Connecting {
-                mode, node_id, pid, ..
+                phase,
+                mode,
+                node_id,
+                pid,
+                ready_at_ms,
             },
-            Signal::Disconnected,
-        ) => Ok(State::Disconnecting {
-            mode: *mode,
-            node_id: node_id.clone(),
-            pid: *pid,
-        }),
-        (State::Disconnecting { .. }, Signal::Disconnected) => {
-            Ok(State::Disconnected { last_error: None })
+            event,
+        ) => {
+            let advance = |phase, pid, ready_at_ms| {
+                Ok(State::Connecting {
+                    phase,
+                    mode: *mode,
+                    node_id: node_id.clone(),
+                    pid,
+                    ready_at_ms,
+                })
+            };
+            match (phase, event) {
+                (PreparingConfig, Signal::ConfigReady) => advance(StartingCore, *pid, *ready_at_ms),
+                (StartingCore, Signal::CoreStarted { pid }) => {
+                    advance(AwaitingReady, Some(*pid), *ready_at_ms)
+                }
+                (AwaitingReady, Signal::CoreReady { at_ms }) if *mode == RunMode::Tun => {
+                    advance(CommittingRoutes, *pid, Some(*at_ms))
+                }
+                (AwaitingReady, Signal::CoreReady { at_ms }) => Ok(State::Connected {
+                    mode: *mode,
+                    node_id: node_id.clone(),
+                    pid: pid.ok_or_else(pid_missing)?,
+                    ready_at_ms: *at_ms,
+                    connected_since_ms: *at_ms,
+                }),
+                (CommittingRoutes, Signal::RoutesCommitted) => Ok(State::Connected {
+                    mode: *mode,
+                    node_id: node_id.clone(),
+                    pid: pid.ok_or_else(pid_missing)?,
+                    ready_at_ms: ready_at_ms.ok_or_else(ready_missing)?,
+                    connected_since_ms: now_ms,
+                }),
+                (_, Signal::Disconnected) => Ok(State::Disconnecting {
+                    mode: *mode,
+                    node_id: node_id.clone(),
+                    pid: *pid,
+                }),
+                _ => Err(invalid()),
+            }
         }
-
-        // Every remaining state/signal pair is invalid.
-        _ => Err(conflict(format!(
-            "Invalid transition: state {} cannot accept signal {}",
-            state.stage().as_str(),
-            signal_str(&signal)
-        ))),
+        _ => Err(invalid()),
     }
 }
 
@@ -273,74 +215,51 @@ pub fn to_view(
     stats: Option<StatsView>,
     last_error: Option<ErrorBody>,
 ) -> ConnectionView {
+    let mut view = ConnectionView {
+        stage: state.stage(),
+        stats,
+        last_error,
+        ..Default::default()
+    };
     match state {
         State::Disconnected {
             last_error: recorded,
-        } => ConnectionView {
-            stage: Stage::Disconnected,
-            phase: None,
-            mode: None,
-            node_id: None,
-            connected_since_ms: None,
-            datapath: DatapathView::default(),
-            stats,
-            last_error: last_error.or_else(|| recorded.clone()),
-        },
+        } => {
+            view.last_error = view.last_error.or_else(|| recorded.clone());
+        }
         State::Connecting {
             phase,
             mode,
             node_id,
             pid,
             ready_at_ms,
-        } => ConnectionView {
-            stage: Stage::Connecting,
-            phase: Some(*phase),
-            mode: Some(*mode),
-            node_id: Some(node_id.clone()),
-            connected_since_ms: None,
-            datapath: DatapathView {
-                pid: *pid,
-                version: None,
-                ready_at_ms: *ready_at_ms,
-            },
-            stats,
-            last_error,
-        },
+        } => {
+            view.phase = Some(*phase);
+            view.mode = Some(*mode);
+            view.node_id = Some(node_id.clone());
+            view.datapath.pid = *pid;
+            view.datapath.ready_at_ms = *ready_at_ms;
+        }
         State::Connected {
             mode,
             node_id,
             pid,
             ready_at_ms,
             connected_since_ms,
-        } => ConnectionView {
-            stage: Stage::Connected,
-            phase: None,
-            mode: Some(*mode),
-            node_id: Some(node_id.clone()),
-            connected_since_ms: Some(*connected_since_ms),
-            datapath: DatapathView {
-                pid: Some(*pid),
-                version: None,
-                ready_at_ms: Some(*ready_at_ms),
-            },
-            stats,
-            last_error,
-        },
-        State::Disconnecting { mode, node_id, pid } => ConnectionView {
-            stage: Stage::Disconnecting,
-            phase: None,
-            mode: Some(*mode),
-            node_id: Some(node_id.clone()),
-            connected_since_ms: None,
-            datapath: DatapathView {
-                pid: *pid,
-                version: None,
-                ready_at_ms: None,
-            },
-            stats,
-            last_error,
-        },
+        } => {
+            view.mode = Some(*mode);
+            view.node_id = Some(node_id.clone());
+            view.connected_since_ms = Some(*connected_since_ms);
+            view.datapath.pid = Some(*pid);
+            view.datapath.ready_at_ms = Some(*ready_at_ms);
+        }
+        State::Disconnecting { mode, node_id, pid } => {
+            view.mode = Some(*mode);
+            view.node_id = Some(node_id.clone());
+            view.datapath.pid = *pid;
+        }
     }
+    view
 }
 
 /// Report invariant violations, such as CoreReady before an observed PID.

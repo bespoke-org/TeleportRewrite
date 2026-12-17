@@ -244,8 +244,12 @@ impl Session {
         recovery: &mut Option<Recovery>,
     ) -> Result<(), ErrorBody> {
         if self.state.stage() == Stage::Connected {
-            // A new destination or a disconnect during rollback supersedes this switch.
-            if self.teardown(None, commands, recovery).await? || *self.stopping.borrow() {
+            // A switch goes directly from stopping the old core to starting its replacement.
+            // Only a cancellation can leave us idle after rollback.
+            if self.rollback(None, commands, recovery).await? || *self.stopping.borrow() {
+                if recovery.is_none() && self.state.stage() == Stage::Disconnected {
+                    self.publish();
+                }
                 return Ok(());
             }
         }
@@ -300,10 +304,28 @@ impl Session {
         Ok(())
     }
 
-    /// Finish rollback even when a command supersedes the pending switch.
     async fn teardown(
         &mut self,
         cause: Option<ErrorBody>,
+        commands: &mut mpsc::Receiver<Command>,
+        recovery: &mut Option<Recovery>,
+    ) -> Result<(), ErrorBody> {
+        self.rollback(cause.as_ref(), commands, recovery).await?;
+        if recovery.is_none() && self.state.stage() == Stage::Disconnected {
+            self.publish();
+            if let Some(error) = cause {
+                self.shared
+                    .emit_notice(NoticeSeverity::Error, error.code, error.message)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Finish rollback even when a command supersedes the pending switch.
+    async fn rollback(
+        &mut self,
+        cause: Option<&ErrorBody>,
         commands: &mut mpsc::Receiver<Command>,
         recovery: &mut Option<Recovery>,
     ) -> Result<bool, ErrorBody> {
@@ -319,25 +341,15 @@ impl Session {
         }
         let shared = Arc::clone(&self.shared);
         let mut superseded = false;
-        {
-            let operation = self.disconnect(cause.as_ref());
-            tokio::pin!(operation);
-            loop {
-                tokio::select! {
-                    biased;
-                    Some(command) = commands.recv() => {
-                        superseded |= command.interrupt(&shared, recovery).await;
-                    }
-                    result = &mut operation => break result?,
+        let operation = self.disconnect(cause);
+        tokio::pin!(operation);
+        loop {
+            tokio::select! {
+                biased;
+                Some(command) = commands.recv() => {
+                    superseded |= command.interrupt(&shared, recovery).await;
                 }
-            }
-        }
-        if recovery.is_none() && self.state.stage() == Stage::Disconnected {
-            self.publish();
-            if let Some(error) = cause {
-                self.shared
-                    .emit_notice(NoticeSeverity::Error, error.code, error.message)
-                    .await;
+                result = &mut operation => break result?,
             }
         }
         Ok(superseded)

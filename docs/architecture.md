@@ -44,7 +44,7 @@ The [catalog](../crates/tp-daemon/src/catalog/nodes.rs) owns each subscription's
 ## Connection rules
 
 - The app and CLI request TUN. The internal SOCKS mode supports loopback tests. A failed TUN connection must never silently start a proxy or select a different node.
-- The menu shows Connected only for an established TUN. Switching requires a connected or recovering VPN and stops the previous tunnel if it is still running. The picker keeps the chosen destination visible during the intermediate disconnected state.
+- The menu shows Connected only for an established TUN. Switching requires a connected or recovering VPN and stops the previous tunnel if it is still running. During a manual switch the picker follows the daemon directly from the old node in `disconnecting` to the new node in `connecting`.
 - Disconnect during a switch cancels the replacement. The daemon finishes any teardown already in progress. If startup has begun, the daemon interrupts it and releases any resources it acquired.
 - The menu tracks the pending command separately from the daemon's reported state. During startup the power button becomes Cancel Connection. Cancelling while waiting for helper approval only stops the local request. Cancelling a startup or switch in progress sends Disconnect to the daemon.
 - Opening the panel refreshes the subscription and status snapshot. If a command is still unconfirmed after 30 seconds, the menu does the same check without replaying the command. It continues checking while the daemon reports work in progress. After a switch finishes tearing down the old tunnel, the replacement gets its own 30-second interval.

@@ -128,7 +128,7 @@ final class ConnectionModel {
             // A refresh can repeat the previous attempt's failure. Only changes are new
             // events, but even an unchanged snapshot can answer a pending status check.
             if update != previous { handleStateChange(snapshot, previousStage: previous.stage) }
-            reconcile(from: previous.stage, to: snapshot.stage)
+            reconcile(from: previous.stage)
         case .unavailable where update != previous:
             // The observation socket reconnects independently of command delivery.
             switch command {
@@ -223,7 +223,6 @@ final class ConnectionModel {
 
     private func submit(_ change: ConnectionChange) {
         guard let client else { return }
-        let stage = status.stage
         let original = pendingChange
         if original != nil {
             guard change == .disconnect, canCancelConnection else { return }
@@ -264,7 +263,7 @@ final class ConnectionModel {
             } catch {
                 guard !Task.isCancelled else { return }
                 if let original {
-                    self?.recheck(.failedCancel(original, during: stage))
+                    self?.recheck(.failedCancel(original))
                 } else {
                     self?.submissionFailed(change, error)
                 }
@@ -281,7 +280,7 @@ final class ConnectionModel {
             // Only settings can confirm a save.
             finishChange(error: .unconfirmed(change))
         } else {
-            recheck(.lostReply(change))
+            recheck(.checking(change))
             return
         }
         destinations.refresh()
@@ -291,10 +290,10 @@ final class ConnectionModel {
         if case .save(let target) = change {
             destinations.saved(target)
             finishChange()
-        } else if change.isConfirmed(by: status) {
-            finishChange()
         } else {
+            // The observation socket may already have delivered the result.
             waitForConfirmation(change)
+            reconcile(from: nil)
         }
     }
 
@@ -315,20 +314,18 @@ final class ConnectionModel {
     }
 
     private func recheck(_ pending: ConnectionCommand) {
+        changeRequest?.cancel()
         command = pending
         if status.isAvailable { startObservation(refresh: true) }
     }
 
-    private func reconcile(from previous: ConnectionStage?, to stage: ConnectionStage) {
+    private func reconcile(from previous: ConnectionStage?) {
+        let stage = status.stage
         guard let change = pendingChange, !command.isPreparingHelper else { return }
         // A live state event can arrive before the reply on the command socket.
         if case .submitting = command { return }
-        if case .failedCancel(let original, let initialStage) = command {
-            // A switch tears down the old node even if Disconnect never reaches the daemon.
-            // Its intermediate Disconnected state cannot confirm a failed cancellation.
-            if original.canCancel(in: status)
-                || initialStage == .disconnecting && stage == .disconnected
-            {
+        if case .failedCancel(let original) = command {
+            if original.canCancel(in: status) {
                 return waitForConfirmation(original, message: .cancellationUnconfirmed)
             }
             if stage == .connected { return finishChange(error: .cancellationUnconfirmed) }
@@ -337,10 +334,19 @@ final class ConnectionModel {
             // Success of the original command can mean the user's Cancel did not take effect.
             return finishChange(error: lastMessage == .cancellationUnconfirmed ? lastMessage : nil)
         }
-        if change.startsNewInterval(from: previous, to: stage) {
+        // Failure cleanup and a replacement startup each get a fresh deadline.
+        if previous == .connecting && stage == .disconnecting
+            || previous == .disconnecting && stage == .connecting && change != .disconnect
+        {
             return waitForConfirmation(change)
         }
-        if case .confirming = command { return }
+        if case .confirming = command {
+            if case .switchTo = change, stage == .disconnected {
+                // A queued event can belong to an earlier session.
+                return recheck(.checking(change))
+            }
+            return
+        }
         if stage == .disconnecting || stage == .connecting && change != .disconnect {
             guard case .timedOut = command else { return waitForConfirmation(change) }
             let message =
@@ -348,6 +354,9 @@ final class ConnectionModel {
                 ? "This is taking longer than usual. Teleport is still disconnecting."
                 : "Connecting is taking longer than usual. You can wait or cancel."
             return waitForConfirmation(change, message: .text(message))
+        }
+        if stage == .disconnected, lastMessage == .cancellationUnconfirmed {
+            return finishChange()
         }
         finishChange(error: .unconfirmed(change))
     }

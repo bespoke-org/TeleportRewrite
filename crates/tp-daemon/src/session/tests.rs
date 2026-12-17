@@ -491,14 +491,25 @@ async fn switch_waits_for_teardown_and_preserves_mode() {
         let second = session("second");
         let _old = f.connect(&first).await;
         let target = f.nodes[1].clone();
-        let switch = Request::SwitchNode {
-            node_id: target.clone(),
-        };
-        assert_eq!(f.client.request(switch).await.unwrap(), Response::Accepted);
+        let observer = Client::connect(&f.config.socket_path, "observer")
+            .await
+            .unwrap();
+        let mut events = observer.events();
+        f.switch(&target).await;
         let mut down = f.down(&first, false).await;
         assert_eq!(f.status().await.stage, Stage::Disconnecting);
         write_response_frame(&mut down, &Reply::Ok).await;
         let _new = f.connect(&second).await;
+        // A watch receiver can coalesce transitions. Check the actual IPC event stream.
+        for stage in [Stage::Disconnecting, Stage::Connecting] {
+            loop {
+                if let Event::State { view } = events.recv().await.unwrap() {
+                    assert_eq!(view.stage, stage);
+                    break;
+                }
+            }
+        }
+        observer.close().await;
         assert_eq!(f.status().await.node_id, Some(target));
         f.client.request(Request::Disconnect).await.unwrap();
         write_response_frame(&mut f.down(&second, false).await, &Reply::Ok).await;
