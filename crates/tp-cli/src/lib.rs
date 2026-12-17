@@ -8,7 +8,7 @@
 //! bounds the wait. A timeout returns an `ErrorBody` and a nonzero exit status. A lagged stream also
 //! returns an error because the missing frames may include the final state.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -156,33 +156,13 @@ fn report_error(error: &ErrorBody, json: bool) {
     }
 }
 
-async fn execute(mut cli: Cli) -> Result<(), ErrorBody> {
-    // Finish local input and validation before opening a socket, even when the daemon is down.
-    let mut parsed_level = None;
-    match &mut cli.command {
-        CliCommand::PatchSettings {
-            socks_listen,
-            selected_node,
-            log_level,
-        } => {
-            if socks_listen.is_none() && selected_node.is_none() && log_level.is_none() {
-                return Err(bad_request(
-                    "patch-settings requires at least one field to change",
-                ));
-            }
-            parsed_level = log_level.as_deref().map(parse_log_level).transpose()?;
-        }
-        CliCommand::ImportNodes { payload } => {
-            read_payload(payload)?;
-        }
-        CliCommand::Probe { ids } if ids.is_empty() => {
-            return Err(bad_request("probe requires at least one node ID"));
-        }
-        _ => {}
-    }
-    let client = connect(&cli).await?;
+async fn execute(cli: Cli) -> Result<(), ErrorBody> {
+    // Each command finishes local input before opening its one daemon connection.
+    let open = |required| connect(cli.socket.as_deref(), required);
+    let client;
     match cli.command {
         CliCommand::Subscriptions => {
+            client = open(Some(Capability::Subscriptions)).await?;
             let subscriptions = match client.request(Request::ListSubscriptions).await? {
                 Response::Subscriptions { subscriptions } => subscriptions,
                 _ => return Err(unexpected("subscriptions")),
@@ -211,6 +191,7 @@ async fn execute(mut cli: Cli) -> Result<(), ErrorBody> {
             }
         }
         CliCommand::AddSubscription { url } => {
+            client = open(Some(Capability::SubscriptionFetch)).await?;
             let reply = client.request(Request::AddSubscription { url }).await?;
             let Response::SubscriptionAdded { id } = &reply else {
                 return Err(unexpected("add-subscription"));
@@ -222,6 +203,7 @@ async fn execute(mut cli: Cli) -> Result<(), ErrorBody> {
             }
         }
         CliCommand::RefreshSubscription { id } => {
+            client = open(Some(Capability::SubscriptionFetch)).await?;
             let outcome = client
                 .request(Request::RefreshSubscription {
                     id: SubscriptionId::new(id.clone()),
@@ -231,6 +213,7 @@ async fn execute(mut cli: Cli) -> Result<(), ErrorBody> {
             println!("Refreshed subscription {id}. Use `tp subscriptions` to see its node count.");
         }
         CliCommand::DeleteNode { node } => {
+            client = open(Some(Capability::PortalDeletion)).await?;
             let node_id = NodeId::new(node);
             expect_ok(client.request(Request::DeleteNode { node_id }).await?)?;
             if cli.json {
@@ -238,13 +221,16 @@ async fn execute(mut cli: Cli) -> Result<(), ErrorBody> {
             }
         }
         CliCommand::DeleteSubscription { id } => {
+            client = open(Some(Capability::PortalDeletion)).await?;
             let id = SubscriptionId::new(id);
             expect_ok(client.request(Request::DeleteSubscription { id }).await?)?;
             if cli.json {
                 print_json(&Response::Ok)?;
             }
         }
-        CliCommand::ImportNodes { payload } => {
+        CliCommand::ImportNodes { mut payload } => {
+            read_payload(&mut payload)?;
+            client = open(Some(Capability::NodeImport)).await?;
             let reply = client.request(Request::ImportNodes { payload }).await?;
             let Response::NodesImported { ids } = &reply else {
                 return Err(unexpected("import-nodes"));
@@ -256,6 +242,7 @@ async fn execute(mut cli: Cli) -> Result<(), ErrorBody> {
             }
         }
         CliCommand::Hello => {
+            client = open(None).await?;
             let hello = client.hello();
             if cli.json {
                 print_json(hello)?;
@@ -273,6 +260,7 @@ async fn execute(mut cli: Cli) -> Result<(), ErrorBody> {
             }
         }
         CliCommand::Status => {
+            client = open(None).await?;
             let view = match client.request(Request::Status).await? {
                 Response::Status(view) => view,
                 _ => return Err(unexpected("status")),
@@ -280,6 +268,7 @@ async fn execute(mut cli: Cli) -> Result<(), ErrorBody> {
             print_view(&view, cli.json)?;
         }
         CliCommand::Nodes => {
+            client = open(None).await?;
             let nodes = match client.request(Request::ListNodes { source: None }).await? {
                 Response::Nodes { nodes } => nodes,
                 _ => return Err(unexpected("nodes")),
@@ -298,6 +287,7 @@ async fn execute(mut cli: Cli) -> Result<(), ErrorBody> {
             }
         }
         CliCommand::Connect { ref node } | CliCommand::Switch { ref node } => {
+            client = open(Some(Capability::TunMode)).await?;
             let node_id = NodeId::new(node.as_str());
             let (request, action) = if matches!(cli.command, CliCommand::Connect { .. }) {
                 (
@@ -326,6 +316,7 @@ async fn execute(mut cli: Cli) -> Result<(), ErrorBody> {
             print_view(&view, cli.json)?;
         }
         CliCommand::Disconnect => {
+            client = open(None).await?;
             // Read the current state first to avoid issuing a disconnect when already disconnected.
             let current = match client.request(Request::Status).await? {
                 Response::Status(view) => view,
@@ -342,6 +333,10 @@ async fn execute(mut cli: Cli) -> Result<(), ErrorBody> {
             }
         }
         CliCommand::Probe { ids } => {
+            if ids.is_empty() {
+                return Err(bad_request("probe requires at least one node ID"));
+            }
+            client = open(Some(Capability::Probe)).await?;
             let node_ids: Vec<NodeId> = ids.into_iter().map(NodeId::new).collect();
             let events = submit(
                 &client,
@@ -373,6 +368,7 @@ async fn execute(mut cli: Cli) -> Result<(), ErrorBody> {
             }
         }
         CliCommand::Events => {
+            client = open(None).await?;
             let mut events = client.events();
             loop {
                 tokio::select! {
@@ -396,6 +392,7 @@ async fn execute(mut cli: Cli) -> Result<(), ErrorBody> {
             }
         }
         CliCommand::TailLogs { lines } => {
+            client = open(None).await?;
             let logs = match client.request(Request::TailLogs { lines }).await? {
                 Response::Logs { logs } => logs,
                 _ => return Err(unexpected("tail-logs")),
@@ -415,6 +412,7 @@ async fn execute(mut cli: Cli) -> Result<(), ErrorBody> {
             }
         }
         CliCommand::GetSettings => {
+            client = open(None).await?;
             let settings = match client.request(Request::GetSettings).await? {
                 Response::Settings(settings) => settings,
                 _ => return Err(unexpected("get-settings")),
@@ -424,12 +422,19 @@ async fn execute(mut cli: Cli) -> Result<(), ErrorBody> {
         CliCommand::PatchSettings {
             socks_listen,
             selected_node,
-            ..
+            log_level,
         } => {
+            if socks_listen.is_none() && selected_node.is_none() && log_level.is_none() {
+                return Err(bad_request(
+                    "patch-settings requires at least one field to change",
+                ));
+            }
+            let log_level = log_level.as_deref().map(parse_log_level).transpose()?;
+            client = open(None).await?;
             let patch = SettingsPatch {
                 socks_listen,
                 selected_node: selected_node.map(NodeId::new),
-                log_level: parsed_level,
+                log_level,
             };
             expect_ok(client.request(Request::PatchSettings { patch }).await?)?;
             println!("Settings updated");
@@ -467,26 +472,16 @@ async fn connect_managed(socket: std::io::Result<PathBuf>) -> Result<Client, Err
         })
 }
 
-async fn connect(cli: &Cli) -> Result<Client, ErrorBody> {
-    let client = match &cli.socket {
+async fn connect(socket: Option<&Path>, required: Option<Capability>) -> Result<Client, ErrorBody> {
+    let client = match socket {
         Some(path) => Client::connect(path, CLIENT_VERSION).await?,
         #[cfg(target_os = "macos")]
         None => connect_managed(tp_ipc::service_socket()).await?,
         #[cfg(not(target_os = "macos"))]
         None => return Err(bad_request("--socket <path> is required")),
     };
-    let required = match cli.command {
-        CliCommand::Connect { .. } | CliCommand::Switch { .. } => Capability::TunMode,
-        CliCommand::Probe { .. } => Capability::Probe,
-        CliCommand::Subscriptions => Capability::Subscriptions,
-        CliCommand::AddSubscription { .. } | CliCommand::RefreshSubscription { .. } => {
-            Capability::SubscriptionFetch
-        }
-        CliCommand::ImportNodes { .. } => Capability::NodeImport,
-        CliCommand::DeleteNode { .. } | CliCommand::DeleteSubscription { .. } => {
-            Capability::PortalDeletion
-        }
-        _ => return Ok(client),
+    let Some(required) = required else {
+        return Ok(client);
     };
     if !client.hello().capabilities.contains(&required) {
         return Err(unsupported(format!(
@@ -975,20 +970,28 @@ mod tests {
             ["tp", "--socket", path, "status"],
             ["tp", "status", "--socket", path],
         ] {
-            let cli = parse(&args);
-            let error = connect(&cli).await.err().unwrap();
+            let error = execute(parse(&args)).await.unwrap_err();
             assert_eq!(error.code, ErrorCode::Io);
             assert!(error.message.contains(path));
             assert!(!error.message.contains("Open Teleport"));
-            assert_eq!(run(cli).await, 1);
+            assert_eq!(run(parse(&args)).await, 1);
         }
     }
 
-    #[test]
-    fn patch_settings_without_any_field_is_a_usage_error() {
-        let cli = parse(&["tp", "--socket", "/tmp/x.sock", "patch-settings"]);
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        let code = runtime.block_on(run(cli));
-        assert_eq!(code, 1);
+    #[tokio::test]
+    async fn local_input_errors_take_precedence_over_a_missing_socket() {
+        let path = std::env::temp_dir().join(format!("tp-cli-missing-{}.sock", std::process::id()));
+        for args in [
+            &["patch-settings"][..],
+            &["patch-settings", "--log-level", "loud"],
+            &["probe"],
+        ] {
+            let args = [&["tp", "--socket", path.to_str().unwrap()][..], args].concat();
+            assert_eq!(
+                execute(parse(&args)).await.unwrap_err().code,
+                ErrorCode::InvalidRequest
+            );
+            assert_eq!(run(parse(&args)).await, 1);
+        }
     }
 }
