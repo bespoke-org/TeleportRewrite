@@ -1580,6 +1580,36 @@ async fn remote_subscription_add_list_and_refresh() {
 }
 
 #[tokio::test]
+async fn refresh_keeps_a_missing_selection_without_choosing_another_node() {
+    let (origin, _) = subscription_responses(|index| {
+        let host = if index == 0 { "old" } else { "new" };
+        format!("200 OK\r\n\r\ntrojan://fake@{host}.example:443#Portal")
+    });
+    let harness = ControlHarness::start("missing-selection", None).await;
+    let client = &harness.client;
+    let id = add_subscription(client, &format!("http://{origin}/sub")).await;
+    let selected = list_nodes(client).await[0].id.clone();
+    client.request(select_node(&selected)).await.unwrap();
+
+    client
+        .request(Request::RefreshSubscription { id })
+        .await
+        .unwrap();
+    let nodes = list_nodes(client).await;
+    assert_eq!(nodes.len(), 1);
+    assert_ne!(nodes[0].id, selected);
+    let error = client.request(select_node(&selected)).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::NotFound);
+    let Response::Settings(settings) = client.request(Request::GetSettings).await.unwrap() else {
+        panic!("expected settings")
+    };
+    assert_eq!(settings.selected_node, Some(selected));
+    let saved = tp_settings::load(&harness.dir.join("settings.json")).unwrap();
+    assert_eq!(saved.selected_node, settings.selected_node);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
     let (origin, _) = subscription_responses(|index| {
         let first = profile("First", UUID_1, 443);
