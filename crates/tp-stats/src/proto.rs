@@ -225,21 +225,29 @@ mod tests {
     }
 
     #[test]
-    fn varint_roundtrip_over_boundaries() {
-        for v in [
-            0u64,
-            1,
-            127,
-            128,
-            300,
-            16_383,
-            16_384,
-            u32::MAX as u64,
-            u64::MAX,
+    fn decodes_multiple_counters_and_skips_unknown_fields_and_unnamed_entries() {
+        let reply = [
+            0x18, 1, // unknown response field
+            0x0a, 8, 0x0a, 1, b'a', 0x10, 0xac, 2, 0x18, 1, // a = 300, extra field
+            0x0a, 2, 0x10, 9, // no name
+            0x0a, 14, 0x0a, 1, b'b', 0x10, // b = -1 as an int64
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1,
+        ];
+        let stats = decode_query_stats_response(&reply).unwrap();
+        assert_eq!(stats.len(), 2);
+        assert_eq!((stats[0].name.as_str(), stats[0].value), ("a", 300));
+        assert_eq!((stats[1].name.as_str(), stats[1].value), ("b", -1));
+    }
+
+    #[test]
+    fn malformed_counters_are_io_errors() {
+        for reply in [
+            &[0x08, 1][..],         // wrong wire type for a stat
+            &[0x0a, 3, 0x0a, 1],    // truncated entry
+            &[0x0a, 2, 0x10, 0x80], // truncated value
         ] {
-            let mut buf = Vec::new();
-            put_varint(v, &mut buf);
-            assert_eq!(read_varint(&buf, 0).unwrap(), (v, buf.len()), "value {v}");
+            let error = decode_query_stats_response(reply).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Io);
         }
     }
 
