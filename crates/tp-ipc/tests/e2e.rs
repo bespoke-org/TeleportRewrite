@@ -111,7 +111,7 @@ async fn serve_handshake(conn: &mut Connection, protocol_version: u32) {
 }
 
 #[tokio::test]
-async fn request_response_and_event_seq_over_real_socket() {
+async fn late_subscription_receives_recovered_state_and_full_backlog_in_order() {
     const LAST_SEQ: u64 = tp_ipc::EVENT_BACKLOG as u64 + 1;
     let dir = TempDir::new("e2e");
     let server = Server::bind(&dir.socket()).await.unwrap();
@@ -144,14 +144,20 @@ async fn request_response_and_event_seq_over_real_socket() {
         while conn.next_frame().await.is_ok() {}
     });
 
-    let client = Client::connect(&dir.socket(), "tp-test-cli/1.0")
+    let client = Client::connect_with_topics(&dir.socket(), "tp-test-cli/1.0", &[])
         .await
         .unwrap();
     assert_eq!(client.hello().daemon_version, "tp-testd 1.0");
     assert_eq!(client.hello().protocol_version, PROTOCOL_VERSION);
 
-    // Subscribe before triggering events.
+    // The client allocated its queue before it knew it would receive state events.
     let mut events = client.events();
+    client
+        .request(Request::Subscribe {
+            topics: ALL_TOPICS.to_vec(),
+        })
+        .await
+        .unwrap();
     let response = client.request(Request::Status).await.unwrap();
     assert_eq!(response, Response::Status(connected_view(77)));
 

@@ -327,9 +327,8 @@ impl Client {
             }
         }
 
-        // A state subscriber can receive a recovered snapshot before the full backlog.
-        let capacity = EVENT_BACKLOG + usize::from(topics.contains(&Topic::State));
-        let (events, _) = broadcast::channel(capacity);
+        // Clients can subscribe to state later, so always leave room for a recovered snapshot.
+        let (events, _) = broadcast::channel(EVENT_BACKLOG + 1);
         let inner = Arc::new(ClientInner {
             hello,
             next_request_id: AtomicU64::new(FIRST_REQUEST_ID),
