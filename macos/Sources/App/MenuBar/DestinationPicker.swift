@@ -1,4 +1,5 @@
 import DaemonClient
+import Network
 import SwiftUI
 
 struct DestinationPicker: View {
@@ -127,8 +128,29 @@ struct DestinationGroups {
 
 extension Destination {
     var copyableAddress: String? {
-        guard `protocol` != "balancer", let endpoint, !endpoint.isEmpty else { return nil }
+        // Imported endpoints can contain arbitrary text. Only copy a complete host and port.
+        guard `protocol` != "balancer", let endpoint,
+            let parts = URLComponents(string: "//" + endpoint),
+            let host = parts.host, let asciiHost = parts.encodedHost,
+            let port = parts.port, (1...65535).contains(port),
+            endpoint == "\(host):\(port)" || endpoint == "\(asciiHost):\(port)",
+            Self.isServerHost(asciiHost)
+        else { return nil }
         return endpoint
+    }
+
+    private static func isServerHost(_ host: String) -> Bool {
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            return !host.contains("%") && IPv6Address(String(host.dropFirst().dropLast())) != nil
+        }
+        if host.wholeMatch(of: /[0-9.]+/) != nil {
+            return host.split(separator: ".").count == 4 && IPv4Address(host) != nil
+        }
+        let name = host.hasSuffix(".") ? host.dropLast() : host[...]
+        return name.utf8.count <= 253
+            && name.split(separator: ".", omittingEmptySubsequences: false).allSatisfy {
+                $0.wholeMatch(of: /[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?/) != nil
+            }
     }
 
     var detailedName: String {
@@ -505,7 +527,7 @@ struct PickerRowDetail: View {
     }
 }
 
-private struct PickerRow: View {
+struct PickerRow: View {
     let name: String
     let selected: Bool
     let busy: Bool
@@ -527,6 +549,7 @@ private struct PickerRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let actionWidth: CGFloat = 24
+    private let horizontalInset: CGFloat = 12
 
     private var detailOpacity: Double { contrast == .increased ? 1 : 0.5 }
 
@@ -559,7 +582,7 @@ private struct PickerRow: View {
                     )
                     .opacity(busy ? 1 : detailOpacity)
                 }
-                .padding(.horizontal, 12).frame(height: height).contentShape(.rect)
+                .padding(.horizontal, horizontalInset).frame(height: height).contentShape(.rect)
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(selected ? .isSelected : [])
@@ -581,7 +604,7 @@ private struct PickerRow: View {
                             width: actionWidth, height: height,
                             alignment: detailWidth == 0 ? .trailing : .center
                         )
-                        .padding(.trailing, detailWidth)
+                        .padding(.trailing, detailWidth + horizontalInset)
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
@@ -589,7 +612,6 @@ private struct PickerRow: View {
                     buttonFrame = $0
                 }
                 .accessibilityLabel("Actions for \(name)")
-                .padding(.trailing, 12)
             }
         }
         .modifier(MenuRowHighlight(isPressed: active, foreground: .primary))

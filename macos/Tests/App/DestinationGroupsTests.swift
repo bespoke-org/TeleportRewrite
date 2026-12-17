@@ -169,12 +169,31 @@ struct DestinationGroupsTests {
         #expect(DestinationGroups(list, favouriteIDs: ["gone"]).favourites.isEmpty)
     }
 
-    @Test func copyAddressOnlyOffersServerEndpoints() {
-        let address = "relay.example:443"
+    @Test(arguments: [
+        "relay.example:443", "localhost:1", "relay.example.:8443", "192.0.2.1:65535",
+        "[2001:db8::1]:443", "пример.example:443", "xn--e1afmkfd.example:443",
+    ])
+    func copyAddressPreservesServerEndpoints(_ address: String) {
         let node = Destination(id: "n", name: "Oslo", protocol: "vless", endpoint: address)
         #expect(node.copyableAddress == address)
+    }
+
+    @Test(arguments: [
+        "", "relay.example", ":443", "relay.example:0", "relay.example:65536",
+        "relay.example:443/path", "relay.example/path:443", "user@relay.example:443",
+        "one.example\ntwo.example:443", "one.example\u{0}two.example:443", "bad host:443",
+        "relay.example:443?x", "relay.example:443#x", "one%0Atwo.example:443",
+        "bad..example:443", "-bad.example:443", "999.0.2.1:443", "[bad]:443", "2001:db8::1:443",
+    ])
+    func copyAddressRejectsMalformedEndpoints(_ address: String) {
+        let node = Destination(id: "n", name: "Oslo", protocol: "vless", endpoint: address)
+        #expect(node.copyableAddress == nil)
+    }
+
+    @Test func copyAddressRequiresASingleEndpoint() {
         #expect(Destination(id: "n", name: "Oslo").copyableAddress == nil)
-        let group = Destination(id: "b", name: "Group", protocol: "balancer", endpoint: "3 servers")
+        let group = Destination(
+            id: "b", name: "Group", protocol: "balancer", endpoint: "relay.example:443")
         #expect(group.copyableAddress == nil)
     }
 
