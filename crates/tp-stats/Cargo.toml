@@ -11,4 +11,5 @@ tp-contract.workspace = true
 h2.workspace = true
 http.workspace = true
 bytes.workspace = true
+prost.workspace = true
 tokio.workspace = true

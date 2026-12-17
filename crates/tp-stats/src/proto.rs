@@ -1,145 +1,45 @@
-//! Protobuf codec and gRPC framing for the two Xray StatsService.QueryStats messages.
-//!
-//! This single unary RPC has few fields. A small codec with byte-level tests avoids tonic/prost's build.rs,
-//! protoc and version coupling.
-//!
-//! ```text
-//! QueryStatsRequest  { string pattern = 1; bool reset = 2; }
-//! QueryStatsResponse { repeated Stat stat = 1; }
-//! Stat               { string name = 1; int64 value = 2; }
-//! ```
+//! Xray StatsService.QueryStats messages and unary gRPC framing.
 
+use prost::Message;
 use tp_contract::error::{ErrorBody, ErrorCode};
 
-/// One counter name (for example inbound>>>socks>>>traffic>>>downlink) and its raw value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// Omit reset (field 2) so reading counters never clears them.
+#[derive(Message)]
+struct QueryStatsRequest {
+    #[prost(string, tag = "1")]
+    pattern: String,
+}
+
+#[derive(Message)]
+struct QueryStatsResponse {
+    #[prost(message, repeated, tag = "1")]
+    stats: Vec<StatEntry>,
+}
+
+#[derive(PartialEq, Message)]
 pub struct StatEntry {
+    #[prost(string, tag = "1")]
     pub name: String,
+    #[prost(int64, tag = "2")]
     pub value: i64,
 }
 
 fn malformed(message: impl Into<String>) -> ErrorBody {
-    // Classify malformed peer data as Io. Internal denotes a violated local invariant and would misidentify
-    // the source.
     ErrorBody::new(ErrorCode::Io, message)
 }
 
-fn put_varint(mut v: u64, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (v & 0x7f) as u8;
-        v >>= 7;
-        if v != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if v == 0 {
-            return;
-        }
-    }
-}
-
-/// Write a length-delimited field (wire type 2).
-fn put_bytes(field: u32, data: &[u8], out: &mut Vec<u8>) {
-    put_varint(u64::from(field) << 3 | 2, out);
-    put_varint(data.len() as u64, out);
-    out.extend_from_slice(data);
-}
-
-/// Read a varint and return (value, next index).
-fn read_varint(buf: &[u8], mut i: usize) -> Result<(u64, usize), ErrorBody> {
-    let mut value = 0u64;
-    let mut shift = 0u32;
-    loop {
-        let Some(&byte) = buf.get(i) else {
-            return Err(malformed("Truncated protobuf varint"));
-        };
-        i += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Ok((value, i));
-        }
-        shift += 7;
-        if shift >= 64 {
-            return Err(malformed("Protobuf varint exceeds 64 bits"));
-        }
-    }
-}
-
-enum FieldValue {
-    Varint(u64),
-    Bytes(Vec<u8>),
-}
-
-/// Read all message fields in order.
-fn read_fields(buf: &[u8]) -> Result<Vec<(u32, FieldValue)>, ErrorBody> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < buf.len() {
-        let (key, next) = read_varint(buf, i)?;
-        i = next;
-        let field = (key >> 3) as u32;
-        let wire = (key & 0x7) as u8;
-        match wire {
-            0 => {
-                let (v, next) = read_varint(buf, i)?;
-                i = next;
-                out.push((field, FieldValue::Varint(v)));
-            }
-            2 => {
-                let (len, next) = read_varint(buf, i)?;
-                i = next;
-                let len = len as usize;
-                let end = i
-                    .checked_add(len)
-                    .filter(|e| *e <= buf.len())
-                    .ok_or_else(|| malformed("Protobuf field length out of bounds"))?;
-                out.push((field, FieldValue::Bytes(buf[i..end].to_vec())));
-                i = end;
-            }
-            // Only the two expected wire types are supported. Reject other types rather than reading
-            // misaligned counters.
-            other => return Err(malformed(format!("Unsupported protobuf wire type {other}"))),
-        }
-    }
-    Ok(out)
-}
-
-/// Build QueryStatsRequest. An empty pattern selects all counters.
-///
-/// Always set reset to false. Reading statistics must not reset the user's traffic totals.
 pub fn encode_query_stats_request(pattern: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    if !pattern.is_empty() {
-        put_bytes(1, pattern.as_bytes(), &mut out);
+    QueryStatsRequest {
+        pattern: pattern.to_owned(),
     }
-    out
+    .encode_to_vec()
 }
 
-/// Decode QueryStatsResponse.
 pub fn decode_query_stats_response(buf: &[u8]) -> Result<Vec<StatEntry>, ErrorBody> {
-    let mut stats = Vec::new();
-    for (field, value) in read_fields(buf)? {
-        if field != 1 {
-            continue; // Skip unknown fields per the protobuf convention.
-        }
-        let FieldValue::Bytes(stat) = value else {
-            return Err(malformed("Stat field must have length-delimited wire type"));
-        };
-        let mut name = String::new();
-        let mut val = 0i64;
-        for (f, v) in read_fields(&stat)? {
-            match (f, v) {
-                (1, FieldValue::Bytes(b)) => name = String::from_utf8_lossy(&b).into_owned(),
-                (2, FieldValue::Varint(n)) => val = n as i64,
-                _ => {}
-            }
-        }
-        // Discard unnamed entries because they cannot be traced to a counter.
-        if !name.is_empty() {
-            stats.push(StatEntry { name, value: val });
-        }
-    }
-    Ok(stats)
+    let mut reply =
+        QueryStatsResponse::decode(buf).map_err(|_| malformed("Malformed StatsService reply"))?;
+    reply.stats.retain(|entry| !entry.name.is_empty());
+    Ok(reply.stats)
 }
 
 /// gRPC framing: compression flag (1 byte), big-endian length (4 bytes), then payload.
@@ -242,9 +142,10 @@ mod tests {
     #[test]
     fn malformed_counters_are_io_errors() {
         for reply in [
-            &[0x08, 1][..],         // wrong wire type for a stat
-            &[0x0a, 3, 0x0a, 1],    // truncated entry
-            &[0x0a, 2, 0x10, 0x80], // truncated value
+            &[0x08, 1][..],            // wrong wire type for a stat
+            &[0x0a, 3, 0x0a, 1],       // truncated entry
+            &[0x0a, 2, 0x10, 0x80],    // truncated value
+            &[0x0a, 3, 0x0a, 1, 0xff], // invalid UTF-8 in the counter name
         ] {
             let error = decode_query_stats_response(reply).unwrap_err();
             assert_eq!(error.code, ErrorCode::Io);
