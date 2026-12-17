@@ -10,12 +10,14 @@ struct PickerActionPanelTests {
 
     @Test func dismissingActionsConsumesClicksAtBothPickerLevelsOnly() {
         let picker = NSWindow()
-        let child = PickerPanel(frame: .zero, host: NSView(), parent: picker)
-        defer { child.hide() }
-        #expect(PickerActionPanel.isPickerWindow(picker, owner: picker))
-        #expect(PickerActionPanel.isPickerWindow(picker, owner: child))
-        #expect(PickerActionPanel.isPickerWindow(child, owner: child))
-        #expect(!PickerActionPanel.isPickerWindow(NSWindow(), owner: child))
+        let child = NSWindow()
+        picker.addChildWindow(child, ordered: .above)
+        defer { picker.removeChildWindow(child) }
+        #expect(PickerActionPanel.isPickerWindow(picker, owner: picker, inSubscription: false))
+        #expect(PickerActionPanel.isPickerWindow(picker, owner: child, inSubscription: true))
+        #expect(PickerActionPanel.isPickerWindow(child, owner: child, inSubscription: true))
+        #expect(!PickerActionPanel.isPickerWindow(picker, owner: child, inSubscription: false))
+        #expect(!PickerActionPanel.isPickerWindow(NSWindow(), owner: child, inSubscription: true))
     }
 
     @Test func opensBelowAndToTheRightOfTheClick() {

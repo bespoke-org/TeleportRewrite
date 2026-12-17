@@ -156,6 +156,7 @@ private struct DestinationMenu: View {
     @FocusState private var focused: Bool
     @Environment(\.isEnabled) private var isEnabled
     @State private var panel: Panel?
+    @State private var pointerInside = false
     @State private var childShowingActions = false
     @State private var favouritesFrame = CGRect.zero
     @State private var anchor = CGRect.zero
@@ -163,6 +164,13 @@ private struct DestinationMenu: View {
     private let rowHeight: CGFloat = 24
 
     private var canProbe: Bool { list.capabilities.contains(.probe) }
+
+    private var showingSubscription: Binding<Bool> {
+        Binding(
+            get: { panel != nil && !showingActions },
+            set: { if !$0 && !showingActions { panel = nil } }
+        )
+    }
 
     private func show(_ next: Panel, at frame: CGRect) {
         guard isEnabled else { return }
@@ -222,21 +230,30 @@ private struct DestinationMenu: View {
                         {
                             self.panel = nil
                         }
-                        PickerActionPanel(anchor: anchor, content: list).id(panel)
+                        PickerActionPanel(
+                            anchor: anchor, inSubscription: parentActions != nil, content: list
+                        ).id(panel)
                             .onAppear { parentActions?.wrappedValue = true }
                             .onDisappear { parentActions?.wrappedValue = false }
-                    } else if case .subscription(let id) = panel,
+                    }
+                }
+                // TODO: Keep the list still when favourites move the subscription row.
+                // For now the native popover follows its anchor so the arrow stays on the right row.
+                .popover(
+                    isPresented: showingSubscription, attachmentAnchor: .rect(.rect(anchor)),
+                    arrowEdge: .trailing
+                ) {
+                    if case .subscription(let id) = panel,
                         let source = subscriptions.first(where: { $0.id == id })
                     {
-                        SubscriptionPanel(anchor: anchor, dismiss: dismiss) {
-                            DestinationMenu(
-                                model: model, list: list, title: source.name, nodes: source.nodes,
-                                selectedID: selectedID, parentActions: $childShowingActions,
-                                dismiss: { panel = nil },
-                                choose: choose
-                            )
-                        }
+                        DestinationMenu(
+                            model: model, list: list, title: source.name, nodes: source.nodes,
+                            selectedID: selectedID, parentActions: $childShowingActions,
+                            dismiss: { panel = nil }, choose: selectFromSubscription
+                        )
                         .id(id)
+                        // Let the parent’s ellipsis replace its hover-opened list.
+                        .interactiveDismissDisabled(pointerInside || childShowingActions)
                     }
                 }
                 .transaction { $0.disablesAnimations = true }
@@ -256,6 +273,7 @@ private struct DestinationMenu: View {
         }
         .frame(width: 280)
         .pickerPopover()
+        .onHover { pointerInside = $0 }
         .onChange(of: isEnabled) { if !isEnabled { panel = nil } }
         .onChange(of: panel) { childShowingActions = false }
         .onDisappear { panel = nil }
@@ -264,6 +282,15 @@ private struct DestinationMenu: View {
             guard copiedID != nil else { return }
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
             copiedID = nil
+        }
+    }
+
+    private func selectFromSubscription(_ id: String) {
+        // Closing the parent first makes AppKit animate the child out independently.
+        withAnimation(nil, completionCriteria: .removed) {
+            panel = nil
+        } completion: {
+            choose(id)
         }
     }
 

@@ -4,11 +4,13 @@ import SwiftUI
 /// centre of the ellipsis button, so it works even when the pointer is elsewhere.
 struct PickerActionPanel: NSViewRepresentable {
     let anchor: CGRect
+    let inSubscription: Bool
     let content: PickerActionList
 
     func makeNSView(context: Context) -> Presenter { Presenter() }
 
     func updateNSView(_ view: Presenter, context: Context) {
+        view.inSubscription = inSubscription
         view.anchor = anchor
         view.content = content
         view.present()
@@ -20,6 +22,7 @@ struct PickerActionPanel: NSViewRepresentable {
 
     final class Presenter: NSView, NSWindowDelegate {
         override var isFlipped: Bool { true }
+        var inSubscription = false
         var anchor = CGRect.zero
         var content: PickerActionList?
         private var panel: PickerPanel?
@@ -61,7 +64,8 @@ struct PickerActionPanel: NSViewRepresentable {
                 guard let self, let target = event.window, target !== self.panel else {
                     return event
                 }
-                let inPicker = PickerActionPanel.isPickerWindow(target, owner: self.window)
+                let inPicker = PickerActionPanel.isPickerWindow(
+                    target, owner: self.window, inSubscription: self.inSubscription)
                 self.content?.dismiss()
                 return inPicker ? nil : event
             }
@@ -79,8 +83,8 @@ struct PickerActionPanel: NSViewRepresentable {
         }
     }
 
-    static func isPickerWindow(_ target: NSWindow, owner: NSWindow?) -> Bool {
-        target === owner || (owner is PickerPanel && target === owner?.parent)
+    static func isPickerWindow(_ target: NSWindow, owner: NSWindow?, inSubscription: Bool) -> Bool {
+        target === owner || (inSubscription && target === owner?.parent)
     }
 
     static func placement(at point: CGPoint, size: CGSize, in screen: CGRect) -> CGRect {

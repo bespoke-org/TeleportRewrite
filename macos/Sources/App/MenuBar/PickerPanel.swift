@@ -1,7 +1,7 @@
 import SwiftUI
 
 extension View {
-    /// Clip row highlights to the same inset in the native picker and both child panels.
+    /// Use the same inset for row highlights in the native popovers and the action menu.
     func pickerPopover() -> some View {
         padding(4)
             .clipShape(
@@ -11,10 +11,9 @@ extension View {
     }
 }
 
-/// The main server list uses a SwiftUI popover. Its subscription and action panels
-/// share this transparent window so SwiftUI can draw system glass in different shapes.
+/// Only the action menu needs a floating window without a popover arrow.
 final class PickerPanel: NSPanel {
-    // Matched visually on macOS 27. Check both panels against the native popover
+    // Matched visually on macOS 27. Check this panel against the native popovers
     // when the system appearance changes. The smaller action menu has tighter corners.
     nonisolated static let popoverRadius: CGFloat = 20
     static let actionRadius: CGFloat = 16
