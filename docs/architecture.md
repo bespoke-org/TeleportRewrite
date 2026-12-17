@@ -35,6 +35,8 @@ Swift owns presentation and registration. The daemon starts Xray as the user. On
 
 `tp-state` computes the next state from observed signals. The session task performs [startup](../crates/tp-daemon/src/session/connect.rs) and [teardown](../crates/tp-daemon/src/session/cleanup.rs), updates the watch channel and broadcasts state events. A separate shutdown signal can interrupt startup or wake a cleanup retry even when the command queue is full.
 
+The daemon keeps the saved destination in `tp-settings`. The catalog resolves node IDs against the current sources. If a refresh removes the saved destination, its ID stays in settings and the daemon never substitutes another node.
+
 ## Connection rules
 
 - The app and CLI request TUN. The internal SOCKS mode supports loopback tests. A failed TUN connection must never silently start a proxy or select a different node.

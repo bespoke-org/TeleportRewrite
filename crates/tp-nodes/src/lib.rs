@@ -1,20 +1,7 @@
-//! tp-nodes: catalog of imported nodes and explicit node selection.
-//!
-//! Convert tp-subs parser results into tp-xrayconf's OutboundSpec. The configuration generator does not
-//! depend on ParsedNode.
-//!
-//! ## Node selection
-//!
-//! select() records the user's choice without testing latency or predicting availability. Only a connection
-//! can establish availability. If a switch fails, report failure (I2). If a refresh removes a node, return
-//! NotFound, since choosing the first remaining node would change servers without consent.
-//!
-//! restore_selection accepts a saved ID before the daemon loads its catalog. selected_view and
-//! outbound_spec validate membership when the selection is used.
+//! Catalog of imported nodes and cached probes. The daemon stores the selected ID in settings.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::Path;
 
 use tp_contract::error::{not_found, ErrorBody};
 use tp_contract::model::{NodeId, NodeSource, NodeView, ProbeResult};
@@ -28,11 +15,10 @@ struct SourceNodes {
     nodes: Vec<ParsedNode>,
 }
 
-/// Catalog grouped by source, with the current selection.
+/// Catalog grouped by source, in lookup order.
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
     sources: Vec<SourceNodes>,
-    selected: Option<NodeId>,
     probes: HashMap<NodeId, (u64, ProbeResult)>,
 }
 
@@ -170,46 +156,6 @@ impl Catalog {
         self.entries_for(id).next().map(|(_, node)| node)
     }
 
-    /// Select an existing catalog node without predicting availability. Missing IDs return NotFound.
-    pub fn select(&mut self, id: &NodeId) -> Result<(), ErrorBody> {
-        if self.get_parsed(id).is_none() {
-            return Err(
-                not_found(format!("Node {id} is absent from the current catalog"))
-                    .with_detail(serde_json::json!({ "node_id": id.as_str() })),
-            );
-        }
-        self.selected = Some(id.clone());
-        Ok(())
-    }
-
-    pub fn selected(&self) -> Option<NodeId> {
-        self.selected.clone()
-    }
-
-    /// Restore the remembered ID before loading the catalog. Do not choose another node if the old ID is
-    /// absent.
-    pub fn restore_selection(&mut self, id: Option<NodeId>) {
-        self.selected = id;
-    }
-
-    /// View for the current selection.
-    ///
-    /// No selection returns Ok(None). A selected ID missing after refresh returns Err(NotFound).
-    pub fn selected_view(&self) -> Result<Option<NodeView>, ErrorBody> {
-        let Some(id) = &self.selected else {
-            return Ok(None);
-        };
-        let view = self
-            .list()
-            .into_iter()
-            .find(|view| view.id == *id)
-            .ok_or_else(|| {
-                not_found(format!("Selected node {id} is no longer in the catalog (the subscription may have refreshed); selection unchanged"))
-                    .with_detail(serde_json::json!({ "selected_node": id.as_str() }))
-            })?;
-        Ok(Some(view))
-    }
-
     /// Convert to the minimal shape used by tp-xrayconf. Return NotFound for a missing ID.
     pub fn outbound_spec(&self, id: &NodeId) -> Result<OutboundSpec, ErrorBody> {
         let node = self.get_parsed(id).ok_or_else(|| {
@@ -223,19 +169,6 @@ impl Catalog {
             outbound: node.outbound.clone(),
             sniffing: node.sniffing.clone(),
         })
-    }
-
-    /// Read the saved selection via tp-settings. Corrupt files produce an error rather than an empty
-    /// selection.
-    pub fn load_selection(path: &Path) -> Result<Option<NodeId>, ErrorBody> {
-        Ok(tp_settings::load(path)?.selected_node)
-    }
-
-    /// Atomically persist the current selection alongside other settings.
-    pub fn persist_selection(&self, path: &Path) -> Result<(), ErrorBody> {
-        let mut settings = tp_settings::load(path)?;
-        settings.selected_node = self.selected.clone();
-        tp_settings::save(path, &settings)
     }
 }
 
@@ -336,58 +269,18 @@ mod tests {
     }
 
     #[test]
-    fn select_unknown_node_is_not_found() {
-        let mut catalog = Catalog::new();
-        catalog.replace_source(
-            sub_source("s1"),
-            vec![parsed("vless", "a.example.com", "A")],
-        );
-        let err = catalog
-            .select(&NodeId::new("does-not-exist"))
-            .expect_err("expected not_found");
-        assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
-    }
-
-    /// After subscription refresh, a removed selected ID must report NotFound without switching to the
-    /// first remaining node.
-    #[test]
-    fn refresh_removing_the_selected_node_reports_not_found() {
+    fn outbound_spec_rejects_a_node_removed_by_refresh() {
         let mut catalog = Catalog::new();
         let old = parsed("vless", "old.example.com", "OLD");
         catalog.replace_source(sub_source("s1"), vec![old.clone()]);
-        catalog.select(&old.id).expect("select");
-        let selected = catalog.get_parsed(&catalog.selected().unwrap());
-        assert_eq!(selected, Some(&old));
-        assert!(catalog.selected_view().expect("still present").is_some());
+        assert!(catalog.outbound_spec(&old.id).is_ok());
 
-        // Refresh removes the old node and replaces it with one with a different hostname.
         catalog.replace_source(
             sub_source("s1"),
             vec![parsed("vless", "new.example.com", "NEW")],
         );
-
-        assert_eq!(
-            catalog.selected(),
-            Some(old.id.clone()),
-            "remembered selection must remain unchanged"
-        );
-        let err = catalog.selected_view().expect_err("expected not_found");
-        assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
-        assert!(
-            catalog.outbound_spec(&old.id).is_err(),
-            "old ID cannot generate a configuration"
-        );
-    }
-
-    #[test]
-    fn restore_selection_does_not_validate_or_replace() {
-        let mut catalog = Catalog::default();
-        // Restore must succeed with an empty catalog, as it is during daemon startup.
-        catalog.restore_selection(Some(NodeId::new("from-settings")));
-        assert_eq!(catalog.selected(), Some(NodeId::new("from-settings")));
-        // Actual use of the missing node must fail.
-        let err = catalog.selected_view().expect_err("expected not_found");
-        assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
+        let error = catalog.outbound_spec(&old.id).unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
     }
 
     #[test]
@@ -403,25 +296,6 @@ mod tests {
         assert!(
             spec.outbound.get("tag").is_none(),
             "tp-xrayconf supplies the tag"
-        );
-    }
-
-    #[test]
-    fn selection_round_trips_through_settings_file() {
-        let dir = std::env::temp_dir().join(format!("tp-nodes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create directory");
-        let path = dir.join("settings.json");
-
-        let mut catalog = Catalog::new();
-        let node = parsed("vless", "a.example.com", "A");
-        catalog.replace_source(sub_source("s1"), vec![node.clone()]);
-        catalog.select(&node.id).expect("select");
-        catalog.persist_selection(&path).expect("save");
-
-        assert_eq!(
-            Catalog::load_selection(&path).expect("read back"),
-            Some(node.id)
         );
     }
 }
