@@ -7,6 +7,8 @@ import Observation
 final class PortalStore {
     private let client: DaemonClient?
     private let defaults: UserDefaults
+    private(set) var favouriteIDs: [String]
+    private(set) var refreshingID: String?
     private(set) var names: [String: String]
     private(set) var list: DestinationList?
     private(set) var busy = false
@@ -15,7 +17,17 @@ final class PortalStore {
     init(client: DaemonClient?, defaults: UserDefaults = .standard) {
         self.client = client
         self.defaults = defaults
+        favouriteIDs = defaults.stringArray(forKey: "favouriteDestinationIDs") ?? []
         names = defaults.dictionary(forKey: "portalNames") as? [String: String] ?? [:]
+    }
+
+    func toggleFavourite(_ id: String) {
+        if favouriteIDs.contains(id) {
+            favouriteIDs.removeAll { $0 == id }
+        } else {
+            favouriteIDs.append(id)
+        }
+        defaults.set(favouriteIDs, forKey: "favouriteDestinationIDs")
     }
 
     // The original name participates in the node ID. A display name must never change selection.
@@ -54,7 +66,11 @@ final class PortalStore {
     func update(_ change: PortalChange, name: String = "") async -> Bool {
         guard !busy, let client else { return false }
         busy = true
-        defer { busy = false }
+        if case .refreshSubscription(let id) = change { refreshingID = id }
+        defer {
+            busy = false
+            refreshingID = nil
+        }
         do {
             switch try await client.updatePortals(change) {
             case .nodesImported(let ids) where ids.isEmpty:

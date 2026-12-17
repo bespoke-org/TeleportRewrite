@@ -144,6 +144,38 @@ struct DestinationGroupsTests {
         #expect(store.notice?.contains("private") == false)
     }
 
+    @Test func favouritesPersistInAddedOrderAndResolveOnlyCurrentDestinations() throws {
+        let suite = "FavouriteTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = PortalStore(client: nil, defaults: defaults)
+        let home = Destination(id: "home", name: "Original")
+        let west = Destination(id: "west", name: "West", source: .subscription("s"))
+        store.rename(home.nameKey, to: "Work")
+        for id in ["west", "gone", "home"] { store.toggleFavourite(id) }
+        let restored = PortalStore(client: nil, defaults: defaults)
+        let list = DestinationList(nodes: [home, west], savedNodeID: west.id)
+        let groups = DestinationGroups(
+            list, names: restored.names, favouriteIDs: restored.favouriteIDs)
+        #expect(groups.favourites.map(\.name) == ["West", "Work"])
+        #expect(groups.standalone.map(\.id) == ["home"])
+        #expect(groups.subscriptions.first?.nodes == [west])
+        restored.toggleFavourite(west.id)
+        let fresh = PortalStore(client: nil, defaults: defaults)
+        #expect(fresh.favouriteIDs == ["gone", "home"])
+        #expect(list.validSavedNodeID == west.id)
+        #expect(DestinationGroups(list, favouriteIDs: ["gone"]).favourites.isEmpty)
+    }
+
+    @Test func copyAddressOnlyOffersServerEndpoints() {
+        let address = "relay.example:443"
+        let node = Destination(id: "n", name: "Oslo", protocol: "vless", endpoint: address)
+        #expect(node.copyableAddress == address)
+        #expect(Destination(id: "n", name: "Oslo").copyableAddress == nil)
+        let group = Destination(id: "b", name: "Group", protocol: "balancer", endpoint: "3 servers")
+        #expect(group.copyableAddress == nil)
+    }
+
     @Test func protocolsDistinguishMatchingNamesAndEndpoints() {
         let a = Destination(id: "a", name: "Home", protocol: "vless", endpoint: "relay.example:443")
         let b = Destination(

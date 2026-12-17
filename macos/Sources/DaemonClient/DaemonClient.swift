@@ -91,6 +91,33 @@ package struct DaemonClient: Sendable {
     }
 
     @concurrent
+    package func probe(
+        _ ids: [String], publish: @escaping @Sendable (ProbeResult) async -> Void
+    ) async throws {
+        guard !ids.isEmpty else { return }
+        // The daemon serializes batches of eight. Large subscriptions can take minutes.
+        _ = try await open(timeout: .seconds(60 + 2 * ids.count)) { connection, capabilities in
+            guard capabilities.contains(.probe) else {
+                throw DaemonProtocolError.unsupportedOperation
+            }
+            guard case .subscribedToProbes = try await request(.subscribeProbes, on: connection),
+                case .accepted = try await request(.probeNodes(ids), on: connection)
+            else { throw DaemonProtocolError.unexpectedFrame }
+
+            var pending = Set(ids)
+            while !pending.isEmpty {
+                try Task.checkCancellation()
+                let frame = try await readFrame(connection)
+                if case .probe(let result) = try frame.subscriptionEvent(),
+                    pending.remove(result.nodeID) != nil
+                {
+                    await publish(result)
+                }
+            }
+        }
+    }
+
+    @concurrent
     package func shareLink(_ target: PortalTarget) async throws -> String {
         let (_, link) = try await open { connection, capabilities in
             guard capabilities.contains(.portalSharing) else {
@@ -199,8 +226,8 @@ package struct DaemonClient: Sendable {
         try await connection.send(request.frame())
         while true {
             let frame = try await readFrame(connection)
-            if frame.kind == .event, request.id == DaemonRequest.status.id {
-                // Events already delivered before the snapshot are superseded by that snapshot.
+            if frame.kind == .event, request.followsSubscription {
+                // The daemon sends the reply before any events caused by this request.
                 _ = try frame.subscriptionEvent()
                 continue
             }

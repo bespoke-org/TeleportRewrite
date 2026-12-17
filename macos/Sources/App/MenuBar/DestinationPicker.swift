@@ -10,10 +10,17 @@ struct DestinationPicker: View {
         model.catalog.list?.selectedID(for: model.status, pendingChange: model.pendingChange)
     }
 
+    private var reloading: Bool {
+        if case .loading(.some) = model.catalog { return true }
+        return false
+    }
+
     private var isEnabled: Bool {
-        guard model.pendingChange == nil, case .loaded(let list) = model.catalog,
-            !list.nodes.isEmpty
+        // Keep the open picker in place while the refreshed subscription replaces its rows.
+        guard model.pendingChange == nil, let list = model.catalog.list, !list.nodes.isEmpty
         else { return false }
+        if case .failed = model.catalog { return false }
+        if reloading && !browsing { return false }
         return model.status.stage == .disconnected || model.status.isVPNConnected
             || model.status.isRecoveringVPN
     }
@@ -56,15 +63,18 @@ struct DestinationPicker: View {
         .accessibilityIdentifier("destinationMenu")
         .popover(isPresented: $browsing, arrowEdge: .trailing) {
             if let list = model.catalog.list {
-                let groups = DestinationGroups(list, names: model.portals.names)
+                let groups = DestinationGroups(
+                    list, names: model.portals.names, favouriteIDs: model.portals.favouriteIDs)
                 DestinationMenu(
-                    probes: list.probes, nodes: groups.standalone,
+                    model: model, list: list, favourites: groups.favourites,
+                    nodes: groups.standalone,
                     subscriptions: groups.subscriptions,
                     selectedID: selectedID, dismiss: { browsing = false }
                 ) { id in
                     browsing = false
                     model.chooseDestination(id)
                 }
+                .disabled(reloading)
             }
         }
         .transaction { $0.disablesAnimations = true }
@@ -84,10 +94,11 @@ struct DestinationGroups {
         let nodes: [Destination]
     }
 
+    let favourites: [Destination]
     let standalone: [Destination]
     let subscriptions: [Subscription]
 
-    init(_ list: DestinationList, names: [String: String] = [:]) {
+    init(_ list: DestinationList, names: [String: String] = [:], favouriteIDs: [String] = []) {
         var groups = Dictionary(grouping: list.nodes, by: { $0.source?.id })
         standalone = (groups.removeValue(forKey: nil) ?? []).map { node in
             var displayed = node
@@ -106,17 +117,31 @@ struct DestinationGroups {
             let order = $0.name.localizedStandardCompare($1.name)
             return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
         }
+        let wanted = Set(favouriteIDs)
+        var byID: [String: Destination] = [:]
+        for node in standalone where wanted.contains(node.id) { byID[node.id] = node }
+        for source in subscriptions {
+            for node in source.nodes where wanted.contains(node.id) { byID[node.id] = node }
+        }
+        favourites = favouriteIDs.compactMap { byID.removeValue(forKey: $0) }
     }
 }
 
 extension Destination {
+    var copyableAddress: String? {
+        guard `protocol` != "balancer", let endpoint, !endpoint.isEmpty else { return nil }
+        return endpoint
+    }
+
     var detailedName: String {
         [`protocol`, name, endpoint ?? id].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
 private struct DestinationMenu: View {
-    let probes: [String: ProbeResult]
+    let model: ConnectionModel
+    let list: DestinationList
+    var favourites: [Destination] = []
     var title: String?
     let nodes: [Destination]
     var subscriptions: [DestinationGroups.Subscription] = []
@@ -125,48 +150,38 @@ private struct DestinationMenu: View {
     let choose: (String) -> Void
 
     @FocusState private var focused: Bool
-    @State private var expanded: DestinationGroups.Subscription?
+    @State private var expanded: String?
     @State private var anchor = CGRect.zero
+    @State private var copiedID: String?
     private let rowHeight: CGFloat = 24
+
+    private var canProbe: Bool { list.capabilities.contains(.probe) }
 
     private var showingSubscription: Binding<Bool> {
         Binding(get: { expanded != nil }, set: { if !$0 { expanded = nil } })
     }
 
     var body: some View {
-        let mixed = !nodes.isEmpty && !subscriptions.isEmpty
+        let mixed = !nodes.isEmpty && (!subscriptions.isEmpty || !favourites.isEmpty)
         let count =
             nodes.count + subscriptions.count + (mixed ? 1 : 0) + (subscriptions.isEmpty ? 0 : 1)
-        let names = Dictionary(grouping: nodes, by: \.name)
+            + (favourites.isEmpty ? 0 : favourites.count + 1)
         VStack(spacing: 0) {
             if let title { heading(title) }
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        if mixed { heading("Standalone") }
-                        ForEach(nodes) { node in
-                            let duplicate = (names[node.name]?.count ?? 0) > 1
-                            Button {
-                                choose(node.id)
-                            } label: {
-                                row(
-                                    duplicate ? node.detailedName : node.name,
-                                    selected: node.id == selectedID,
-                                    probe: probes[node.id]
-                                )
-                            }
-                            .buttonStyle(.menuRow(height: rowHeight))
-                            .onHover { if $0 { expanded = nil } }
+                        if !favourites.isEmpty {
+                            heading("Favourites")
+                                .contentShape(.rect)
+                                .contextMenu { checkAll(favourites) }
+                            serverRows(favourites, favouriteSection: true)
                         }
+                        if mixed { heading("Standalone") }
+                        serverRows(nodes)
                         if !subscriptions.isEmpty { heading("Subscriptions") }
                         ForEach(subscriptions) { source in
-                            SubscriptionButton(
-                                source: source, selectedID: selectedID,
-                                active: expanded?.id == source.id, height: rowHeight
-                            ) { rect in
-                                anchor = rect
-                                expanded = source
-                            }
+                            subscriptionRow(source)
                         }
                     }
                 }
@@ -180,9 +195,9 @@ private struct DestinationMenu: View {
                     isPresented: showingSubscription, attachmentAnchor: .rect(.rect(anchor)),
                     arrowEdge: .trailing
                 ) {
-                    if let source = expanded {
+                    if let source = subscriptions.first(where: { $0.id == expanded }) {
                         DestinationMenu(
-                            probes: probes, title: source.name, nodes: source.nodes,
+                            model: model, list: list, title: source.name, nodes: source.nodes,
                             selectedID: selectedID,
                             dismiss: { expanded = nil }, choose: selectFromSubscription
                         ).id(source.id)
@@ -194,6 +209,7 @@ private struct DestinationMenu: View {
                 .focused($focused)
                 .onAppear {
                     focused = true
+                    guard favourites.isEmpty else { return }
                     if let id = subscriptions.first(where: {
                         $0.nodes.contains { $0.id == selectedID }
                     })?.id ?? selectedID {
@@ -203,11 +219,16 @@ private struct DestinationMenu: View {
             }
         }
         .padding(4)
-        .frame(width: 264)
+        .frame(width: 288)
         // The side popover has a wider corner curve than the menu bar window.
         .clipShape(.rect(cornerRadius: 20, style: .continuous).inset(by: 5))
         .font(.system(size: 13))
         .onExitCommand(perform: dismiss)
+        .task(id: copiedID) {
+            guard copiedID != nil else { return }
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            copiedID = nil
+        }
     }
 
     private func selectFromSubscription(_ id: String) {
@@ -228,24 +249,77 @@ private struct DestinationMenu: View {
             .padding(.horizontal, 12)
     }
 
-    private func row(_ label: String, selected: Bool, probe: ProbeResult?) -> some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 8) {
-                NodeName(text: label)
-                if selected {
-                    Image(systemName: "checkmark").font(.caption.weight(.semibold))
-                        .fixedSize()
-                        .accessibilityHidden(true)
+    @ViewBuilder private func serverRows(_ servers: [Destination], favouriteSection: Bool = false)
+        -> some View
+    {
+        let names = Dictionary(grouping: servers, by: \.name)
+        ForEach(servers) { node in
+            let duplicate = (names[node.name]?.count ?? 0) > 1
+            let label = duplicate ? node.detailedName : node.name
+            let checking = model.destinations.checking[node.id] != nil
+            PickerRow(
+                name: label, selected: node.id == selectedID, busy: checking,
+                detail: copiedID == node.id ? "Copied" : list.probes[node.id]?.label,
+                height: rowHeight
+            ) { _ in
+                choose(node.id)
+            } commands: {
+                Button(
+                    model.portals.favouriteIDs.contains(node.id)
+                        ? "Remove from Favourites" : "Add to Favourites"
+                ) {
+                    model.portals.toggleFavourite(node.id)
+                }
+                if canProbe {
+                    Button("Check Latency", systemImage: "arrow.clockwise") {
+                        model.destinations.checkLatency([node])
+                    }.disabled(checking)
+                }
+                if let address = node.copyableAddress {
+                    Divider()
+                    Button("Copy Address", systemImage: "doc.on.doc") {
+                        NSPasteboard.general.clearContents()
+                        if NSPasteboard.general.setString(address, forType: .string) {
+                            copiedID = node.id
+                        } else {
+                            model.destinations.notice = "Couldn’t copy the address."
+                        }
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if let probe {
-                MenuDetail(text: probe.label)
-                    .fixedSize()
+            .onHover { if $0 { expanded = nil } }
+            .id(favouriteSection ? "favourite." + node.id : node.id)
+        }
+    }
+
+    @ViewBuilder private func checkAll(_ servers: [Destination]) -> some View {
+        if canProbe {
+            Button("Check All Latencies", systemImage: "arrow.clockwise") {
+                model.destinations.checkLatency(servers)
+            }
+            .disabled(servers.allSatisfy { model.destinations.checking[$0.id] != nil })
+        }
+    }
+
+    private func subscriptionRow(_ source: DestinationGroups.Subscription) -> some View {
+        let refreshable = source.id != "local" && list.capabilities.contains(.subscriptionFetch)
+        let checking = source.nodes.contains { model.destinations.checking[$0.id] != nil }
+        return PickerRow(
+            name: source.name, selected: source.nodes.contains { $0.id == selectedID },
+            busy: checking || model.portals.refreshingID == source.id,
+            detail: String(source.nodes.count), height: rowHeight,
+            subscription: true, active: expanded == source.id, hasActions: canProbe || refreshable
+        ) { rect in
+            anchor = rect
+            expanded = source.id
+        } commands: {
+            checkAll(source.nodes)
+            if refreshable {
+                Button("Refresh Subscription", systemImage: "arrow.triangle.2.circlepath") {
+                    Task { await model.refreshSubscription(source.id) }
+                }.disabled(model.portals.busy)
             }
         }
-        .padding(.horizontal, 12)
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -320,36 +394,79 @@ private struct MenuDetail: View {
     }
 }
 
-private struct SubscriptionButton: View {
-    let source: DestinationGroups.Subscription
-    let selectedID: String?
-    let active: Bool
+private struct PickerRow<Commands: View>: View {
+    let name: String
+    let selected: Bool
+    let busy: Bool
+    let detail: String?
     let height: CGFloat
+    var subscription = false
+    var active = false
+    var hasActions = true
     let open: (CGRect) -> Void
+    @ViewBuilder let commands: () -> Commands
     @State private var frame = CGRect.zero
+    @State private var hovered = false
+    private let detailWidth: CGFloat = 46
 
     var body: some View {
-        let selected = source.nodes.contains { $0.id == selectedID }
-        Button {
-            open(frame)
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "chevron.left").font(.caption.weight(.semibold))
-                    .frame(width: 12)
-                    .foregroundStyle(.secondary)
-                Text(verbatim: source.name).lineLimit(1)
-                if selected { Image(systemName: "checkmark").font(.caption.weight(.semibold)) }
-                Spacer(minLength: 0)
-                MenuDetail(text: "\(source.nodes.count)")
-            }.padding(.horizontal, 12)
+        ZStack(alignment: .trailing) {
+            Button {
+                open(frame)
+            } label: {
+                HStack(spacing: 6) {
+                    if subscription {
+                        Image(systemName: "chevron.left").font(.caption.weight(.semibold))
+                            .frame(width: 12).foregroundStyle(.secondary)
+                    }
+                    NodeName(text: name)
+                    if selected {
+                        Image(systemName: "checkmark").font(.caption.weight(.semibold))
+                            .fixedSize().accessibilityHidden(true)
+                    }
+                    Spacer(minLength: hasActions ? 28 : 0)
+                    Group {
+                        if busy {
+                            ProgressView().controlSize(.mini)
+                        } else if let detail {
+                            MenuDetail(text: detail).fixedSize()
+                        } else {
+                            Color.clear
+                        }
+                    }.frame(width: detailWidth, alignment: .trailing)
+                }
+                .padding(.horizontal, 12).frame(height: height).contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+
+            if hasActions {
+                // Only hide the glyph. Hiding the menu itself lets a fast click select the server.
+                Menu(content: commands) {
+                    Group {
+                        if hovered {
+                            Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold))
+                        } else {
+                            Color.clear
+                        }
+                    }.frame(width: 24, height: 22).contentShape(.rect)
+                }
+                .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize()
+                .frame(width: 25, height: height)
+                .accessibilityLabel("Actions for \(name)")
+                .padding(.trailing, 12 + detailWidth + 4)
+            }
         }
-        .buttonStyle(.menuRow(height: height, active: active))
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .onGeometryChange(for: CGRect.self) {
-            $0.frame(in: .scrollView)
+        .modifier(MenuRowHighlight(isPressed: active, foreground: .primary))
+        .contextMenu(menuItems: commands)
+        .onGeometryChange(for: CGRect.self) { [subscription] proxy in
+            subscription ? proxy.frame(in: .scrollView) : .zero
         } action: {
             frame = $0
         }
-        .onHover { if $0 { open(frame) } }
+        .onHover {
+            hovered = $0
+            if subscription && $0 { open(frame) }
+        }
     }
 }

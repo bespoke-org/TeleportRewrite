@@ -1,10 +1,13 @@
 import DaemonClient
+import Foundation
 import Observation
 
 /// The panel keeps the previous names while it waits for a current snapshot and catalog.
 @Observable
 final class DestinationStore {
     private(set) var catalog = DestinationCatalog.loading(nil)
+    private(set) var checking: [String: UUID] = [:]
+    var notice: String?
     private let client: DaemonClient?
     @ObservationIgnored private var request: Task<Void, Never>?
     @ObservationIgnored private var isOpen = false
@@ -63,6 +66,44 @@ final class DestinationStore {
             onInitialLoad = nil
             completion?()
         }
+    }
+
+    func checkLatency(_ nodes: [Destination]) {
+        guard let client, case .loaded(let list) = catalog, list.capabilities.contains(.probe)
+        else { return }
+        let batch = UUID()
+        var ids: [String] = []
+        for node in nodes where checking[node.id] == nil {
+            checking[node.id] = batch
+            ids.append(node.id)
+        }
+        guard !ids.isEmpty else { return }
+        notice = nil
+        Task { [weak self] in
+            do {
+                try await client.probe(ids) { [weak self] result in
+                    await self?.measured(result)
+                }
+            } catch {
+                // A completed row may already be part of a newer check.
+                guard let self else { return }
+                checking = checking.filter { $0.value != batch }
+                notice = "Couldn’t finish checking latency. Try again."
+            }
+        }
+    }
+
+    private func measured(_ result: ProbeResult) {
+        checking[result.nodeID] = nil
+        guard result.isMeasurement else {
+            notice = "Couldn’t check latency for some servers. Try again."
+            return
+        }
+        guard case .loaded(var list) = catalog,
+            list.nodes.contains(where: { $0.id == result.nodeID })
+        else { return }
+        list.probes[result.nodeID] = result
+        catalog = .loaded(list)
     }
 
     func saved(_ target: String) {

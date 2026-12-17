@@ -45,6 +45,51 @@ struct ConnectionModelTests {
         try await waitUntil { model.catalog.list?.savedNodeID == "warsaw" }
     }
 
+    @Test func manualChecksMatchSharedEventsAndLeaveSelectionAlone() async throws {
+        let daemon = TestDaemon()
+        daemon.probeEvents = [
+            #"{"node_id":"foreign","ttfb_ms":17}"#,
+            #"{"node_id":"warsaw","ttfb_ms":38}"#,
+            #"{"node_id":"warsaw","ttfb_ms":39}"#,
+            #"{"node_id":"oslo","error":{"code":"io","message":"timeout"}}"#,
+        ]
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let model = ConnectionModel(client: daemon.client)
+        model.panelOpened()
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.catalog.list != nil }
+        let nodes = try #require(model.catalog.list?.nodes)
+        model.destinations.checkLatency(nodes)
+        model.destinations.checkLatency(nodes)
+        #expect(model.destinations.checking.count == 2)
+        try await waitUntil { model.destinations.checking.isEmpty }
+        let list = try #require(model.catalog.list)
+        #expect(list.probes["oslo"]?.label == "Failed")
+        #expect(list.probes["warsaw"]?.label == "38 ms")
+        #expect(list.probes.count == 2)
+        #expect(list.savedNodeID == "oslo")
+        #expect(daemon.commands == ["probe_nodes"])
+        #expect(model.destinations.notice == nil)
+    }
+
+    @Test func failedManualCheckLeavesPreviousResultAndClearsUnfinishedRows() async throws {
+        let daemon = TestDaemon()
+        daemon.cachedProbes = #"[{"node_id":"oslo","ttfb_ms":42}]"#
+        daemon.probeEvents = [
+            #"{"node_id":"oslo","error":{"code":"datapath_unavailable","message":"private"}}"#
+        ]
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let model = ConnectionModel(client: daemon.client)
+        model.panelOpened()
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.catalog.list != nil }
+        model.destinations.checkLatency(try #require(model.catalog.list?.nodes))
+        try await waitUntil { model.destinations.checking.isEmpty }
+        #expect(model.catalog.list?.probes["oslo"]?.label == "42 ms")
+        #expect(model.destinations.notice?.contains("private") == false)
+        #expect(daemon.commands == ["probe_nodes"])
+    }
+
     @Test func pickerReadsCachedMeasurementsOnEachOpen() async throws {
         let daemon = TestDaemon()
         daemon.cachedProbes = #"[{"node_id":"oslo","ttfb_ms":42}]"#

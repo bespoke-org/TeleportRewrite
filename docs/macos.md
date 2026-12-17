@@ -93,6 +93,15 @@ Each subscription shows its full portal count. The menu lists a shared destinati
 
 To remove a standalone portal or remote subscription, click the trash button and confirm **Delete**. Deleting a subscription removes its cached portals. Shared destinations remain available through their other sources. If the last copy of your selected portal is removed, choose another in the menu before connecting. Switch destinations or disconnect before removing an active portal or its subscription.
 
+### Choosing a server from the menu bar
+
+Open the destination list and hover over a subscription to browse its servers. Right-click a row or click **•••** beside the latency or server count to open its actions. These actions leave the selected server unchanged.
+
+- **Add to Favourites** puts a shortcut at the top of the list. **Remove from Favourites** removes only the shortcut. Teleport remembers favourites on this Mac in the order you added them. If a server disappears, its shortcut stays hidden until the same server ID returns.
+- **Check Latency** requests a fresh measurement. Right-click **Favourites** or open a subscription’s actions and choose **Check All Latencies** to check the servers listed there. [Latency checks](ipc.md#portal-latency) contact each server directly, even when the VPN is connected.
+- **Copy Address** copies the server host and port. Groups with multiple endpoints have no single address to copy.
+- **Refresh Subscription** retrieves the latest list from a remote subscription.
+
 ## Service ownership
 
 The app registers the [LaunchAgent](../macos/Resources/dev.bespoke.teleport.daemon.plist) using SMAppService. The agent runs as the logged-in user and uses `Contents/MacOS/xray` inside the app for both connections and latency checks. A standalone daemon still accepts `--xray` or `TP_XRAY_BIN` and otherwise looks up `xray` on PATH.

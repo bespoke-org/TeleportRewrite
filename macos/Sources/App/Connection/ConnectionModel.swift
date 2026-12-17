@@ -9,7 +9,7 @@ final class ConnectionModel {
     private(set) var lastMessage: ConnectionMessage?
     let services: BackgroundServices
     let portals: PortalStore
-    private let destinations: DestinationStore
+    let destinations: DestinationStore
     private let client: DaemonClient?
     private let confirmationTimeout: Duration
     @ObservationIgnored private var observation: Task<Void, Never>?
@@ -376,6 +376,19 @@ final class ConnectionModel {
     }
 
     func panelClosed() { destinations.close() }
+
+    func refreshSubscription(_ id: String) async {
+        guard !portals.busy, id != "local" else { return }
+        destinations.notice = nil
+        let previous = portals.list
+        let success = await portals.update(.refreshSubscription(id))
+        if !success {
+            destinations.notice = portals.notice ?? "Couldn’t refresh the subscription."
+            portals.notice = nil
+        }
+        // A metadata-only comparison can miss changed servers with the same count.
+        if previous == nil || previous == portals.list { portalsChanged() }
+    }
 
     func portalsChanged() {
         if case .save = pendingChange {

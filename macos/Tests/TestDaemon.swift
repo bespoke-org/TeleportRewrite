@@ -18,6 +18,7 @@ final class TestDaemon {
     private(set) var commands: [String] = []
     var dropNextHello = false
     var cachedProbes: String?
+    var probeEvents: [String]?
 
     func listen(_ respond: @escaping @Sendable (NetworkConnection<TCP>) async throws -> Void)
         async throws
@@ -50,11 +51,28 @@ final class TestDaemon {
                 switch op {
                 case "hello":
                     if await self?.shouldDropHello() == true { return }
-                    let capabilities = await self?.cachedProbes == nil ? "[]" : #"["probe_cache"]"#
+                    var capabilities = await self?.cachedProbes == nil ? "[]" : #"["probe_cache"]"#
+                    if await self?.probeEvents != nil { capabilities = #"["probe","probe_cache"]"# }
                     payload =
                         #"{"result":"hello","protocol_version":8,"capabilities":\#(capabilities)}"#
                 case "cached_probes":
                     payload = #"{"result":"probes","results":\#(await self?.cachedProbes ?? "[]")}"#
+                case "subscribe" where id == DaemonRequest.subscribeProbes.id:
+                    payload = #"{"result":"subscribed","topics":["probe"]}"#
+                case "probe_nodes":
+                    await self?.record(op)
+                    func event(_ result: String) -> Data {
+                        wireFrame(
+                            #"{"kind":"event","event":{"event":"probe","result":\#(result)}}"#)
+                    }
+                    try await connection.send(event(#"{"node_id":"oslo","ttfb_ms":999}"#))
+                    try await reply(
+                        id, outcome: #"{"status":"ok","response":{"result":"accepted"}}"#)
+                    for result in await self?.probeEvents ?? [] {
+                        try await connection.send(event(result))
+                    }
+                    try await connection.send(Data(), endOfStream: true)
+                    return
                 case "subscribe": payload = #"{"result":"subscribed","topics":["state","notice"]}"#
                 case "status":
                     guard let (status, stream) = await self?.beginObservation() else { return }

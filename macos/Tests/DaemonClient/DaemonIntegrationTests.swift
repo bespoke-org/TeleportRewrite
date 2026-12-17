@@ -55,6 +55,12 @@ struct DaemonIntegrationTests {
         let list = try await client.destinationList()
         #expect(list.savedNodeID == nil)
         #expect(list.capabilities.contains(.probeCache))
+        #expect(list.capabilities.contains(.probe))
+        // Unknown IDs exercise the probe event stream without starting Xray or touching the network.
+        try await client.probe(["missing"]) { result in
+            #expect(result.nodeID == "missing")
+            #expect(!result.isMeasurement)
+        }
         #expect(list.probes.isEmpty)
         #expect(list.nodes.map(\.name) == ["Local"])
         let node = try #require(list.nodes.first)

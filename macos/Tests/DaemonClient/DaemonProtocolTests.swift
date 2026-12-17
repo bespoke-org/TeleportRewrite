@@ -8,6 +8,8 @@ struct DaemonProtocolTests {
         let requests: [(DaemonRequest, UInt64, [String: Any])] = [
             (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 8]),
             (.subscribe, 2, ["op": "subscribe", "topics": ["state", "notice"]]),
+            (.subscribeProbes, 19, ["op": "subscribe", "topics": ["probe"]]),
+            (.probeNodes(["a", "b"]), 20, ["op": "probe_nodes", "node_ids": ["a", "b"]]),
             (.cachedProbes(["a"]), 17, ["op": "cached_probes", "node_ids": ["a"]]),
             (.status, 3, ["op": "status"]),
             (.listNodes(), 4, ["op": "list_nodes"]),
