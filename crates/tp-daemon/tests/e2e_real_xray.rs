@@ -1905,6 +1905,47 @@ async fn failed_startup_reads_protect_both_files_until_they_can_be_loaded() {
 }
 
 #[tokio::test]
+async fn shared_ids_follow_source_order_independently_of_subscription_listing() {
+    let harness = ControlHarness::start("priority", None).await;
+    let client = &harness.client;
+    let link = |password: &str| format!("trojan://{password}@shared.example:443#Shared");
+    client
+        .request(Request::ImportNodes {
+            payload: link("manual"),
+        })
+        .await
+        .unwrap();
+    let (origin, _) = start_subscription_server(link("remote"));
+    let id = add_subscription(client, &format!("http://{origin}/sub")).await;
+    assert_eq!(list_nodes(client).await[0].source, Some(NodeSource::Manual));
+    client
+        .request(Request::RefreshSubscription { id: id.clone() })
+        .await
+        .unwrap();
+    assert_eq!(list_nodes(client).await[0].source, Some(NodeSource::Manual));
+
+    let saved = temp_dir("priority-restart");
+    for file in ["imported-nodes.json", "subscriptions.json"] {
+        std::fs::copy(harness.dir.join(file), saved.join(file)).unwrap();
+    }
+    harness.shutdown().await;
+    std::fs::write(saved.join("subscription.txt"), link("local")).unwrap();
+    let restarted = ControlHarness::start_in(saved).await;
+    let subscriptions = list_subscriptions(&restarted.client).await;
+    assert_eq!(subscriptions[0].id, id);
+    assert_eq!(subscriptions[1].id.as_str(), "local");
+    let nodes = list_nodes(&restarted.client).await;
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        nodes[0].source,
+        Some(NodeSource::Subscription {
+            id: SubscriptionId::new("local")
+        })
+    );
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
 async fn deleting_shared_subscription_preserves_the_other_source_and_its_selection() {
     let harness = ControlHarness::start("delete-shared", None).await;
     let client = &harness.client;
