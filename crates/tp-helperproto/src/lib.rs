@@ -19,6 +19,9 @@
 //! `cmd` or `result` tags. This crate defines the wire vocabulary. The helper enforces the allowlist
 //! for datapath executable paths at runtime.
 
+mod fd;
+pub use fd::{recv_fd_once, send_fd};
+
 #[cfg(target_os = "macos")]
 pub mod ready;
 
@@ -26,32 +29,12 @@ use serde::{Deserialize, Serialize};
 
 use tp_contract::error::{bad_request, ErrorBody};
 use tp_contract::model::PhysicalUplink;
+pub use tp_contract::model::{SessionRef, TunUpArgs};
 use tp_contract::MAX_FRAME_BYTES;
 
 /// Helper protocol version, independent of the daemon's PROTOCOL_VERSION.
 /// Version 4 checks both default routers between DiscoverPhysical and TunUp.
 pub const HELPER_PROTOCOL_VERSION: u32 = 4;
-
-/// Wire arguments for TunUp mirror tp_macosnet::model::TunRequest. helperproto does not depend on
-/// tp-macosnet; helperd maps between them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TunUpArgs {
-    pub physical: PhysicalUplink,
-    pub addresses: Vec<String>,
-    pub mtu: u16,
-    /// Install via the physical gateway before the default routes at commit.
-    pub bypass_routes: Vec<String>,
-    /// Install on commit, via utun.
-    pub default_routes: Vec<String>,
-    pub dns_servers: Vec<String>,
-}
-
-/// Reference to an established TUN session (ID and interface).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionRef {
-    pub id: String,
-    pub interface: String,
-}
 
 /// Requests from daemon to helper.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,7 +45,7 @@ pub enum Request {
     TunUp {
         args: TunUpArgs,
     },
-    /// The helper sends the utun descriptor via SCM_RIGHTS after the response frame.
+    /// The helper sends the TUN descriptor via SCM_RIGHTS after the response frame.
     TakeTunFd {
         session: SessionRef,
     },
@@ -95,7 +78,7 @@ pub enum Response {
     TunUp {
         session: SessionRef,
     },
-    /// The descriptor follows via SCM_RIGHTS. See fdpass for the ordering contract.
+    /// The descriptor follows via SCM_RIGHTS. Read the entire frame before calling [`recv_fd_once`].
     TakeTunFd {
         session: SessionRef,
     },

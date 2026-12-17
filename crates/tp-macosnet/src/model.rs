@@ -106,27 +106,6 @@ pub struct InstalledRoute {
     pub replaced: Option<RouteVia>,
 }
 
-/// Interface creation request specified in §5.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TunRequest {
-    pub physical: PhysicalUplink,
-    /// Interface addresses in 198.18.0.1/15 form.
-    pub addresses: Vec<String>,
-    pub mtu: u16,
-    /// LAN and gateway host routes installed through the physical gateway before the default routes at commit.
-    pub bypass_routes: Vec<String>,
-    /// Half-defaults for both families installed through utun at commit.
-    pub default_routes: Vec<String>,
-    pub dns_servers: Vec<String>,
-}
-
-/// Interface creation result specified in §5.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TunSession {
-    pub id: String,
-    pub interface: String,
-}
-
 /// Session snapshot state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -166,7 +145,7 @@ pub struct Snapshot {
     /// Bypass and default routes awaiting commit.
     #[serde(default)]
     pub pending_routes: Vec<InstalledRoute>,
-    /// DNS servers from TunRequest, applied during commit_routes.
+    /// DNS servers from TunUpArgs, applied during commit_routes.
     #[serde(default)]
     pub dns_servers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

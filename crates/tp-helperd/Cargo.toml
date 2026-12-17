@@ -19,3 +19,8 @@ libc.workspace = true
 tp-contract.workspace = true
 tp-helperproto.workspace = true
 tp-macosnet.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+security-framework = { version = "3.7", default-features = false }
+security-framework-sys = "2.17"

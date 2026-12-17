@@ -55,7 +55,7 @@ fn normalize_network(network: &str) -> String {
 
 /// Build streamSettings. The raw fragment identifies the entry in error messages.
 pub(crate) fn render(stream: &Stream, raw: &str) -> Result<Value, ErrorBody> {
-    let network = normalize_network(&stream.network);
+    let network = &stream.network;
     let security = match stream.security.to_ascii_lowercase().as_str() {
         "" => "none".into(),
         "xtls" => "tls".into(),

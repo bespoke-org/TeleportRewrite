@@ -4,7 +4,7 @@ Teleport includes Rust code derived from the `xraytun-next/` subtree of [XrayTun
 
 The macOS app includes [Xray-core](https://github.com/XTLS/Xray-core) from the official macOS release archives. Teleport signs the executable and runs it as a separate process. Xray-core is available under the Mozilla Public License 2.0, included in the app as `Contents/Resources/Xray-LICENSE`. The app omits geoip.dat and geosite.dat.
 
-The source tree’s `Cargo.lock` records the versions of the Rust dependencies. Each dependency retains its own license.
+The source tree’s `Cargo.lock` records the versions of the Rust dependencies. Each dependency retains its own license. The macOS helper uses `security-framework` and `security-framework-sys` (MIT OR Apache-2.0) for code signing checks.
 
 ## XrayTun Next
 

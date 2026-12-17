@@ -1,7 +1,7 @@
 //! Exercise the real client, owner and child process with an isolated helper socket.
 //! A socket pair stands in for utun. Closing the test end makes the child exit.
 
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as Tunnel;
 use std::time::Duration;
@@ -13,11 +13,11 @@ use tokio::time::{timeout, Instant};
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::{ConnectPhase, ConnectionView, NodeId, NodeSource, RunMode, Stage};
 use tp_contract::protocol::{Event, Request, Response};
-use tp_helperproto::{Request as Call, Response as Reply, SessionRef};
+use tp_helperproto::{send_fd, Request as Call, Response as Reply, SessionRef};
 use tp_ipc::Client;
 
 use crate::helper::tests::{
-    accept_status, daemon_config, read_request_frame, send_fd, write_response_frame,
+    accept_status, daemon_config, read_request_frame, write_response_frame,
 };
 use crate::network::{update, Network, Path, Uplink};
 use crate::{Daemon, DaemonConfig};
@@ -260,7 +260,7 @@ sys.exit(1)
         )
         .await;
         let (control, fd) = Tunnel::pair().unwrap();
-        send_fd(stream.as_raw_fd(), fd.as_raw_fd()).unwrap();
+        send_fd(stream.as_fd(), fd.as_fd()).unwrap();
         assert_eq!(
             read_request_frame(&mut stream).await,
             Call::CommitRoutes {

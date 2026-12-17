@@ -7,9 +7,11 @@
 pub mod model;
 #[cfg(any(target_os = "macos", test))]
 mod validate;
+#[cfg(target_os = "macos")]
+pub use validate::validate_state_dir;
 
 #[cfg_attr(not(target_os = "macos"), path = "stub.rs")]
 mod imp;
 
-pub use imp::{commit_routes, discover_physical, restore_stale, take_fd, tun_down, tun_up};
-pub use model::{Cidr, InstalledRoute, PhysicalUplink, RouteVia, Snapshot, TunRequest, TunSession};
+pub use imp::{commit_routes, discover_physical, restore_stale, tun_down, tun_up};
+pub use model::{Cidr, InstalledRoute, PhysicalUplink, RouteVia, Snapshot};
