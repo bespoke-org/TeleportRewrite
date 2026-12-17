@@ -3,6 +3,8 @@
 //! IPC numbers events after filtering, so an overflow here leaves no gap on the wire.
 //! Preserve individual transitions normally and recover the latest view on lag.
 
+use std::sync::{Arc, Mutex};
+
 use tokio::sync::{broadcast, watch};
 use tp_contract::model::{ConnectionView, Topic};
 use tp_contract::protocol::Event;
@@ -11,6 +13,15 @@ use tp_contract::protocol::Event;
 pub struct Bus {
     events: broadcast::Sender<Event>,
     connection: watch::Sender<ConnectionView>,
+    positions: Arc<Mutex<Positions>>,
+}
+
+// Count every topic before filtering. The mutex keeps positions in broadcast order
+// across publishers and gives new subscribers an exact starting position.
+#[derive(Default)]
+struct Positions {
+    published: u64,
+    last_state: u64,
 }
 
 impl Bus {
@@ -18,32 +29,47 @@ impl Bus {
     pub fn new(capacity: usize) -> Bus {
         let (events, _) = broadcast::channel(capacity.max(1));
         let (connection, _) = watch::channel(ConnectionView::default());
-        Bus { events, connection }
+        Bus {
+            events,
+            connection,
+            positions: Arc::default(),
+        }
     }
 
-    /// Publish the snapshot and transition together so a subscriber recovering from
-    /// overflow sees both on the same side of its queue boundary.
     pub fn publish(&self, event: Event) {
         if let Event::State { view } = event {
+            // Both publish and recovery lock the view before the positions, so
+            // the snapshot always matches the recorded state position.
             self.connection.send_modify(|current| {
                 *current = view.clone();
-                let _ = self.events.send(Event::State { view });
+                self.broadcast(Event::State { view });
             });
         } else {
-            let _ = self.events.send(event);
+            self.broadcast(event);
         }
+    }
+
+    fn broadcast(&self, event: Event) {
+        let mut positions = self.positions.lock().unwrap();
+        positions.published += 1;
+        if matches!(event, Event::State { .. }) {
+            positions.last_state = positions.published;
+        }
+        let _ = self.events.send(event);
     }
 
     /// Subscribe to the listed topics. An empty list subscribes to nothing.
     pub fn subscribe(&self, topics: &[Topic]) -> EventStream {
+        let connection = topics
+            .contains(&Topic::State)
+            .then(|| self.watch_connection());
+        let positions = self.positions.lock().unwrap();
         EventStream {
-            // Start watching first so a state published during subscription can be recovered.
-            connection: topics
-                .contains(&Topic::State)
-                .then(|| self.watch_connection()),
             receiver: self.events.subscribe(),
             topics: topics.to_vec(),
-            backlog: 0,
+            connection,
+            positions: self.positions.clone(),
+            consumed: positions.published,
         }
     }
 
@@ -63,7 +89,8 @@ pub struct EventStream {
     receiver: broadcast::Receiver<Event>,
     topics: Vec<Topic>,
     connection: Option<watch::Receiver<ConnectionView>>,
-    backlog: usize,
+    positions: Arc<Mutex<Positions>>,
+    consumed: u64,
 }
 
 impl EventStream {
@@ -72,25 +99,21 @@ impl EventStream {
         loop {
             match self.receiver.recv().await {
                 Ok(event) => {
-                    if self.backlog > 0 {
-                        self.backlog -= 1;
-                        if matches!(event, Event::State { .. }) {
-                            continue;
-                        }
-                    }
+                    self.consumed += 1;
                     if self.topics.contains(&event.topic()) {
                         return Some(event);
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(dropped)) => {
                     tracing::warn!(dropped, "Subscriber fell behind and missed bus events");
-                    if let Some(connection) = &mut self.connection {
-                        // Hold the view until we count the queued events. Only their states
-                        // are superseded. Logs, probes and notices keep their original order.
-                        let view = connection.borrow_and_update();
-                        self.backlog = self.receiver.len();
-                        // Repeated overflow without a new state must make progress on other topics.
-                        if view.has_changed() {
+                    let before = self.consumed;
+                    self.consumed += dropped;
+                    if let Some(connection) = &self.connection {
+                        // A newer state still in the queue must not jump ahead of
+                        // earlier transitions, even if an unrelated log was lost.
+                        let view = connection.borrow();
+                        let last_state = self.positions.lock().unwrap().last_state;
+                        if before < last_state && last_state <= self.consumed {
                             return Some(Event::State { view: view.clone() });
                         }
                     }
