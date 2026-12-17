@@ -3,7 +3,7 @@
 //! # Transport
 //!
 //! The helper socket grants access to privileged operations. Each [`HelperClient`] uses one
-//! AF_UNIX connection and speaks the seven commands in [`tp_helperproto`]. Each method sends
+//! AF_UNIX connection and exchanges frames defined in [`tp_helperproto`]. Each method sends
 //! one `Request` frame and reads one `Response` frame.
 //!
 //! # One request at a time
@@ -243,23 +243,6 @@ impl HelperClient {
         {
             Response::Ok => Ok(()),
             other => Err(unexpected_response("TunDown", &other)),
-        }
-    }
-
-    /// Undo incomplete changes after a crash. Return the restored interface, or None if there were
-    /// no changes.
-    /// The helper restores stale state at startup. Keep the request available for a future explicit
-    /// network-repair operation.
-    #[allow(dead_code)]
-    pub async fn restore_stale(&mut self, state_dir: &str) -> Result<Option<String>, ErrorBody> {
-        match self
-            .exchange(Request::RestoreStale {
-                state_dir: state_dir.to_string(),
-            })
-            .await?
-        {
-            Response::RestoreStale { interface } => Ok(interface),
-            other => Err(unexpected_response("RestoreStale", &other)),
         }
     }
 
