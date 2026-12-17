@@ -20,6 +20,9 @@ struct ActiveSession {
 /// In-process state for the single active TUN session.
 #[derive(Debug, Default)]
 pub struct State {
+    // Serialize mutations, but let a stopping daemon complete Status and queue
+    // TunDown while a slow route or DNS change is still running.
+    changes: Mutex<()>,
     active: Mutex<Option<ActiveSession>>,
 }
 
@@ -30,23 +33,36 @@ impl State {
             .map_err(|_| internal("Session lock is poisoned"))
     }
 
+    fn change(&self) -> Result<std::sync::MutexGuard<'_, ()>, ErrorBody> {
+        self.changes
+            .lock()
+            .map_err(|_| internal("Network change lock is poisoned"))
+    }
+
     /// The socket that requested TunUp owns cleanup until TakeTunFd.
     pub(super) fn discard_unclaimed(&self, session: &SessionRef) -> Result<(), ErrorBody> {
-        let mut active = self.lock()?;
-        if active
+        let _change = self.change()?;
+        let unclaimed = self
+            .lock()?
             .as_ref()
-            .is_some_and(|s| s.session == *session && !s.claimed)
-        {
-            Self::release(&mut active, session)?;
+            .is_some_and(|s| s.session == *session && !s.claimed);
+        if unclaimed {
+            self.release(session, network::tun_down)?;
         }
         Ok(())
     }
 
-    fn release(active: &mut Option<ActiveSession>, session: &SessionRef) -> Result<(), ErrorBody> {
-        if active.as_ref().is_some_and(|s| s.session != *session) {
+    fn release(
+        &self,
+        session: &SessionRef,
+        down: impl FnOnce(&SessionRef) -> Result<bool, ErrorBody>,
+    ) -> Result<(), ErrorBody> {
+        if self.lock()?.as_ref().is_some_and(|s| s.session != *session) {
             return Err(not_found("TUN session ID mismatch"));
         }
-        if !network::tun_down(session)? && active.is_some() {
+        let restored = down(session)?;
+        let mut active = self.lock()?;
+        if !restored && active.is_some() {
             return Err(not_found("no matching snapshot for the active TUN"));
         }
         active.take();
@@ -71,6 +87,19 @@ impl Outcome {
 }
 
 pub(super) fn dispatch(state: &State, request: Request) -> Result<Outcome, ErrorBody> {
+    dispatch_with(state, request, network::commit_routes, network::tun_down)
+}
+
+fn dispatch_with(
+    state: &State,
+    request: Request,
+    commit: impl FnOnce(&SessionRef) -> Result<(), ErrorBody>,
+    down: impl FnOnce(&SessionRef) -> Result<bool, ErrorBody>,
+) -> Result<Outcome, ErrorBody> {
+    let _change = match request {
+        Request::Status | Request::DiscoverPhysical => None,
+        _ => Some(state.change()?),
+    };
     match request {
         Request::DiscoverPhysical => Ok(Outcome::reply(Response::PhysicalUplink(
             network::discover_physical()?,
@@ -80,12 +109,11 @@ pub(super) fn dispatch(state: &State, request: Request) -> Result<Outcome, Error
             active_session: state.lock()?.as_ref().map(|s| s.session.clone()),
         })),
         Request::TunUp { args } => {
-            let mut active = state.lock()?;
-            if active.is_some() {
+            if state.lock()?.is_some() {
                 return Err(conflict("a TUN session is already active"));
             }
             let (session, fd) = network::tun_up(&args)?;
-            *active = Some(ActiveSession {
+            *state.lock()? = Some(ActiveSession {
                 session: session.clone(),
                 fd: Arc::new(fd),
                 claimed: false,
@@ -110,30 +138,30 @@ pub(super) fn dispatch(state: &State, request: Request) -> Result<Outcome, Error
             })
         }
         Request::CommitRoutes { session } => {
-            let active = state.lock()?;
-            let current = active
+            let claimed = state
+                .lock()?
                 .as_ref()
                 .filter(|s| s.session == session)
-                .ok_or_else(|| not_found("No matching active TUN session"))?;
-            if !current.claimed {
+                .ok_or_else(|| not_found("No matching active TUN session"))?
+                .claimed;
+            if !claimed {
                 return Err(conflict(
                     "Claim the tunnel descriptor before committing routes",
                 ));
             }
-            network::commit_routes(&session)?;
+            commit(&session)?;
             tracing::info!(id = %session.id, "Committed default routes and DNS");
             Ok(Outcome::reply(Response::Ok))
         }
         Request::TunDown { session } => {
-            State::release(&mut *state.lock()?, &session)?;
+            state.release(&session, down)?;
             tracing::info!(id = %session.id, "TUN session removed");
             Ok(Outcome::reply(Response::Ok))
         }
         Request::RestoreStale { state_dir } => {
             // Restore only during startup when there is no active session. Restoring the snapshot
             // during a session would leave the in-memory record pointing to a torn-down interface.
-            let active = state.lock()?;
-            if let Some(existing) = active.as_ref().map(|s| &s.session) {
+            if let Some(existing) = state.lock()?.as_ref().map(|s| &s.session) {
                 return Err(conflict(format!(
                     "Cannot restore the snapshot while session {} is active on interface {}",
                     existing.id, existing.interface
@@ -152,6 +180,7 @@ pub(super) fn dispatch(state: &State, request: Request) -> Result<Outcome, Error
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tp_contract::error::ErrorCode;
 
     fn prepared() -> (State, SessionRef) {
         let state = State::default();
@@ -180,14 +209,14 @@ mod tests {
         };
         assert_eq!(
             dispatch(&state, request).unwrap_err().code,
-            tp_contract::error::ErrorCode::NotFound
+            ErrorCode::NotFound
         );
         let request = Request::RestoreStale {
             state_dir: "invalid".into(),
         };
         assert_eq!(
             dispatch(&state, request).unwrap_err().code,
-            tp_contract::error::ErrorCode::Conflict
+            ErrorCode::Conflict
         );
         let stale = SessionRef {
             id: "old".into(),
@@ -197,15 +226,15 @@ mod tests {
             dispatch(&state, Request::TakeTunFd { session: stale })
                 .unwrap_err()
                 .code,
-            tp_contract::error::ErrorCode::NotFound
+            ErrorCode::NotFound
         );
-        assert!(dispatch(
-            &state,
-            Request::CommitRoutes {
-                session: session.clone()
-            }
-        )
-        .is_err());
+        let request = Request::CommitRoutes {
+            session: session.clone(),
+        };
+        assert_eq!(
+            dispatch(&state, request).unwrap_err().code,
+            ErrorCode::Conflict
+        );
         assert_eq!(
             dispatch(&state, Request::Status).unwrap().response,
             Response::Status {
@@ -213,6 +242,106 @@ mod tests {
                 active_session: Some(session)
             }
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn shutdown_queues_rollback_while_commit_is_blocked() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixStream;
+        use tp_helperproto::{encode_request, encode_response};
+
+        let (state, session) = prepared();
+        let state = Arc::new(state);
+        dispatch(
+            &state,
+            Request::TakeTunFd {
+                session: session.clone(),
+            },
+        )
+        .unwrap();
+
+        let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let (mut startup, server) = UnixStream::pair().unwrap();
+        let committing = state.clone();
+        let progress = events.clone();
+        let first = tokio::spawn(async move {
+            crate::serve_requests(server, &mut None, move |request| {
+                dispatch_with(
+                    &committing,
+                    request,
+                    |_| {
+                        progress.send("committing").unwrap();
+                        blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                        progress.send("committed").unwrap();
+                        Ok(())
+                    },
+                    |_| unreachable!(),
+                )
+            })
+            .await
+        });
+
+        let (mut cleanup, server) = UnixStream::pair().unwrap();
+        let releasing = state.clone();
+        let second = tokio::spawn(async move {
+            crate::serve_requests(server, &mut None, move |request| {
+                if matches!(request, Request::TunDown { .. }) {
+                    events.send("received TunDown").unwrap();
+                }
+                dispatch_with(
+                    &releasing,
+                    request,
+                    |_| unreachable!(),
+                    |_| {
+                        events.send("rolled back").unwrap();
+                        Ok(true)
+                    },
+                )
+            })
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let commit = Request::CommitRoutes {
+                session: session.clone(),
+            };
+            startup
+                .write_all(&encode_request(&commit).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(observed.recv().await, Some("committing"));
+            drop(startup);
+            cleanup
+                .write_all(&encode_request(&Request::Status).unwrap())
+                .await
+                .unwrap();
+            let expected = encode_response(&Response::Status {
+                version: HELPER_PROTOCOL_VERSION,
+                active_session: Some(session.clone()),
+            })
+            .unwrap();
+            let mut frame = vec![0; expected.len()];
+            cleanup.read_exact(&mut frame).await.unwrap();
+            assert_eq!(frame, expected);
+            cleanup
+                .write_all(&encode_request(&Request::TunDown { session }).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(observed.recv().await, Some("received TunDown"));
+            // The final cleanup attempt expires before the helper can reply.
+            drop(cleanup);
+            resume.send(()).unwrap();
+            assert_eq!(observed.recv().await, Some("committed"));
+            assert_eq!(observed.recv().await, Some("rolled back"));
+            // Both reply sockets are closed. Only the network side effects must succeed.
+            let _ = first.await.unwrap();
+            let _ = second.await.unwrap();
+            assert!(state.lock().unwrap().is_none());
+        })
+        .await
+        .expect("Status and TunDown must reach the helper during commit");
     }
 
     #[test]

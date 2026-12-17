@@ -5,6 +5,7 @@ mod dispatch;
 use std::os::fd::AsFd;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+use tokio::task::block_in_place;
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
 use tp_contract::MAX_FRAME_BYTES;
 use tp_helperproto::{Request, Response, SessionRef};
@@ -12,6 +13,7 @@ use tp_helperproto::{Request, Response, SessionRef};
 pub use dispatch::State;
 
 /// The platform listener must authenticate the peer before handing over its socket.
+/// Run on a multithreaded runtime so synchronous network commands can yield the worker.
 pub async fn serve_authorized(stream: UnixStream, state: &State) -> Result<(), ErrorBody> {
     let mut created = None;
     let result = serve_requests(stream, &mut created, |request| {
@@ -19,7 +21,7 @@ pub async fn serve_authorized(stream: UnixStream, state: &State) -> Result<(), E
     })
     .await;
     if let Some(session) = created {
-        state.discard_unclaimed(&session)?;
+        block_in_place(|| state.discard_unclaimed(&session))?;
     }
     result
 }
@@ -45,7 +47,7 @@ async fn serve_requests(
             }
         };
 
-        match dispatch(request) {
+        match block_in_place(|| dispatch(request)) {
             Ok(outcome) => {
                 // Remember it before writing: the daemon may never receive the TunUp reply.
                 if let Response::TunUp { session } = &outcome.response {
@@ -112,7 +114,7 @@ fn io_error(what: impl std::fmt::Display, error: std::io::Error) -> ErrorBody {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn split_and_consecutive_requests_keep_their_boundaries() {
         let (mut client, server) = UnixStream::pair().unwrap();
         let state = State::default();
@@ -169,7 +171,7 @@ mod tests {
     }
 
     /// A failed reply must still leave the connection handler the session ID it needs for cleanup.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn lost_tun_up_reply_keeps_session_for_cleanup() {
         let session = SessionRef {
             id: "session".into(),
