@@ -109,12 +109,6 @@ impl Prober {
         })
     }
 
-    #[cfg(test)]
-    fn with_deadline(mut self, deadline: Duration) -> Self {
-        self.deadline = deadline;
-        self
-    }
-
     /// Report each measurement as it finishes. Setup errors apply to the entire batch.
     pub async fn run<F: std::future::Future<Output = ()>>(
         &self,
@@ -427,9 +421,8 @@ mod tests {
     /// With no listener, report failure instead of zero latency.
     #[tokio::test]
     async fn measure_fails_when_nothing_listens() {
-        let prober = Prober::new("http://example.com/")
-            .unwrap()
-            .with_deadline(Duration::from_millis(300));
+        let mut prober = Prober::new("http://example.com/").unwrap();
+        prober.deadline = Duration::from_millis(300);
         let err = prober
             .measure("127.0.0.1:1".parse().unwrap())
             .await
@@ -440,9 +433,8 @@ mod tests {
     /// Exactly one ProbeResult field must be Some.
     #[tokio::test]
     async fn probe_one_produces_consistent_results() {
-        let prober = Prober::new("http://example.com/")
-            .unwrap()
-            .with_deadline(Duration::from_millis(300));
+        let mut prober = Prober::new("http://example.com/").unwrap();
+        prober.deadline = Duration::from_millis(300);
         let target = ProbeTarget {
             node_id: NodeId::new("n1"),
             socks_addr: "127.0.0.1:1".parse().unwrap(),
