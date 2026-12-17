@@ -27,6 +27,8 @@ tp ──────────────┘                       │
 
 Swift owns presentation and registration. The daemon starts Xray as the user. Only the helper changes routes, interfaces and DNS. The helper accepts a closed set of commands and verifies the daemon's identity.
 
+The [Unix request loop](../crates/tp-helperd/src/lib.rs) and [TUN session](../crates/tp-helperd/src/dispatch.rs) are shared by macOS and Linux. The helper keeps one descriptor until teardown and hands the daemon a copy once via [SCM_RIGHTS](../crates/tp-helperproto/src/fd.rs). The platform layer authenticates the peer before dispatch, creates the interface and restores network settings from its rollback snapshot. Only macOS has a working privileged service today. Linux builds and tests the common code with network operations disabled.
+
 ## Inside the daemon
 
 [Bootstrap](../crates/tp-daemon/src/lib.rs) locks the state directory and finishes any recorded TUN cleanup before accepting clients. A single Tokio task then owns the connection state, Xray child, log forwarding task, statistics and TUN cleanup record. [Probes](../crates/tp-daemon/src/probe.rs) run in a separate process and leave the session alone. Both use [tp-xray](../crates/tp-xray/src/process.rs) to launch Xray and check every required listener independently of log output. Probe configurations go through stdin and probe diagnostics stay out of the session logs.

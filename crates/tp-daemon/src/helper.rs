@@ -39,7 +39,7 @@
 //! AF_UNIX and `SCM_RIGHTS` compile on Linux and macOS. Only macOS runs the helper and exposes its
 //! socket.
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
@@ -48,7 +48,7 @@ use tokio::net::UnixStream;
 use tp_contract::error::{internal, ErrorBody, ErrorCode};
 use tp_contract::MAX_FRAME_BYTES;
 use tp_helperproto::{
-    decode_response, encode_request, Request, Response, SessionRef, TunUpArgs,
+    decode_response, encode_request, recv_fd_once, Request, Response, SessionRef, TunUpArgs,
     HELPER_PROTOCOL_VERSION,
 };
 
@@ -98,12 +98,6 @@ impl TunCleanup {
         std::fs::remove_file(&self.record).map_err(|e| crate::storage::file_error(&self.record, e))
     }
 }
-
-/// Ancillary buffer size for receiving an SCM_RIGHTS descriptor.
-/// CMSG_SPACE(sizeof(RawFd)) fits in 32 bytes on Linux and macOS. Allocate 64 for alignment but
-/// advertise space for a single descriptor. Excess ancillary data sets MSG_CTRUNC and becomes an
-/// explicit error.
-const CONTROL_SPACE: usize = 64;
 
 /// One AF_UNIX stream with one request in flight.
 #[derive(Debug)]
@@ -213,7 +207,7 @@ impl HelperClient {
         // The helper sends the frame and descriptor with separate syscalls. An immediate recvmsg
         // can return EAGAIN before the second syscall. async_io with MSG_DONTWAIT waits for
         // readability without blocking a Tokio worker.
-        let socket = self.stream.as_raw_fd();
+        let socket = self.stream.as_fd();
         self.stream
             .async_io(Interest::READABLE, move || recv_fd_once(socket))
             .await
@@ -293,90 +287,6 @@ async fn read_response(stream: &mut UnixStream) -> Result<Response, ErrorBody> {
     decode_response(&frame).map_err(|e| internal(format!("Could not decode helper response: {e}")))
 }
 
-/// Receive one descriptor from the socket using recvmsg with SCM_RIGHTS.
-/// WouldBlock means no bytes were consumed. async_io waits for readability. Call only after reading
-/// Response::TakeTunFd.
-fn recv_fd_once(socket: RawFd) -> std::io::Result<OwnedFd> {
-    let mut byte = [0_u8; 1];
-    let mut iov = [libc::iovec {
-        iov_base: byte.as_mut_ptr() as *mut libc::c_void,
-        iov_len: byte.len(),
-    }];
-    let mut control = [0_u8; CONTROL_SPACE];
-
-    // SAFETY: a zeroed msghdr has null pointers and zero lengths. The populated pointers reference
-    // stack buffers valid until recvmsg returns. Zero-initialization accommodates targets with
-    // private padding.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = iov.as_mut_ptr();
-    msg.msg_iovlen = iov.len() as _;
-    msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-    // CMSG_SPACE computes the required buffer size.
-    let control_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) };
-    msg.msg_controllen = control_space as _;
-
-    // SAFETY: the iovec and control buffer live through recvmsg. MSG_DONTWAIT also prevents
-    // blocking if the socket mode changes.
-    let read = unsafe { libc::recvmsg(socket, &mut msg as *mut libc::msghdr, libc::MSG_DONTWAIT) };
-    if read < 0 {
-        // try_io handles EAGAIN/EWOULDBLOCK by clearing readiness and waiting for the next
-        // notification.
-        return Err(std::io::Error::last_os_error());
-    }
-    if read == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "Peer closed the connection before delivering the descriptor",
-        ));
-    }
-    // A truncated control message means the kernel discarded descriptor data. Report it explicitly.
-    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "SCM_RIGHTS control message was truncated. The utun descriptor was lost.",
-        ));
-    }
-
-    // SAFETY: recvmsg initialized msg. CMSG traversal stays within the control buffer described by
-    // msg_controllen.
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&msg as *const libc::msghdr);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let mut fd: RawFd = -1;
-                std::ptr::copy_nonoverlapping(
-                    libc::CMSG_DATA(cmsg) as *const u8,
-                    &mut fd as *mut RawFd as *mut u8,
-                    std::mem::size_of::<RawFd>(),
-                );
-                if fd >= 0 {
-                    // macOS lacks MSG_CMSG_CLOEXEC. Set the flag on receipt to prevent descriptor
-                    // inheritance. This hardening is best effort.
-                    set_cloexec(fd);
-                    // SCM_RIGHTS installed a new descriptor owned by this process.
-                    return Ok(OwnedFd::from_raw_fd(fd));
-                }
-            }
-            cmsg = libc::CMSG_NXTHDR(&msg as *const libc::msghdr, cmsg);
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "Response frame had no following SCM_RIGHTS control message",
-    ))
-}
-
-/// Set FD_CLOEXEC where possible without dropping the descriptor on failure.
-fn set_cloexec(fd: RawFd) {
-    // SAFETY: fcntl reads or writes descriptor flags without pointer arguments.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFD);
-        if flags >= 0 {
-            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-        }
-    }
-}
-
 /// Give premature EOF a specific message. Preserve other read errors.
 fn read_error(what: &str, error: std::io::Error) -> ErrorBody {
     if error.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -404,65 +314,20 @@ fn unexpected_response(expected: &str, actual: &Response) -> ErrorBody {
 pub(crate) mod tests {
     use super::*;
 
-    /// Send fd to socket via SCM_RIGHTS for tests of [`recv_fd_once`].
-    pub(crate) fn send_fd(socket: RawFd, fd: RawFd) -> std::io::Result<()> {
-        let byte = [0_u8; 1];
-        let mut iov = [libc::iovec {
-            iov_base: byte.as_ptr() as *mut libc::c_void,
-            iov_len: byte.len(),
-        }];
-        let mut control = [0_u8; CONTROL_SPACE];
+    use std::io::{PipeReader, Read, Write};
+    use std::os::fd::AsRawFd;
+    use tp_helperproto::send_fd;
 
-        // SAFETY: all message buffers live until sendmsg returns. The caller supplies a valid
-        // descriptor.
-        unsafe {
-            let mut msg: libc::msghdr = std::mem::zeroed();
-            msg.msg_iov = iov.as_mut_ptr();
-            msg.msg_iovlen = iov.len() as _;
-            msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-            msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as _;
-
-            let cmsg = libc::CMSG_FIRSTHDR(&msg as *const libc::msghdr);
-            if cmsg.is_null() {
-                return Err(std::io::Error::other(
-                    "Could not construct SCM_RIGHTS control message",
-                ));
-            }
-            (*cmsg).cmsg_level = libc::SOL_SOCKET;
-            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
-            std::ptr::copy_nonoverlapping(
-                &fd as *const RawFd as *const u8,
-                libc::CMSG_DATA(cmsg),
-                std::mem::size_of::<RawFd>(),
-            );
-
-            let sent = libc::sendmsg(socket, &msg as *const libc::msghdr, 0);
-            if sent < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        Ok(())
+    fn send_pipe(socket: &impl AsFd) {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"x").unwrap();
+        send_fd(socket.as_fd(), reader.as_fd()).unwrap();
     }
 
-    /// Create a pipe containing one byte and return both ends.
-    fn one_byte_pipe() -> (RawFd, RawFd) {
-        let mut pipe = [0 as RawFd; 2];
-        // SAFETY: pipe writes two descriptors into this array.
-        let rc = unsafe { libc::pipe(pipe.as_mut_ptr()) };
-        assert_eq!(rc, 0, "pipe should succeed");
-        // SAFETY: pipe[1] is a new, valid write end. A single byte fits in the pipe.
-        let wrote = unsafe { libc::write(pipe[1], b"x".as_ptr() as *const libc::c_void, 1) };
-        assert_eq!(wrote, 1, "expected to write one byte");
-        (pipe[0], pipe[1])
-    }
-
-    fn read_one_byte(fd: RawFd) -> u8 {
-        let mut buf = [0_u8; 1];
-        // SAFETY: the caller owns the valid read end and the pipe contains one byte.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 1) };
-        assert_eq!(n, 1, "expected to read one byte");
-        buf[0]
+    fn assert_pipe(fd: OwnedFd) {
+        let mut buf = [0];
+        PipeReader::from(fd).read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"x");
     }
 
     /// The received descriptor refers to the same file and has FD_CLOEXEC. On macOS the receiver
@@ -470,16 +335,8 @@ pub(crate) mod tests {
     #[test]
     fn recv_fd_once_returns_the_sent_descriptor() {
         let (sender, receiver) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (read_end, write_end) = one_byte_pipe();
-
-        send_fd(sender.as_raw_fd(), read_end).expect("send descriptor");
-        let received = recv_fd_once(receiver.as_raw_fd()).expect("receive descriptor");
-        assert_eq!(
-            read_one_byte(received.as_raw_fd()),
-            b'x',
-            "received descriptor must refer to the same pipe"
-        );
-
+        send_pipe(&sender);
+        let received = recv_fd_once(receiver.as_fd()).expect("receive descriptor");
         // SAFETY: F_GETFD reads descriptor flags.
         let flags = unsafe { libc::fcntl(received.as_raw_fd(), libc::F_GETFD) };
         assert!(flags >= 0, "F_GETFD should succeed");
@@ -489,11 +346,7 @@ pub(crate) mod tests {
             "received descriptor must have FD_CLOEXEC"
         );
 
-        // SAFETY: close the two original pipe descriptors.
-        unsafe {
-            libc::close(read_end);
-            libc::close(write_end);
-        }
+        assert_pipe(received);
     }
 
     /// Read a request on the helper side of a test connection.
@@ -533,14 +386,7 @@ pub(crate) mod tests {
             // Protocol order: send the response frame before the descriptor.
             write_response_frame(&mut stream, &Response::TakeTunFd { session }).await;
 
-            let (read_end, write_end) = one_byte_pipe();
-            send_fd(stream.as_raw_fd(), read_end).expect("send descriptor");
-            // SAFETY: close both descriptors created by this task. The daemon has its own pipe
-            // descriptor.
-            unsafe {
-                libc::close(read_end);
-                libc::close(write_end);
-            }
+            send_pipe(&stream);
         });
 
         let mut client = HelperClient {
@@ -550,11 +396,7 @@ pub(crate) mod tests {
             .take_tun_fd(&expected)
             .await
             .expect("receive descriptor");
-        assert_eq!(
-            read_one_byte(fd.as_raw_fd()),
-            b'x',
-            "received descriptor must refer to the pipe written by the helper"
-        );
+        assert_pipe(fd);
         helper.await.unwrap();
     }
 

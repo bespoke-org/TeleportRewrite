@@ -348,7 +348,7 @@ mod tests {
     /// A restarted helper can roll back a committed session using only its saved identity.
     #[test]
     fn teardown_only_removes_the_matching_snapshot() {
-        use crate::TunSession;
+        use tp_contract::model::SessionRef;
         let dir = temp_state_dir("restart");
         let snap = Snapshot {
             state: SessionState::Up,
@@ -358,16 +358,16 @@ mod tests {
             ..sample()
         };
         save(&snap, &dir).unwrap();
-        let mut session = TunSession {
+        let mut session = SessionRef {
             id: "another-session".into(),
             interface: snap.interface.clone(),
         };
-        super::super::tun_down_in(&session, &dir).unwrap();
+        assert!(!super::super::tun_down_in(&session, &dir).unwrap());
         assert_eq!(load(&dir).unwrap(), Some(snap.clone()));
         session.id = snap.session_id;
-        super::super::tun_down_in(&session, &dir).unwrap();
+        assert!(super::super::tun_down_in(&session, &dir).unwrap());
         assert!(load(&dir).unwrap().is_none());
-        super::super::tun_down_in(&session, &dir).unwrap(); // Previous acknowledgment may have been lost.
+        assert!(!super::super::tun_down_in(&session, &dir).unwrap()); // Previous acknowledgment may have been lost.
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -21,7 +21,7 @@
 //! # Why use an audit token?
 //!
 //! `SecCodeCopyGuestWithAttributes(kSecGuestAttributePid)` looks up a process by PID, which could
-//! be reassigned before the signing check. [`crate::fdpass::peer_audit_token`] obtains the
+//! be reassigned before the signing check. [`crate::peer::peer_audit_token`] obtains the
 //! kernel-supplied identity of the peer from the connected socket.
 
 use core_foundation::{
@@ -212,9 +212,9 @@ fn identify(fd: RawFd) -> Result<PeerIdentity, ErrorBody> {
     if fd < 0 {
         return Err(unauthorized("Invalid peer socket descriptor (< 0)"));
     }
-    let (uid, gid) = crate::fdpass::peer_credentials(fd)
+    let (uid, gid) = crate::peer::peer_credentials(fd)
         .map_err(|e| unauthorized(format!("getpeereid failed: {e}")))?;
-    let pid = crate::fdpass::peer_pid(fd).unwrap_or(-1);
+    let pid = crate::peer::peer_pid(fd).unwrap_or(-1);
     Ok(PeerIdentity { uid, gid, pid })
 }
 
@@ -223,7 +223,7 @@ fn identify(fd: RawFd) -> Result<PeerIdentity, ErrorBody> {
 /// Retain the direct lookup and the dictionary fallback. On some macOS builds
 /// the latter alone failed to identify a valid ad-hoc signed peer.
 fn peer_guest(fd: RawFd) -> Result<SecCode, ErrorBody> {
-    let val = crate::fdpass::peer_audit_token(fd)
+    let val = crate::peer::peer_audit_token(fd)
         .map_err(|e| unauthorized(format!("Could not read peer audit token: {e}")))?;
     let token = AuditToken { val };
     let mut guest = std::ptr::null_mut();

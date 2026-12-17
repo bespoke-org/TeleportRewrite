@@ -14,23 +14,11 @@
 //! 3. **Command execution.** The helper starts no processes of its own. `tp-macosnet` runs
 //!    external executables by absolute path and argument array. No peer string enters a shell.
 //!
-//! # Platforms
-//!
-//! The four implementation modules compile only under `#[cfg(target_os = "macos")]`. Other
-//! platforms build a `main` that exits with an error. This allows `cargo check --workspace` to run
-//! on Linux.
-//!
-//! # Modules
-//!
-//! * [`server`] implements the AF_UNIX listener, connection loop and sequential frame I/O.
-//! * [`dispatch`] maps protocol requests to `tp_macosnet` operations and maintains session state.
-//! * [`fdpass`] transfers descriptors using `SCM_RIGHTS` and reads peer credentials and audit tokens.
-//! * [`trust`] checks the caller's signature or pinned cdhash and denies access on failure.
+//! The shared library handles framed requests, session ownership and descriptor handoff.
+//! Only macOS currently provides a listener, peer authentication and network operations.
 
 #[cfg(target_os = "macos")]
-mod dispatch;
-#[cfg(target_os = "macos")]
-mod fdpass;
+mod peer;
 #[cfg(target_os = "macos")]
 mod server;
 #[cfg(target_os = "macos")]
@@ -82,7 +70,7 @@ mod app {
 
         // Restore stale state before serving. Validate the directory first because the privileged
         // helper uses its snapshot to change network settings.
-        if let Err(error) = crate::dispatch::validate_state_dir(&cli.state_dir) {
+        if let Err(error) = tp_macosnet::validate_state_dir(&cli.state_dir) {
             eprintln!("Invalid --state-dir {}: {error}", cli.state_dir.display());
             return ExitCode::FAILURE;
         }
@@ -110,7 +98,7 @@ mod app {
             }
         };
         tp_helperproto::ready::announce();
-        let state = Arc::new(crate::dispatch::State::new());
+        let state = Arc::new(tp_helperd::State::default());
 
         let mut code = ExitCode::SUCCESS;
         // An interrupt wakes the select branch and stops the server.

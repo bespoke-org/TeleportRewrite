@@ -6,22 +6,17 @@
 use std::path::Path;
 
 use tp_contract::error::{unsupported, ErrorBody};
+use tp_contract::model::{SessionRef, TunUpArgs};
 
-use crate::model::{TunRequest, TunSession};
-
-pub fn tun_up(_req: &TunRequest) -> Result<TunSession, ErrorBody> {
+pub fn tun_up(_req: &TunUpArgs) -> Result<(SessionRef, std::os::fd::OwnedFd), ErrorBody> {
     Err(unsupported("TUN mode is available only on macOS"))
 }
 
-pub fn take_fd(_session: &TunSession) -> Result<std::os::fd::RawFd, ErrorBody> {
+pub fn commit_routes(_session: &SessionRef) -> Result<(), ErrorBody> {
     Err(unsupported("TUN mode is available only on macOS"))
 }
 
-pub fn commit_routes(_session: &TunSession) -> Result<(), ErrorBody> {
-    Err(unsupported("TUN mode is available only on macOS"))
-}
-
-pub fn tun_down(_session: &TunSession) -> Result<(), ErrorBody> {
+pub fn tun_down(_session: &SessionRef) -> Result<bool, ErrorBody> {
     Err(unsupported("TUN mode is available only on macOS"))
 }
 

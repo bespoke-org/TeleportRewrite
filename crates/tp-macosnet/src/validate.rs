@@ -3,6 +3,7 @@
 //! Validate interface names, CIDRs and service names before using values passed from the daemon over IPC in
 //! privileged command arguments.
 
+use std::path::{Component, Path};
 use tp_contract::error::{bad_request, ErrorBody};
 
 use crate::model::Cidr;
@@ -33,6 +34,39 @@ pub fn validate_service_name(name: &str) -> Result<(), ErrorBody> {
 /// Parse CIDR strings into a Vec<Cidr>. Any invalid entry rejects the entire list.
 pub fn parse_cidrs(items: &[String]) -> Result<Vec<Cidr>, ErrorBody> {
     items.iter().map(|s| Cidr::parse(s)).collect()
+}
+
+/// Allowed path prefixes for RestoreStale.state_dir.
+/// The root helper uses the selected snapshot directory to restore system networking. Restrict it
+/// to /Library/Application Support in production and /tmp for development. Compare path components
+/// so sibling names with matching text cannot qualify.
+const ALLOWED_STATE_DIR_ROOTS: &[&str] = &["/Library/Application Support", "/tmp"];
+
+/// Require an absolute RestoreStale state_dir under an allowed prefix with no parent components.
+pub fn validate_state_dir(path: &Path) -> Result<(), ErrorBody> {
+    if !path.is_absolute() {
+        return Err(bad_request(format!(
+            "state_dir must be an absolute path: {}",
+            path.display()
+        )));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(bad_request(format!(
+            "state_dir cannot contain '..' (path traversal): {}",
+            path.display()
+        )));
+    }
+    let allowed = ALLOWED_STATE_DIR_ROOTS
+        .iter()
+        .any(|root| path.starts_with(root));
+    if !allowed {
+        return Err(bad_request(format!(
+            "state_dir {} is outside the allowed prefixes: {}",
+            path.display(),
+            ALLOWED_STATE_DIR_ROOTS.join(" / ")
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -112,5 +146,22 @@ mod tests {
 
         let bad = vec!["198.18.0.1/15".to_string(), "not-an-ip/24".to_string()];
         assert!(parse_cidrs(&bad).is_err());
+    }
+    /// Allow valid prefixes and reject similarly named sibling paths and traversal.
+    #[test]
+    fn state_dir_whitelist_has_a_boundary() {
+        assert!(validate_state_dir(Path::new("/Library/Application Support/Teleport")).is_ok());
+        assert!(validate_state_dir(Path::new("/Library/Application Support")).is_ok());
+        assert!(validate_state_dir(Path::new("/tmp/teleport-test")).is_ok());
+
+        // Check path components so /tmpfoo cannot match /tmp.
+        assert!(validate_state_dir(Path::new("/tmpfoo")).is_err());
+        assert!(validate_state_dir(Path::new("/Library/Application SupportX")).is_err());
+        // Reject arbitrary directories and relative paths.
+        assert!(validate_state_dir(Path::new("/etc")).is_err());
+        assert!(validate_state_dir(Path::new("/Users/someone")).is_err());
+        assert!(validate_state_dir(Path::new("relative/path")).is_err());
+        // Reject traversal even when the prefix appears valid.
+        assert!(validate_state_dir(Path::new("/tmp/../etc")).is_err());
     }
 }

@@ -21,6 +21,26 @@ pub struct PhysicalUplink {
     pub ipv6: Option<std::net::Ipv6Addr>,
 }
 
+/// Settings for the first phase of TUN setup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunUpArgs {
+    pub physical: PhysicalUplink,
+    pub addresses: Vec<String>,
+    pub mtu: u16,
+    /// Install via the physical gateway before the default routes at commit.
+    pub bypass_routes: Vec<String>,
+    /// Install on commit, via the TUN interface.
+    pub default_routes: Vec<String>,
+    pub dns_servers: Vec<String>,
+}
+
+/// Reference to an established TUN session (ID and interface).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRef {
+    pub id: String,
+    pub interface: String,
+}
+
 /// Stable node ID. A subscription refresh can reorder nodes, so an index would no longer identify the same
 /// server.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
