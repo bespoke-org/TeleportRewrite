@@ -351,14 +351,10 @@ private struct DestinationMenu: View {
             subscription: true, expandOnHover: !showingActions && !childShowingActions,
             active: panel == .subscription(source.id) || panel == .subscriptionActions(source.id),
             hasActions: canProbe || canRefresh(source.id),
+            subscriptionAnchor: panel == .subscription(source.id) ? $anchor : nil,
             open: { show(.subscription(source.id), at: $0) },
             showActions: { show(.subscriptionActions(source.id), at: $0) }
         )
-        .onGeometryChange(for: CGRect.self) {
-            $0.frame(in: .scrollView)
-        } action: { rect in
-            if panel == .subscription(source.id) { anchor = rect }
-        }
     }
 
     private func canRefresh(_ id: String) -> Bool {
@@ -488,6 +484,27 @@ extension ProbeResult {
     }
 }
 
+struct PickerRowDetail: View {
+    let busy: Bool
+    let label: String?
+    let hovered: Bool
+    @Binding var width: CGFloat
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if busy {
+                ProgressView().controlSize(.mini)
+            } else if let label {
+                Text(verbatim: label)
+                    .font(.system(size: 11)).monospacedDigit().fixedSize()
+            }
+        }
+        // Shrinking the action target under the pointer could turn a click into a VPN switch.
+        .frame(minWidth: hovered ? width : 0, alignment: .trailing)
+        .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = $0 }
+    }
+}
+
 private struct PickerRow: View {
     let name: String
     let selected: Bool
@@ -499,6 +516,7 @@ private struct PickerRow: View {
     var expandOnHover = false
     var active = false
     var hasActions = true
+    var subscriptionAnchor: Binding<CGRect>?
     let open: (CGRect) -> Void
     let showActions: (CGRect) -> Void
     @State private var frame = CGRect.zero
@@ -514,19 +532,6 @@ private struct PickerRow: View {
 
     private var showsDots: Bool {
         hasActions && hovered
-    }
-
-    private var trailingDetail: some View {
-        HStack(spacing: 0) {
-            if busy {
-                ProgressView().controlSize(.mini)
-            } else if let label = copied ? "Copied" : detail {
-                Text(verbatim: label)
-                    .font(.system(size: 11)).monospacedDigit().fixedSize()
-                    .opacity(detailOpacity)
-            }
-        }
-        .onGeometryChange(for: CGFloat.self, of: \.size.width) { detailWidth = $0 }
     }
 
     var body: some View {
@@ -548,7 +553,11 @@ private struct PickerRow: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.trailing, showsDots ? actionWidth : 0)
-                    trailingDetail
+                    PickerRowDetail(
+                        busy: busy, label: copied ? "Copied" : detail, hovered: showsDots,
+                        width: $detailWidth
+                    )
+                    .opacity(busy ? 1 : detailOpacity)
                 }
                 .padding(.horizontal, 12).frame(height: height).contentShape(.rect)
             }
@@ -591,6 +600,7 @@ private struct PickerRow: View {
             proxy.frame(in: .scrollView)
         } action: {
             frame = $0
+            subscriptionAnchor?.wrappedValue = $0
         }
         .onHover {
             hovered = $0
