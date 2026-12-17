@@ -35,7 +35,7 @@ The [Unix request loop](../crates/tp-helperd/src/lib.rs) and [TUN session](../cr
 
 [IPC handlers](../crates/tp-daemon/src/ipc.rs) send commands over a bounded channel. The session task checks each connect or switch against its current state and saves the selection before acknowledging it. It rejects overlapping starts, except that a switch can change the destination during [tunnel recovery](ipc.md#tunnel-recovery). Clients can still read the latest connection view from a watch channel. Only the internal proxy mode asks the session to sample traffic on a status request.
 
-`tp-state` computes the next state from observed signals. The session task performs [startup](../crates/tp-daemon/src/session/connect.rs) and [teardown](../crates/tp-daemon/src/session/cleanup.rs), updates the watch channel and broadcasts state events. A separate shutdown signal can interrupt startup or wake a cleanup retry even when the command queue is full.
+`tp-state` computes the next state from observed signals. The session task performs [startup](../crates/tp-daemon/src/session/connect.rs) and [teardown](../crates/tp-daemon/src/session/cleanup.rs). The [event bus](../crates/tp-bus/src/lib.rs) updates the watch channel as it broadcasts each state and uses the latest view to catch up slow subscribers. A separate shutdown signal can interrupt startup or wake a cleanup retry even when the command queue is full.
 
 The daemon keeps the saved destination in `tp-settings`. The catalog resolves node IDs against the current sources. If a refresh removes the saved destination, its ID stays in settings and the daemon never substitutes another node.
 

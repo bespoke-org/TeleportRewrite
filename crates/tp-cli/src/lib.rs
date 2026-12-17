@@ -16,7 +16,7 @@ use tokio::sync::broadcast;
 use tp_contract::error::{bad_request, conflict, internal, unsupported, ErrorBody, ErrorCode};
 use tp_contract::model::{
     Capability, ConnectionView, LogLevel, NodeId, NoticeSeverity, ProbeResult, RunMode,
-    SettingsPatch, SettingsView, Stage, SubscriptionId,
+    SettingsPatch, SettingsView, Stage, SubscriptionId, Topic, ALL_TOPICS,
 };
 use tp_contract::protocol::{Event, Request, Response};
 use tp_ipc::Client;
@@ -158,7 +158,15 @@ fn report_error(error: &ErrorBody, json: bool) {
 
 async fn execute(cli: Cli) -> Result<(), ErrorBody> {
     // Each command finishes local input before opening its one daemon connection.
-    let open = |required| connect(cli.socket.as_deref(), required);
+    let topics: &[Topic] = match cli.command {
+        CliCommand::Connect { .. } | CliCommand::Switch { .. } | CliCommand::Disconnect => {
+            &[Topic::State, Topic::Notice]
+        }
+        CliCommand::Probe { .. } => &[Topic::Probe],
+        CliCommand::Events => &ALL_TOPICS,
+        _ => &[],
+    };
+    let open = |required| connect(cli.socket.as_deref(), required, topics);
     let client;
     match cli.command {
         CliCommand::Subscriptions => {
@@ -441,10 +449,13 @@ async fn submit(
 }
 
 #[cfg(target_os = "macos")]
-async fn connect_managed(socket: std::io::Result<PathBuf>) -> Result<Client, ErrorBody> {
+async fn connect_managed(
+    socket: std::io::Result<PathBuf>,
+    topics: &[Topic],
+) -> Result<Client, ErrorBody> {
     const HINT: &str = "Open Teleport or specify a daemon with --socket <path>.";
     let path = socket.map_err(|e| ErrorBody::new(ErrorCode::Io, format!("{e}. {HINT}")))?;
-    Client::connect(&path, CLIENT_VERSION)
+    Client::connect_with_topics(&path, CLIENT_VERSION, topics)
         .await
         .map_err(|mut error| {
             if error.code == ErrorCode::Io {
@@ -455,11 +466,15 @@ async fn connect_managed(socket: std::io::Result<PathBuf>) -> Result<Client, Err
         })
 }
 
-async fn connect(socket: Option<&Path>, required: Option<Capability>) -> Result<Client, ErrorBody> {
+async fn connect(
+    socket: Option<&Path>,
+    required: Option<Capability>,
+    topics: &[Topic],
+) -> Result<Client, ErrorBody> {
     let client = match socket {
-        Some(path) => Client::connect(path, CLIENT_VERSION).await?,
+        Some(path) => Client::connect_with_topics(path, CLIENT_VERSION, topics).await?,
         #[cfg(target_os = "macos")]
-        None => connect_managed(tp_ipc::service_socket()).await?,
+        None => connect_managed(tp_ipc::service_socket(), topics).await?,
         #[cfg(not(target_os = "macos"))]
         None => return Err(bad_request("--socket <path> is required")),
     };
@@ -848,7 +863,7 @@ mod tests {
             Err(std::io::Error::other("directory unavailable")),
             Ok(std::env::temp_dir().join(format!("tp-cli-missing-{}.sock", std::process::id()))),
         ] {
-            let error = connect_managed(socket).await.err().unwrap();
+            let error = connect_managed(socket, &[]).await.err().unwrap();
             assert_eq!(error.code, ErrorCode::Io);
             assert!(error.message.contains("Open Teleport"));
             assert!(error.message.contains("--socket"));
@@ -866,30 +881,80 @@ mod tests {
         server: &tp_ipc::Server,
         capabilities: Vec<Capability>,
     ) -> tp_ipc::Connection {
-        use tp_contract::model::{DaemonHello, ALL_TOPICS};
+        use tp_contract::model::DaemonHello;
         use tp_contract::protocol::{Frame, Outcome};
 
         let mut conn = server.accept().await.unwrap();
-        for reply in [
-            Response::Hello(DaemonHello {
-                daemon_version: "test".into(),
-                protocol_version: tp_contract::PROTOCOL_VERSION,
-                capabilities,
-                pid: 1,
-                started_at_ms: 1,
-            }),
-            Response::Subscribed {
-                topics: ALL_TOPICS.to_vec(),
-            },
-        ] {
-            let Frame::Request { id, .. } = conn.next_frame().await.unwrap() else {
-                panic!("expected handshake request")
+        let Frame::Request {
+            id,
+            request: Request::Hello { .. },
+        } = conn.next_frame().await.unwrap()
+        else {
+            panic!("expected hello")
+        };
+        let hello = DaemonHello {
+            daemon_version: "test".into(),
+            protocol_version: tp_contract::PROTOCOL_VERSION,
+            capabilities,
+            pid: 1,
+            started_at_ms: 1,
+        };
+        conn.send(Frame::response(id, Outcome::ok(Response::Hello(hello))))
+            .await
+            .unwrap();
+        conn
+    }
+
+    async fn subscription(conn: &mut tp_ipc::Connection) -> Vec<Topic> {
+        use tp_contract::protocol::{Frame, Outcome};
+
+        let Frame::Request {
+            id,
+            request: Request::Subscribe { topics },
+        } = conn.next_frame().await.unwrap()
+        else {
+            panic!("expected subscribe")
+        };
+        let reply = Response::Subscribed {
+            topics: topics.clone(),
+        };
+        conn.send(Frame::response(id, Outcome::ok(reply)))
+            .await
+            .unwrap();
+        topics
+    }
+
+    #[tokio::test]
+    async fn probe_subscribes_only_to_results_before_submission() {
+        use tp_contract::protocol::{Frame, Outcome};
+
+        let dir = std::env::temp_dir().join(format!("tp-cli-burst-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
+        let mut cli = parse(&["tp", "probe", "target", "--timeout-ms", "1000"]);
+        cli.socket = Some(server.path().to_owned());
+        let daemon = async {
+            let mut conn = handshake(&server, vec![Capability::Probe]).await;
+            assert_eq!(subscription(&mut conn).await, [Topic::Probe]);
+            let Frame::Request {
+                id,
+                request: Request::ProbeNodes { node_ids },
+            } = conn.next_frame().await.unwrap()
+            else {
+                panic!("expected probe")
             };
-            conn.send(Frame::response(id, Outcome::ok(reply)))
+            // An immediate result may arrive before the acceptance reply.
+            let result = ProbeResult::measured(node_ids[0].clone(), 42, 1);
+            conn.send(Frame::event(1, Event::Probe { result }))
                 .await
                 .unwrap();
-        }
-        conn
+            conn.send(Frame::response(id, Outcome::ok(Response::Accepted)))
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(execute(cli), daemon);
+        std::fs::remove_dir_all(dir).unwrap();
+        result.unwrap();
     }
 
     #[tokio::test]
@@ -912,6 +977,7 @@ mod tests {
             cli.socket = Some(server.path().to_owned());
             let daemon = async {
                 let mut conn = handshake(&server, vec![Capability::TunMode]).await;
+                assert_eq!(subscription(&mut conn).await, [Topic::State, Topic::Notice]);
                 let Frame::Request { id, request } = conn.next_frame().await.unwrap() else {
                     panic!("expected command")
                 };
@@ -1005,6 +1071,9 @@ mod tests {
             cli.socket = Some(server.path().to_owned());
             let handshake = async {
                 let mut conn = handshake(&server, vec![]).await;
+                if matches!(args[1], "connect" | "switch" | "probe") {
+                    subscription(&mut conn).await;
+                }
                 assert!(
                     conn.next_frame().await.is_err(),
                     "unexpected command {args:?}"

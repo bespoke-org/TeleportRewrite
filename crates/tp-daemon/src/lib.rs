@@ -194,7 +194,7 @@ impl Daemon {
         let shared = Arc::new(Shared {
             _state_dir_lock: directory,
             config,
-            bus: Bus::new(256),
+            bus: Bus::new(tp_ipc::EVENT_BACKLOG),
             catalog: Mutex::new(catalog),
             settings: Mutex::new(settings),
             logs: Mutex::new(VecDeque::new()),
