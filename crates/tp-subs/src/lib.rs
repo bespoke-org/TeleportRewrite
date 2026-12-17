@@ -313,6 +313,44 @@ pub(crate) fn node_id(protocol: &str, host: &str, port: u16, name: &str) -> Node
     NodeId::new(URL_SAFE_NO_PAD.encode(canonical))
 }
 
+fn vnext(address: &str, port: u16, account: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "vnext": [{ "address": address, "port": port, "users": [account] }] })
+}
+
+fn vmess_settings(
+    address: &str,
+    port: u16,
+    id: &str,
+    alter_id: u32,
+    cipher: Option<&str>,
+) -> serde_json::Value {
+    let cipher = cipher.unwrap_or_default().to_ascii_lowercase();
+    let security = match cipher.as_str() {
+        "none" | "zero" | "aes-128-gcm" | "chacha20-poly1305" => cipher.as_str(),
+        _ => "auto",
+    };
+    let account = serde_json::json!({
+        "id": id, "alterId": alter_id, "security": security, "level": 0
+    });
+    vnext(address, port, account)
+}
+
+fn vless_settings(
+    address: &str,
+    port: u16,
+    id: &str,
+    encryption: Option<&str>,
+    flow: Option<&str>,
+) -> serde_json::Value {
+    // Providers can require an encryption method other than none.
+    let mut account =
+        serde_json::json!({ "id": id, "encryption": encryption.unwrap_or("none"), "level": 0 });
+    if let Some(flow) = flow.filter(|s| !s.is_empty()) {
+        account["flow"] = flow.into();
+    }
+    vnext(address, port, account)
+}
+
 /// Assemble id, endpoint and outbound consistently across parsers.
 pub(crate) fn assemble(
     protocol: &str,

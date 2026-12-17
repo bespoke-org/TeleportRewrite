@@ -34,16 +34,15 @@ pub(crate) fn parse(body: &str) -> Result<Vec<ParsedNode>, ErrorBody> {
         ));
     }
 
-    let mut nodes = Vec::with_capacity(list.len());
-    for (index, item) in list.iter().enumerate() {
-        // Use one-based entry numbers in user-facing diagnostics.
-        let raw = serde_yaml::to_string(item).unwrap_or_else(|_| "<unavailable>".into());
-        let raw = snippet(raw.trim(), 160);
-        nodes.push(
-            convert(item).map_err(|reason| entry_error(Where::Index(index + 1, &raw), reason))?,
-        );
-    }
-    Ok(nodes)
+    list.iter()
+        .enumerate()
+        .map(|(index, item)| {
+            convert(item).map_err(|reason| {
+                let raw = serde_yaml::to_string(item).unwrap_or_else(|_| "<unavailable>".into());
+                entry_error(Where::Index(index + 1, &snippet(raw.trim(), 160)), reason)
+            })
+        })
+        .collect()
 }
 
 fn convert(item: &Value) -> Result<ParsedNode, String> {
@@ -96,52 +95,29 @@ fn convert(item: &Value) -> Result<ParsedNode, String> {
         "vmess" => {
             let uuid = text(item, "uuid").ok_or("vmess is missing uuid")?;
             let alter_id = number(item, "alterId").unwrap_or(0);
-            let security = match text(item, "cipher")
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "none" => "none",
-                "zero" => "zero",
-                "aes-128-gcm" => "aes-128-gcm",
-                "chacha20-poly1305" => "chacha20-poly1305",
-                _ => "auto",
-            };
-            json!({
-                "vnext": [{
-                    "address": address, "port": port,
-                    "users": [{ "id": uuid, "alterId": alter_id, "security": security, "level": 0 }]
-                }]
-            })
+            crate::vmess_settings(
+                &address,
+                port,
+                &uuid,
+                alter_id,
+                text(item, "cipher").as_deref(),
+            )
         }
         "vless" => {
             let uuid = text(item, "uuid").ok_or("vless is missing uuid")?;
-            let flow = text(item, "flow").unwrap_or_default();
-            let mut account = json!({
-                "id": uuid,
-                // Preserve the encryption field because servers using post-quantum encryption reject a
-                // hardcoded none.
-                "encryption": text(item, "encryption").unwrap_or_else(|| "none".into()),
-                "level": 0
-            });
-            if !flow.is_empty() {
-                account["flow"] = json!(flow);
-            }
-            json!({ "vnext": [{ "address": address, "port": port, "users": [account] }] })
+            crate::vless_settings(
+                &address,
+                port,
+                &uuid,
+                text(item, "encryption").as_deref(),
+                text(item, "flow").as_deref(),
+            )
         }
         "trojan" => {
             let password = text(item, "password").ok_or("trojan is missing password")?;
             json!({ "servers": [{ "address": address, "port": port, "password": password, "level": 0 }] })
         }
-        "socks5" | "socks" => {
-            let mut server = json!({ "address": address, "port": port, "level": 0 });
-            let username = text(item, "username").unwrap_or_default();
-            if !username.is_empty() {
-                server["users"] = json!([{ "user": username, "pass": text(item, "password").unwrap_or_default(), "level": 0 }]);
-            }
-            json!({ "servers": [server] })
-        }
-        "http" => {
+        "socks5" | "socks" | "http" => {
             let mut server = json!({ "address": address, "port": port, "level": 0 });
             let username = text(item, "username").unwrap_or_default();
             if !username.is_empty() {
@@ -177,20 +153,16 @@ fn convert(item: &Value) -> Result<ParsedNode, String> {
 // YAML fields: return None when absent and let the caller determine whether each field is required.
 // ---------------------------------------------------------------------------
 
-fn get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
-    value.get(key)
-}
-
 fn nested(value: &Value, path: &[&str], key: &str) -> Option<String> {
     let mut current = value;
     for step in path {
-        current = get(current, step)?;
+        current = current.get(*step)?;
     }
     text(current, key)
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
-    as_text(get(value, key)?)
+    as_text(value.get(key)?)
 }
 
 fn as_text(value: &Value) -> Option<String> {
@@ -203,7 +175,7 @@ fn as_text(value: &Value) -> Option<String> {
 }
 
 fn number(value: &Value, key: &str) -> Option<u32> {
-    match get(value, key)? {
+    match value.get(key)? {
         Value::Number(number) => number.as_u64().and_then(|n| u32::try_from(n).ok()),
         Value::String(text) => text.trim().parse::<u32>().ok(),
         _ => None,
@@ -211,7 +183,7 @@ fn number(value: &Value, key: &str) -> Option<u32> {
 }
 
 fn flag(value: &Value, key: &str) -> bool {
-    match get(value, key) {
+    match value.get(key) {
         Some(Value::Bool(flag)) => *flag,
         Some(Value::String(text)) => {
             matches!(text.to_ascii_lowercase().as_str(), "true" | "1" | "yes")
@@ -222,7 +194,7 @@ fn flag(value: &Value, key: &str) -> bool {
 }
 
 fn list(value: &Value, key: &str) -> Vec<String> {
-    match get(value, key) {
+    match value.get(key) {
         Some(Value::Sequence(items)) => items.iter().filter_map(as_text).collect(),
         Some(Value::String(text)) => text
             .split(',')

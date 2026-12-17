@@ -72,19 +72,6 @@ fn parse_vmess(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
         u16::try_from(port_raw).map_err(|_| bad(format!("port out of range: {port_raw}")))?;
     let uuid = json_str(&value, &["id", "uuid"]).ok_or_else(|| bad("missing id (UUID)".into()))?;
     let alter_id = json_u32(&value, &["aid", "alterId"]).unwrap_or(0);
-    let security = match json_str(&value, &["scy", "security"])
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "none" => "none",
-        "zero" => "zero",
-        "aes-128-gcm" => "aes-128-gcm",
-        "chacha20-poly1305" => "chacha20-poly1305",
-        // Empty or unknown values use auto, the VMess negotiation default.
-        _ => "auto",
-    };
-
     let mut s = Stream::with_network(
         &json_str(&value, &["net", "network"]).unwrap_or_else(|| "tcp".into()),
     );
@@ -109,13 +96,13 @@ fn parse_vmess(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
         .or_else(|| json_str(&value, &["ps", "remarks"]))
         .unwrap_or_default();
 
-    let settings = json!({
-        "vnext": [{
-            "address": address,
-            "port": port,
-            "users": [{ "id": uuid, "alterId": alter_id, "security": security, "level": 0 }]
-        }]
-    });
+    let settings = crate::vmess_settings(
+        &address,
+        port,
+        &uuid,
+        alter_id,
+        json_str(&value, &["scy", "security"]).as_deref(),
+    );
     Ok(assemble(
         "vmess",
         &address,
@@ -253,20 +240,15 @@ fn parse_standard(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
             if user.is_empty() {
                 return Err(bad("vless is missing uuid"));
             }
-            let mut account = json!({
-                "id": user,
-                // Read encryption from the link. Xray 25.x servers can require post-quantum encryption and
-                // reject a hardcoded none.
-                "encryption": qget(&query, &["encryption"]).unwrap_or("none"),
-                "level": 0
-            });
-            let flow = qget(&query, &["flow"]).unwrap_or("");
-            if !flow.is_empty() {
-                account["flow"] = Value::String(flow.to_string());
-            }
             (
                 "vless",
-                json!({ "vnext": [{ "address": address, "port": port, "users": [account] }] }),
+                crate::vless_settings(
+                    &address,
+                    port,
+                    &user,
+                    qget(&query, &["encryption"]),
+                    qget(&query, &["flow"]),
+                ),
             )
         }
         "trojan" => {
@@ -433,11 +415,14 @@ mod tests {
     fn vmess_json_accepts_string_port_and_names_the_fragment() {
         let payload = json!({
             "v": "2", "ps": "Node A", "add": "a.example.com", "port": "443",
-            "id": "11111111-1111-1111-1111-111111111111", "aid": 0, "scy": "auto",
+            "id": "11111111-1111-1111-1111-111111111111", "aid": "7", "scy": "AES-128-GCM",
             "net": "ws", "path": "/ray", "host": "a.example.com", "tls": "tls", "sni": "a.example.com"
         });
         let line = format!("vmess://{}#ignored", STANDARD.encode(payload.to_string()));
         let node = parse_share_link(&line, 7).expect("parse");
+        let yaml = "proxies: [{type: vmess, server: a.example.com, port: 443, uuid: '11111111-1111-1111-1111-111111111111', alterId: 7, cipher: aes-128-gcm}]";
+        let nodes = crate::clash::parse(yaml).unwrap();
+        assert_eq!(node.outbound["settings"], nodes[0].outbound["settings"]);
         assert_eq!(node.name, "ignored");
         assert_eq!(node.endpoint, "a.example.com:443");
         assert_eq!(
@@ -520,7 +505,7 @@ mod tests {
 
     #[test]
     fn ipv6_endpoint_gets_brackets() {
-        let line = "vless://uuid@[2001:db8::1]:8443?encryption=none#v6";
+        let line = "vless://uuid@[2001:db8::1]:8443?encryption=none&flow=xtls-rprx-vision#v6";
         let node = parse_share_link(line, 1).expect("parse");
         assert_eq!(node.endpoint, "[2001:db8::1]:8443");
     }
@@ -529,11 +514,15 @@ mod tests {
     /// subscription format changes.
     #[test]
     fn ipv6_id_matches_across_formats() {
-        let link = parse_share_link("vless://uuid@[2001:db8::1]:8443?encryption=none#v6", 1)
-            .expect("parse");
-        let yaml = "proxies:\n  - {name: v6, type: vless, server: \"2001:db8::1\", port: 8443, uuid: uuid, encryption: none}\n";
+        let link = parse_share_link(
+            "vless://uuid@[2001:db8::1]:8443?encryption=none&flow=xtls-rprx-vision#v6",
+            1,
+        )
+        .expect("parse");
+        let yaml = "proxies:\n  - {name: v6, type: vless, server: \"2001:db8::1\", port: 8443, uuid: uuid, encryption: none, flow: xtls-rprx-vision}\n";
         let nodes = crate::clash::parse(yaml).expect("parse");
         assert_eq!(link.id, nodes[0].id);
+        assert_eq!(link.outbound["settings"], nodes[0].outbound["settings"]);
     }
 
     #[test]
