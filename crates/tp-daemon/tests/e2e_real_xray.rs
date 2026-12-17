@@ -19,7 +19,7 @@ use tp_contract::model::{
 };
 use tp_contract::protocol::{Event, PortalTarget, Request, Response};
 use tp_daemon::{Daemon, DaemonConfig};
-use tp_datapath::DatapathSpec;
+use tp_xray::DatapathSpec;
 
 /// Return 64 KiB to span multiple Xray copies and verify the full count.
 const PAYLOAD_LEN: usize = 64 * 1024;
@@ -609,7 +609,7 @@ async fn list_subscriptions(client: &tp_ipc::Client) -> Vec<SubscriptionView> {
 async fn probe_measures_through_xray_with_logging_disabled() {
     let (origin, server) = start_origin().await;
     let port = free_port_pair();
-    let plan = tp_probe::ProbePlan {
+    let plan = tp_xray::probe::ProbePlan {
         xray_bin: which::which(xray_bin()).unwrap(),
         working_dir: temp_dir("probe-quiet"),
         config_json: serde_json::json!({
@@ -618,13 +618,13 @@ async fn probe_measures_through_xray_with_logging_disabled() {
             "outbounds": [{"protocol": "freedom"}]
         })
         .to_string(),
-        targets: vec![tp_probe::ProbeTarget {
+        targets: vec![tp_xray::probe::ProbeTarget {
             node_id: NodeId::new("local"),
             socks_addr: SocketAddr::from(([127, 0, 0, 1], port)),
         }],
     };
     let mut samples = Vec::new();
-    tp_probe::Prober::new(&format!("http://{origin}/"))
+    tp_xray::probe::Prober::new(&format!("http://{origin}/"))
         .unwrap()
         .run(&plan, |sample| {
             samples.push(sample);
@@ -648,16 +648,16 @@ async fn probe_reports_xray_diagnostic_for_config_on_stdin() {
     std::fs::remove_dir(&dir).unwrap();
     let mut config_json = " ".repeat(1024 * 1024);
     config_json.push_str(r#"{"outbounds":[{"protocol":"unknown-probe-protocol"}]}"#);
-    let plan = tp_probe::ProbePlan {
+    let plan = tp_xray::probe::ProbePlan {
         xray_bin: which::which(xray_bin()).expect("locate the test Xray executable"),
         working_dir: dir.clone(),
         config_json,
-        targets: vec![tp_probe::ProbeTarget {
+        targets: vec![tp_xray::probe::ProbeTarget {
             node_id: NodeId::new("local"),
             socks_addr: "127.0.0.1:0".parse().unwrap(),
         }],
     };
-    let error = tp_probe::Prober::new("http://127.0.0.1/")
+    let error = tp_xray::probe::Prober::new("http://127.0.0.1/")
         .unwrap()
         .run(&plan, |_| async {
             panic!("invalid core produced a result")
@@ -693,11 +693,11 @@ async fn start_server(
     config: serde_json::Value,
     port: u16,
     additional_ports: &[u16],
-) -> tp_datapath::RunningDatapath {
+) -> tp_xray::RunningDatapath {
     let config_path = dir.join("server.json");
     std::fs::write(&config_path, config.to_string()).unwrap();
     let local = |port| SocketAddr::from(([127, 0, 0, 1], port));
-    let mut server = tp_datapath::start(&DatapathSpec {
+    let mut server = tp_xray::start(&DatapathSpec {
         xray_bin: which::which(xray_bin()).expect("locate the test Xray server executable"),
         config_path,
         socks_addr: local(port),

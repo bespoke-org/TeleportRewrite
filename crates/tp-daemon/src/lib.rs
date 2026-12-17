@@ -8,7 +8,7 @@
 //! # Responsibilities
 //!
 //! `tp-state` handles state transitions, `tp-nodes` owns the node catalog, `tp-xrayconf` generates
-//! configuration, `tp-datapath` manages the core process, and `tp-stats` supplies the byte counts.
+//! configuration, and `tp-xray` runs the core and supplies measurements.
 //! The daemon wires these crates together, translates observed events into state transitions and
 //! publishes the results to subscribers.
 //!

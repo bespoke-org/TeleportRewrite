@@ -1,15 +1,19 @@
 [package]
-name = "tp-datapath"
+name = "tp-xray"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Datapath process startup, listener readiness, and shutdown"
+description = "Xray process management, latency probes and traffic statistics"
 
 [dependencies]
 tp-contract.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 serde_json.workspace = true
+h2.workspace = true
+http.workspace = true
+bytes.workspace = true
+prost.workspace = true
 # stop() sends SIGTERM. The standard library and Tokio kill operations send SIGKILL.
 libc.workspace = true

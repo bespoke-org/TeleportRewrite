@@ -1,4 +1,4 @@
-//! tp-stats reads actual traffic counters from Xray's StatsService.
+//! Read traffic counters from Xray's StatsService.
 //!
 //! # Why StatsService?
 //!

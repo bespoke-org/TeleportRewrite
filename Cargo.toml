@@ -17,9 +17,7 @@ members = [
     "crates/tp-xrayconf",
     "crates/tp-ipc",
     "crates/tp-nodes",
-    "crates/tp-stats",
-    "crates/tp-probe",
-    "crates/tp-datapath",
+    "crates/tp-xray",
     "crates/tp-daemon",
     "crates/tp-cli",
     # macOS layer (S1/S2): only the privileged helper calls tp-macosnet. Other platforms build a stub.
@@ -64,9 +62,7 @@ tp-subs = { path = "crates/tp-subs" }
 tp-xrayconf = { path = "crates/tp-xrayconf" }
 tp-ipc = { path = "crates/tp-ipc" }
 tp-nodes = { path = "crates/tp-nodes" }
-tp-stats = { path = "crates/tp-stats" }
-tp-probe = { path = "crates/tp-probe" }
-tp-datapath = { path = "crates/tp-datapath" }
+tp-xray = { path = "crates/tp-xray" }
 # macOS helper dependencies (S1/S2): helperd -> helperproto/macosnet -> contract.
 tp-helperproto = { path = "crates/tp-helperproto" }
 tp-macosnet = { path = "crates/tp-macosnet" }

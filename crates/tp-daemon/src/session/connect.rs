@@ -11,10 +11,9 @@ use std::time::Duration;
 use tp_contract::error::{bad_request, internal, ErrorBody, ErrorCode};
 use tp_contract::model::{LogLevel, NoticeSeverity, RunMode};
 use tp_contract::protocol::PortalTarget;
-use tp_datapath::DatapathSpec;
 use tp_helperproto::{SessionRef, TunUpArgs};
 use tp_state::{Signal, State};
-use tp_stats::StatsClient;
+use tp_xray::{DatapathSpec, StatsClient};
 use tp_xrayconf::OutboundSpec;
 
 /// Maximum wait for the statistics service at startup.
@@ -164,7 +163,7 @@ impl Session {
                     log_level: settings.log_level,
                 })?;
                 self.shared.config.write_xray_config(&json)?;
-                tp_datapath::validate_config(&xray_bin, &config_path).await?;
+                tp_xray::validate_config(&xray_bin, &config_path).await?;
                 self.advance(Signal::ConfigReady)?;
                 (socks_addr, vec![api_addr], None)
             }
@@ -177,7 +176,7 @@ impl Session {
         };
 
         // Store the child before any further fallible work. Only Xray keeps the TUN fd.
-        let process = tp_datapath::start(&DatapathSpec {
+        let process = tp_xray::start(&DatapathSpec {
             xray_bin,
             config_path,
             socks_addr: listener,
@@ -195,15 +194,10 @@ impl Session {
             stats: None,
             sample: None,
         });
-        let pid = core
-            .process
-            .pid()
-            .ok_or_else(|| internal("Core PID is unavailable"))?;
+        let pid = core.process.pid();
         self.advance(Signal::CoreStarted { pid })?;
-        let ready = self.core_mut()?.process.wait_ready().await?;
-        let signal = Signal::CoreReady {
-            at_ms: ready.ready_at_ms,
-        };
+        let ready_at_ms = self.core_mut()?.process.wait_ready().await?;
+        let signal = Signal::CoreReady { at_ms: ready_at_ms };
         if let Some(mut tunnel) = tunnel {
             self.advance(signal)?;
             // A lost reply can mean the routes are already installed. Teardown uses a new socket.
@@ -231,7 +225,7 @@ impl Session {
                 LogLevel::Info,
                 format!(
                     "Connected (PID {pid}, ready in {}ms)",
-                    ready.ready_at_ms.saturating_sub(started)
+                    ready_at_ms.saturating_sub(started)
                 ),
             )
             .await;

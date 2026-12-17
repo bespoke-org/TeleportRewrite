@@ -28,10 +28,10 @@ use tp_contract::model::{LogLevel, LogLine};
 
 /// Default deadline for readiness. A live listener timeout is DatapathUnavailable, distinct from
 /// CoreExitedEarly.
-pub const READY_DEADLINE: Duration = Duration::from_secs(15);
+const READY_DEADLINE: Duration = Duration::from_secs(15);
 
 /// Maximum wait after SIGTERM before escalating to SIGKILL.
-pub const STOP_DEADLINE: Duration = Duration::from_secs(5);
+const STOP_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Keep the previous eight-second shutdown budget, including the SIGTERM grace period.
 const REAP_DEADLINE: Duration = Duration::from_secs(3);
@@ -72,14 +72,6 @@ pub struct DatapathSpec<'fd> {
     pub tun_fd: Option<BorrowedFd<'fd>>,
 }
 
-/// Readiness observations: PID from spawn, version from xray version, timestamp from the clock.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReadyInfo {
-    pub pid: u32,
-    pub version: String,
-    pub ready_at_ms: u64,
-}
-
 /// A session has a version, a readiness timestamp and a public log stream.
 pub struct RunningDatapath {
     process: XrayProcess,
@@ -89,7 +81,7 @@ pub struct RunningDatapath {
 }
 
 /// Own the child and both readers together, including when a probe is cancelled.
-pub struct XrayProcess {
+pub(super) struct XrayProcess {
     child: Child,
     pid: u32,
     ready_addrs: Vec<SocketAddr>,
@@ -152,7 +144,7 @@ pub async fn start(spec: &DatapathSpec<'_>) -> Result<RunningDatapath, ErrorBody
 
 /// Launch a separate probe process. Keep its configuration off disk and its output
 /// out of the session logs and tracing.
-pub async fn start_probe(
+pub(super) async fn start_probe(
     binary: &Path,
     dir: &Path,
     config: &str,
@@ -277,18 +269,12 @@ pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), 
 }
 
 impl RunningDatapath {
-    pub fn pid(&self) -> Option<u32> {
-        Some(self.process.pid)
+    pub fn pid(&self) -> u32 {
+        self.process.pid
     }
 
-    /// First line from xray version.
-    pub fn version(&self) -> Option<String> {
-        Some(self.version.clone())
-    }
-
-    /// Listener readiness time in epoch milliseconds. None means readiness has not been observed.
-    pub fn ready_at_ms(&self) -> Option<u64> {
-        self.ready_at_ms
+    pub fn version(&self) -> &str {
+        &self.version
     }
 
     /// Subscribe to core logs. Slow consumers do not block readiness checks.
@@ -296,19 +282,21 @@ impl RunningDatapath {
         self.log_tx.subscribe()
     }
 
-    /// Wait for all required listeners, even when the child is silent.
-    pub async fn wait_ready(&mut self) -> Result<ReadyInfo, ErrorBody> {
+    /// Return the first readiness time in epoch milliseconds once all listeners accept.
+    pub async fn wait_ready(&mut self) -> Result<u64, ErrorBody> {
         self.wait_ready_within(READY_DEADLINE).await
     }
 
     /// Like [`Self::wait_ready`], with a caller-supplied deadline.
-    pub async fn wait_ready_within(&mut self, deadline: Duration) -> Result<ReadyInfo, ErrorBody> {
+    async fn wait_ready_within(&mut self, deadline: Duration) -> Result<u64, ErrorBody> {
         if let Some(at) = self.ready_at_ms {
             self.process.ensure_running(None).await?;
-            return Ok(self.ready_info(at));
+            return Ok(at);
         }
         self.process.wait_for_startup(None, deadline).await?;
-        Ok(self.mark_ready(now_ms()))
+        let at = now_ms();
+        self.ready_at_ms = Some(at);
+        Ok(at)
     }
 
     /// Interrupt route commit or stats warmup if the core exits.
@@ -362,24 +350,11 @@ impl RunningDatapath {
             })??;
         Ok(())
     }
-
-    fn mark_ready(&mut self, at: u64) -> ReadyInfo {
-        self.ready_at_ms = Some(at);
-        self.ready_info(at)
-    }
-
-    fn ready_info(&self, at: u64) -> ReadyInfo {
-        ReadyInfo {
-            pid: self.process.pid,
-            version: self.version.clone(),
-            ready_at_ms: at,
-        }
-    }
 }
 
 impl XrayProcess {
     /// Temporary probes have no state to flush.
-    pub async fn kill(mut self) {
+    pub(super) async fn kill(mut self) {
         let _ = self.child.kill().await;
     }
 
@@ -689,8 +664,10 @@ fn clear_cloexec(fd: RawFd) -> std::io::Result<()> {
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
+    use crate::probe::{ProbePlan, ProbeTarget, Prober};
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+    use tp_contract::model::NodeId;
 
     /// Tests that spawn processes must hold this lock until completion.
     /// libtest runs tests on separate threads. A concurrent fork can inherit another test's
@@ -734,11 +711,8 @@ mod tests {
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tp-datapath-{tag}-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("tp-xray-{tag}-{}-{}", std::process::id(), now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -804,11 +778,10 @@ signal.pause()
         let mut spec = spec(bin, cfg, socks);
         spec.required_addrs.push(api);
         let mut dp = start(&spec).await.unwrap();
-        assert_eq!(dp.ready_at_ms(), None);
-        let info = dp.wait_ready_within(Duration::from_secs(5)).await.unwrap();
-        assert!(info.ready_at_ms > 1_700_000_000_000);
-        assert_eq!(dp.ready_at_ms(), Some(info.ready_at_ms));
-        assert!(info.version.starts_with("fake-xray"));
+        let at = dp.wait_ready_within(Duration::from_secs(5)).await.unwrap();
+        assert!(at > 1_700_000_000_000);
+        assert_eq!(dp.wait_ready().await.unwrap(), at);
+        assert!(dp.version().starts_with("fake-xray"));
         assert!(addr_is_connectable(api).await);
         assert!(addr_is_connectable(socks).await);
 
@@ -826,6 +799,47 @@ signal.pause()
         );
         dp.stop().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn probe_plan(xray_bin: PathBuf) -> ProbePlan {
+        ProbePlan {
+            xray_bin,
+            working_dir: std::env::temp_dir(),
+            config_json: "{}".into(),
+            targets: vec![ProbeTarget {
+                node_id: NodeId::new("local"),
+                socks_addr: "127.0.0.1:0".parse().unwrap(),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn early_exit_reports_the_core_error_even_if_the_config_write_fails() {
+        let _serial = serialize_process_spawning();
+        let mut plan = probe_plan("/usr/bin/false".into());
+        plan.config_json = " ".repeat(1024 * 1024);
+        let error = Prober::new("http://127.0.0.1/")
+            .unwrap()
+            .run(&plan, |_| async {
+                panic!("no measurements before readiness")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::CoreExitedEarly);
+        assert_eq!(error.detail.as_ref().unwrap()["exit_code"], 1);
+    }
+
+    #[tokio::test]
+    async fn local_setup_failures_report_datapath_unavailable() {
+        let _serial = serialize_process_spawning();
+        let prober = Prober::new("http://127.0.0.1/").unwrap();
+        let missing = probe_plan("/dev/null/missing-xray".into());
+        let mut bad_dir = probe_plan("/usr/bin/false".into());
+        bad_dir.working_dir = "/dev/null".into();
+        for plan in [missing, bad_dir] {
+            let error = prober.run(&plan, |_| async {}).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::DatapathUnavailable);
+        }
     }
 
     #[tokio::test]
@@ -1049,7 +1063,7 @@ signal.pause()
         let addr = free_addr();
 
         let dp = start(&spec(bin, cfg, addr)).await.unwrap();
-        let pid = dp.pid().unwrap();
+        let pid = dp.pid();
         assert!(process_alive(pid), "new child must be alive");
 
         dp.stop().await.unwrap();
@@ -1075,7 +1089,7 @@ signal.pause()
         .unwrap_err();
         assert_eq!(error.code, ErrorCode::Io);
         assert!(error.message.contains("SIGKILL"));
-        assert_eq!(core.process.child.id(), core.pid());
+        assert_eq!(core.process.child.id(), Some(core.pid()));
         core.stop().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1097,7 +1111,7 @@ signal.pause()
         let addr = free_addr();
 
         let dp = start(&spec(bin, cfg, addr)).await.unwrap();
-        let pid = dp.pid().unwrap();
+        let pid = dp.pid();
 
         // Wait for the child's event confirming it is ignoring SIGTERM. Timeout bounds failure.
         let mut logs = dp.logs();

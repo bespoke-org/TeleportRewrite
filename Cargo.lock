@@ -834,31 +834,18 @@ dependencies = [
  "tokio",
  "tp-bus",
  "tp-contract",
- "tp-datapath",
  "tp-helperproto",
  "tp-ipc",
  "tp-nodes",
- "tp-probe",
  "tp-settings",
  "tp-state",
- "tp-stats",
  "tp-subs",
+ "tp-xray",
  "tp-xrayconf",
  "tracing",
  "tracing-subscriber",
  "uuid",
  "which",
-]
-
-[[package]]
-name = "tp-datapath"
-version = "0.7.0"
-dependencies = [
- "libc",
- "serde_json",
- "tokio",
- "tp-contract",
- "tracing",
 ]
 
 [[package]]
@@ -918,15 +905,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tp-probe"
-version = "0.7.0"
-dependencies = [
- "tokio",
- "tp-contract",
- "tp-datapath",
-]
-
-[[package]]
 name = "tp-settings"
 version = "0.7.0"
 dependencies = [
@@ -943,18 +921,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tp-stats"
-version = "0.7.0"
-dependencies = [
- "bytes",
- "h2",
- "http",
- "prost",
- "tokio",
- "tp-contract",
-]
-
-[[package]]
 name = "tp-subs"
 version = "0.7.0"
 dependencies = [
@@ -965,6 +931,21 @@ dependencies = [
  "serde_yaml",
  "tp-contract",
  "url",
+]
+
+[[package]]
+name = "tp-xray"
+version = "0.7.0"
+dependencies = [
+ "bytes",
+ "h2",
+ "http",
+ "libc",
+ "prost",
+ "serde_json",
+ "tokio",
+ "tp-contract",
+ "tracing",
 ]
 
 [[package]]

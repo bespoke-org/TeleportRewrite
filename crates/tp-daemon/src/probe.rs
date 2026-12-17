@@ -6,7 +6,7 @@ use std::time::Duration;
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::{NodeId, ProbeResult, Stage};
 use tp_contract::protocol::Event;
-use tp_probe::{ProbePlan, ProbeTarget, Prober};
+use tp_xray::probe::{ProbePlan, ProbeTarget, Prober};
 use tp_xrayconf::OutboundSpec;
 
 const BATCH: usize = 8;
@@ -175,7 +175,7 @@ impl Shared {
         // SOCKS may be ready before the first health report. If the fallback failed,
         // give the same core one probe window to find a healthy member before caching.
         let group = specs[0].is_group().then_some((&prober, &plan.targets[0]));
-        let retry_at = tokio::time::Instant::now() + tp_probe::PROBE_DEADLINE;
+        let retry_at = tokio::time::Instant::now() + tp_xray::probe::PROBE_DEADLINE;
         prober
             .run(&plan, |mut result| async move {
                 if let Some((prober, target)) = group.filter(|_| result.error.is_some()) {

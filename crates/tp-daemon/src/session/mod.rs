@@ -15,9 +15,8 @@ use tp_contract::model::{
     ConnectionView, NodeId, NoticeSeverity, RunMode, SettingsPatch, Stage, StatsView,
 };
 use tp_contract::protocol::{Event, PortalTarget};
-use tp_datapath::RunningDatapath;
 use tp_state::{apply, begin_connect, begin_switch, Signal, State};
-use tp_stats::StatsClient;
+use tp_xray::{RunningDatapath, StatsClient};
 
 use crate::{helper::TunCleanup, network::Network, now_ms, Shared};
 
@@ -374,7 +373,7 @@ impl Session {
         let core = self.core.as_ref();
         let stats = core.and_then(|core| core.sample).map(|(sample, _)| sample);
         let mut view = tp_state::to_view(&self.state, stats, None);
-        view.datapath.version = core.and_then(|core| core.process.version());
+        view.datapath.version = core.map(|core| core.process.version().to_owned());
         self.shared.publish_connection(&view);
         view
     }

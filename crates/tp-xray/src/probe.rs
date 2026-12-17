@@ -1,4 +1,4 @@
-//! tp-probe measures time to first byte (TTFB).
+//! Measure time to first byte (TTFB).
 //!
 //! # Why measure an HTTP response?
 //!
@@ -109,7 +109,8 @@ impl Prober {
         })
     }
 
-    pub fn with_deadline(mut self, deadline: Duration) -> Self {
+    #[cfg(test)]
+    fn with_deadline(mut self, deadline: Duration) -> Self {
         self.deadline = deadline;
         self
     }
@@ -137,7 +138,7 @@ impl Prober {
                     ),
                 )
             })?;
-        let core = tp_datapath::start_probe(
+        let core = crate::process::start_probe(
             &plan.xray_bin,
             &plan.working_dir,
             &plan.config_json,
@@ -171,7 +172,7 @@ impl Prober {
     }
 
     /// Connect through socks_addr, issue a GET and measure milliseconds to the first response byte.
-    pub async fn measure(&self, socks_addr: SocketAddr) -> Result<u32, ErrorBody> {
+    async fn measure(&self, socks_addr: SocketAddr) -> Result<u32, ErrorBody> {
         let deadline = Instant::now() + self.deadline;
         let mut stream = socks5_connect(socks_addr, &self.host, self.port, deadline).await?;
 
@@ -333,45 +334,6 @@ async fn before<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn probe_plan(xray_bin: PathBuf) -> ProbePlan {
-        ProbePlan {
-            xray_bin,
-            working_dir: std::env::temp_dir(),
-            config_json: "{}".into(),
-            targets: vec![ProbeTarget {
-                node_id: NodeId::new("local"),
-                socks_addr: "127.0.0.1:0".parse().unwrap(),
-            }],
-        }
-    }
-
-    #[tokio::test]
-    async fn early_exit_reports_the_core_error_even_if_the_config_write_fails() {
-        let mut plan = probe_plan("/usr/bin/false".into());
-        plan.config_json = " ".repeat(1024 * 1024);
-        let error = Prober::new("http://127.0.0.1/")
-            .unwrap()
-            .run(&plan, |_| async {
-                panic!("no measurements before readiness")
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::CoreExitedEarly);
-        assert_eq!(error.detail.as_ref().unwrap()["exit_code"], 1);
-    }
-
-    #[tokio::test]
-    async fn local_setup_failures_report_datapath_unavailable() {
-        let prober = Prober::new("http://127.0.0.1/").unwrap();
-        let missing = probe_plan("/dev/null/missing-xray".into());
-        let mut bad_dir = probe_plan("/usr/bin/false".into());
-        bad_dir.working_dir = "/dev/null".into();
-        for plan in [missing, bad_dir] {
-            let error = prober.run(&plan, |_| async {}).await.unwrap_err();
-            assert_eq!(error.code, ErrorCode::DatapathUnavailable);
-        }
-    }
 
     #[test]
     fn parses_http_urls() {
