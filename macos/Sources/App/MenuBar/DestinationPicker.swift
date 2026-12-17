@@ -303,7 +303,7 @@ private struct DestinationMenu: View {
             let target = Panel.serverActions(node.id, favourite: favouriteSection)
             PickerRow(
                 name: label, selected: node.id == selectedID, busy: checking,
-                detail: copiedID == node.id ? "Copied" : list.probes[node.id]?.label,
+                detail: list.probes[node.id]?.label, copied: copiedID == node.id,
                 height: rowHeight, active: panel == target
             ) { _ in
                 choose(node.id)
@@ -458,23 +458,12 @@ extension ProbeResult {
     }
 }
 
-private struct MenuDetail: View {
-    let text: String
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    var body: some View {
-        Text(verbatim: text)
-            .font(.system(size: 11))
-            .monospacedDigit()
-            .opacity(contrast == .increased ? 1 : 0.5)
-    }
-}
-
 private struct PickerRow: View {
     let name: String
     let selected: Bool
     let busy: Bool
     let detail: String?
+    var copied = false
     let height: CGFloat
     var subscription = false
     var expandOnHover = false
@@ -485,33 +474,60 @@ private struct PickerRow: View {
     @State private var frame = CGRect.zero
     @State private var buttonFrame = CGRect.zero
     @State private var hovered = false
-    private let detailWidth: CGFloat = 46
+    @State private var revealActions = false
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @ViewBuilder private var trailingDetail: some View {
+        let label = copied ? "Copied" : detail
+        let showsDots = hasActions && hovered && revealActions && !copied
+        let hasDetail = label != nil || showsDots
+        if busy {
+            ProgressView().controlSize(.mini).padding(.leading, 6)
+        } else {
+            ZStack {
+                // Keep the title still while the dots replace a measurement or count.
+                if let label {
+                    Text(verbatim: label)
+                        .font(.system(size: 11)).monospacedDigit().fixedSize()
+                        .frame(minWidth: 14, alignment: .trailing)
+                        .opacity(showsDots ? 0 : 1)
+                }
+                if showsDots {
+                    Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold))
+                        .frame(width: label == nil ? 24 : 14).accessibilityHidden(true)
+                        .transition(.opacity)
+                }
+            }
+            .opacity(contrast == .increased ? 1 : 0.5)
+            .transaction(value: showsDots) { transaction in
+                // When the title reclaims the space, lingering dots would overlap it.
+                transaction.animation =
+                    hasDetail && !reduceMotion ? .easeInOut(duration: 0.16) : nil
+            }
+            .padding(.leading, hasDetail ? 6 : 0)
+        }
+    }
 
     var body: some View {
         ZStack(alignment: .trailing) {
             Button {
                 open(frame)
             } label: {
-                HStack(spacing: 6) {
-                    if subscription {
-                        Image(systemName: "chevron.left").font(.caption.weight(.semibold))
-                            .frame(width: 12).foregroundStyle(.secondary)
-                    }
-                    NodeName(text: name)
-                    if selected {
-                        Image(systemName: "checkmark").font(.caption.weight(.semibold))
-                            .fixedSize().accessibilityHidden(true)
-                    }
-                    Spacer(minLength: hasActions ? 28 : 0)
-                    Group {
-                        if busy {
-                            ProgressView().controlSize(.mini)
-                        } else if let detail {
-                            MenuDetail(text: detail).fixedSize()
-                        } else {
-                            Color.clear
+                HStack(spacing: 0) {
+                    HStack(spacing: 6) {
+                        if subscription {
+                            Image(systemName: "chevron.left").font(.caption.weight(.semibold))
+                                .frame(width: 12).foregroundStyle(.secondary)
                         }
-                    }.frame(width: detailWidth, alignment: .trailing)
+                        NodeName(text: name)
+                        if selected {
+                            Image(systemName: "checkmark").font(.caption.weight(.semibold))
+                                .fixedSize().accessibilityHidden(true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    trailingDetail
                 }
                 .padding(.horizontal, 12).frame(height: height).contentShape(.rect)
             }
@@ -519,25 +535,18 @@ private struct PickerRow: View {
             .accessibilityAddTraits(selected ? .isSelected : [])
 
             if hasActions {
-                // Only hide the glyph. Hiding the menu itself lets a fast click select the server.
+                // A quick click on the trailing control must never select the server.
                 Button {
                     showActions(buttonFrame)
                 } label: {
-                    Group {
-                        if hovered {
-                            Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold))
-                        } else {
-                            Color.clear
-                        }
-                    }.frame(width: 24, height: 22).contentShape(.rect)
+                    Color.clear.frame(width: 36, height: height).contentShape(.rect)
                 }
                 .buttonStyle(.plain)
-                .frame(width: 25, height: height)
                 .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .scrollView) }) {
                     buttonFrame = $0
                 }
                 .accessibilityLabel("Actions for \(name)")
-                .padding(.trailing, 12 + detailWidth + 4)
+                .padding(.trailing, 8)
             }
         }
         .modifier(MenuRowHighlight(isPressed: active, foreground: .primary))
@@ -551,7 +560,13 @@ private struct PickerRow: View {
         }
         .onHover {
             hovered = $0
+            if !$0 { revealActions = false }
             if expandOnHover && $0 { open(frame) }
+        }
+        .task(id: hovered && hasActions) {
+            guard hovered && hasActions else { return }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            revealActions = true
         }
     }
 }
