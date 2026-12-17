@@ -6,9 +6,8 @@
 use serde::{Deserialize, Serialize};
 
 /// Epoch milliseconds, clamped to meet the positive sample timestamp requirement.
-pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+pub fn timestamp_ms(time: std::time::SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
         .max(1)

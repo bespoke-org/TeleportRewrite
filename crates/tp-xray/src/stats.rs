@@ -19,9 +19,9 @@ mod proto;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use crate::now_ms;
 use bytes::Bytes;
 use tp_contract::error::{ErrorBody, ErrorCode};
-use tp_contract::model::now_ms;
 use tp_contract::model::StatsView;
 
 use proto::{

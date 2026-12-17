@@ -7,9 +7,8 @@ use crate::subs::SubscriptionRecord;
 use crate::{subs, DaemonConfig, Shared};
 pub(super) use nodes::Catalog;
 use std::path::Path;
-use std::time::UNIX_EPOCH;
 use tp_contract::error::{bad_request, not_found, ErrorBody, ErrorCode};
-use tp_contract::model::{LogLevel, NodeId, NoticeSeverity, SubscriptionId};
+use tp_contract::model::{timestamp_ms, LogLevel, NodeId, NoticeSeverity, SubscriptionId};
 use tp_contract::protocol::PortalTarget;
 use tp_subs::ParsedNode;
 
@@ -283,12 +282,5 @@ async fn load_subscription(config: &DaemonConfig, subscriptions: &mut Vec<Subscr
 }
 
 fn file_mtime_ms(path: &Path) -> Option<u64> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    Some(
-        modified
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(1)
-            .max(1),
-    )
+    Some(timestamp_ms(std::fs::metadata(path).ok()?.modified().ok()?))
 }

@@ -197,3 +197,14 @@ fn protocol_version_is_declared() {
         "update this test and the documentation when changing the protocol version"
     );
 }
+
+#[test]
+fn sample_timestamps_are_positive_even_before_the_epoch() {
+    use std::time::{Duration, UNIX_EPOCH};
+    use tp_contract::model::timestamp_ms;
+
+    let delta = Duration::from_millis(42);
+    assert_eq!(timestamp_ms(UNIX_EPOCH - delta), 1);
+    assert_eq!(timestamp_ms(UNIX_EPOCH), 1);
+    assert_eq!(timestamp_ms(UNIX_EPOCH + delta), 42);
+}

@@ -18,9 +18,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::now_ms;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
-use tp_contract::model::now_ms;
 use tp_contract::model::{NodeId, ProbeResult};
 
 /// Default target: Cloudflare's generate_204 endpoint, which returns an empty body.

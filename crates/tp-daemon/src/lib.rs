@@ -40,10 +40,13 @@ use catalog::Catalog;
 use tokio::sync::Mutex;
 use tp_bus::Bus;
 use tp_contract::error::{internal, xray_unavailable, ErrorBody, ErrorCode};
-use tp_contract::model::now_ms;
 use tp_contract::model::{LogLevel, LogLine, NoticeSeverity, SettingsPatch, SettingsView};
 use tp_ipc::Server;
 use tp_settings::Settings;
+
+fn now_ms() -> u64 {
+    tp_contract::model::timestamp_ms(std::time::SystemTime::now())
+}
 
 /// Inputs needed to start a daemon instance.
 #[derive(Clone, Debug)]

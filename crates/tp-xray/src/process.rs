@@ -17,13 +17,13 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::now_ms;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tp_contract::error::{xray_unavailable, ErrorBody, ErrorCode};
-use tp_contract::model::now_ms;
 use tp_contract::model::{LogLevel, LogLine};
 
 /// Default deadline for readiness. A live listener timeout is DatapathUnavailable, distinct from
