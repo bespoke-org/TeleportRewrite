@@ -17,9 +17,11 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tp_contract::error::{xray_unavailable, ErrorBody, ErrorCode};
 use tp_contract::model::now_ms;
 use tp_contract::model::{LogLevel, LogLine};
@@ -78,21 +80,21 @@ pub struct ReadyInfo {
     pub ready_at_ms: u64,
 }
 
-/// A running or recently exited datapath process.
+/// A session has a version, a readiness timestamp and a public log stream.
 pub struct RunningDatapath {
-    child: Child,
-    pid: u32,
+    process: XrayProcess,
     version: String,
     ready_at_ms: Option<u64>,
-    /// Observed exit status. Some means the child has exited and was reaped.
-    exited: Option<Option<i32>>,
-    socks_addr: SocketAddr,
-    /// Required listener addresses with SOCKS first and duplicates removed. All have accepted a
-    /// connection when ReadyInfo is returned.
-    ready_addrs: Vec<SocketAddr>,
     log_tx: broadcast::Sender<LogLine>,
+}
+
+/// Own the child and both readers together, including when a probe is cancelled.
+pub struct XrayProcess {
+    child: Child,
+    pid: u32,
+    ready_addrs: Vec<SocketAddr>,
     recent: Arc<Mutex<VecDeque<String>>>,
-    readers: Vec<tokio::task::JoinHandle<()>>,
+    readers: JoinSet<()>,
 }
 
 /// Return immediately after spawn. Call [`RunningDatapath::wait_ready`] to confirm readiness.
@@ -117,16 +119,6 @@ pub async fn start(spec: &DatapathSpec<'_>) -> Result<RunningDatapath, ErrorBody
         }
     }
 
-    // A pre-existing listener would satisfy the first probe before Xray can report a bind error.
-    for addr in &ready_addrs {
-        std::net::TcpListener::bind(addr).map_err(|error| {
-            ErrorBody::new(
-                ErrorCode::DatapathUnavailable,
-                format!("Cannot bind Xray listener {addr}: {error}"),
-            )
-        })?;
-    }
-
     let mut cmd = Command::new(&spec.xray_bin);
     cmd.arg("run").arg("-c").arg(&spec.config_path);
     if let Some(tunnel) = spec.tun_fd {
@@ -139,11 +131,7 @@ pub async fn start(spec: &DatapathSpec<'_>) -> Result<RunningDatapath, ErrorBody
             cmd.pre_exec(move || clear_cloexec(fd));
         }
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // Kill the child when the owning handle is dropped, even if stop was omitted.
-        .kill_on_drop(true);
+    cmd.stdin(Stdio::null());
     // Use the configuration directory as Xray's working directory so it can find relative assets
     // such as geoip.dat and geosite.dat.
     if let Some(dir) = spec.config_path.parent() {
@@ -152,51 +140,90 @@ pub async fn start(spec: &DatapathSpec<'_>) -> Result<RunningDatapath, ErrorBody
         }
     }
 
-    let mut child = cmd.spawn().map_err(|e| {
-        ErrorBody::new(
-            ErrorCode::DatapathUnavailable,
-            format!("Could not execute {}: {e}", spec.xray_bin.display()),
-        )
-    })?;
+    let (log_tx, _) = broadcast::channel(LOG_CHANNEL_CAPACITY);
+    let process = launch(cmd, ready_addrs, Some((log_tx.clone(), spec.log_level)))?;
+    Ok(RunningDatapath {
+        process,
+        version,
+        ready_at_ms: None,
+        log_tx,
+    })
+}
+
+/// Launch a separate probe process. Keep its configuration off disk and its output
+/// out of the session logs and tracing.
+pub async fn start_probe(
+    binary: &Path,
+    dir: &Path,
+    config: &str,
+    listeners: Vec<SocketAddr>,
+    timeout: Duration,
+) -> Result<XrayProcess, ErrorBody> {
+    let mut cmd = Command::new(binary);
+    cmd.args(["run", "-format", "json", "-c", "stdin:"])
+        .current_dir(dir)
+        .stdin(Stdio::piped());
+    let mut process = launch(cmd, listeners, None)?;
+    if let Err(error) = process.wait_for_startup(Some(config), timeout).await {
+        process.kill().await;
+        return Err(error);
+    }
+    Ok(process)
+}
+
+type SessionLogs = (broadcast::Sender<LogLine>, LogLevel);
+
+fn launch(
+    mut cmd: Command,
+    ready_addrs: Vec<SocketAddr>,
+    logs: Option<SessionLogs>,
+) -> Result<XrayProcess, ErrorBody> {
+    if ready_addrs.is_empty() {
+        return Err(tp_contract::error::bad_request("Missing Xray listeners"));
+    }
+    // A pre-existing listener would satisfy the first probe before Xray can report a bind error.
+    for addr in &ready_addrs {
+        std::net::TcpListener::bind(addr).map_err(|error| {
+            ErrorBody::new(
+                ErrorCode::DatapathUnavailable,
+                format!("Cannot bind Xray listener {addr}: {error}"),
+            )
+        })?;
+    }
+
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| {
+            ErrorBody::new(
+                ErrorCode::DatapathUnavailable,
+                format!(
+                    "Could not execute {}: {e}",
+                    cmd.as_std().get_program().to_string_lossy()
+                ),
+            )
+        })?;
     let pid = child.id().ok_or_else(|| {
-        // Treat a successful spawn without a PID as an internal error. Never invent a PID.
         ErrorBody::new(
             ErrorCode::Internal,
             "Process spawned but its PID is unavailable",
         )
     })?;
-
-    let (log_tx, _) = broadcast::channel(LOG_CHANNEL_CAPACITY);
     let recent = Arc::new(Mutex::new(VecDeque::with_capacity(RECENT_LINES)));
-    let mut readers = Vec::new();
+    let mut readers = JoinSet::new();
     if let Some(out) = child.stdout.take() {
-        readers.push(spawn_reader(
-            out,
-            "stdout",
-            log_tx.clone(),
-            recent.clone(),
-            spec.log_level,
-        ));
+        readers.spawn(read_output(out, "stdout", logs.clone(), recent.clone()));
     }
     if let Some(err) = child.stderr.take() {
-        readers.push(spawn_reader(
-            err,
-            "stderr",
-            log_tx.clone(),
-            recent.clone(),
-            spec.log_level,
-        ));
+        readers.spawn(read_output(err, "stderr", logs, recent.clone()));
     }
 
-    Ok(RunningDatapath {
+    Ok(XrayProcess {
         child,
         pid,
-        version,
-        ready_at_ms: None,
-        exited: None,
-        socks_addr: spec.socks_addr,
         ready_addrs,
-        log_tx,
         recent,
         readers,
     })
@@ -251,7 +278,7 @@ pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), 
 
 impl RunningDatapath {
     pub fn pid(&self) -> Option<u32> {
-        Some(self.pid)
+        Some(self.process.pid)
     }
 
     /// First line from xray version.
@@ -277,101 +304,45 @@ impl RunningDatapath {
     /// Like [`Self::wait_ready`], with a caller-supplied deadline.
     pub async fn wait_ready_within(&mut self, deadline: Duration) -> Result<ReadyInfo, ErrorBody> {
         if let Some(at) = self.ready_at_ms {
-            self.ensure_running().await?;
+            self.process.ensure_running(None).await?;
             return Ok(self.ready_info(at));
         }
-        let mut pending = self.ready_addrs.clone();
-        self.during_startup(tokio::time::timeout(
-            deadline,
-            wait_for_listeners(&mut pending),
-        ))
-        .await?
-        .map_err(|_| self.not_ready_error(deadline, &pending))?;
+        self.process.wait_for_startup(None, deadline).await?;
         Ok(self.mark_ready(now_ms()))
     }
 
-    /// Stop waiting if Xray dies during a startup operation. The operation must tolerate
-    /// cancellation. Check again before accepting its result in case both finished together.
+    /// Interrupt route commit or stats warmup if the core exits.
     pub async fn during_startup<T>(
         &mut self,
         operation: impl std::future::Future<Output = T>,
     ) -> Result<T, ErrorBody> {
-        let result = tokio::select! {
-            biased;
-            code = self.wait_exit() => return Err(self.startup_error(code?).await),
-            result = operation => result,
-        };
-        self.ensure_running().await?;
-        Ok(result)
+        self.process.while_running(operation, None).await
     }
 
-    async fn ensure_running(&mut self) -> Result<(), ErrorBody> {
-        if self.exited.is_none() {
-            let status = self.child.try_wait().map_err(|error| {
-                ErrorBody::new(ErrorCode::Io, format!("Cannot check Xray process: {error}"))
-            })?;
-            self.exited = status.map(|s| s.code());
-        }
-        if let Some(code) = self.exited {
-            return Err(self.startup_error(code).await);
-        }
-        Ok(())
-    }
-
-    async fn startup_error(&mut self, code: Option<i32>) -> ErrorBody {
-        // Let readers capture the final diagnostics, even if the process exited first.
-        let _ = tokio::time::timeout(Duration::from_millis(500), async {
-            while let Some(reader) = self.readers.last_mut() {
-                let _ = reader.await;
-                self.readers.pop();
-            }
-        })
-        .await;
-        self.exited_early_error(code)
-    }
-
-    /// Only a successful wait proves that the child has exited and was reaped.
     pub async fn wait_exit(&mut self) -> Result<Option<i32>, ErrorBody> {
-        if let Some(code) = self.exited {
-            return Ok(code);
-        }
-        let status = self.child.wait().await.map_err(|error| {
-            ErrorBody::new(
-                ErrorCode::Io,
-                format!("Cannot wait for Xray (PID {}): {error}", self.pid),
-            )
-        })?;
-        self.exited = Some(status.code());
-        Ok(status.code())
+        self.process.wait_exit().await
     }
 
     /// Stop the process and release the readers even if the OS cannot confirm exit.
     pub async fn stop(mut self) -> Result<(), ErrorBody> {
-        let result = self.terminate().await;
-        for reader in self.readers.drain(..) {
-            reader.abort();
-        }
-        result
-    }
-
-    async fn terminate(&mut self) -> Result<(), ErrorBody> {
-        if self.exited.is_some() {
+        // Tokio clears the child ID after reaping. Never signal a reused PID.
+        let Some(pid) = self.process.child.id() else {
             return Ok(());
-        }
-        send_sigterm(self.pid);
+        };
+        send_sigterm(pid);
         if let Ok(result) = tokio::time::timeout(STOP_DEADLINE, self.wait_exit()).await {
             return result.map(|_| ());
         }
 
         tracing::warn!(
-            pid = self.pid,
+            pid,
             deadline_ms = STOP_DEADLINE.as_millis() as u64,
             "Core did not exit after SIGTERM. Sending SIGKILL."
         );
-        self.child.start_kill().map_err(|error| {
+        self.process.child.start_kill().map_err(|error| {
             ErrorBody::new(
                 ErrorCode::Io,
-                format!("Cannot kill Xray (PID {}): {error}", self.pid),
+                format!("Cannot kill Xray (PID {pid}): {error}"),
             )
         })?;
         self.confirm_exit(REAP_DEADLINE).await
@@ -385,7 +356,7 @@ impl RunningDatapath {
                     ErrorCode::Io,
                     format!(
                         "Could not confirm Xray exit after SIGKILL (PID {}) within {deadline:?}",
-                        self.pid
+                        self.process.pid
                     ),
                 )
             })??;
@@ -399,10 +370,95 @@ impl RunningDatapath {
 
     fn ready_info(&self, at: u64) -> ReadyInfo {
         ReadyInfo {
-            pid: self.pid,
+            pid: self.process.pid,
             version: self.version.clone(),
             ready_at_ms: at,
         }
+    }
+}
+
+impl XrayProcess {
+    /// Temporary probes have no state to flush.
+    pub async fn kill(mut self) {
+        let _ = self.child.kill().await;
+    }
+
+    async fn wait_for_startup(
+        &mut self,
+        config: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(), ErrorBody> {
+        let deadline = Instant::now() + timeout;
+        let mut pending = self.ready_addrs.clone();
+        // Take stdin before racing Child::wait, which closes any attached input.
+        let stdin = self.child.stdin.take();
+        let setup = async {
+            if let Some(config) = config {
+                let mut input = stdin
+                    .ok_or_else(|| tp_contract::error::internal("Missing probe core stdin"))?;
+                let result = input.write_all(config.as_bytes()).await;
+                drop(input); // Xray reads the JSON through EOF before opening its listeners.
+                if let Err(error) = result {
+                    if error.kind() == std::io::ErrorKind::BrokenPipe {
+                        // Prefer the child's exit code and diagnostics to a broken pipe.
+                        return std::future::pending().await;
+                    }
+                    return Err(ErrorBody::new(
+                        ErrorCode::DatapathUnavailable,
+                        format!("Failed to send probe configuration: {error}"),
+                    ));
+                }
+            }
+            wait_for_listeners(&mut pending).await;
+            Ok(())
+        };
+        self.while_running(tokio::time::timeout_at(deadline, setup), Some(deadline))
+            .await?
+            .map_err(|_| self.not_ready_error(timeout, &pending))?
+    }
+
+    async fn while_running<T>(
+        &mut self,
+        operation: impl std::future::Future<Output = T>,
+        deadline: Option<Instant>,
+    ) -> Result<T, ErrorBody> {
+        let result = tokio::select! {
+            biased;
+            code = self.wait_exit() => return Err(self.startup_error(code?, deadline).await),
+            result = operation => result,
+        };
+        self.ensure_running(deadline).await?;
+        Ok(result)
+    }
+
+    async fn ensure_running(&mut self, deadline: Option<Instant>) -> Result<(), ErrorBody> {
+        if let Some(status) = self.child.try_wait().map_err(|error| {
+            ErrorBody::new(ErrorCode::Io, format!("Cannot check Xray process: {error}"))
+        })? {
+            return Err(self.startup_error(status.code(), deadline).await);
+        }
+        Ok(())
+    }
+
+    async fn startup_error(&mut self, code: Option<i32>, deadline: Option<Instant>) -> ErrorBody {
+        // A descendant can keep the output pipes open after the core exits.
+        let limit = Instant::now() + Duration::from_millis(500);
+        let _ = tokio::time::timeout_at(deadline.map_or(limit, |d| d.min(limit)), async {
+            while self.readers.join_next().await.is_some() {}
+        })
+        .await;
+        self.exited_early_error(code)
+    }
+
+    /// Only a successful wait proves that the child has exited and was reaped.
+    async fn wait_exit(&mut self) -> Result<Option<i32>, ErrorBody> {
+        let status = self.child.wait().await.map_err(|error| {
+            ErrorBody::new(
+                ErrorCode::Io,
+                format!("Cannot wait for Xray (PID {}): {error}", self.pid),
+            )
+        })?;
+        Ok(status.code())
     }
 
     fn recent_tail(&self) -> Vec<String> {
@@ -422,13 +478,13 @@ impl RunningDatapath {
             ErrorCode::CoreExitedEarly,
             format!(
                 "Core exited during startup on {} (exit code {code_text})",
-                self.socks_addr
+                self.ready_addrs[0]
             ),
         )
         .with_detail(serde_json::json!({
             "exit_code": code,
             "pid": self.pid,
-            "socks_addr": self.socks_addr.to_string(),
+            "socks_addr": self.ready_addrs[0].to_string(),
             "recent_output": self.recent_tail(),
         }))
     }
@@ -449,7 +505,7 @@ impl RunningDatapath {
         .with_detail(serde_json::json!({
             "timeout_ms": deadline.as_millis() as u64,
             "pending_addrs": pending_text,
-            "socks_addr": self.socks_addr.to_string(),
+            "socks_addr": self.ready_addrs[0].to_string(),
             "pid": self.pid,
             "recent_output": self.recent_tail(),
         }))
@@ -498,30 +554,26 @@ async fn addr_is_connectable(addr: SocketAddr) -> bool {
     )
 }
 
-fn spawn_reader<R>(
-    reader: R,
+async fn read_output(
+    reader: impl AsyncRead + Unpin,
     stream: &'static str,
-    logs: broadcast::Sender<LogLine>,
+    logs: Option<SessionLogs>,
     recent: Arc<Mutex<VecDeque<String>>>,
-    level: LogLevel,
-) -> tokio::task::JoinHandle<()>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(text)) = lines.next_line().await {
-            if let Ok(mut recent) = recent.lock() {
-                if recent.len() == RECENT_LINES {
-                    recent.pop_front();
-                }
-                recent.push_back(text.clone());
-            }
+) {
+    let mut lines = BufReader::new(reader).lines();
+    while let Ok(Some(text)) = lines.next_line().await {
+        if let Some((sender, level)) = &logs {
             let line = parse_log_line(&text, stream);
-            forward_to_tracing(&line, level);
-            let _ = logs.send(line);
+            forward_to_tracing(&line, *level);
+            let _ = sender.send(line);
         }
-    })
+        if let Ok(mut recent) = recent.lock() {
+            if recent.len() == RECENT_LINES {
+                recent.pop_front();
+            }
+            recent.push_back(text);
+        }
+    }
 }
 
 /// Map a core output line into a contract LogLine.
@@ -725,7 +777,10 @@ mod tests {
             "fake-xray-silent",
             &format!(
                 r#"exec python3 -c '
-import signal, socket, time
+import os, signal, socket, sys, time
+if sys.stdin.read():
+    os.close(1)
+    os.close(2)
 listeners = []
 for port in {ports:?}:
     time.sleep(0.1)
@@ -758,7 +813,7 @@ signal.pause()
         assert!(addr_is_connectable(socks).await);
 
         // A previously ready child can die while the helper is committing routes.
-        dp.child.start_kill().unwrap();
+        dp.process.child.start_kill().unwrap();
         let stalled_commit = std::future::pending::<()>();
         let error = tokio::time::timeout(Duration::from_secs(2), dp.during_startup(stalled_commit))
             .await
@@ -771,6 +826,83 @@ signal.pause()
         );
         dp.stop().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_waits_for_staggered_listeners_even_after_output_eof() {
+        let dir = temp_dir("probe-eof");
+        let (first, second) = free_pair();
+        let (bin, _serial) = silent_core(&dir, &[first, second]);
+        let core = start_probe(
+            &bin,
+            &dir,
+            "{}",
+            vec![first, second],
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(addr_is_connectable(first).await && addr_is_connectable(second).await);
+        let pid = core.pid;
+        // Automatic probes can be cancelled by a session change during a measurement.
+        drop(core);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while process_alive(pid) {
+                tokio::time::sleep(READY_RETRY).await;
+            }
+        })
+        .await
+        .expect("cancelled probe must release its child");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_deadline_covers_stalled_input_and_missing_listeners() {
+        let dir = temp_dir("probe-timeout");
+        let (bin, _serial) = fake_core(&dir, "fake-xray", "exec sleep 60");
+        for config in ["{}".to_owned(), " ".repeat(2 * 1024 * 1024)] {
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                start_probe(
+                    &bin,
+                    &dir,
+                    &config,
+                    vec![free_addr()],
+                    Duration::from_millis(50),
+                ),
+            )
+            .await
+            .expect("startup must be bounded")
+            .err()
+            .expect("probe must time out");
+            assert_eq!(error.code, ErrorCode::DatapathUnavailable);
+            let pid = error.detail.unwrap()["pid"].as_u64().unwrap() as u32;
+            assert!(!process_alive(pid));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn diagnostic_drain_respects_the_remaining_startup_budget() {
+        let _serial = serialize_process_spawning();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo 'malformed config' >&2; exit 23"]);
+        let mut core = launch(cmd, vec![free_addr()], None).unwrap();
+        assert_eq!(core.wait_exit().await.unwrap(), Some(23));
+        while core.readers.join_next().await.is_some() {}
+        // Stand in for a descendant holding an output pipe open after Xray exits.
+        core.readers.spawn(std::future::pending());
+        let error = tokio::time::timeout(
+            Duration::from_millis(300),
+            core.wait_for_startup(None, Duration::from_millis(20)),
+        )
+        .await
+        .expect("diagnostic drain exceeded the startup budget")
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::CoreExitedEarly);
+        let detail = error.detail.unwrap();
+        assert_eq!(detail["exit_code"], 23);
+        assert_eq!(detail["recent_output"][0], "malformed config");
     }
 
     #[tokio::test]
@@ -943,7 +1075,7 @@ signal.pause()
         .unwrap_err();
         assert_eq!(error.code, ErrorCode::Io);
         assert!(error.message.contains("SIGKILL"));
-        assert!(core.exited.is_none());
+        assert_eq!(core.process.child.id(), core.pid());
         core.stop().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }

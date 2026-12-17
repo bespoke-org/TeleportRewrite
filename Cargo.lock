@@ -921,9 +921,9 @@ dependencies = [
 name = "tp-probe"
 version = "0.7.0"
 dependencies = [
- "serde_json",
  "tokio",
  "tp-contract",
+ "tp-datapath",
 ]
 
 [[package]]

@@ -29,7 +29,7 @@ Swift owns presentation and registration. The daemon starts Xray as the user. On
 
 ## Inside the daemon
 
-[Bootstrap](../crates/tp-daemon/src/lib.rs) locks the state directory and finishes any recorded TUN cleanup before accepting clients. A single Tokio task then owns the connection state, Xray child, log forwarding task, statistics and TUN cleanup record. [Probes](../crates/tp-daemon/src/probe.rs) run in a separate process and leave the session alone.
+[Bootstrap](../crates/tp-daemon/src/lib.rs) locks the state directory and finishes any recorded TUN cleanup before accepting clients. A single Tokio task then owns the connection state, Xray child, log forwarding task, statistics and TUN cleanup record. [Probes](../crates/tp-daemon/src/probe.rs) run in a separate process and leave the session alone. Both use [tp-datapath](../crates/tp-datapath/src/lib.rs) to launch Xray and check every required listener independently of log output. Probe configurations go through stdin and probe diagnostics stay out of the session logs.
 
 [IPC handlers](../crates/tp-daemon/src/ipc.rs) send commands over a bounded channel. The session task checks each connect or switch against its current state and saves the selection before acknowledging it. It rejects overlapping starts, except that a switch can change the destination during [tunnel recovery](ipc.md#tunnel-recovery). Clients can still read the latest connection view from a watch channel. Only the internal proxy mode asks the session to sample traffic on a status request.
 

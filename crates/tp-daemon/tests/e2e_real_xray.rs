@@ -604,6 +604,40 @@ async fn list_subscriptions(client: &tp_ipc::Client) -> Vec<SubscriptionView> {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn probe_measures_through_xray_with_logging_disabled() {
+    let (origin, server) = start_origin().await;
+    let port = free_port_pair();
+    let plan = tp_probe::ProbePlan {
+        xray_bin: which::which(xray_bin()).unwrap(),
+        working_dir: temp_dir("probe-quiet"),
+        config_json: serde_json::json!({
+            "log": {"loglevel": "none"},
+            "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks"}],
+            "outbounds": [{"protocol": "freedom"}]
+        })
+        .to_string(),
+        targets: vec![tp_probe::ProbeTarget {
+            node_id: NodeId::new("local"),
+            socks_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+        }],
+    };
+    let mut samples = Vec::new();
+    tp_probe::Prober::new(&format!("http://{origin}/"))
+        .unwrap()
+        .run(&plan, |sample| {
+            samples.push(sample);
+            async {}
+        })
+        .await
+        .unwrap();
+    assert_eq!(samples.len(), 1);
+    assert!(samples[0].ttfb_ms.is_some(), "{samples:?}");
+    server.abort();
+    std::fs::remove_dir(plan.working_dir).unwrap();
+}
+
 /// Send more than a pipe buffer and put the invalid outbound at the end. Xray can report that
 /// protocol only after it has received the whole config and EOF.
 #[tokio::test]

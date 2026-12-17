@@ -13,22 +13,12 @@
 //! to the core on stdin, then send an HTTP GET through the corresponding port.
 //!
 //! The probe leaves the user's active instance and configuration alone.
-//!
-//! # Event-driven readiness
-//!
-//! Try the listener after each line of core output and once more when both streams close.
-//! A core exit or startup timeout produces one failure per target.
-//! The caller bounds the number of simultaneous targets by limiting the batch size.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::process::Stdio;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
 use tp_contract::model::now_ms;
 use tp_contract::model::{NodeId, ProbeResult};
@@ -44,9 +34,6 @@ pub const PROBE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Deadline for temporary core readiness.
 const READY_DEADLINE: Duration = Duration::from_secs(10);
-
-/// Number of recent output lines to retain in failure detail.
-const RECENT_LINES: usize = 20;
 
 /// One node ID and its dedicated local SOCKS port.
 #[derive(Debug, Clone)]
@@ -150,41 +137,29 @@ impl Prober {
                     ),
                 )
             })?;
-        let mut child = spawn_core(plan)?;
-        // One task per output stream turns lines into events. The channel closes when both tasks finish.
-        let (tick_tx, mut ticks) = mpsc::unbounded_channel::<()>();
-        // Retain recent output so a startup failure includes the core's explanation.
-        let recent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let mut readers = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            readers.push(spawn_line_reader(out, tick_tx.clone(), recent.clone()));
+        let core = tp_datapath::start_probe(
+            &plan.xray_bin,
+            &plan.working_dir,
+            &plan.config_json,
+            plan.targets
+                .iter()
+                .map(|target| target.socks_addr)
+                .collect(),
+            READY_DEADLINE,
+        )
+        .await?;
+        let mut tasks = tokio::task::JoinSet::new();
+        for target in &plan.targets {
+            let target = target.clone();
+            let prober = self.clone();
+            tasks.spawn(async move { prober.probe_one(&target).await });
         }
-        if let Some(err) = child.stderr.take() {
-            readers.push(spawn_line_reader(err, tick_tx.clone(), recent.clone()));
-        }
-        drop(tick_tx);
-
-        let ready = wait_until_ready(&mut child, plan, &mut ticks, &recent, READY_DEADLINE).await;
-        if ready.is_ok() {
-            let mut tasks = tokio::task::JoinSet::new();
-            for target in &plan.targets {
-                let target = target.clone();
-                let prober = self.clone();
-                tasks.spawn(async move { prober.probe_one(&target).await });
-            }
-            while let Some(result) = tasks.join_next().await {
-                report(result.expect("probe task panicked")).await;
-            }
+        while let Some(result) = tasks.join_next().await {
+            report(result.expect("probe task panicked")).await;
         }
 
-        // Terminate the temporary instance with SIGKILL. It has no state to flush; sending SIGTERM would
-        // require a libc dependency.
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        for reader in readers {
-            reader.abort();
-        }
-        ready
+        core.kill().await;
+        Ok(())
     }
 
     /// Return one result per node. Preserve failures instead of reporting zero milliseconds.
@@ -355,167 +330,6 @@ async fn before<T>(
     }
 }
 
-fn spawn_core(plan: &ProbePlan) -> Result<Child, ErrorBody> {
-    Command::new(&plan.xray_bin)
-        .args(["run", "-format", "json", "-c", "stdin:"])
-        .current_dir(&plan.working_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // Ensure the temporary instance cannot become an orphan.
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            ErrorBody::new(
-                ErrorCode::DatapathUnavailable,
-                format!("Cannot execute {}: {e}", plan.xray_bin.display()),
-            )
-        })
-}
-
-/// Send the probe config to Xray on stdin and close the pipe. The batch is ready to start
-/// probing once a TCP connection to each local SOCKS port succeeds.
-///
-/// Check the port after sending the config, on each output line, and once when both streams close.
-/// A single deadline covers startup and diagnostic collection.
-async fn wait_until_ready(
-    child: &mut Child,
-    plan: &ProbePlan,
-    ticks: &mut mpsc::UnboundedReceiver<()>,
-    recent: &Arc<Mutex<Vec<String>>>,
-    timeout: Duration,
-) -> Result<(), ErrorBody> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| ErrorBody::new(ErrorCode::Internal, "Missing probe core stdin"))?;
-    let listening = async {
-        let write = stdin.write_all(plan.config_json.as_bytes()).await;
-        drop(stdin); // Xray reads the JSON through EOF before opening its listeners.
-        if let Err(error) = write {
-            if error.kind() == std::io::ErrorKind::BrokenPipe {
-                return None;
-            }
-            return Some(Err(ErrorBody::new(
-                ErrorCode::DatapathUnavailable,
-                format!("Failed to send probe configuration: {error}"),
-            )));
-        }
-        for target in &plan.targets {
-            let addr = target.socks_addr;
-            if !socks_is_connectable(addr).await && !listener_ready_on_output(addr, ticks).await {
-                return None;
-            }
-        }
-        Some(Ok(()))
-    };
-
-    tokio::select! {
-        biased;
-        status = child.wait() => {
-            let status = status.map_err(|e| ErrorBody::new(ErrorCode::DatapathUnavailable, format!("Could not wait for probe core: {e}")))?;
-            let output = drain_recent(ticks, recent, deadline).await;
-            Err(early_exit_error(status.code(), &output))
-        }
-        // A broken stdin pipe or output EOF before readiness yields None. Keep waiting for exit or timeout.
-        Some(result) = listening => result,
-        _ = tokio::time::sleep_until(deadline) => {
-            Err(ErrorBody::new(
-                ErrorCode::DatapathUnavailable,
-                format!("Temporary probe core did not become ready within {timeout:?}"),
-            ).with_detail(serde_json::json!({ "recent_output": recent_snapshot(recent) })))
-        }
-    }
-}
-
-/// After the initial connection fails, each output line and the final EOF trigger a fresh attempt.
-async fn listener_ready_on_output(
-    addr: SocketAddr,
-    ticks: &mut mpsc::UnboundedReceiver<()>,
-) -> bool {
-    loop {
-        let event = ticks.recv().await;
-        if socks_is_connectable(addr).await {
-            return true;
-        }
-        if event.is_none() {
-            return false;
-        }
-    }
-}
-
-/// Emit an event for each line and retain recent output for failure details.
-fn spawn_line_reader<R>(
-    reader: R,
-    ticks: mpsc::UnboundedSender<()>,
-    recent: Arc<Mutex<Vec<String>>>,
-) -> tokio::task::JoinHandle<()>
-where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(mut recent) = recent.lock() {
-                if recent.len() == RECENT_LINES {
-                    recent.remove(0);
-                }
-                recent.push(line);
-            }
-            if ticks.send(()).is_err() {
-                break;
-            }
-        }
-    })
-}
-
-fn recent_snapshot(recent: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
-    match recent.lock() {
-        Ok(lines) => lines.clone(),
-        // A poisoned lock indicates a reader panic. Return no recent lines instead of triggering another
-        // panic (release builds abort).
-        Err(_) => Vec::new(),
-    }
-}
-
-/// After exit, spend at most 500 ms of the remaining startup budget draining the readers.
-///
-/// Process death can precede delivery of the final log line. Draining preserves useful recent_output in the
-/// failure details.
-async fn drain_recent(
-    ticks: &mut mpsc::UnboundedReceiver<()>,
-    recent: &Arc<Mutex<Vec<String>>>,
-    startup_deadline: tokio::time::Instant,
-) -> Vec<String> {
-    let deadline = startup_deadline.min(tokio::time::Instant::now() + Duration::from_millis(500));
-    let _ =
-        tokio::time::timeout_at(deadline, async { while ticks.recv().await.is_some() {} }).await;
-    recent_snapshot(recent)
-}
-
-async fn socks_is_connectable(addr: SocketAddr) -> bool {
-    matches!(
-        tokio::time::timeout(
-            Duration::from_millis(250),
-            tokio::net::TcpStream::connect(addr)
-        )
-        .await,
-        Ok(Ok(_))
-    )
-}
-
-fn early_exit_error(code: Option<i32>, recent: &[String]) -> ErrorBody {
-    let code_text = code
-        .map(|c| c.to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    let message = format!("Temporary probe core exited before readiness (exit code {code_text})");
-    ErrorBody::new(ErrorCode::CoreExitedEarly, message).with_detail(serde_json::json!({
-        "exit_code": code,
-        "recent_output": recent,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,77 +371,6 @@ mod tests {
             let error = prober.run(&plan, |_| async {}).await.unwrap_err();
             assert_eq!(error.code, ErrorCode::DatapathUnavailable);
         }
-    }
-
-    /// A process that stays alive without opening its listener should report a readiness timeout.
-    #[tokio::test]
-    async fn live_probe_core_times_out_as_unavailable() {
-        let plan = probe_plan("/bin/sleep".into());
-        let mut child = Command::new(&plan.xray_bin)
-            .arg("60")
-            .stdin(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let (_sender, mut ticks) = mpsc::unbounded_channel();
-        let recent = Arc::new(Mutex::new(Vec::new()));
-        let error = wait_until_ready(
-            &mut child,
-            &plan,
-            &mut ticks,
-            &recent,
-            Duration::from_millis(20),
-        )
-        .await
-        .unwrap_err();
-        assert!(child.try_wait().unwrap().is_none());
-        child.kill().await.unwrap();
-        assert_eq!(error.code, ErrorCode::DatapathUnavailable);
-    }
-
-    /// Xray can open the port after the first check and then close both streams without a log line.
-    #[tokio::test]
-    async fn output_eof_checks_the_listener_one_last_time() {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let addr = socket.local_addr().unwrap();
-        assert!(!socks_is_connectable(addr).await);
-        let _listener = socket.listen(1).unwrap();
-        let (sender, mut ticks) = mpsc::unbounded_channel();
-        drop(sender);
-        assert!(listener_ready_on_output(addr, &mut ticks).await);
-    }
-
-    /// A descendant can hold an output pipe open after Xray exits. The drain deadline must
-    /// preserve the status we already collected.
-    #[tokio::test]
-    async fn diagnostic_drain_preserves_exit_status_at_the_deadline() {
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "exit 23"])
-            .stdin(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        // Keep the stdin handle for the startup routine while reaping the fixture deterministically.
-        let stdin = child.stdin.take();
-        assert_eq!(child.wait().await.unwrap().code(), Some(23));
-        child.stdin = stdin;
-
-        let (_open_pipe, mut ticks) = mpsc::unbounded_channel();
-        let recent = Arc::new(Mutex::new(vec!["malformed config".to_owned()]));
-        let plan = probe_plan("/bin/sh".into());
-        let error = wait_until_ready(
-            &mut child,
-            &plan,
-            &mut ticks,
-            &recent,
-            Duration::from_millis(20),
-        )
-        .await
-        .unwrap_err();
-        let detail = error.detail.expect("exit details");
-        assert_eq!(detail["exit_code"], 23);
-        assert_eq!(detail["recent_output"][0], "malformed config");
     }
 
     #[test]
