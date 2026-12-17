@@ -84,11 +84,12 @@ static ACTIVE: Mutex<Option<ActiveSession>> = Mutex::new(None);
 ///
 /// Run a read-only route query and propagate failures, such as a missing default route. Guessing an
 /// interface name could bind direct traffic to the wrong interface.
-pub(crate) fn discover_physical() -> Result<crate::model::PhysicalUplink, ErrorBody> {
+pub fn discover_physical() -> Result<crate::model::PhysicalUplink, ErrorBody> {
     route::discover_physical()
 }
 
-pub(crate) fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
+/// Create the interface and save pending routes for commit.
+pub fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
     let mut active = ACTIVE
         .lock()
         .map_err(|_| internal("session lock poisoned"))?;
@@ -175,7 +176,8 @@ pub(crate) fn tun_up(req: &TunRequest) -> Result<TunSession, ErrorBody> {
     Ok(TunSession { id, interface })
 }
 
-pub(crate) fn take_fd(session: &TunSession) -> Result<RawFd, ErrorBody> {
+/// Transfer ownership of the utun descriptor to the helper for SCM_RIGHTS handoff.
+pub fn take_fd(session: &TunSession) -> Result<RawFd, ErrorBody> {
     let mut guard = ACTIVE
         .lock()
         .map_err(|_| internal("session lock poisoned"))?;
@@ -192,7 +194,8 @@ pub(crate) fn take_fd(session: &TunSession) -> Result<RawFd, ErrorBody> {
         .ok_or_else(|| conflict("fd was already handed off"))
 }
 
-pub(crate) fn commit_routes(session: &TunSession) -> Result<(), ErrorBody> {
+/// Install bypass routes, default routes and DNS, in that order.
+pub fn commit_routes(session: &TunSession) -> Result<(), ErrorBody> {
     // Serialize the entire commit with teardown, including a retry from a restarted daemon.
     let guard = ACTIVE
         .lock()
@@ -290,7 +293,8 @@ fn install_routes(
     Ok(())
 }
 
-pub(crate) fn tun_down(session: &TunSession) -> Result<(), ErrorBody> {
+/// Undo the recorded DNS and route changes before releasing the interface.
+pub fn tun_down(session: &TunSession) -> Result<(), ErrorBody> {
     tun_down_in(session, Path::new(DEFAULT_STATE_DIR))
 }
 
@@ -313,7 +317,8 @@ fn tun_down_in(session: &TunSession, dir: &Path) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-pub(crate) fn restore_stale(state_dir: &Path) -> Result<Option<String>, ErrorBody> {
+/// Recover an incomplete session at helper startup.
+pub fn restore_stale(state_dir: &Path) -> Result<Option<String>, ErrorBody> {
     let Some(snap) = snapshot::load(state_dir)? else {
         return Ok(None);
     };
