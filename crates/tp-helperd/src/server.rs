@@ -1,35 +1,14 @@
 //! AF_UNIX server and connection loop.
 //!
-//! # Framing
-//!
-//! `tp_ipc::Server` and `Connection` work with the daemon's `Frame`. The helper has an independently
-//! versioned command set, `tp-helperproto`'s `Request` and `Response`. Both protocols prefix JSON
-//! with a big-endian `u32` length. The helper's Tokio `UnixListener` uses two conventions from
-//! `tp-ipc`:
-//!
-//! 1. Remove a stale socket only after checking its file type. Refuse directories and ordinary files.
-//! 2. A canceled `read_exact` can lose previously read bytes. Keep partial reads in a connection-owned
-//!    [`FrameReader`] so they survive a canceled future.
-//!
-//! # Connection lifecycle
-//!
-//! ```text
-//! accept
-//!   └─ trust::authorize(fd)          verify the peer before processing any command
-//!        ├─ failure → send one Response::Error frame and close
-//!        └─ success → FrameReader + OwnedWriteHalf
-//!             └─ loop: read request → dispatch → write reply → send SCM_RIGHTS for TakeTunFd
-//! ```
-//!
-//! Each accepted connection gets one Tokio task. Requests are infrequent and run one at a time.
-//! This ensures the `TakeTunFd` response frame always precedes its descriptor (see [`crate::fdpass`]).
+//! Authenticate once, then handle one request at a time. Always send the complete
+//! TakeTunFd reply before its descriptor (see [`crate::fdpass`]).
 
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
 use tp_contract::error::{bad_request, internal, ErrorBody, ErrorCode};
@@ -39,9 +18,6 @@ use tp_helperproto::{Request, Response, SessionRef};
 use crate::dispatch::{self, SharedState};
 use crate::fdpass;
 use crate::trust::{self, TrustPolicy};
-
-/// Read chunk size. The 1 MiB MAX_FRAME_BYTES limit applies independently.
-const READ_CHUNK: usize = 8192;
 
 /// Socket file permissions: root:admin, mode 0660.
 /// Permissions filter out non-admin users before SecCode checks. Membership in admin alone does not
@@ -175,15 +151,12 @@ async fn handle_connection(
 }
 
 async fn serve_requests(
-    stream: UnixStream,
+    mut stream: UnixStream,
     created: &mut Option<SessionRef>,
     dispatch: impl Fn(Request) -> Result<dispatch::Outcome, ErrorBody>,
 ) -> Result<(), ErrorBody> {
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = FrameReader::new(read_half);
-
     loop {
-        let request = match reader.next_request().await {
+        let request = match read_request(&mut stream).await {
             Ok(request) => request,
             Err(error) => {
                 // I/O errors end the connection. A malformed frame produces a protocol error
@@ -192,7 +165,7 @@ async fn serve_requests(
                     tracing::debug!(error = %error, "Peer disconnected");
                 } else {
                     tracing::warn!(error = %error, "Invalid helper frame. Closing connection.");
-                    let _ = write_response(&mut write_half, &Response::Error { error }).await;
+                    let _ = write_response(&mut stream, &Response::Error { error }).await;
                 }
                 return Ok(());
             }
@@ -205,9 +178,9 @@ async fn serve_requests(
                     *created = Some(session.clone());
                 }
                 // Send the response frame before its descriptor (see fdpass).
-                write_response(&mut write_half, &outcome.response).await?;
+                write_response(&mut stream, &outcome.response).await?;
                 if let Some(fd) = outcome.fd {
-                    let socket = write_half.as_ref().as_raw_fd();
+                    let socket = stream.as_raw_fd();
                     fdpass::send_fd(socket, fd.as_raw_fd()).map_err(|e| {
                         io_error("Could not send utun descriptor with sendmsg(SCM_RIGHTS)", e)
                     })?;
@@ -217,78 +190,35 @@ async fn serve_requests(
                 // Return a structured error on command failure and keep the connection open for the
                 // next request.
                 tracing::warn!(error = %error, "Command rejected");
-                write_response(&mut write_half, &Response::Error { error }).await?;
+                write_response(&mut stream, &Response::Error { error }).await?;
             }
         }
     }
 }
 
-/// Connection-owned read buffer for cancellation safety.
-/// A select branch may cancel next_request midway through a frame. Store all bytes returned by the
-/// cancellation-safe AsyncReadExt::read directly in the connection buffer to avoid losing framing
-/// on the next call.
-struct FrameReader<R> {
-    reader: R,
-    buffer: Vec<u8>,
-}
-
-impl<R> FrameReader<R>
-where
-    R: AsyncRead + Unpin,
-{
-    fn new(reader: R) -> Self {
-        FrameReader {
-            reader,
-            buffer: Vec::new(),
-        }
-    }
-
-    /// Read the next request. Premature EOF, including a partially received frame, returns an Io
-    /// error.
-    async fn next_request(&mut self) -> Result<Request, ErrorBody> {
-        loop {
-            if let Some(request) = take_request(&mut self.buffer)? {
-                return Ok(request);
-            }
-            let mut chunk = [0_u8; READ_CHUNK];
-            let read = match self.reader.read(&mut chunk).await {
-                Ok(0) => return Err(peer_closed(self.buffer.is_empty())),
-                Ok(read) => read,
-                Err(error) => return Err(io_error("Socket read failed", error)),
-            };
-            self.buffer.extend_from_slice(&chunk[..read]);
-        }
-    }
-}
-
-/// Extract a complete buffered frame or return Ok(None) to read more data.
-/// Reject oversized frames as soon as the length is known to avoid buffering attacker-controlled
-/// sizes.
-fn take_request(buffer: &mut Vec<u8>) -> Result<Option<Request>, ErrorBody> {
-    if buffer.len() < 4 {
-        return Ok(None);
-    }
-    let declared = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
+// Cancelling this loop drops the socket. No other task can resume a partial read.
+async fn read_request(stream: &mut UnixStream) -> Result<Request, ErrorBody> {
+    let mut header = [0; 4];
+    stream
+        .read_exact(&mut header)
+        .await
+        .map_err(|e| io_error("Socket read failed", e))?;
+    let declared = u32::from_be_bytes(header);
     if declared > MAX_FRAME_BYTES {
         return Err(bad_request(format!(
             "Frame declares {declared} bytes, exceeding the {MAX_FRAME_BYTES}-byte limit. Fragmentation is unsupported."
         )));
     }
-    let total = 4 + declared as usize;
-    if buffer.len() < total {
-        return Ok(None);
-    }
-    // decode_request checks the declared length against the actual payload.
-    let request = tp_helperproto::decode_request(&buffer[..total])?;
-    buffer.drain(..total);
-    Ok(Some(request))
+    let mut frame = vec![0; 4 + declared as usize];
+    frame[..4].copy_from_slice(&header);
+    stream
+        .read_exact(&mut frame[4..])
+        .await
+        .map_err(|e| io_error("Socket read failed", e))?;
+    tp_helperproto::decode_request(&frame)
 }
 
-/// Write and flush a length-prefixed JSON response.
-async fn write_response<W>(writer: &mut W, response: &Response) -> Result<(), ErrorBody>
-where
-    W: AsyncWrite + Unpin,
-{
+async fn write_response(writer: &mut UnixStream, response: &Response) -> Result<(), ErrorBody> {
     let bytes = tp_helperproto::encode_response(response)?;
     writer
         .write_all(&bytes)
@@ -341,15 +271,6 @@ fn admin_gid() -> Option<libc::gid_t> {
     }
 }
 
-fn peer_closed(clean: bool) -> ErrorBody {
-    let message = if clean {
-        "Peer closed the connection"
-    } else {
-        "Peer closed the connection before the frame was complete"
-    };
-    ErrorBody::new(ErrorCode::Io, message)
-}
-
 fn io_error(what: impl std::fmt::Display, error: std::io::Error) -> ErrorBody {
     ErrorBody::new(ErrorCode::Io, format!("{what}: {error}"))
 }
@@ -357,6 +278,65 @@ fn io_error(what: impl std::fmt::Display, error: std::io::Error) -> ErrorBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn split_and_consecutive_requests_keep_their_boundaries() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut created = None;
+        let serve = serve_requests(server, &mut created, |request| {
+            assert_eq!(request, Request::Status);
+            Ok(dispatch::Outcome {
+                response: Response::Ok,
+                fd: None,
+            })
+        });
+        let send = async {
+            let frame = tp_helperproto::encode_request(&Request::Status).unwrap();
+            for chunk in [&frame[..2], &frame[2..6], &frame[6..], &frame] {
+                client.write_all(chunk).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            client.shutdown().await.unwrap();
+            let mut replies = Vec::new();
+            client.read_to_end(&mut replies).await.unwrap();
+            assert_eq!(
+                replies,
+                tp_helperproto::encode_response(&Response::Ok)
+                    .unwrap()
+                    .repeat(2)
+            );
+        };
+        let (result, ()) = tokio::join!(serve, send);
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn incomplete_requests_close_silently_and_invalid_frames_get_one_error() {
+        for (frame, incomplete) in [
+            (vec![0, 0], true),
+            (vec![0, 0, 0, 2, b'{'], true),
+            (vec![0, 0, 0, 1, b'{'], false),
+            ((MAX_FRAME_BYTES + 1).to_be_bytes().to_vec(), false),
+        ] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.write_all(&frame).await.unwrap();
+            client.shutdown().await.unwrap();
+            serve_requests(server, &mut None, |_| panic!("unexpected dispatch"))
+                .await
+                .unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            if incomplete {
+                assert!(reply.is_empty());
+            } else {
+                let Response::Error { error } = tp_helperproto::decode_response(&reply).unwrap()
+                else {
+                    panic!("expected invalid request")
+                };
+                assert_eq!(error.code, ErrorCode::InvalidRequest);
+            }
+        }
+    }
 
     /// A failed reply must still leave the connection handler the session ID it needs for cleanup.
     #[tokio::test]
