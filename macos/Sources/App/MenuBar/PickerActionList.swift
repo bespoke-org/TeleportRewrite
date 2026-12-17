@@ -88,16 +88,20 @@ struct PickerActionList: View {
 
 // Intercept secondary clicks before SwiftUI can activate the underlying server button.
 struct SecondaryClick: NSViewRepresentable {
-    let action: () -> Void
+    let frame: CGRect
+    let action: (CGRect) -> Void
     @Environment(\.isEnabled) private var isEnabled
 
     func makeNSView(context: Context) -> ClickView { ClickView() }
     func updateNSView(_ view: ClickView, context: Context) {
+        view.originInScrollView = frame.origin
         view.action = isEnabled ? action : nil
     }
 
     final class ClickView: NSView {
-        var action: (() -> Void)?
+        override var isFlipped: Bool { true }
+        var originInScrollView = CGPoint.zero
+        var action: ((CGRect) -> Void)?
 
         override func hitTest(_ point: NSPoint) -> NSView? {
             guard let event = NSApp.currentEvent,
@@ -108,7 +112,11 @@ struct SecondaryClick: NSViewRepresentable {
         }
 
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-        override func rightMouseDown(with event: NSEvent) { action?() }
-        override func mouseDown(with event: NSEvent) { action?() }
+        override func rightMouseDown(with event: NSEvent) { mouseDown(with: event) }
+        override func mouseDown(with event: NSEvent) {
+            let point = convert(event.locationInWindow, from: nil)
+            let hit = CGRect(x: point.x, y: point.y, width: 1, height: 1)
+            action?(hit.offsetBy(dx: originInScrollView.x, dy: originInScrollView.y))
+        }
     }
 }

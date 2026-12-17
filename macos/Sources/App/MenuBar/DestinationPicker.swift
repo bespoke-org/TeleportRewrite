@@ -198,8 +198,8 @@ private struct DestinationMenu: View {
                                 ) { favouritesFrame = $0 }
                                 .overlay {
                                     if canProbe {
-                                        SecondaryClick {
-                                            show(.favouriteActions, at: favouritesFrame)
+                                        SecondaryClick(frame: favouritesFrame) {
+                                            show(.favouriteActions, at: $0)
                                         }
                                     }
                                 }
@@ -221,7 +221,7 @@ private struct DestinationMenu: View {
                 // Move one popover between rows. Separate popovers compete for dismissal on hover.
                 .popover(
                     isPresented: showingPanel, attachmentAnchor: .rect(.rect(anchor)),
-                    arrowEdge: .trailing
+                    arrowEdge: showingActions ? .bottom : .trailing
                 ) {
                     if case .subscription(let id) = panel {
                         if let source = subscriptions.first(where: { $0.id == id }) {
@@ -475,6 +475,7 @@ private struct PickerRow: View {
     let open: (CGRect) -> Void
     let showActions: (CGRect) -> Void
     @State private var frame = CGRect.zero
+    @State private var buttonFrame = CGRect.zero
     @State private var hovered = false
     private let detailWidth: CGFloat = 46
 
@@ -512,7 +513,7 @@ private struct PickerRow: View {
             if hasActions {
                 // Only hide the glyph. Hiding the menu itself lets a fast click select the server.
                 Button {
-                    showActions(frame)
+                    showActions(buttonFrame)
                 } label: {
                     Group {
                         if hovered {
@@ -524,13 +525,16 @@ private struct PickerRow: View {
                 }
                 .buttonStyle(.plain)
                 .frame(width: 25, height: height)
+                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .scrollView) }) {
+                    buttonFrame = $0
+                }
                 .accessibilityLabel("Actions for \(name)")
                 .padding(.trailing, 12 + detailWidth + 4)
             }
         }
         .modifier(MenuRowHighlight(isPressed: active, foreground: .primary))
         .overlay {
-            if hasActions { SecondaryClick { showActions(frame) } }
+            if hasActions { SecondaryClick(frame: frame, action: showActions) }
         }
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .scrollView)
