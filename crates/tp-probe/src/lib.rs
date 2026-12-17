@@ -73,8 +73,6 @@ pub struct Prober {
     host: String,
     port: u16,
     path: String,
-    /// Original URL for error messages.
-    url: String,
     deadline: Duration,
 }
 
@@ -119,7 +117,6 @@ impl Prober {
             host: host.to_string(),
             port,
             path: path.to_string(),
-            url: url.to_string(),
             deadline: PROBE_DEADLINE,
         })
     }
@@ -127,10 +124,6 @@ impl Prober {
     pub fn with_deadline(mut self, deadline: Duration) -> Self {
         self.deadline = deadline;
         self
-    }
-
-    pub fn target_url(&self) -> &str {
-        &self.url
     }
 
     /// Report each measurement as it finishes. Setup errors apply to the entire batch.
