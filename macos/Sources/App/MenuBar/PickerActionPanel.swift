@@ -20,7 +20,7 @@ struct PickerActionPanel: NSViewRepresentable {
         override var isFlipped: Bool { true }
         var anchor = CGRect.zero
         var content: PickerActionList?
-        private var panel: MenuPanel?
+        private var panel: PickerPanel?
         private var monitor: Any?
 
         override func viewDidMoveToWindow() {
@@ -47,25 +47,20 @@ struct PickerActionPanel: NSViewRepresentable {
             else { return }
             let rect = PickerActionPanel.placement(
                 at: point, size: host.fittingSize, in: screen.visibleFrame)
-            let panel = MenuPanel(
-                contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered, defer: false)
-            panel.isOpaque = false
-            panel.backgroundColor = .clear
-            panel.hasShadow = true
-            panel.contentView = host
-            panel.appearance = window.effectiveAppearance
+            let panel = PickerPanel(frame: rect, host: host, parent: window)
             panel.delegate = self
             self.panel = panel
-            window.addChildWindow(panel, ordered: .above)
             panel.makeKeyAndOrderFront(nil)
             // Clicking outside should dismiss the menu without selecting the server beneath it.
             monitor = NSEvent.addLocalMonitorForEvents(
                 matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
             ) { [weak self] event in
-                guard let self, event.window !== self.panel else { return event }
+                guard let self, let target = event.window, target !== self.panel else {
+                    return event
+                }
+                let inPicker = PickerActionPanel.isPickerWindow(target, owner: self.window)
                 self.content?.dismiss()
-                return event.window === self.window ? nil : event
+                return inPicker ? nil : event
             }
         }
 
@@ -76,17 +71,13 @@ struct PickerActionPanel: NSViewRepresentable {
         func hide() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
-            if let panel {
-                panel.delegate = nil
-                panel.parent?.removeChildWindow(panel)
-                panel.orderOut(nil)
-                self.panel = nil
-            }
+            panel?.hide()
+            panel = nil
         }
     }
 
-    private final class MenuPanel: NSPanel {
-        override var canBecomeKey: Bool { true }
+    static func isPickerWindow(_ target: NSWindow, owner: NSWindow?) -> Bool {
+        target === owner || (owner is PickerPanel && target === owner?.parent)
     }
 
     static func placement(at point: CGPoint, size: CGSize, in screen: CGRect) -> CGRect {
@@ -99,5 +90,27 @@ struct PickerActionPanel: NSViewRepresentable {
             x: max(bounds.minX, min(x, bounds.maxX - size.width)),
             y: max(bounds.minY, min(y, bounds.maxY - size.height)),
             width: size.width, height: size.height)
+    }
+}
+
+final class PickerPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+
+    init(frame: CGRect, host: NSView, parent: NSWindow) {
+        super.init(
+            contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        contentView = host
+        appearance = parent.effectiveAppearance
+        parent.addChildWindow(self, ordered: .above)
+    }
+
+    func hide() {
+        delegate = nil
+        parent?.removeChildWindow(self)
+        orderOut(nil)
     }
 }

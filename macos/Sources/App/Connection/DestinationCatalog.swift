@@ -10,6 +10,7 @@ final class DestinationStore {
     var notice: String?
     private let client: DaemonClient?
     @ObservationIgnored private var request: Task<Void, Never>?
+    @ObservationIgnored private var probesDuringRefresh: [String: ProbeResult] = [:]
     @ObservationIgnored private var isOpen = false
     @ObservationIgnored var onInitialLoad: (() -> Void)?
 
@@ -51,16 +52,21 @@ final class DestinationStore {
     func refresh() {
         guard isOpen || onInitialLoad != nil, let client else { return }
         request?.cancel()
+        probesDuringRefresh.removeAll()
         catalog = .loading(catalog.list)
         request = Task { [weak self] in
-            let result: DestinationCatalog
-            do {
-                result = .loaded(try await client.destinationList())
-            } catch {
-                result = .failed(self?.catalog.list)
-            }
+            let result = try? await client.destinationList()
             guard !Task.isCancelled, let self else { return }
-            catalog = result
+            if var list = result {
+                // Cache reads may predate a manual result delivered during this refresh.
+                for node in list.nodes where probesDuringRefresh[node.id] != nil {
+                    list.probes[node.id] = probesDuringRefresh[node.id]
+                }
+                catalog = .loaded(list)
+            } else {
+                catalog = .failed(catalog.list)
+            }
+            probesDuringRefresh.removeAll()
             request = nil
             let completion = onInitialLoad
             onInitialLoad = nil
@@ -97,6 +103,10 @@ final class DestinationStore {
         checking[result.nodeID] = nil
         guard result.isMeasurement else {
             notice = "Couldn’t check latency for some servers. Try again."
+            return
+        }
+        if request != nil {
+            probesDuringRefresh[result.nodeID] = result
             return
         }
         guard case .loaded(var list) = catalog,

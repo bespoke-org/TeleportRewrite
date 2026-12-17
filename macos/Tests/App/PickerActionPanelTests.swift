@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Testing
 
 @testable import TeleportMenuBar
@@ -7,6 +7,16 @@ import Testing
 struct PickerActionPanelTests {
     private let screen = CGRect(x: -1440, y: 120, width: 1440, height: 900)
     private let size = CGSize(width: 208, height: 80)
+
+    @Test func dismissingActionsConsumesClicksAtBothPickerLevelsOnly() {
+        let picker = NSWindow()
+        let child = PickerPanel(frame: .zero, host: NSView(), parent: picker)
+        defer { child.hide() }
+        #expect(PickerActionPanel.isPickerWindow(picker, owner: picker))
+        #expect(PickerActionPanel.isPickerWindow(picker, owner: child))
+        #expect(PickerActionPanel.isPickerWindow(child, owner: child))
+        #expect(!PickerActionPanel.isPickerWindow(NSWindow(), owner: child))
+    }
 
     @Test func opensBelowAndToTheRightOfTheClick() {
         let click = CGPoint(x: -700, y: 700)

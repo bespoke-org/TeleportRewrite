@@ -29,20 +29,56 @@ struct ConnectionModelTests {
         daemon.savedDestination("oslo")
         try await waitUntil { model.catalog.list != nil }
         let initial = model.catalog
-        let picker = NSHostingView(rootView: DestinationPicker(model: model, rowHeight: 24))
-        picker.frame = NSRect(x: 0, y: 0, width: 280, height: 24)
-        picker.layoutSubtreeIfNeeded()
 
         daemon.savedDestination("oslo")
         await model.portals.load()
-        picker.layoutSubtreeIfNeeded()
         try #require(model.catalog == initial)
 
         daemon.savedDestination("warsaw")
         await model.portals.load()
-        picker.layoutSubtreeIfNeeded()
         daemon.savedDestination("warsaw")
         try await waitUntil { model.catalog.list?.savedNodeID == "warsaw" }
+    }
+
+    @Test(arguments: [false, true])
+    func refreshWithUnchangedMetadataReloadsPickerOnlyOnSuccess(reject: Bool) async throws {
+        let daemon = TestDaemon()
+        daemon.supportsRefresh = true
+        try await daemon.start(snapshot: #""stage":"disconnected""#, reject: reject)
+        let model = ConnectionModel(client: daemon.client)
+        model.panelOpened()
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.catalog.list != nil }
+        daemon.savedDestination("oslo")
+        await model.portals.load()
+        let initial = model.catalog
+        if !reject {
+            daemon.savedDestination("oslo")
+            daemon.savedDestination("warsaw")
+        }
+        await model.refreshSubscription("north")
+        #expect(daemon.commands == ["refresh_subscription"])
+        if reject {
+            #expect(model.catalog == initial)
+            #expect(model.destinations.notice?.contains("private") == false)
+        } else {
+            try await waitUntil { model.catalog.list?.savedNodeID == "warsaw" }
+            #expect(model.destinations.notice == nil)
+        }
+    }
+
+    @Test func manualResultSurvivesOverlappingCatalogRead() async throws {
+        let daemon = TestDaemon()
+        daemon.cachedProbes = #"[{"node_id":"oslo","ttfb_ms":42}]"#
+        daemon.probeEvents = [#"{"node_id":"oslo","ttfb_ms":17}"#]
+        let model = try await openPanel(daemon)
+        let node = try #require(model.catalog.list?.nodes.first)
+        model.destinations.checkLatency([node])
+        model.destinations.refresh()
+        try await waitUntil { model.destinations.checking.isEmpty }
+        daemon.savedDestination("warsaw")
+        try await waitUntil { model.catalog.list?.savedNodeID == "warsaw" }
+        #expect(model.catalog.list?.probes["oslo"]?.label == "17 ms")
     }
 
     @Test func manualChecksMatchSharedEventsAndLeaveSelectionAlone() async throws {

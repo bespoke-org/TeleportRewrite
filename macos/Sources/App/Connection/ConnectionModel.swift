@@ -56,6 +56,7 @@ final class ConnectionModel {
         destinations = DestinationStore(client: client)
         services = BackgroundServices(agent: agent, helper: helper, failure: failure)
         self.confirmationTimeout = confirmationTimeout
+        portals.onChange = { [weak self] in self?.portalsChanged() }
         if connectOnLaunch {
             destinations.onInitialLoad = { [weak self] in
                 guard let self else { return }
@@ -380,14 +381,10 @@ final class ConnectionModel {
     func refreshSubscription(_ id: String) async {
         guard !portals.busy, id != "local" else { return }
         destinations.notice = nil
-        let previous = portals.list
-        let success = await portals.update(.refreshSubscription(id))
-        if !success {
+        if !(await portals.update(.refreshSubscription(id))) {
             destinations.notice = portals.notice ?? "Couldn’t refresh the subscription."
             portals.notice = nil
         }
-        // A metadata-only comparison can miss changed servers with the same count.
-        if previous == nil || previous == portals.list { portalsChanged() }
     }
 
     func portalsChanged() {

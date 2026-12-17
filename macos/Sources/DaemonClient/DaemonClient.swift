@@ -95,25 +95,31 @@ package struct DaemonClient: Sendable {
         _ ids: [String], publish: @escaping @Sendable (ProbeResult) async -> Void
     ) async throws {
         guard !ids.isEmpty else { return }
-        // The daemon serializes batches of eight. Large subscriptions can take minutes.
-        _ = try await open(timeout: .seconds(60 + 2 * ids.count)) { connection, capabilities in
+        let (connection, _) = try await open { connection, capabilities in
             guard capabilities.contains(.probe) else {
                 throw DaemonProtocolError.unsupportedOperation
             }
             guard case .subscribedToProbes = try await request(.subscribeProbes, on: connection),
                 case .accepted = try await request(.probeNodes(ids), on: connection)
             else { throw DaemonProtocolError.unexpectedFrame }
+        }
 
-            var pending = Set(ids)
-            while !pending.isEmpty {
-                try Task.checkCancellation()
-                let frame = try await readFrame(connection)
-                if case .probe(let result) = try frame.subscriptionEvent(),
-                    pending.remove(result.nodeID) != nil
-                {
-                    await publish(result)
+        // Groups run serially. Limit time without progress instead of total subscription size.
+        var pending = Set(ids)
+        while !pending.isEmpty {
+            let result = try await withTimeout(.seconds(120)) { [pending] in
+                while true {
+                    try Task.checkCancellation()
+                    let frame = try await readFrame(connection)
+                    if case .probe(let result) = try frame.subscriptionEvent(),
+                        pending.contains(result.nodeID)
+                    {
+                        return result
+                    }
                 }
             }
+            pending.remove(result.nodeID)
+            await publish(result)
         }
     }
 
@@ -182,19 +188,29 @@ package struct DaemonClient: Sendable {
                 if case .waiting(let error) = state { signal.yield(error) }
             }
         defer { signal.finish() }
-        let result = try await withThrowingTaskGroup(of: Value.self) { group in
-            group.addTask {
-                guard
-                    case .hello(let capabilities) = try await request(
-                        .hello(clientVersion), on: connection)
-                else {
-                    throw DaemonProtocolError.unexpectedFrame
-                }
-                return try await read(connection, capabilities)
+        let result = try await withTimeout(timeout, failures: failures) {
+            guard
+                case .hello(let capabilities) = try await request(
+                    .hello(clientVersion), on: connection)
+            else {
+                throw DaemonProtocolError.unexpectedFrame
             }
-            group.addTask {
-                for await error in failures { throw error }
-                throw CancellationError()
+            return try await read(connection, capabilities)
+        }
+        return (connection, result)
+    }
+
+    private func withTimeout<Value: Sendable>(
+        _ timeout: Duration, failures: AsyncStream<NWError>? = nil,
+        operation: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        try await withThrowingTaskGroup(of: Value.self) { group in
+            group.addTask(operation: operation)
+            if let failures {
+                group.addTask {
+                    for await error in failures { throw error }
+                    throw CancellationError()
+                }
             }
             group.addTask {
                 try await Task.sleep(for: timeout)
@@ -203,7 +219,6 @@ package struct DaemonClient: Sendable {
             defer { group.cancelAll() }
             return try await group.next()!
         }
-        return (connection, result)
     }
 
     private func subscribeAndReadStatus(

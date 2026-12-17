@@ -19,6 +19,7 @@ final class TestDaemon {
     var dropNextHello = false
     var cachedProbes: String?
     var probeEvents: [String]?
+    var supportsRefresh = false
 
     func listen(_ respond: @escaping @Sendable (NetworkConnection<TCP>) async throws -> Void)
         async throws
@@ -53,6 +54,9 @@ final class TestDaemon {
                     if await self?.shouldDropHello() == true { return }
                     var capabilities = await self?.cachedProbes == nil ? "[]" : #"["probe_cache"]"#
                     if await self?.probeEvents != nil { capabilities = #"["probe","probe_cache"]"# }
+                    if await self?.supportsRefresh == true {
+                        capabilities = #"["subscription_fetch"]"#
+                    }
                     payload =
                         #"{"result":"hello","protocol_version":8,"capabilities":\#(capabilities)}"#
                 case "cached_probes":
@@ -94,6 +98,16 @@ final class TestDaemon {
                     var iterator = settings.stream.makeAsyncIterator()
                     if let outcome = await iterator.next() { try await reply(id, outcome: outcome) }
                     continue
+                case "refresh_subscription":
+                    await self?.record(op)
+                    if reject {
+                        try await reply(
+                            id,
+                            outcome:
+                                #"{"status":"error","error":{"code":"io","message":"private"}}"#)
+                        return
+                    }
+                    payload = #"{"result":"ok"}"#
                 case "patch_settings": payload = #"{"result":"ok"}"#
                 case "disconnect", "connect", "switch_node":
                     await self?.record(op)

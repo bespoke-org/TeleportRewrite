@@ -79,10 +79,6 @@ struct DestinationPicker: View {
         }
         .transaction { $0.disablesAnimations = true }
         .onChange(of: isEnabled) { if !isEnabled { browsing = false } }
-        .onChange(of: model.portals.list) { previous, _ in
-            // The picker already loads its own catalog alongside the initial portal list.
-            if previous != nil { model.portalsChanged() }
-        }
         .onDisappear { browsing = false }
     }
 }
@@ -146,6 +142,7 @@ private struct DestinationMenu: View {
     let nodes: [Destination]
     var subscriptions: [DestinationGroups.Subscription] = []
     let selectedID: String?
+    var parentActions: Binding<Bool>?
     let dismiss: () -> Void
     let choose: (String) -> Void
 
@@ -157,8 +154,9 @@ private struct DestinationMenu: View {
     }
 
     @FocusState private var focused: Bool
+    @Environment(\.isEnabled) private var isEnabled
     @State private var panel: Panel?
-    @State private var pointerInside = false
+    @State private var childShowingActions = false
     @State private var favouritesFrame = CGRect.zero
     @State private var anchor = CGRect.zero
     @State private var copiedID: String?
@@ -166,14 +164,8 @@ private struct DestinationMenu: View {
 
     private var canProbe: Bool { list.capabilities.contains(.probe) }
 
-    private var showingSubscription: Binding<Bool> {
-        Binding(
-            get: { panel != nil && !showingActions },
-            set: { if !$0 && !showingActions { panel = nil } }
-        )
-    }
-
     private func show(_ next: Panel, at frame: CGRect) {
+        guard isEnabled else { return }
         anchor = frame
         panel = showingActions && next == panel ? nil : next
     }
@@ -218,6 +210,9 @@ private struct DestinationMenu: View {
                 }
                 // An odd row count keeps both edges on whole rows when centering the selection.
                 .frame(height: CGFloat(min(11, count)) * rowHeight)
+                .onChange(of: favourites.count) {
+                    if case .subscription(let id) = panel { reader.scrollTo(id) }
+                }
                 .onScrollPhaseChange { _, phase in
                     if phase.isScrolling { panel = nil }
                 }
@@ -228,24 +223,20 @@ private struct DestinationMenu: View {
                             self.panel = nil
                         }
                         PickerActionPanel(anchor: anchor, content: list).id(panel)
-                    }
-                }
-                // Move one popover between rows. Separate popovers compete for dismissal on hover.
-                .popover(
-                    isPresented: showingSubscription, attachmentAnchor: .rect(.rect(anchor)),
-                    arrowEdge: .trailing
-                ) {
-                    if case .subscription(let id) = panel {
-                        if let source = subscriptions.first(where: { $0.id == id }) {
+                            .onAppear { parentActions?.wrappedValue = true }
+                            .onDisappear { parentActions?.wrappedValue = false }
+                    } else if case .subscription(let id) = panel,
+                        let source = subscriptions.first(where: { $0.id == id })
+                    {
+                        SubscriptionPanel(anchor: anchor, dismiss: dismiss) {
                             DestinationMenu(
                                 model: model, list: list, title: source.name, nodes: source.nodes,
-                                selectedID: selectedID, dismiss: { panel = nil },
-                                choose: selectFromSubscription
+                                selectedID: selectedID, parentActions: $childShowingActions,
+                                dismiss: { panel = nil },
+                                choose: choose
                             )
-                            .id(id)
-                            // Let a click on the parent’s ellipsis replace its hover-opened list.
-                            .interactiveDismissDisabled(pointerInside)
                         }
+                        .id(id)
                     }
                 }
                 .transaction { $0.disablesAnimations = true }
@@ -265,21 +256,14 @@ private struct DestinationMenu: View {
         }
         .frame(width: 280)
         .pickerPopover()
-        .onHover { pointerInside = $0 }
+        .onChange(of: isEnabled) { if !isEnabled { panel = nil } }
+        .onChange(of: panel) { childShowingActions = false }
+        .onDisappear { panel = nil }
         .onExitCommand(perform: dismiss)
         .task(id: copiedID) {
             guard copiedID != nil else { return }
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
             copiedID = nil
-        }
-    }
-
-    private func selectFromSubscription(_ id: String) {
-        // Closing the parent first makes AppKit animate the child out independently.
-        withAnimation(nil, completionCriteria: .removed) {
-            panel = nil
-        } completion: {
-            choose(id)
         }
     }
 
@@ -310,24 +294,28 @@ private struct DestinationMenu: View {
             } showActions: {
                 show(target, at: $0)
             }
-            .onHover { if $0 && !showingActions { panel = nil } }
+            .onHover { if $0 && !showingActions && !childShowingActions { panel = nil } }
             .id(favouriteSection ? "favourite." + node.id : node.id)
         }
     }
 
     private func subscriptionRow(_ source: DestinationGroups.Subscription) -> some View {
         let checking = source.nodes.contains { model.destinations.checking[$0.id] != nil }
+        let selected = source.nodes.contains { $0.id == selectedID }
         return PickerRow(
-            name: source.name, selected: source.nodes.contains { $0.id == selectedID },
+            name: source.name, selected: selected,
             busy: checking || model.portals.refreshingID == source.id,
             detail: String(source.nodes.count), height: rowHeight,
-            subscription: true, expandOnHover: !showingActions,
+            subscription: true, expandOnHover: !showingActions && !childShowingActions,
             active: panel == .subscription(source.id) || panel == .subscriptionActions(source.id),
-            hasActions: canProbe || canRefresh(source.id)
-        ) { rect in
-            show(.subscription(source.id), at: rect)
-        } showActions: {
-            show(.subscriptionActions(source.id), at: $0)
+            hasActions: canProbe || canRefresh(source.id),
+            open: { show(.subscription(source.id), at: $0) },
+            showActions: { show(.subscriptionActions(source.id), at: $0) }
+        )
+        .onGeometryChange(for: CGRect.self) {
+            $0.frame(in: .scrollView)
+        } action: { rect in
+            if panel == .subscription(source.id) { anchor = rect }
         }
     }
 
@@ -473,40 +461,30 @@ private struct PickerRow: View {
     let showActions: (CGRect) -> Void
     @State private var frame = CGRect.zero
     @State private var buttonFrame = CGRect.zero
+    @State private var detailWidth: CGFloat = 0
     @State private var hovered = false
-    @State private var revealActions = false
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @ViewBuilder private var trailingDetail: some View {
-        let label = copied ? "Copied" : detail
-        let showsDots = hasActions && hovered && revealActions && !copied
-        let hasDetail = label != nil || showsDots
-        if busy {
-            ProgressView().controlSize(.mini).padding(.leading, 6)
-        } else {
-            ZStack {
-                // Keep the title still while the dots replace a measurement or count.
-                if let label {
-                    Text(verbatim: label)
-                        .font(.system(size: 11)).monospacedDigit().fixedSize()
-                        .frame(minWidth: 14, alignment: .trailing)
-                        .opacity(showsDots ? 0 : 1)
-                }
-                if showsDots {
-                    Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold))
-                        .frame(width: label == nil ? 24 : 14).accessibilityHidden(true)
-                        .transition(.opacity)
-                }
+    private let actionWidth: CGFloat = 24
+
+    private var detailOpacity: Double { contrast == .increased ? 1 : 0.5 }
+
+    private var showsDots: Bool {
+        hasActions && hovered && !busy && !copied
+    }
+
+    private var trailingDetail: some View {
+        HStack(spacing: 0) {
+            if busy {
+                ProgressView().controlSize(.mini)
+            } else if let label = copied ? "Copied" : detail {
+                Text(verbatim: label)
+                    .font(.system(size: 11)).monospacedDigit().fixedSize()
+                    .opacity(detailOpacity)
             }
-            .opacity(contrast == .increased ? 1 : 0.5)
-            .transaction(value: showsDots) { transaction in
-                // When the title reclaims the space, lingering dots would overlap it.
-                transaction.animation =
-                    hasDetail && !reduceMotion ? .easeInOut(duration: 0.16) : nil
-            }
-            .padding(.leading, hasDetail ? 6 : 0)
         }
+        .onGeometryChange(for: CGFloat.self, of: \.size.width) { detailWidth = $0 }
     }
 
     var body: some View {
@@ -514,7 +492,7 @@ private struct PickerRow: View {
             Button {
                 open(frame)
             } label: {
-                HStack(spacing: 0) {
+                HStack(spacing: detailWidth > 0 && !showsDots ? 6 : 0) {
                     HStack(spacing: 6) {
                         if subscription {
                             Image(systemName: "chevron.left").font(.caption.weight(.semibold))
@@ -527,6 +505,7 @@ private struct PickerRow: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.trailing, showsDots ? actionWidth : 0)
                     trailingDetail
                 }
                 .padding(.horizontal, 12).frame(height: height).contentShape(.rect)
@@ -539,14 +518,27 @@ private struct PickerRow: View {
                 Button {
                     showActions(buttonFrame)
                 } label: {
-                    Color.clear.frame(width: 36, height: height).contentShape(.rect)
+                    Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold))
+                        .opacity(showsDots ? 1 : 0)
+                        .transaction(value: showsDots) { transaction in
+                            // Clear the dots before the title reclaims their space.
+                            transaction.animation =
+                                showsDots && !reduceMotion ? .easeInOut(duration: 0.16) : nil
+                        }
+                        .opacity(detailOpacity)
+                        .frame(
+                            width: actionWidth, height: height,
+                            alignment: detailWidth == 0 ? .trailing : .center
+                        )
+                        .padding(.trailing, detailWidth)
+                        .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .scrollView) }) {
                     buttonFrame = $0
                 }
                 .accessibilityLabel("Actions for \(name)")
-                .padding(.trailing, 8)
+                .padding(.trailing, 12)
             }
         }
         .modifier(MenuRowHighlight(isPressed: active, foreground: .primary))
@@ -560,13 +552,7 @@ private struct PickerRow: View {
         }
         .onHover {
             hovered = $0
-            if !$0 { revealActions = false }
             if expandOnHover && $0 { open(frame) }
-        }
-        .task(id: hovered && hasActions) {
-            guard hovered && hasActions else { return }
-            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-            revealActions = true
         }
     }
 }
