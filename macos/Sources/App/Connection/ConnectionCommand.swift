@@ -8,15 +8,15 @@ enum ConnectionCommand {
     case confirming(ConnectionChange)
     // These phases wait for a fresh snapshot before deciding what happened.
     case timedOut(ConnectionChange)
-    case lostReply(ConnectionChange)
-    case failedCancel(ConnectionChange, during: ConnectionStage?)
+    case checking(ConnectionChange)
+    case failedCancel(ConnectionChange)
 
     var change: ConnectionChange? {
         switch self {
         case .idle: nil
         case .preparingHelper(let target): .connect(target)
         case .submitting(let change), .confirming(let change), .timedOut(let change),
-            .lostReply(let change):
+            .checking(let change):
             change
         case .failedCancel: .disconnect
         }
@@ -36,15 +36,6 @@ extension ConnectionChange {
         // Only teardown of the old node has a replacement left to cancel.
         if case .switchTo(let target) = self, status.stage == .disconnecting {
             return status.snapshot?.nodeID != target
-        }
-        return false
-    }
-
-    func startsNewInterval(from previous: ConnectionStage?, to stage: ConnectionStage) -> Bool {
-        // Failure cleanup and startup of a replacement each get their own deadline.
-        if previous == .connecting, stage == .disconnecting { return true }
-        if case .switchTo = self, previous == .disconnecting {
-            return stage == .disconnected || stage == .connecting
         }
         return false
     }

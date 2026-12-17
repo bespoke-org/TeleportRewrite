@@ -7,7 +7,7 @@ struct DestinationPicker: View {
     @State private var browsing = false
 
     private var selectedID: String? {
-        model.catalog.list?.selectedID(for: model.status, pendingChange: model.pendingChange)
+        model.catalog.list?.selectedID(for: model.status)
     }
 
     private var reloading: Bool {
