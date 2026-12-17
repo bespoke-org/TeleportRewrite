@@ -1,14 +1,5 @@
 import SwiftUI
 
-extension View {
-    func pickerPopover() -> some View {
-        padding(4)
-            // The side popover has a wider corner curve than the menu bar window.
-            .clipShape(.rect(cornerRadius: 20, style: .continuous).inset(by: 5))
-            .font(.system(size: 13))
-    }
-}
-
 struct PickerAction {
     let title: String
     let icon: String
@@ -23,6 +14,8 @@ struct PickerAction {
     }
 }
 
+/// Custom rows keep the picker's hover treatment and larger symbols. A SwiftUI
+/// Menu sizes its own icons, even when the label requests a larger image scale.
 struct PickerActionList: View {
     let actions: [PickerAction]
     let height: CGFloat
@@ -58,7 +51,7 @@ struct PickerActionList: View {
         }
         .fixedSize()
         .pickerPopover()
-        .glassEffect(.regular, in: .rect(cornerRadius: 16))
+        .glassEffect(.regular, in: .rect(cornerRadius: PickerPanel.actionRadius))
         .focusable()
         .focusEffectDisabled()
         .focused($focused)

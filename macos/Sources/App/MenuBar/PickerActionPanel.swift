@@ -1,5 +1,7 @@
 import SwiftUI
 
+/// Open beside the click without a popover arrow. Keyboard activation uses the
+/// centre of the ellipsis button, so it works even when the pointer is elsewhere.
 struct PickerActionPanel: NSViewRepresentable {
     let anchor: CGRect
     let content: PickerActionList
@@ -51,7 +53,8 @@ struct PickerActionPanel: NSViewRepresentable {
             panel.delegate = self
             self.panel = panel
             panel.makeKeyAndOrderFront(nil)
-            // Clicking outside should dismiss the menu without selecting the server beneath it.
+            // A dismissal click in either picker window could switch an active VPN.
+            // Consume it there and let unrelated windows handle their own clicks.
             monitor = NSEvent.addLocalMonitorForEvents(
                 matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
             ) { [weak self] event in
@@ -90,27 +93,5 @@ struct PickerActionPanel: NSViewRepresentable {
             x: max(bounds.minX, min(x, bounds.maxX - size.width)),
             y: max(bounds.minY, min(y, bounds.maxY - size.height)),
             width: size.width, height: size.height)
-    }
-}
-
-final class PickerPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-
-    init(frame: CGRect, host: NSView, parent: NSWindow) {
-        super.init(
-            contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered, defer: false)
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = true
-        contentView = host
-        appearance = parent.effectiveAppearance
-        parent.addChildWindow(self, ordered: .above)
-    }
-
-    func hide() {
-        delegate = nil
-        parent?.removeChildWindow(self)
-        orderOut(nil)
     }
 }

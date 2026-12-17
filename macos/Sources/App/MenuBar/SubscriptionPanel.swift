@@ -1,6 +1,7 @@
 import SwiftUI
 
-// A native popover moves its entire window when its attachment rectangle changes.
+/// Editing favourites moves the subscription row. A native popover follows it,
+/// moving servers under the pointer. Keep the window still and redraw only the tail.
 struct SubscriptionPanel<Content: View>: NSViewRepresentable {
     let anchor: CGRect
     let dismiss: () -> Void
@@ -129,7 +130,8 @@ nonisolated struct SubscriptionShape: Shape {
         let body = CGRect(
             x: rect.minX + (onLeft ? 0 : Self.depth), y: rect.minY, width: rect.width - Self.depth,
             height: rect.height)
-        let outline = Path(roundedRect: body, cornerRadius: 20, style: .continuous)
+        let outline = Path(
+            roundedRect: body, cornerRadius: PickerPanel.popoverRadius, style: .continuous)
         // Never point at a neighbouring subscription if the anchor moves past a short list.
         guard (0...rect.height).contains(tip) else { return outline }
         let x = onLeft ? body.maxX : body.minX
