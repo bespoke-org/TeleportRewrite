@@ -47,6 +47,11 @@ logs lines="100":
 [group('Quality')]
 test: test-rust test-swift test-integration
 
+# Run the Rust workspace tests and open the HTML coverage report.
+[group('Quality')]
+coverage:
+    cargo llvm-cov --workspace --locked --open
+
 # Test configs and loopback traffic with the bundled Xray on macOS or a standalone Xray.
 [group('Quality')]
 test-xray:
