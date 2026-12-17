@@ -14,7 +14,6 @@ tp-settings.workspace = true
 tp-subs.workspace = true
 tp-xrayconf.workspace = true
 tp-ipc.workspace = true
-tp-nodes.workspace = true
 tp-xray.workspace = true
 tp-helperproto.workspace = true
 which.workspace = true

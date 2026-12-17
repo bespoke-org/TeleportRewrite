@@ -21,7 +21,7 @@ tp ──────────────┘                       │
 | macOS service registration and approval | [Services](../macos/Sources/App/Services/) |
 | Daemon requests, replies and events | [DaemonClient](../macos/Sources/DaemonClient/), [tp-cli](../crates/tp-cli/), tp-contract, tp-ipc, tp-bus |
 | Session ownership and transitions | [Session task](../crates/tp-daemon/src/session/mod.rs), [tp-state](../crates/tp-state/src/lib.rs) |
-| Settings, imported nodes and subscriptions | [Catalog](../crates/tp-daemon/src/catalog.rs), [storage](../crates/tp-daemon/src/storage.rs), tp-settings, tp-nodes, tp-subs |
+| Settings, imported nodes and subscriptions | [Catalog](../crates/tp-daemon/src/catalog.rs), [storage](../crates/tp-daemon/src/storage.rs), tp-settings, tp-subs |
 | Xray configuration, process management, traffic and probes | tp-xrayconf, [tp-xray](../crates/tp-xray/src/) |
 | Privileged operations | tp-helperproto, tp-helperd, tp-macosnet |
 
@@ -37,7 +37,7 @@ Swift owns presentation and registration. The daemon starts Xray as the user. On
 
 The daemon keeps the saved destination in `tp-settings`. The catalog resolves node IDs against the current sources. If a refresh removes the saved destination, its ID stays in settings and the daemon never substitutes another node.
 
-The [catalog](../crates/tp-nodes/src/lib.rs) owns each subscription's nodes and metadata under one lock. It keeps lookup order separate from the subscription list. On startup the local file takes precedence, followed by saved remote subscriptions and manual imports. New sources join the end of the lookup order. Refresh fetches outside the lock, rechecks the subscription ID and saves before exposing the new nodes.
+The [catalog](../crates/tp-daemon/src/catalog/nodes.rs) owns each subscription's nodes and metadata under one lock. It keeps lookup order separate from the subscription list. On startup the local file takes precedence, followed by saved remote subscriptions and manual imports. New sources join the end of the lookup order. Refresh fetches outside the lock, rechecks the subscription ID and saves before exposing the new nodes.
 
 ## Connection rules
 

@@ -7,7 +7,7 @@
 //!
 //! # Responsibilities
 //!
-//! `tp-state` handles state transitions, `tp-nodes` owns the node catalog, `tp-xrayconf` generates
+//! `tp-state` handles state transitions, the daemon owns the node catalog, `tp-xrayconf` generates
 //! configuration, and `tp-xray` runs the core and supplies measurements.
 //! The daemon wires these crates together, translates observed events into state transitions and
 //! publishes the results to subscribers.
@@ -36,13 +36,13 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use catalog::Catalog;
 use tokio::sync::Mutex;
 use tp_bus::Bus;
 use tp_contract::error::{internal, xray_unavailable, ErrorBody, ErrorCode};
 use tp_contract::model::now_ms;
 use tp_contract::model::{LogLevel, LogLine, NoticeSeverity, SettingsPatch, SettingsView};
 use tp_ipc::Server;
-use tp_nodes::Catalog;
 use tp_settings::Settings;
 
 /// Inputs needed to start a daemon instance.

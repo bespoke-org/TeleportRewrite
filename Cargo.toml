@@ -16,7 +16,6 @@ members = [
     "crates/tp-subs",
     "crates/tp-xrayconf",
     "crates/tp-ipc",
-    "crates/tp-nodes",
     "crates/tp-xray",
     "crates/tp-daemon",
     "crates/tp-cli",
@@ -61,7 +60,6 @@ tp-settings = { path = "crates/tp-settings" }
 tp-subs = { path = "crates/tp-subs" }
 tp-xrayconf = { path = "crates/tp-xrayconf" }
 tp-ipc = { path = "crates/tp-ipc" }
-tp-nodes = { path = "crates/tp-nodes" }
 tp-xray = { path = "crates/tp-xray" }
 # macOS helper dependencies (S1/S2): helperd -> helperproto/macosnet -> contract.
 tp-helperproto = { path = "crates/tp-helperproto" }

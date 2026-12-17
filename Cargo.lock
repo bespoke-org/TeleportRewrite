@@ -836,7 +836,6 @@ dependencies = [
  "tp-contract",
  "tp-helperproto",
  "tp-ipc",
- "tp-nodes",
  "tp-settings",
  "tp-state",
  "tp-subs",
@@ -891,17 +890,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tp-contract",
-]
-
-[[package]]
-name = "tp-nodes"
-version = "0.7.0"
-dependencies = [
- "serde",
- "serde_json",
- "tp-contract",
- "tp-subs",
- "tp-xrayconf",
 ]
 
 [[package]]

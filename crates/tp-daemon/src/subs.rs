@@ -27,8 +27,48 @@
 //! server, so CI can run them without public internet access.
 
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
-use tp_contract::model::{SubscriptionId, SubscriptionView};
-use tp_nodes::SubscriptionRecord;
+use tp_contract::model::{SubscriptionId, SubscriptionUsage, SubscriptionView};
+use tp_subs::ParsedNode;
+
+/// Full on-disk subscription record.
+/// The URL may contain tokens. Keep it within the state file, memory and SubscriptionView. Use
+/// redact_url for all logs and errors.
+#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SubscriptionRecord {
+    pub id: String,
+    /// Original user-supplied URL, including any tokens.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announcement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<SubscriptionUsage>,
+    /// Last successful fetch timestamp, or None if a fetch has never succeeded.
+    #[serde(default)]
+    pub fetched_at_ms: Option<u64>,
+    /// Persist fetched nodes so the catalog is available offline after startup.
+    #[serde(default)]
+    pub nodes: Vec<ParsedNode>,
+    /// Most recent fetch error, cleared on success.
+    #[serde(default)]
+    pub last_error: Option<ErrorBody>,
+}
+
+impl SubscriptionRecord {
+    pub fn fetched(id: &SubscriptionId, url: &str, parsed: tp_subs::Subscription) -> Self {
+        Self {
+            id: id.to_string(),
+            url: url.to_owned(),
+            fetched_at_ms: Some(crate::now_ms()),
+            announcement: parsed.announcement,
+            profile_title: parsed.profile_title,
+            usage: parsed.usage,
+            nodes: parsed.nodes,
+            last_error: None,
+        }
+    }
+}
 
 /// Use an absolute path because GUI launches can have a different PATH.
 const CURL_BIN: &str = "/usr/bin/curl";

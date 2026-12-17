@@ -1,16 +1,20 @@
 //! Load and update the catalog and subscription records.
+
+mod nodes;
+
 use crate::storage::{merge_imported, read_records, write_json};
+use crate::subs::SubscriptionRecord;
 use crate::{subs, DaemonConfig, Shared};
+pub(super) use nodes::Catalog;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 use tp_contract::error::{bad_request, not_found, ErrorBody, ErrorCode};
 use tp_contract::model::{LogLevel, NodeId, NoticeSeverity, SubscriptionId};
 use tp_contract::protocol::PortalTarget;
-use tp_nodes::{Catalog, SubscriptionRecord};
 use tp_subs::ParsedNode;
 
 pub(super) async fn load(config: &DaemonConfig) -> Catalog {
-    let mut catalog = Catalog::new();
+    let mut catalog = Catalog::default();
     let mut subscriptions = load_at_startup(&config.subscriptions_path()).await;
     load_subscription(config, &mut subscriptions).await;
     for record in subscriptions {
@@ -58,9 +62,8 @@ impl Shared {
                 .ok_or_else(|| not_found("No saved link for this standalone portal")),
             PortalTarget::Subscription(id) => {
                 let record = catalog
-                    .subscriptions()
-                    .iter()
-                    .find(|record| record.id != "local" && record.id == id.as_str())
+                    .subscription(&id)
+                    .filter(|record| record.id != "local")
                     .ok_or_else(|| not_found("Remote subscription not found"))?;
                 subs::validate_url(&record.url)
             }
@@ -134,9 +137,7 @@ impl Shared {
                 }
                 self.clear_selection_if_last_source(&catalog, &target)
                     .await?;
-                catalog.remove_subscription(id, |records| {
-                    write_json(&self.config.subscriptions_path(), records)
-                })?;
+                catalog.remove_subscription(id, &self.config.subscriptions_path())?;
             }
         }
         Ok(())
@@ -221,16 +222,16 @@ impl Shared {
             .catalog
             .lock()
             .await
-            .subscriptions()
-            .iter()
-            .find(|record| record.id == id.as_str())
+            .subscription(&id)
             .ok_or_else(|| not_found(format!("Subscription {id} does not exist")))?
             .url
             .clone();
         let result = subs::fetch(&url).await;
-        let (node_count, warning) = self.catalog.lock().await.refresh(&id, result, |records| {
-            write_json(&self.config.subscriptions_path(), records)
-        })?;
+        let (node_count, warning) =
+            self.catalog
+                .lock()
+                .await
+                .refresh(&id, result, &self.config.subscriptions_path())?;
         self.report_skipped_profiles(warning).await;
         self.log_daemon(
             LogLevel::Info,
