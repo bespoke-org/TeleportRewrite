@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use tp_bus::Bus;
-use tp_contract::model::{ConnectionView, LogLevel, LogLine, Stage, Topic};
+use tp_contract::model::{ConnectionView, LogLevel, LogLine, NodeId, ProbeResult, Stage, Topic};
 use tp_contract::protocol::Event;
 
 fn log_event(message: &str) -> Event {
@@ -86,7 +86,9 @@ async fn publish_without_subscribers_is_not_an_error() {
 async fn connection_view_updates_even_without_watchers() {
     let bus = Bus::new(4);
     assert_eq!(bus.connection().stage, Stage::Disconnected);
-    bus.set_connection(connected_view(42));
+    bus.publish(Event::State {
+        view: connected_view(42),
+    });
     // Updates must survive the absence of watchers, or connection() returns a stale snapshot.
     assert_eq!(bus.connection(), connected_view(42));
 }
@@ -97,7 +99,9 @@ async fn watch_connection_notifies_on_change() {
     let mut rx = bus.watch_connection();
     assert_eq!(*rx.borrow(), ConnectionView::default());
 
-    bus.set_connection(connected_view(7));
+    bus.publish(Event::State {
+        view: connected_view(7),
+    });
     rx.changed().await.unwrap();
     assert_eq!(*rx.borrow(), connected_view(7));
     assert_eq!(bus.connection(), connected_view(7));
@@ -127,4 +131,77 @@ async fn slow_subscriber_loses_frames_but_keeps_working() {
         Some(Event::Log { line }) => assert_eq!(line.message, "m4"),
         other => panic!("slow subscriber expected the latest frame, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn lag_replaces_queued_states_but_keeps_other_topics_in_order() {
+    let bus = Bus::new(4);
+    let mut mixed = bus.subscribe(&[Topic::State, Topic::Log, Topic::Probe]);
+    let mut probes = bus.subscribe(&[Topic::Probe]);
+    let mut states = bus.subscribe(&[Topic::State]);
+    bus.publish(log_event("dropped"));
+    bus.publish(Event::State {
+        view: connected_view(1),
+    });
+    bus.publish(log_event("first"));
+    bus.publish(Event::State {
+        view: connected_view(2),
+    });
+    let probe = Event::Probe {
+        result: ProbeResult::measured(NodeId::new("one"), 42, 1),
+    };
+    bus.publish(probe.clone());
+
+    let latest = Event::State {
+        view: connected_view(2),
+    };
+    assert_eq!(mixed.recv().await, Some(latest.clone()));
+    assert_eq!(states.recv().await, Some(latest));
+    // A new transition while the retained events drain must still be delivered.
+    let next = Event::State {
+        view: connected_view(3),
+    };
+    assert_eq!(mixed.recv().await, Some(log_event("first")));
+    bus.publish(next.clone());
+    drop(bus);
+    assert_eq!(mixed.recv().await, Some(probe.clone()));
+    assert_eq!(mixed.recv().await, Some(next.clone()));
+    assert_eq!(states.recv().await, Some(next));
+    assert_eq!(states.recv().await, None);
+    assert_eq!(probes.recv().await, Some(probe));
+    assert_eq!(probes.recv().await, None);
+}
+
+#[tokio::test]
+async fn repeated_lag_does_not_starve_retained_events() {
+    let bus = Bus::new(2);
+    let mut stream = bus.subscribe(&[Topic::State, Topic::Log]);
+    let latest = Event::State {
+        view: connected_view(1),
+    };
+    bus.publish(latest.clone());
+    bus.publish(log_event("old"));
+    bus.publish(log_event("retained"));
+    assert_eq!(stream.recv().await, Some(latest));
+
+    // The ring was full when we returned the snapshot, so this causes another overflow.
+    bus.publish(log_event("new"));
+    drop(bus);
+    assert_eq!(stream.recv().await, Some(log_event("retained")));
+    assert_eq!(stream.recv().await, Some(log_event("new")));
+    assert_eq!(stream.recv().await, None);
+}
+
+#[tokio::test]
+async fn log_overflow_does_not_replay_state_from_before_subscription() {
+    let bus = Bus::new(1);
+    bus.publish(Event::State {
+        view: connected_view(1),
+    });
+    let mut stream = bus.subscribe(&[Topic::State, Topic::Log]);
+    bus.publish(log_event("old"));
+    bus.publish(log_event("new"));
+    drop(bus);
+    assert_eq!(stream.recv().await, Some(log_event("new")));
+    assert_eq!(stream.recv().await, None);
 }

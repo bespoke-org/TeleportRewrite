@@ -401,7 +401,6 @@ impl Shared {
     }
 
     fn publish_connection(&self, view: &ConnectionView) {
-        self.bus.set_connection(view.clone());
         self.bus.publish(Event::State { view: view.clone() });
     }
 }

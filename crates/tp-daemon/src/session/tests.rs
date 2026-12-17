@@ -947,3 +947,63 @@ async fn recovery_waits_for_ipv6_even_when_ipv4_already_matches() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn lagged_state_subscriber_recovers_the_current_view() {
+    use tp_contract::model::{Notice, NoticeSeverity, Topic};
+
+    let config = daemon_config("lag");
+    let mut daemon = Daemon::bootstrap_with_helper(config.clone(), &config.state_dir.join("h"))
+        .await
+        .unwrap();
+    std::sync::Arc::get_mut(&mut daemon.shared).unwrap().bus = tp_bus::Bus::new(1);
+    let shared = daemon.shared.clone();
+    let bound = daemon.bind().await.unwrap();
+    let (stop, stopping) = oneshot::channel();
+    let task = tokio::spawn(bound.serve_with_network(stopping, Network::default));
+    let client = Client::connect(&config.socket_path, "test").await.unwrap();
+    let mut events = client.events();
+    client
+        .request(Request::Subscribe {
+            topics: vec![Topic::State, Topic::Notice],
+        })
+        .await
+        .unwrap();
+
+    let connected = ConnectionView {
+        stage: Stage::Connected,
+        mode: Some(RunMode::Tun),
+        node_id: Some(NodeId::new("test")),
+        ..Default::default()
+    };
+    shared.publish_connection(&connected);
+    assert_eq!(
+        timeout(DEADLINE, events.recv()).await.unwrap().unwrap(),
+        Event::State { view: connected }
+    );
+
+    // On the current-thread runtime the notice evicts the disconnect before IPC can read it.
+    let disconnected = ConnectionView::default();
+    let notice = Event::Notice {
+        notice: Notice {
+            severity: NoticeSeverity::Info,
+            code: ErrorCode::Internal,
+            message: "end".into(),
+            at_ms: 1,
+        },
+    };
+    shared.publish_connection(&disconnected);
+    shared.bus.publish(notice.clone());
+
+    let next = timeout(DEADLINE, events.recv()).await.unwrap().unwrap();
+    let status = client.request(Request::Status).await.unwrap();
+    assert_eq!(status, Response::Status(disconnected.clone()));
+    assert_eq!(next, Event::State { view: disconnected });
+    assert_eq!(
+        timeout(DEADLINE, events.recv()).await.unwrap().unwrap(),
+        notice
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    std::fs::remove_dir_all(config.state_dir).unwrap();
+}
