@@ -156,8 +156,12 @@ pub(super) async fn start_probe(
         .current_dir(dir)
         .stdin(Stdio::piped());
     let mut process = launch(cmd, listeners, None)?;
-    if let Err(error) = process.wait_for_startup(Some(config), timeout).await {
+    if let Err(mut error) = process.wait_for_startup(Some(config), timeout).await {
         process.kill().await;
+        // A local child wait failure must not replace cached measurements for the batch.
+        if error.code == ErrorCode::Io {
+            error.code = ErrorCode::DatapathUnavailable;
+        }
         return Err(error);
     }
     Ok(process)
