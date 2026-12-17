@@ -9,7 +9,7 @@ final class ConnectionModel {
     private(set) var lastMessage: ConnectionMessage?
     let services: BackgroundServices
     let portals: PortalStore
-    private let destinations: DestinationStore
+    let destinations: DestinationStore
     private let client: DaemonClient?
     private let confirmationTimeout: Duration
     @ObservationIgnored private var observation: Task<Void, Never>?
@@ -56,6 +56,7 @@ final class ConnectionModel {
         destinations = DestinationStore(client: client)
         services = BackgroundServices(agent: agent, helper: helper, failure: failure)
         self.confirmationTimeout = confirmationTimeout
+        portals.onChange = { [weak self] in self?.portalsChanged() }
         if connectOnLaunch {
             destinations.onInitialLoad = { [weak self] in
                 guard let self else { return }
@@ -385,6 +386,15 @@ final class ConnectionModel {
     }
 
     func panelClosed() { destinations.close() }
+
+    func refreshSubscription(_ id: String) async {
+        guard !portals.busy, id != "local" else { return }
+        destinations.notice = nil
+        if !(await portals.update(.refreshSubscription(id))) {
+            destinations.notice = portals.notice ?? "Couldn’t refresh the subscription."
+            portals.notice = nil
+        }
+    }
 
     func portalsChanged() {
         if case .save = pendingChange {

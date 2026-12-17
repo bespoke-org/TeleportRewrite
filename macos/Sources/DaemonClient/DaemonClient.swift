@@ -91,6 +91,40 @@ package struct DaemonClient: Sendable {
     }
 
     @concurrent
+    package func probe(
+        _ ids: [String], idleTimeout: Duration = .seconds(120),
+        publish: @escaping @Sendable (ProbeResult) async -> Void
+    ) async throws {
+        guard !ids.isEmpty else { return }
+        let (connection, _) = try await open { connection, capabilities in
+            guard capabilities.contains(.probe) else {
+                throw DaemonProtocolError.unsupportedOperation
+            }
+            guard case .subscribedToProbes = try await request(.subscribeProbes, on: connection),
+                case .accepted = try await request(.probeNodes(ids), on: connection)
+            else { throw DaemonProtocolError.unexpectedFrame }
+        }
+
+        // All requests share one queue. Other batches can make progress while ours waits.
+        // Bound the wait for each matching result in case the event stream dropped one.
+        var pending = Set(ids)
+        var lastMatch = ContinuousClock.now
+        while !pending.isEmpty {
+            try Task.checkCancellation()
+            let remaining = Duration.seconds(600) - lastMatch.duration(to: .now)
+            guard remaining > .zero else { throw DaemonProtocolError.timeout }
+            let event = try await withTimeout(min(idleTimeout, remaining)) {
+                try await readFrame(connection).subscriptionEvent()
+            }
+            guard case .probe(let result) = event, pending.remove(result.nodeID) != nil else {
+                continue
+            }
+            await publish(result)
+            lastMatch = .now
+        }
+    }
+
+    @concurrent
     package func shareLink(_ target: PortalTarget) async throws -> String {
         let (_, link) = try await open { connection, capabilities in
             guard capabilities.contains(.portalSharing) else {
@@ -155,28 +189,37 @@ package struct DaemonClient: Sendable {
                 if case .waiting(let error) = state { signal.yield(error) }
             }
         defer { signal.finish() }
-        let result = try await withThrowingTaskGroup(of: Value.self) { group in
-            group.addTask {
-                guard
-                    case .hello(let capabilities) = try await request(
-                        .hello(clientVersion), on: connection)
-                else {
-                    throw DaemonProtocolError.unexpectedFrame
-                }
-                return try await read(connection, capabilities)
+        let result = try await withTimeout(timeout, failures: failures) {
+            guard
+                case .hello(let capabilities) = try await request(
+                    .hello(clientVersion), on: connection)
+            else {
+                throw DaemonProtocolError.unexpectedFrame
             }
-            group.addTask {
-                for await error in failures { throw error }
-                throw CancellationError()
+            return try await read(connection, capabilities)
+        }
+        return (connection, result)
+    }
+
+    private func withTimeout<Value: Sendable>(
+        _ timeout: Duration, failures: AsyncStream<NWError>? = nil,
+        operation: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        try await withThrowingTaskGroup(of: Value.self) { group in
+            group.addTask(operation: operation)
+            if let failures {
+                group.addTask {
+                    for await error in failures { throw error }
+                    throw CancellationError()
+                }
             }
             group.addTask {
                 try await Task.sleep(for: timeout)
-                throw DaemonProtocolError.handshakeTimeout
+                throw DaemonProtocolError.timeout
             }
             defer { group.cancelAll() }
             return try await group.next()!
         }
-        return (connection, result)
     }
 
     private func subscribeAndReadStatus(
@@ -199,8 +242,8 @@ package struct DaemonClient: Sendable {
         try await connection.send(request.frame())
         while true {
             let frame = try await readFrame(connection)
-            if frame.kind == .event, request.id == DaemonRequest.status.id {
-                // Events already delivered before the snapshot are superseded by that snapshot.
+            if frame.kind == .event, request.followsSubscription {
+                // The daemon sends the reply before any events caused by this request.
                 _ = try frame.subscriptionEvent()
                 continue
             }

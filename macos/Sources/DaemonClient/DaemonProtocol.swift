@@ -1,7 +1,7 @@
 import Foundation
 
 package enum DaemonProtocolError: Error {
-    case invalidLength, unexpectedFrame, handshakeTimeout, unsupportedOperation
+    case invalidLength, unexpectedFrame, timeout, unsupportedOperation
 }
 
 struct DaemonRequest: Encodable, Sendable {
@@ -46,6 +46,14 @@ struct DaemonRequest: Encodable, Sendable {
 
     static func listNodes(source: Destination.Source? = nil) -> Self {
         Self(id: 4, request: Body(op: "list_nodes", source: source))
+    }
+
+    static let subscribeProbes = Self(id: 19, request: Body(op: "subscribe", topics: ["probe"]))
+
+    var followsSubscription: Bool { request.op == "probe_nodes" || request.op == "status" }
+
+    static func probeNodes(_ ids: [String]) -> Self {
+        Self(id: 20, request: Body(op: "probe_nodes", nodeIDs: ids))
     }
 
     static func cachedProbes(_ ids: [String]) -> Self {
@@ -121,7 +129,7 @@ struct IncomingFrame: Decodable {
 
     enum Reply: Decodable {
         case hello(Set<PortalCapability>)
-        case subscribed
+        case subscribed, subscribedToProbes
         case status(ConnectionSnapshot)
         case nodes([Destination])
         case probes([ProbeResult])
@@ -148,6 +156,9 @@ struct IncomingFrame: Decodable {
             case "subscribed"
             where try values.decode([String].self, forKey: .topics).contains("state"):
                 self = .subscribed
+            case "subscribed"
+            where try values.decode([String].self, forKey: .topics).contains("probe"):
+                self = .subscribedToProbes
             case "status":
                 self = .status(try ConnectionSnapshot(from: decoder))
             case "probes": self = .probes(try values.decode([ProbeResult].self, forKey: .results))
@@ -174,16 +185,19 @@ struct IncomingFrame: Decodable {
 
     enum Event: Decodable {
         case state(ConnectionSnapshot)
+        case probe(ProbeResult)
         case errorNotice
         case other
 
-        private enum Keys: CodingKey { case event, view, notice, severity }
+        private enum Keys: CodingKey { case event, view, notice, severity, result }
 
         init(from decoder: Decoder) throws {
             let fields = try decoder.container(keyedBy: Keys.self)
             switch try fields.decode(String.self, forKey: .event) {
             case "state":
                 self = .state(try fields.decode(ConnectionSnapshot.self, forKey: .view))
+            case "probe":
+                self = .probe(try fields.decode(ProbeResult.self, forKey: .result))
             case "notice":
                 let notice = try fields.nestedContainer(keyedBy: Keys.self, forKey: .notice)
                 self =

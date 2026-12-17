@@ -32,7 +32,12 @@ struct MenuBarView: View {
             }
 
             if let message = model.connectionMessage {
-                messageRow(message)
+                messageRow(
+                    message,
+                    dismiss: message == model.lastMessage
+                        ? { @MainActor in model.dismissMessage() } : nil)
+            } else if let notice = model.destinations.notice {
+                messageRow(.text(notice)) { model.destinations.notice = nil }
             }
 
             Divider()
@@ -94,21 +99,20 @@ struct MenuBarView: View {
         .frame(height: 58)
     }
 
-    private func messageRow(_ message: ConnectionMessage) -> some View {
+    private func messageRow(_ message: ConnectionMessage, dismiss: (@MainActor () -> Void)?)
+        -> some View
+    {
         HStack(alignment: .top) {
             messageView(message)
                 .buttonStyle(.link)
                 .font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
-            if message == model.lastMessage {
-                Button(
-                    "Dismiss Message", systemImage: "xmark.circle.fill",
-                    action: model.dismissMessage
-                )
-                .labelStyle(.iconOnly)
-                .buttonStyle(.plain)
-                .help("Dismiss this message")
+            if let dismiss {
+                Button("Dismiss Message", systemImage: "xmark.circle.fill", action: dismiss)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .help("Dismiss this message")
             }
         }
         .padding(.horizontal, 12)

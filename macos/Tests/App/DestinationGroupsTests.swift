@@ -144,6 +144,59 @@ struct DestinationGroupsTests {
         #expect(store.notice?.contains("private") == false)
     }
 
+    @Test func favouritesPersistInAddedOrderAndResolveOnlyCurrentDestinations() throws {
+        let suite = "FavouriteTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = PortalStore(client: nil, defaults: defaults)
+        let home = Destination(id: "home", name: "Original")
+        let west = Destination(id: "west", name: "West", source: .subscription("s"))
+        store.rename(home.nameKey, to: "Work")
+        store.rename(west.nameKey, to: "Old standalone name")
+        for id in ["west", "gone", "home"] { store.toggleFavourite(id) }
+        let restored = PortalStore(client: nil, defaults: defaults)
+        let list = DestinationList(nodes: [home, west], savedNodeID: west.id)
+        let groups = DestinationGroups(
+            list, names: restored.names, favouriteIDs: restored.favouriteIDs)
+        #expect(groups.favourites.map(\.name) == ["West", "Work"])
+        #expect(DestinationGroups(list, favouriteIDs: ["west", "west"]).favourites == [west])
+        #expect(groups.standalone.map(\.id) == ["home"])
+        #expect(groups.subscriptions.first?.nodes == [west])
+        restored.toggleFavourite(west.id)
+        let fresh = PortalStore(client: nil, defaults: defaults)
+        #expect(fresh.favouriteIDs == ["gone", "home"])
+        #expect(list.validSavedNodeID == west.id)
+        #expect(DestinationGroups(list, favouriteIDs: ["gone"]).favourites.isEmpty)
+    }
+
+    @Test(arguments: [
+        "relay.example:443", "localhost:1", "relay.example.:8443", "192.0.2.1:65535",
+        "[2001:db8::1]:443", "пример.example:443", "xn--e1afmkfd.example:443",
+    ])
+    func copyAddressPreservesServerEndpoints(_ address: String) {
+        let node = Destination(id: "n", name: "Oslo", protocol: "vless", endpoint: address)
+        #expect(node.copyableAddress == address)
+    }
+
+    @Test(arguments: [
+        "", "relay.example", ":443", "relay.example:0", "relay.example:65536",
+        "relay.example:443/path", "relay.example/path:443", "user@relay.example:443",
+        "one.example\ntwo.example:443", "one.example\u{0}two.example:443", "bad host:443",
+        "relay.example:443?x", "relay.example:443#x", "one%0Atwo.example:443",
+        "bad..example:443", "-bad.example:443", "999.0.2.1:443", "[bad]:443", "2001:db8::1:443",
+    ])
+    func copyAddressRejectsMalformedEndpoints(_ address: String) {
+        let node = Destination(id: "n", name: "Oslo", protocol: "vless", endpoint: address)
+        #expect(node.copyableAddress == nil)
+    }
+
+    @Test func copyAddressRequiresASingleEndpoint() {
+        #expect(Destination(id: "n", name: "Oslo").copyableAddress == nil)
+        let group = Destination(
+            id: "b", name: "Group", protocol: "balancer", endpoint: "relay.example:443")
+        #expect(group.copyableAddress == nil)
+    }
+
     @Test func protocolsDistinguishMatchingNamesAndEndpoints() {
         let a = Destination(id: "a", name: "Home", protocol: "vless", endpoint: "relay.example:443")
         let b = Destination(

@@ -125,10 +125,24 @@ package struct Destination: Identifiable, Equatable, Decodable, Sendable {
 package struct ProbeResult: Equatable, Decodable, Sendable {
     package let nodeID: String
     package let milliseconds: UInt32?
+    private let error: Failure?
+
+    private struct Failure: Decodable, Equatable, Sendable {
+        let code: String
+    }
+
+    // Local failures and obsolete configurations are not cached by the daemon.
+    package var isMeasurement: Bool {
+        switch error?.code {
+        case "datapath_unavailable", "conflict", "not_found": false
+        default: true
+        }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case nodeID = "node_id"
         case milliseconds = "ttfb_ms"
+        case error
     }
 }
 
@@ -194,6 +208,7 @@ extension PortalSubscription {
 }
 
 package enum PortalCapability: String, Sendable {
+    case probe
     case probeCache = "probe_cache"
     case nodeImport = "node_import"
     case subscriptions

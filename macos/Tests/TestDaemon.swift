@@ -18,6 +18,17 @@ final class TestDaemon {
     private(set) var commands: [String] = []
     var dropNextHello = false
     var cachedProbes: String?
+    var probeEvents: [String]?
+    var probeEventInterval: Duration = .zero
+    var supportsRefresh = false
+
+    private var capabilities: String {
+        var names: [String] = []
+        if cachedProbes != nil || probeEvents != nil { names.append(#""probe_cache""#) }
+        if probeEvents != nil { names.append(#""probe""#) }
+        if supportsRefresh { names.append(#""subscription_fetch""#) }
+        return names.joined(separator: ",")
+    }
 
     func listen(_ respond: @escaping @Sendable (NetworkConnection<TCP>) async throws -> Void)
         async throws
@@ -44,17 +55,41 @@ final class TestDaemon {
                 try await connection.send(
                     wireFrame(#"{"kind":"response","id":\#(id),"outcome":\#(outcome)}"#))
             }
+            func waitForAcknowledgement() async -> Bool {
+                guard holdAcknowledgement else { return true }
+                var iterator = acknowledgements.stream.makeAsyncIterator()
+                return await iterator.next() != nil
+            }
             while true {
                 let (id, op) = try await readTestRequest(connection)
                 let payload: String
                 switch op {
                 case "hello":
                     if await self?.shouldDropHello() == true { return }
-                    let capabilities = await self?.cachedProbes == nil ? "[]" : #"["probe_cache"]"#
+                    let capabilities = await self?.capabilities ?? ""
                     payload =
-                        #"{"result":"hello","protocol_version":8,"capabilities":\#(capabilities)}"#
+                        #"{"result":"hello","protocol_version":8,"capabilities":[\#(capabilities)]}"#
                 case "cached_probes":
                     payload = #"{"result":"probes","results":\#(await self?.cachedProbes ?? "[]")}"#
+                case "subscribe" where id == DaemonRequest.subscribeProbes.id:
+                    payload = #"{"result":"subscribed","topics":["probe"]}"#
+                case "probe_nodes":
+                    await self?.record(op)
+                    func event(_ result: String) -> Data {
+                        wireFrame(
+                            #"{"kind":"event","event":{"event":"probe","result":\#(result)}}"#)
+                    }
+                    try await connection.send(event(#"{"node_id":"oslo","ttfb_ms":999}"#))
+                    try await reply(
+                        id, outcome: #"{"status":"ok","response":{"result":"accepted"}}"#)
+                    guard await waitForAcknowledgement() else { return }
+                    let interval = await self?.probeEventInterval ?? .zero
+                    for result in await self?.probeEvents ?? [] {
+                        if interval > .zero { try await Task.sleep(for: interval) }
+                        try await connection.send(event(result))
+                    }
+                    try await connection.send(Data(), endOfStream: true)
+                    return
                 case "subscribe": payload = #"{"result":"subscribed","topics":["state","notice"]}"#
                 case "status":
                     guard let (status, stream) = await self?.beginObservation() else { return }
@@ -76,6 +111,16 @@ final class TestDaemon {
                     var iterator = settings.stream.makeAsyncIterator()
                     if let outcome = await iterator.next() { try await reply(id, outcome: outcome) }
                     continue
+                case "refresh_subscription":
+                    await self?.record(op)
+                    if reject {
+                        try await reply(
+                            id,
+                            outcome:
+                                #"{"status":"error","error":{"code":"io","message":"private"}}"#)
+                        return
+                    }
+                    payload = #"{"result":"ok"}"#
                 case "patch_settings": payload = #"{"result":"ok"}"#
                 case "disconnect", "connect", "switch_node":
                     await self?.record(op)
@@ -90,10 +135,7 @@ final class TestDaemon {
                         )
                         return
                     }
-                    if holdAcknowledgement {
-                        var iterator = acknowledgements.stream.makeAsyncIterator()
-                        guard await iterator.next() != nil else { return }
-                    }
+                    guard await waitForAcknowledgement() else { return }
                     payload = #"{"result":"accepted"}"#
                 default:
                     Issue.record("Unexpected request: \(op)")

@@ -29,20 +29,107 @@ struct ConnectionModelTests {
         daemon.savedDestination("oslo")
         try await waitUntil { model.catalog.list != nil }
         let initial = model.catalog
-        let picker = NSHostingView(rootView: DestinationPicker(model: model, rowHeight: 24))
-        picker.frame = NSRect(x: 0, y: 0, width: 280, height: 24)
-        picker.layoutSubtreeIfNeeded()
 
         daemon.savedDestination("oslo")
         await model.portals.load()
-        picker.layoutSubtreeIfNeeded()
         try #require(model.catalog == initial)
 
         daemon.savedDestination("warsaw")
         await model.portals.load()
-        picker.layoutSubtreeIfNeeded()
         daemon.savedDestination("warsaw")
         try await waitUntil { model.catalog.list?.savedNodeID == "warsaw" }
+    }
+
+    @Test(arguments: [false, true])
+    func refreshWithUnchangedMetadataReloadsPickerOnlyOnSuccess(reject: Bool) async throws {
+        let daemon = TestDaemon()
+        daemon.supportsRefresh = true
+        try await daemon.start(snapshot: #""stage":"disconnected""#, reject: reject)
+        let model = ConnectionModel(client: daemon.client)
+        model.panelOpened()
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.catalog.list != nil }
+        daemon.savedDestination("oslo")
+        await model.portals.load()
+        let initial = model.catalog
+        if !reject {
+            daemon.savedDestination("oslo")
+            daemon.savedDestination("warsaw")
+        }
+        await model.refreshSubscription("north")
+        #expect(daemon.commands == ["refresh_subscription"])
+        if reject {
+            #expect(model.catalog == initial)
+            #expect(model.destinations.notice?.contains("private") == false)
+        } else {
+            try await waitUntil { model.catalog.list?.savedNodeID == "warsaw" }
+            #expect(model.destinations.notice == nil)
+        }
+    }
+
+    @Test func manualResultSurvivesOverlappingSubscriptionRefresh() async throws {
+        let daemon = TestDaemon()
+        daemon.cachedProbes = #"[{"node_id":"oslo","ttfb_ms":42}]"#
+        daemon.probeEvents = [#"{"node_id":"oslo","ttfb_ms":17}"#]
+        daemon.supportsRefresh = true
+        let model = try await openPanel(daemon, holdAcknowledgement: true)
+        let node = try #require(model.catalog.list?.nodes.first)
+        #expect(model.catalog.list?.probes[node.id]?.label == "42 ms")
+        model.destinations.checkLatency([node])
+        try await waitUntil { daemon.commands == ["probe_nodes"] }
+        daemon.savedDestination("oslo")
+        await model.refreshSubscription("north")
+        #expect(daemon.commands == ["probe_nodes", "refresh_subscription"])
+        daemon.acknowledge()
+        try await waitUntil { model.destinations.checking.isEmpty }
+        daemon.savedDestination("warsaw")
+        try await waitUntil { model.catalog.list?.savedNodeID == "warsaw" }
+        #expect(model.catalog.list?.probes["oslo"]?.label == "17 ms")
+    }
+
+    @Test func manualChecksMatchSharedEventsAndLeaveSelectionAlone() async throws {
+        let daemon = TestDaemon()
+        daemon.probeEvents = [
+            #"{"node_id":"foreign","ttfb_ms":17}"#,
+            #"{"node_id":"warsaw","ttfb_ms":38}"#,
+            #"{"node_id":"warsaw","ttfb_ms":39}"#,
+            #"{"node_id":"oslo","error":{"code":"io","message":"timeout"}}"#,
+        ]
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let model = ConnectionModel(client: daemon.client)
+        model.panelOpened()
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.catalog.list != nil }
+        let nodes = try #require(model.catalog.list?.nodes)
+        model.destinations.checkLatency(nodes)
+        model.destinations.checkLatency(nodes)
+        #expect(model.destinations.checking.count == 2)
+        try await waitUntil { model.destinations.checking.isEmpty }
+        let list = try #require(model.catalog.list)
+        #expect(list.probes["oslo"]?.label == "Failed")
+        #expect(list.probes["warsaw"]?.label == "38 ms")
+        #expect(list.probes.count == 2)
+        #expect(list.savedNodeID == "oslo")
+        #expect(daemon.commands == ["probe_nodes"])
+        #expect(model.destinations.notice == nil)
+    }
+
+    @Test func failedManualCheckLeavesPreviousResultAndClearsUnfinishedRows() async throws {
+        let daemon = TestDaemon()
+        daemon.cachedProbes = #"[{"node_id":"oslo","ttfb_ms":42}]"#
+        daemon.probeEvents = [
+            #"{"node_id":"oslo","error":{"code":"datapath_unavailable","message":"private"}}"#
+        ]
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let model = ConnectionModel(client: daemon.client)
+        model.panelOpened()
+        daemon.savedDestination("oslo")
+        try await waitUntil { model.catalog.list != nil }
+        model.destinations.checkLatency(try #require(model.catalog.list?.nodes))
+        try await waitUntil { model.destinations.checking.isEmpty }
+        #expect(model.catalog.list?.probes["oslo"]?.label == "42 ms")
+        #expect(model.destinations.notice?.contains("private") == false)
+        #expect(daemon.commands == ["probe_nodes"])
     }
 
     @Test func pickerReadsCachedMeasurementsOnEachOpen() async throws {

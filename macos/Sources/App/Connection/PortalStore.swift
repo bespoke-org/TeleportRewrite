@@ -7,15 +7,28 @@ import Observation
 final class PortalStore {
     private let client: DaemonClient?
     private let defaults: UserDefaults
+    private(set) var favouriteIDs: [String]
+    private(set) var refreshingID: String?
     private(set) var names: [String: String]
     private(set) var list: DestinationList?
     private(set) var busy = false
+    @ObservationIgnored var onChange: (() -> Void)?
     var notice: String?
 
     init(client: DaemonClient?, defaults: UserDefaults = .standard) {
         self.client = client
         self.defaults = defaults
+        favouriteIDs = defaults.stringArray(forKey: "favouriteDestinationIDs") ?? []
         names = defaults.dictionary(forKey: "portalNames") as? [String: String] ?? [:]
+    }
+
+    func toggleFavourite(_ id: String) {
+        if favouriteIDs.contains(id) {
+            favouriteIDs.removeAll { $0 == id }
+        } else {
+            favouriteIDs.append(id)
+        }
+        defaults.set(favouriteIDs, forKey: "favouriteDestinationIDs")
     }
 
     // The original name participates in the node ID. A display name must never change selection.
@@ -36,10 +49,11 @@ final class PortalStore {
         guard !busy, let client else { return }
         busy = true
         defer { busy = false }
-        await reload(using: client)
+        await reload(using: client, afterChange: false)
     }
 
-    private func reload(using client: DaemonClient) async {
+    private func reload(using client: DaemonClient, afterChange: Bool) async {
+        let previous = list
         do {
             list = try await client.destinationList(forManagement: true)
         } catch {
@@ -48,13 +62,19 @@ final class PortalStore {
                 notice = "Couldn’t reload portals. Reopen Portals to try again."
             }
         }
+        // A refresh can replace servers without changing any subscription metadata.
+        if afterChange || (previous != nil && previous != list) { onChange?() }
     }
 
     @discardableResult
     func update(_ change: PortalChange, name: String = "") async -> Bool {
         guard !busy, let client else { return false }
         busy = true
-        defer { busy = false }
+        if case .refreshSubscription(let id) = change { refreshingID = id }
+        defer {
+            busy = false
+            refreshingID = nil
+        }
         do {
             switch try await client.updatePortals(change) {
             case .nodesImported(let ids) where ids.isEmpty:
@@ -71,7 +91,7 @@ final class PortalStore {
             case .nodeDeleted(let id): rename(Destination.nameKey(id), to: "")
             case .subscriptionDeleted(let id): rename(PortalSubscription.nameKey(id), to: "")
             }
-            await reload(using: client)
+            await reload(using: client, afterChange: true)
             return true
         } catch DaemonProtocolError.unsupportedOperation {
             notice = "Update Teleport’s background service to use this action."
@@ -79,7 +99,7 @@ final class PortalStore {
             // Provider diagnostics can contain credentials. Keep them out of alerts.
             if failure.code == .notFound {
                 notice = "This item is no longer available."
-                await reload(using: client)
+                await reload(using: client, afterChange: true)
                 return false
             }
             switch change {
@@ -95,11 +115,11 @@ final class PortalStore {
                     ? "Switch destinations or disconnect before deleting this item."
                     : "Couldn’t delete this item. Try again."
                 // The selection may have been cleared before the catalog write failed.
-                await reload(using: client)
+                await reload(using: client, afterChange: true)
             }
         } catch {
             notice = "Couldn’t confirm the change. Check the list before trying again."
-            await reload(using: client)
+            await reload(using: client, afterChange: true)
         }
         return false
     }
