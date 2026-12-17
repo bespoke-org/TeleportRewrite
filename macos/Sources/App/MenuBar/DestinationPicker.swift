@@ -272,7 +272,7 @@ private struct DestinationMenu: View {
                     model.portals.toggleFavourite(node.id)
                 }
                 if canProbe {
-                    Button("Check Latency", systemImage: "arrow.clockwise") {
+                    Button("Check Latency", systemImage: "speedometer") {
                         model.destinations.checkLatency([node])
                     }.disabled(checking)
                 }
@@ -294,7 +294,7 @@ private struct DestinationMenu: View {
 
     @ViewBuilder private func checkAll(_ servers: [Destination]) -> some View {
         if canProbe {
-            Button("Check All Latencies", systemImage: "arrow.clockwise") {
+            Button("Check All Latencies", systemImage: "speedometer") {
                 model.destinations.checkLatency(servers)
             }
             .disabled(servers.allSatisfy { model.destinations.checking[$0.id] != nil })
