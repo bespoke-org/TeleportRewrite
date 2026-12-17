@@ -207,16 +207,15 @@ impl Prober {
         );
         // Start timing when sending the request, including the local write in the elapsed time.
         let started = Instant::now();
-        write_before(
+        before(
             deadline,
-            &mut stream,
-            request.as_bytes(),
             "send probe request",
+            stream.write_all(request.as_bytes()),
         )
         .await?;
 
         let mut buf = [0u8; 64];
-        let n = read_before(deadline, &mut stream, &mut buf, "await first byte").await?;
+        let n = before(deadline, "await first byte", stream.read(&mut buf)).await?;
         if n == 0 {
             return Err(ErrorBody::new(
                 ErrorCode::Io,
@@ -255,19 +254,17 @@ async fn socks5_connect(
     let _ = stream.set_nodelay(true);
 
     // 1) Offer only the no-authentication method.
-    write_before(
+    before(
         deadline,
-        &mut stream,
-        &[0x05, 0x01, 0x00],
         "SOCKS5 negotiation",
+        stream.write_all(&[0x05, 0x01, 0x00]),
     )
     .await?;
     let mut greeting = [0u8; 2];
-    read_exact_before(
+    before(
         deadline,
-        &mut stream,
-        &mut greeting,
         "SOCKS5 negotiation response",
+        stream.read_exact(&mut greeting),
     )
     .await?;
     if greeting[0] != 0x05 {
@@ -308,93 +305,53 @@ async fn socks5_connect(
         req.extend_from_slice(trimmed.as_bytes());
     }
     req.extend_from_slice(&port.to_be_bytes());
-    write_before(deadline, &mut stream, &req, "SOCKS5 CONNECT request").await?;
+    before(deadline, "SOCKS5 CONNECT request", stream.write_all(&req)).await?;
 
     // 3) Read the reply and discard BND.ADDR and BND.PORT using the length for ATYP.
     let mut head = [0u8; 4];
-    read_exact_before(deadline, &mut stream, &mut head, "SOCKS5 reply").await?;
+    before(deadline, "SOCKS5 reply", stream.read_exact(&mut head)).await?;
     if head[1] != 0x00 {
         return Err(ErrorBody::new(
             ErrorCode::Io,
             format!("SOCKS5 CONNECT refused (reply={})", head[1]),
         ));
     }
-    match head[3] {
-        0x01 => skip_before(deadline, &mut stream, 4 + 2, "SOCKS5 reply").await?,
-        0x04 => skip_before(deadline, &mut stream, 16 + 2, "SOCKS5 reply").await?,
-        0x03 => {
-            let mut len = [0u8; 1];
-            read_exact_before(deadline, &mut stream, &mut len, "SOCKS5 reply").await?;
-            skip_before(deadline, &mut stream, len[0] as usize + 2, "SOCKS5 reply").await?;
-        }
+    let len = match head[3] {
+        0x01 => 4,
+        0x04 => 16,
+        0x03 => before(deadline, "SOCKS5 reply", stream.read_u8()).await? as usize,
         other => {
             return Err(ErrorBody::new(
                 ErrorCode::Io,
                 format!("SOCKS5 returned unknown address type {other}"),
             ))
         }
-    }
+    };
+    let mut address = [0; 255 + 2];
+    before(
+        deadline,
+        "SOCKS5 reply",
+        stream.read_exact(&mut address[..len + 2]),
+    )
+    .await?;
     Ok(stream)
 }
 
 /// Use one deadline for all awaits. Renewing the budget at each stage would multiply the worst-case
 /// duration.
-async fn write_before(
+async fn before<T>(
     deadline: Instant,
-    stream: &mut tokio::net::TcpStream,
-    bytes: &[u8],
-    what: &'static str,
-) -> Result<(), ErrorBody> {
-    match tokio::time::timeout_at(deadline.into(), stream.write_all(bytes)).await {
-        Ok(Ok(())) => Ok(()),
+    what: &str,
+    operation: impl std::future::Future<Output = std::io::Result<T>>,
+) -> Result<T, ErrorBody> {
+    match tokio::time::timeout_at(deadline.into(), operation).await {
+        Ok(Ok(value)) => Ok(value),
         Ok(Err(e)) => Err(ErrorBody::new(ErrorCode::Io, format!("{what} failed: {e}"))),
         Err(_) => Err(ErrorBody::new(
             ErrorCode::Io,
             format!("{what} timed out (budget exhausted)"),
         )),
     }
-}
-
-async fn read_before(
-    deadline: Instant,
-    stream: &mut tokio::net::TcpStream,
-    buf: &mut [u8],
-    what: &'static str,
-) -> Result<usize, ErrorBody> {
-    match tokio::time::timeout_at(deadline.into(), stream.read(buf)).await {
-        Ok(Ok(n)) => Ok(n),
-        Ok(Err(e)) => Err(ErrorBody::new(ErrorCode::Io, format!("{what} failed: {e}"))),
-        Err(_) => Err(ErrorBody::new(
-            ErrorCode::Io,
-            format!("{what} timed out (budget exhausted)"),
-        )),
-    }
-}
-
-async fn read_exact_before(
-    deadline: Instant,
-    stream: &mut tokio::net::TcpStream,
-    buf: &mut [u8],
-    what: &'static str,
-) -> Result<(), ErrorBody> {
-    match tokio::time::timeout_at(deadline.into(), stream.read_exact(buf)).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(ErrorBody::new(ErrorCode::Io, format!("{what} failed: {e}"))),
-        Err(_) => Err(ErrorBody::new(
-            ErrorCode::Io,
-            format!("{what} timed out (budget exhausted)"),
-        )),
-    }
-}
-
-async fn skip_before(
-    deadline: Instant,
-    stream: &mut tokio::net::TcpStream,
-    len: usize,
-    what: &'static str,
-) -> Result<(), ErrorBody> {
-    let mut buf = vec![0u8; len];
-    read_exact_before(deadline, stream, &mut buf, what).await
 }
 
 fn spawn_core(plan: &ProbePlan) -> Result<Child, ErrorBody> {
