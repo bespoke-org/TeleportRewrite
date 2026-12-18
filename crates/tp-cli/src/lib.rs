@@ -37,7 +37,7 @@ pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Parser, Debug)]
-#[command(name = "tp", version, about = "Manage the Teleport VPN")]
+#[command(name = "tp", version, about = "Teleport CLI for humans and agents")]
 pub struct Cli {
     /// Unix socket path. Defaults to the menu bar app's daemon on macOS. Required elsewhere.
     #[arg(long, global = true, value_name = "PATH")]
