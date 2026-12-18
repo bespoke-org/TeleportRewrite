@@ -55,19 +55,7 @@ impl ProxyRoutes {
 async fn proxy_routes(spec: &OutboundSpec) -> Result<(OutboundSpec, ProxyRoutes), ErrorBody> {
     let mut selected = spec.clone();
     let mut routes = ProxyRoutes::default();
-    let members = if spec.is_group() {
-        spec.outbound["outbounds"]
-            .as_array()
-            .ok_or_else(|| bad_request("Missing balancer members"))?
-            .as_slice()
-    } else {
-        std::slice::from_ref(&spec.outbound)
-    };
-    let hosts = members
-        .iter()
-        .map(tp_subs::member_host)
-        .collect::<Option<BTreeSet<_>>>()
-        .ok_or_else(|| bad_request("Tunnel mode requires one unambiguous address per proxy"))?;
+    let hosts = tp_subs::tunnel_hosts(&spec.outbound)?;
     let mut lookups = tokio::task::JoinSet::new();
     for host in hosts {
         let host = host.to_owned();

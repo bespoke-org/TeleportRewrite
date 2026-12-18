@@ -361,7 +361,10 @@ impl Session {
             Intent::Connect(mode) => begin_connect(&self.state, mode, node.clone()),
             Intent::Switch => begin_switch(&self.state, node.clone()),
         }?;
-        self.shared.select_node(node).await?;
+        let State::Connecting { mode, .. } = next else {
+            return Err(internal("Expected a connecting session"));
+        };
+        self.shared.select_node(node, mode).await?;
         Ok(next)
     }
 
@@ -392,8 +395,16 @@ impl Session {
 }
 
 impl Shared {
-    async fn select_node(&self, node: &NodeId) -> Result<(), ErrorBody> {
-        self.patch_settings(&SettingsPatch {
+    async fn select_node(&self, node: &NodeId, mode: RunMode) -> Result<(), ErrorBody> {
+        // A rejected switch must leave both the old core and saved selection alone.
+        let catalog = self.catalog.lock().await;
+        let selected = catalog
+            .get_parsed(node)
+            .ok_or_else(|| tp_contract::error::not_found("Portal not found"))?;
+        if mode == RunMode::Tun {
+            tp_subs::tunnel_hosts(&selected.outbound)?;
+        }
+        self.save_settings_patch(&SettingsPatch {
             selected_node: Some(node.clone()),
             ..Default::default()
         })
@@ -499,7 +510,7 @@ impl Command {
                 },
                 Some(pending),
             ) => {
-                let result = shared.select_node(&node).await;
+                let result = shared.select_node(&node, RunMode::Tun).await;
                 let changed = result.is_ok() && node != pending.node;
                 if changed {
                     pending.node = node;

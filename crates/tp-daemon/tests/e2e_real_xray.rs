@@ -2254,6 +2254,13 @@ async fn tunnel_dns_through_vless() {
     let https = &[0, 1, 0][..];
     tokio::time::timeout(CONNECT_DEADLINE, async {
         let mut buf = [0; 512];
+        // App queries share Xray's static endpoint pins. No upstream answer is available yet.
+        let pinned = query(b"server", 1, 42);
+        socket.send_to(&pinned, address).await.unwrap();
+        let n = socket.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..2], &pinned[..2]);
+        assert!(buf[..n].ends_with(&[127, 0, 0, 1]));
+
         for (kind, name, data) in [
             (1, &b"shop"[..], Some(ipv4)),
             (28, b"shop", Some(ipv6)),

@@ -7,7 +7,7 @@
 //! an unsupported profile as a unit so the picker never exposes individual balancer members.
 
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tp_contract::error::{bad_request, ErrorBody};
 
@@ -234,10 +234,12 @@ fn group(profile: &Value) -> Option<ParsedNode> {
             }
             continue;
         }
+        let stream = &outbound["streamSettings"];
         if !valid_label(name)
             || matches!(name, "api" | "direct")
             || earlier.iter().any(|rule| rule["outboundTag"] == name)
-            || has_option(outbound, &["masterKeyLog"])
+            || invalid_option(stream, &["tlsSettings", "masterKeyLog"])
+            || invalid_option(stream, &["realitySettings", "masterKeyLog"])
         {
             return None;
         }
@@ -327,6 +329,7 @@ fn add_observer(
 // casing and gives a flat settings.address precedence over vnext/servers.
 fn dial_endpoint<'a>(member: &'a Value, protocol: &str) -> Option<(&'a str, u16)> {
     let settings = &member["settings"];
+    let stream = &member["streamSettings"];
     let [server] = servers(member, protocol).ok()? else {
         return None;
     };
@@ -334,25 +337,50 @@ fn dial_endpoint<'a>(member: &'a Value, protocol: &str) -> Option<(&'a str, u16)
         || !canonical_keys(settings, &["address", "port", "vnext", "servers"])
         || !canonical_keys(server, &["address", "port"])
         || (protocol != "hysteria" && !settings["address"].is_null())
-        || has_option(
-            member,
-            &["proxySettings", "dialerProxy", "downloadSettings"],
-        )
+        || invalid_option(member, &["proxySettings"])
+        || invalid_option(stream, &["sockopt", "dialerProxy"])
+        || ["xhttpSettings", "splithttpSettings"].iter().any(|key| {
+            invalid_option(stream, &[key, "downloadSettings"])
+                || invalid_option(stream, &[key, "extra", "downloadSettings"])
+        })
     {
         return None;
     }
     server_address(server).ok()
 }
 
-fn has_option(value: &Value, names: &[&str]) -> bool {
-    value.as_object().is_some_and(|fields| {
-        fields.iter().any(|(key, value)| {
-            !value.is_null()
-                && value != ""
-                && (names.iter().any(|name| key.eq_ignore_ascii_case(name))
-                    || has_option(value, names))
-        })
-    })
+// Match Xray's case-insensitive keys, including duplicates. Headers can have
+// the same names as dial options and must not affect tunnel compatibility.
+fn invalid_option(value: &Value, path: &[&str]) -> bool {
+    let Some((name, rest)) = path.split_first() else {
+        return !value.is_null() && value != "";
+    };
+    // Every intermediate field must be an object or null, even under a second spelling.
+    let Some(fields) = value.as_object() else {
+        return !value.is_null();
+    };
+    fields
+        .iter()
+        .any(|(key, field)| key.eq_ignore_ascii_case(name) && invalid_option(field, rest))
+}
+
+/// Check a stored proxy or group without consulting the network. Startup repeats
+/// this check because the subscription can change while a switch is in progress.
+pub fn tunnel_hosts(outbound: &Value) -> Result<BTreeSet<&str>, ErrorBody> {
+    let members = if outbound.get("protocol").is_some() {
+        std::slice::from_ref(outbound)
+    } else {
+        outbound["outbounds"]
+            .as_array()
+            .filter(|members| !members.is_empty())
+            .ok_or_else(|| bad_request("Missing balancer members"))?
+            .as_slice()
+    };
+    members
+        .iter()
+        .map(member_host)
+        .collect::<Option<_>>()
+        .ok_or_else(|| bad_request("Tunnel mode requires one unambiguous address per proxy"))
 }
 
 /// Return the unique host that a tunnel can pin before switching DNS.
@@ -486,6 +514,26 @@ fn server_address(server: &Value) -> Result<(&str, u16), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_dial_settings_can_override_the_tunnel_endpoint() {
+        let mut proxy = json!({"protocol":"trojan","settings":{"servers":[
+            {"address":"portal.test","port":443,"password":"test"}]}});
+        proxy["streamSettings"] = json!({"network":"ws","wsSettings":{"headers":{
+            "dialerProxy":"header","downloadSettings":"header","proxySettings":"header"
+        }}});
+        assert_eq!(member_host(&proxy), Some("portal.test"));
+        for stream in [
+            json!({"sockopt":"invalid"}),
+            json!({"sockopt":{},"SockOpt":"invalid"}),
+            json!({"sockopt":{},"SockOpt":{"DialerProxy":"direct"}}),
+            json!({"splitHTTPSettings":{"DownloadSettings":{"address":"down.test"}}}),
+            json!({"xhttpSettings":{"Extra":{"downloadSettings":{}}}}),
+        ] {
+            proxy["streamSettings"] = stream;
+            assert_eq!(member_host(&proxy), None);
+        }
+    }
 
     #[test]
     fn arrays_keep_single_proxies_and_report_skipped_positions() {

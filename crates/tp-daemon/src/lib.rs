@@ -133,11 +133,7 @@ impl Shared {
                     return Err(tp_contract::error::not_found("Portal not found"));
                 }
             }
-            let mut settings = self.settings.lock().await;
-            let mut next = settings.clone();
-            next.apply_patch(patch);
-            tp_settings::save(&self.config.settings_path(), &next)?;
-            *settings = next;
+            self.save_settings_patch(patch).await?;
         }
         // A saved change cannot alter the running core's listener or log level. Tell the user when
         // it will take effect.
@@ -151,6 +147,16 @@ impl Shared {
             )
             .await;
         }
+        Ok(())
+    }
+
+    // Callers hold the catalog lock when saving a selected node.
+    async fn save_settings_patch(&self, patch: &SettingsPatch) -> Result<(), ErrorBody> {
+        let mut settings = self.settings.lock().await;
+        let mut next = settings.clone();
+        next.apply_patch(patch);
+        tp_settings::save(&self.config.settings_path(), &next)?;
+        *settings = next;
         Ok(())
     }
 }
