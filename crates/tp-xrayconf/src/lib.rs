@@ -297,20 +297,15 @@ fn set_socket_option(
             .as_object_mut()
             .ok_or_else(|| bad_request(format!("Expected an object containing {name}")))?;
         let mut keys = fields.keys().filter(|key| key.eq_ignore_ascii_case(name));
-        let key = keys.next().cloned();
+        let key = keys.next().map_or(name, String::as_str);
         if keys.next().is_some() || fields.keys().any(|key| key.contains(['ſ', 'K'])) {
             return Err(bad_request(format!("Ambiguous Xray {name} settings")));
         }
-        if key.is_none() && value.is_none() {
+        if value.is_none() && fields.get(key).is_none_or(Value::is_null) {
             return Ok(());
         }
-        object = fields
-            .entry(key.unwrap_or_else(|| name.into()))
-            .or_insert(Value::Null);
+        object = fields.entry(key.to_owned()).or_insert(Value::Null);
         if object.is_null() {
-            if value.is_none() {
-                return Ok(());
-            }
             *object = json!({});
         }
     }
@@ -521,17 +516,13 @@ fn outbound_with_tag(spec: &OutboundSpec) -> Result<Value, ErrorBody> {
 fn log_section(level: LogLevel, tunnel: bool) -> Value {
     // Xray logs DNS questions and answers at Info even with dnsLog disabled.
     // Access logs are independent of loglevel and can also contain destinations.
-    let access = if tunnel && level != LogLevel::Debug {
-        "none"
-    } else {
-        ""
-    };
-    let level = match level {
-        LogLevel::Error => "error",
-        LogLevel::Warn => "warning",
-        LogLevel::Info if tunnel => "warning",
-        LogLevel::Info => "info",
-        LogLevel::Debug => "debug",
+    let (level, access) = match (tunnel, level) {
+        (_, LogLevel::Debug) => ("debug", ""),
+        (true, LogLevel::Error) => ("error", "none"),
+        (true, LogLevel::Info | LogLevel::Warn) => ("warning", "none"),
+        (false, LogLevel::Error) => ("error", ""),
+        (false, LogLevel::Warn) => ("warning", ""),
+        (false, LogLevel::Info) => ("info", ""),
     };
     json!({ "loglevel": level, "access": access, "error": "" })
 }
