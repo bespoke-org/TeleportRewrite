@@ -89,7 +89,7 @@ async fn proxy_routes(spec: &OutboundSpec) -> Result<(OutboundSpec, ProxyRoutes)
         let fallback = profile["routing"]["balancers"][0]["fallbackTag"].clone();
         let members = profile["outbounds"].as_array_mut().unwrap();
         members.retain(|member| {
-            tp_subs::member_host(member).is_some_and(|h| routes.dns.contains_key(h))
+            tp_subs::member_host(member).is_ok_and(|h| routes.dns.contains_key(h))
         });
         if fallback.as_str().is_some_and(|tag| !tag.is_empty())
             && !members.iter().any(|m| m["tag"] == fallback)

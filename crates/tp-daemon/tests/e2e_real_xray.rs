@@ -2166,6 +2166,12 @@ async fn tunnel_dns_through_http_connect() {
     check_tunnel_dns("http").await;
 }
 
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn tunnel_dns_through_tcp_only_socks() {
+    check_tunnel_dns("socks").await;
+}
+
 async fn check_tunnel_dns(protocol: &str) {
     let dir = temp_dir(&format!("tunnel-dns-{protocol}"));
     // DNS needs the same port on both transports. A free TCP port may have a UDP owner.
@@ -2179,10 +2185,14 @@ async fn check_tunnel_dns(protocol: &str) {
     let udp = UdpSocket::bind(resolver).await.unwrap();
     let tcp = TcpListener::bind(resolver).await.unwrap();
     let port = free_port_pair();
-    let http = protocol == "http";
-    let (listener, proxy) = if http {
+    let tcp_only = matches!(protocol, "http" | "socks");
+    let (listener, proxy) = if tcp_only {
         (
-            json!({}),
+            if protocol == "socks" {
+                json!({"udp":false})
+            } else {
+                json!({})
+            },
             json!({"servers":[{"address":"server.test.","port":port}]}),
         )
     } else {
@@ -2306,7 +2316,7 @@ async fn check_tunnel_dns(protocol: &str) {
         ] {
             let question = query(name, kind, if data.is_none() { 99 } else { kind });
             socket.send_to(&question, address).await.unwrap();
-            let reply = respond(&question, data, http).await;
+            let reply = respond(&question, data, tcp_only).await;
             let n = socket.recv(&mut buf).await.unwrap();
             assert!(n >= 12);
             assert_eq!(&buf[..2], &question[..2]);
@@ -2319,21 +2329,22 @@ async fn check_tunnel_dns(protocol: &str) {
 
         // Repeating the A and AAAA lookups over TCP must hit the cache without another upstream answer.
         let mut stream = TcpStream::connect(address).await.unwrap();
-        for (question, data, upstream_tcp) in [
-            (query(b"shop", 1, 101), ipv4, None),
-            (query(b"shop", 28, 102), ipv6, None),
-            (query(b"fresh", 1, 103), ipv4, Some(http)),
-            (query(b"shop", 65, 104), https, Some(true)),
+        for (name, kind, id, data) in [
+            (&b"shop"[..], 1, 101, ipv4),
+            (b"shop", 28, 102, ipv6),
+            (b"fresh", 1, 103, ipv4),
+            (b"shop", 65, 104, https),
         ] {
+            let question = query(name, kind, id);
             stream.write_u16(question.len() as u16).await.unwrap();
             stream.write_all(&question).await.unwrap();
-            if let Some(over_tcp) = upstream_tcp {
-                respond(&question, Some(data), over_tcp).await;
+            if name == b"fresh" || kind == 65 {
+                respond(&question, Some(data), tcp_only || kind == 65).await;
             }
             let n = stream.read_u16().await.unwrap() as usize;
             stream.read_exact(&mut buf[..n]).await.unwrap();
             assert_eq!(&buf[..2], &question[..2]);
-            if data == https {
+            if kind == 65 {
                 assert_eq!(&buf[..n], answer(&question, &question, Some(https)));
             } else {
                 assert!(buf[..n].ends_with(data));

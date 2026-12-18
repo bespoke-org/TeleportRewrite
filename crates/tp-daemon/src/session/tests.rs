@@ -518,7 +518,9 @@ async fn incompatible_tunnel_target_preserves_active_and_recovering_sessions() {
         });
         let mut invalid = member("invalid", "portal.test");
         invalid["streamSettings"] = json!({"sockopt":{"addressPortStrategy":"TxtPortOnly"}});
-        let payload = json!([group, {"outbounds":[invalid]}]).to_string();
+        let mut xdrive = member("storage", "storage.test");
+        xdrive["streamSettings"] = json!({"network":"xdrive"});
+        let payload = json!([group, {"outbounds":[invalid]}, {"outbounds":[xdrive]}]).to_string();
         let Response::NodesImported { ids, .. } = f
             .client
             .request(Request::ImportNodes { payload })
@@ -527,7 +529,15 @@ async fn incompatible_tunnel_target_preserves_active_and_recovering_sessions() {
         else {
             panic!("expected imported portals")
         };
-        assert_eq!(ids.len(), 2);
+        assert_eq!(ids.len(), 3);
+        assert_rejected(
+            f,
+            Request::SwitchNode {
+                node_id: ids[2].clone(),
+            },
+            ErrorCode::InvalidRequest,
+        )
+        .await;
         let collision = Request::SwitchNode {
             node_id: ids[0].clone(),
         };

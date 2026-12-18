@@ -149,27 +149,32 @@ fn finish_session(
     let route = add_portal(&mut root, &mut outbounds, selected, sources)?;
     let mut direct = json!({"tag":DIRECT_TAG, "protocol":"freedom", "settings":{}});
     if let Some(tun) = tun {
-        set_socket_option(&mut direct, "interface", &tun.physical_interface)?;
+        direct["streamSettings"]["sockopt"]["interface"] = json!(tun.physical_interface);
         let server = tun.dns_server_addr;
         let mut dns = json!({"servers":[server], "tag":DNS_UPSTREAM});
         let mut dns_settings =
             json!({"rules":[{"qType":"1,28","action":"hijack"},{"action":"direct"}]});
-        // HTTP CONNECT cannot carry UDP. Any member (including a fallback) can
-        // receive either an address lookup or a relayed record.
+        // HTTP CONNECT and TCP-only SOCKS servers cannot carry UDP. A SOCKS
+        // UDP relay can itself need DNS. Cover fallback members and relayed records.
         if outbounds.iter().any(|o| {
             o["protocol"]
                 .as_str()
-                .is_some_and(|p| p.eq_ignore_ascii_case("http"))
+                .is_some_and(|p| p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("socks"))
         }) {
             dns["servers"] = json!([format!("tcp://{}", SocketAddr::new(server, 53))]);
             dns_settings["rewriteNetwork"] = json!("tcp");
         }
-        if !tun.proxy_dns.is_empty() {
-            // Preserve the original transport and TLS names. Only the dialer uses the pinned IPs.
-            for proxy in &mut outbounds {
-                set_socket_option(proxy, "domainStrategy", "ForceIP")?;
-            }
+        let pin_hosts = !tun.proxy_dns.is_empty();
+        if pin_hosts {
             dns["hosts"] = pinned_hosts(&tun.proxy_dns)?;
+        }
+        for proxy in &mut outbounds {
+            // Preflight rejects TXT/SRV overrides on names. Xray ignores them
+            // on IPs, so omit them without enumerating Xray's strategies.
+            set_socket_option(proxy, "addressPortStrategy", None)?;
+            if pin_hosts {
+                set_socket_option(proxy, "domainStrategy", Some("ForceIP"))?;
+            }
         }
         root.insert("dns".into(), dns);
         let (handler, relay) = dns_tags(&selected.outbound, &outbounds)?;
@@ -278,24 +283,45 @@ fn add_portal(
     Ok(rule)
 }
 
-fn set_socket_option(proxy: &mut Value, name: &str, value: &str) -> Result<(), ErrorBody> {
-    // Update the provider's existing objects even if their spelling differs.
-    let mut sockopt = proxy;
-    for key in ["streamSettings", "sockopt"] {
-        let existing = sockopt
-            .as_object()
-            .and_then(|fields| fields.keys().find(|k| k.eq_ignore_ascii_case(key)))
-            .cloned();
-        sockopt = &mut sockopt[existing.as_deref().unwrap_or(key)];
-        if !sockopt.is_null() && !sockopt.is_object() {
-            return Err(bad_request(format!("Expected a {key} object")));
+// Xray merges differently cased objects in document order. Editing just
+// the first match could let another object undo a pin or interface binding.
+fn set_socket_option(
+    mut object: &mut Value,
+    option: &str,
+    value: Option<&str>,
+) -> Result<(), ErrorBody> {
+    for name in ["streamSettings", "sockopt"] {
+        let fields = object
+            .as_object_mut()
+            .ok_or_else(|| bad_request(format!("Expected an object containing {name}")))?;
+        let mut keys = fields.keys().filter(|key| key.eq_ignore_ascii_case(name));
+        let key = keys.next().cloned();
+        if keys.next().is_some() || fields.keys().any(|key| key.contains(['ſ', 'K'])) {
+            return Err(bad_request(format!("Ambiguous Xray {name} settings")));
+        }
+        if key.is_none() && value.is_none() {
+            return Ok(());
+        }
+        object = fields
+            .entry(key.unwrap_or_else(|| name.into()))
+            .or_insert(Value::Null);
+        if object.is_null() {
+            if value.is_none() {
+                return Ok(());
+            }
+            *object = json!({});
         }
     }
-    // Xray reads keys case-insensitively. A later "domainstrategy" can undo ForceIP.
-    if let Some(fields) = sockopt.as_object_mut() {
-        fields.retain(|key, _| !key.eq_ignore_ascii_case(name));
+    let options = object
+        .as_object_mut()
+        .ok_or_else(|| bad_request("Expected a sockopt object"))?;
+    if options.keys().any(|key| key.contains(['ſ', 'K'])) {
+        return Err(bad_request("Ambiguous Xray socket options"));
     }
-    sockopt[name] = json!(value);
+    options.retain(|key, _| !key.eq_ignore_ascii_case(option));
+    if let Some(value) = value {
+        options.insert(option.into(), json!(value));
+    }
     Ok(())
 }
 
@@ -356,7 +382,7 @@ pub fn generate_probe(
     }
     if let Some(interface) = interface {
         for outbound in &mut rendered {
-            set_socket_option(outbound, "interface", interface)?;
+            set_socket_option(outbound, "interface", Some(interface))?;
         }
     }
     rendered.push(json!({ "tag": DIRECT_TAG, "protocol": "freedom", "settings": {} }));
@@ -814,23 +840,63 @@ mod tests {
     }
 
     #[test]
-    fn http_members_require_tcp_for_both_dns_paths() {
-        let mut input = tun_inputs(spec("node", "http"));
-        let http = json!({"tag":"backup","protocol":"http","settings":{"servers":[{"address":"127.0.0.1","port":8080}]}});
-        input.selected.outbound = http.clone();
-        let single = tun_config(&input);
-        input.selected.outbound = json!({
-            "outbounds":[{"tag":"pool-1","protocol":"vless"},http],
-            "routing":{"balancers":[{"tag":"auto","selector":["pool-"],"fallbackTag":"backup"}]}
-        });
-        for config in [single, tun_config(&input)] {
-            assert_eq!(config["dns"]["servers"], json!(["tcp://1.1.1.1:53"]));
-            assert_eq!(
-                outbound(&config, "dns")["settings"]["rewriteNetwork"],
-                "tcp"
-            );
-            assert_eq!(tun_inbound(&config)["settings"]["dns"], json!(["1.1.1.1"]));
+    fn tcp_proxies_require_tcp_for_both_dns_paths() {
+        for protocol in ["http", "socks"] {
+            let mut input = tun_inputs(spec("node", protocol));
+            let backup = json!({"tag":"backup","protocol":protocol,"settings":{"servers":[{"address":"127.0.0.1","port":8080}]}});
+            input.selected.outbound = backup.clone();
+            let single = tun_config(&input);
+            input.selected.outbound = json!({
+                "outbounds":[{"tag":"pool-1","protocol":"vless"},backup],
+                "routing":{"balancers":[{"tag":"auto","selector":["pool-"],"fallbackTag":"backup"}]}
+            });
+            for config in [single, tun_config(&input)] {
+                assert_eq!(config["dns"]["servers"], json!(["tcp://1.1.1.1:53"]));
+                assert_eq!(
+                    outbound(&config, "dns")["settings"]["rewriteNetwork"],
+                    "tcp"
+                );
+                assert_eq!(tun_inbound(&config)["settings"]["dns"], json!(["1.1.1.1"]));
+            }
         }
+    }
+
+    #[test]
+    fn probe_and_tunnel_reject_ambiguous_socket_settings() {
+        for settings in [
+            json!({"streamSettings":{},"StreamSettings":{}}),
+            json!({"streamSettings":{"SockOpt":{},"sockopt":{"interface":"other"}}}),
+            json!({"streamSettings":{"socKopt":{"interface":"other"}}}),
+            json!({"streamSettings":{"sockopt":{"domainſtrategy":"AsIs"}}}),
+        ] {
+            let mut node = spec("node", "vless");
+            node.outbound
+                .as_object_mut()
+                .unwrap()
+                .extend(settings.as_object().unwrap().clone());
+            assert!(tp_subs::tunnel_hosts(&node.outbound).is_err());
+            assert!(generate_probe(std::slice::from_ref(&node), 21000, Some("lo0")).is_err());
+            assert!(generate_tun(&tun_inputs(node)).is_err());
+        }
+    }
+
+    #[test]
+    fn ip_endpoint_drops_inert_strategy_only_in_the_tunnel() {
+        let mut node = spec("node", "vless");
+        node.outbound["settings"]["vnext"][0]["address"] = json!("192.0.2.1");
+        node.outbound["streamSettings"]["SockOpt"] =
+            json!({"ADDRESSPORTSTRATEGY":"unknown","tcpFastOpen":true});
+        assert!(tp_subs::tunnel_hosts(&node.outbound).is_ok());
+        let input = tun_inputs(node);
+        let config = tun_config(&input);
+        assert_eq!(
+            config["outbounds"][0]["streamSettings"]["SockOpt"],
+            json!({"tcpFastOpen":true})
+        );
+        assert_eq!(
+            input.selected.outbound["streamSettings"]["SockOpt"]["ADDRESSPORTSTRATEGY"],
+            "unknown"
+        );
     }
 
     #[test]
