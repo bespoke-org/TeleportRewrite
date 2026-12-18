@@ -161,7 +161,7 @@ impl Session {
                 _ = self.stopping.changed() => break,
                 Some(online) = network.changed() => {
                     if let State::Connected { mode: RunMode::Tun, node_id, .. } = &self.state {
-                        recovery.get_or_insert_with(|| Recovery::new(node_id.clone()));
+                        recovery.get_or_insert_with(|| Recovery::new(node_id.clone(), network.clone()));
                     }
                     if let Some(pending) = &mut recovery {
                         pending.network_changed(online, &self.shared);
@@ -218,7 +218,7 @@ impl Session {
                     node,
                     intent,
                     accepted,
-                }) => match self.accept(&node, intent).await {
+                }) => match self.accept(&node, intent, &network).await {
                     Ok(next) => {
                         let _ = accepted.send(Ok(()));
                         if matches!(intent, Intent::Connect(RunMode::Tun)) {
@@ -356,7 +356,12 @@ impl Session {
     }
 
     /// Check the current state and persist the selection before acknowledging an intent.
-    async fn accept(&self, node: &NodeId, intent: Intent) -> Result<State, ErrorBody> {
+    async fn accept(
+        &self,
+        node: &NodeId,
+        intent: Intent,
+        network: &Network,
+    ) -> Result<State, ErrorBody> {
         let next = match intent {
             Intent::Connect(mode) => begin_connect(&self.state, mode, node.clone()),
             Intent::Switch => begin_switch(&self.state, node.clone()),
@@ -364,7 +369,7 @@ impl Session {
         let State::Connecting { mode, .. } = next else {
             return Err(internal("Expected a connecting session"));
         };
-        self.shared.select_node(node, mode).await?;
+        self.shared.select_node(node, mode, network).await?;
         Ok(next)
     }
 
@@ -395,14 +400,26 @@ impl Session {
 }
 
 impl Shared {
-    async fn select_node(&self, node: &NodeId, mode: RunMode) -> Result<(), ErrorBody> {
+    async fn select_node(
+        &self,
+        node: &NodeId,
+        mode: RunMode,
+        network: &Network,
+    ) -> Result<(), ErrorBody> {
         // A rejected switch must leave both the old core and saved selection alone.
         let catalog = self.catalog.lock().await;
         let selected = catalog
             .get_parsed(node)
             .ok_or_else(|| tp_contract::error::not_found("Portal not found"))?;
         if mode == RunMode::Tun {
-            tp_subs::tunnel_hosts(&selected.outbound)?;
+            let hosts = tp_subs::tunnel_hosts(&selected.outbound)?;
+            if network.has_ipv4_gateway() {
+                let literals = hosts
+                    .into_iter()
+                    .filter_map(|host| host.parse().ok())
+                    .collect();
+                connect::tunnel_dns(true, &literals)?;
+            }
         }
         self.save_settings_patch(&SettingsPatch {
             selected_node: Some(node.clone()),
@@ -439,14 +456,16 @@ impl Core {
 /// recovery while offline or during rollback.
 struct Recovery {
     node: NodeId,
+    network: Network,
     ready: Option<Instant>,
     limit: Option<Instant>,
 }
 
 impl Recovery {
-    fn new(node: NodeId) -> Self {
+    fn new(node: NodeId, network: Network) -> Self {
         Self {
             node,
+            network,
             ready: None,
             limit: None,
         }
@@ -510,7 +529,9 @@ impl Command {
                 },
                 Some(pending),
             ) => {
-                let result = shared.select_node(&node, RunMode::Tun).await;
+                let result = shared
+                    .select_node(&node, RunMode::Tun, &pending.network)
+                    .await;
                 let changed = result.is_ok() && node != pending.node;
                 if changed {
                     pending.node = node;

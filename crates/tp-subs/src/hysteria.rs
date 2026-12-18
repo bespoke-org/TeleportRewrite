@@ -3,7 +3,7 @@ use percent_encoding::percent_decode_str;
 use serde_json::{json, Value};
 use url::{Position, Url};
 
-use crate::{assemble, ParsedNode};
+use crate::{assemble, xray_json::field, ParsedNode};
 
 pub(super) fn parse_link(line: &str) -> Result<ParsedNode, &'static str> {
     let url = Url::parse(line).map_err(|_| "expected a Hysteria 2 URL with a single port")?;
@@ -68,20 +68,6 @@ pub(super) fn parse_link(line: &str) -> Result<ParsedNode, &'static str> {
     );
     validate(&node.outbound)?;
     Ok(node)
-}
-
-// Xray folds JSON key case. Reject ambiguous settings instead of validating one and using another.
-fn field<'a>(object: &'a Value, name: &str) -> Result<&'a Value, &'static str> {
-    let mut matching = object
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(key, _)| key.eq_ignore_ascii_case(name));
-    match (matching.next(), matching.next()) {
-        (None, _) => Ok(&Value::Null),
-        (Some((_, value)), None) => Ok(value),
-        _ => Err("duplicate Hysteria 2 settings"),
-    }
 }
 
 pub(super) fn validate(outbound: &Value) -> Result<(), &'static str> {

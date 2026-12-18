@@ -2157,7 +2157,17 @@ async fn failed_delete_keeps_the_portal_and_reflects_each_saved_change() {
 #[tokio::test]
 #[ignore = "requires Xray, run just test-xray"]
 async fn tunnel_dns_through_vless() {
-    let dir = temp_dir("tunnel-dns");
+    check_tunnel_dns("vless").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn tunnel_dns_through_http_connect() {
+    check_tunnel_dns("http").await;
+}
+
+async fn check_tunnel_dns(protocol: &str) {
+    let dir = temp_dir(&format!("tunnel-dns-{protocol}"));
     // DNS needs the same port on both transports. A free TCP port may have a UDP owner.
     let dns_port = || {
         (0..100)
@@ -2169,12 +2179,24 @@ async fn tunnel_dns_through_vless() {
     let udp = UdpSocket::bind(resolver).await.unwrap();
     let tcp = TcpListener::bind(resolver).await.unwrap();
     let port = free_port_pair();
-    // Only the VLESS server knows how to reach the test resolver.
+    let http = protocol == "http";
+    let (listener, proxy) = if http {
+        (
+            json!({}),
+            json!({"servers":[{"address":"server.test.","port":port}]}),
+        )
+    } else {
+        (
+            json!({"clients":[{"id":UUID_1}],"decryption":"none"}),
+            json!({"vnext":[{"address":"server.test.","port":port,
+              "users":[{"id":UUID_1,"encryption":"none"}]}]}),
+        )
+    };
+    // Only the local proxy knows how to reach the test resolver.
     let server = start_server(
         &dir,
         json!({
-            "inbounds":[{"listen":"127.0.0.1","port":port,"protocol":"vless",
-                "settings":{"clients":[{"id":UUID_1}],"decryption":"none"}}],
+            "inbounds":[{"listen":"127.0.0.1","port":port,"protocol":protocol,"settings":listener}],
             "outbounds":[{"protocol":"freedom","settings":{
                 "redirect":resolver,
                 "finalRules":[{"action":"allow","ip":["127.0.0.1"],"port":resolver.port()}]
@@ -2190,10 +2212,8 @@ async fn tunnel_dns_through_vless() {
         node_id: NodeId::new("dns-test"),
         sniffing: None,
         outbound: json!({
-            "outbounds":[{"tag":"pool-1","protocol":"vless",
-                "streamSettings":{"sockopt":{"domainstrategy":"AsIs"}},
-                "settings":{"vnext":[{"address":"server.test.","port":port,
-                    "users":[{"id":UUID_1,"encryption":"none"}]}]}}],
+            "outbounds":[{"tag":"pool-1","protocol":protocol,"settings":proxy,
+                "streamsettings":{"SockOpt":{"domainstrategy":"AsIs"}}}],
             "routing":{"balancers":[{"tag":"auto","selector":["pool-"]}]}
         }),
     };
@@ -2249,6 +2269,23 @@ async fn tunnel_dns_through_vless() {
         reply.extend(data);
         reply
     };
+    let respond = async |question: &[u8], data: Option<&[u8]>, over_tcp: bool| {
+        let mut buf = [0; 512];
+        if over_tcp {
+            let (mut upstream, _) = tcp.accept().await.unwrap();
+            let n = upstream.read_u16().await.unwrap() as usize;
+            upstream.read_exact(&mut buf[..n]).await.unwrap();
+            let reply = answer(&buf[..n], question, data);
+            upstream.write_u16(reply.len() as u16).await.unwrap();
+            upstream.write_all(&reply).await.unwrap();
+            reply
+        } else {
+            let (n, peer) = udp.recv_from(&mut buf).await.unwrap();
+            let reply = answer(&buf[..n], question, data);
+            udp.send_to(&reply, peer).await.unwrap();
+            reply
+        }
+    };
     let ipv4 = &[192, 0, 2, 7][..];
     let ipv6 = &[0x20; 16][..];
     let https = &[0, 1, 0][..];
@@ -2269,9 +2306,7 @@ async fn tunnel_dns_through_vless() {
         ] {
             let question = query(name, kind, if data.is_none() { 99 } else { kind });
             socket.send_to(&question, address).await.unwrap();
-            let (n, peer) = udp.recv_from(&mut buf).await.unwrap();
-            let reply = answer(&buf[..n], &question, data);
-            udp.send_to(&reply, peer).await.unwrap();
+            let reply = respond(&question, data, http).await;
             let n = socket.recv(&mut buf).await.unwrap();
             assert!(n >= 12);
             assert_eq!(&buf[..2], &question[..2]);
@@ -2284,23 +2319,21 @@ async fn tunnel_dns_through_vless() {
 
         // Repeating the A and AAAA lookups over TCP must hit the cache without another upstream answer.
         let mut stream = TcpStream::connect(address).await.unwrap();
-        for (kind, data) in [(1, ipv4), (28, ipv6), (65, https)] {
-            let question = query(b"shop", kind, kind + 100);
+        for (question, data, upstream_tcp) in [
+            (query(b"shop", 1, 101), ipv4, None),
+            (query(b"shop", 28, 102), ipv6, None),
+            (query(b"fresh", 1, 103), ipv4, Some(http)),
+            (query(b"shop", 65, 104), https, Some(true)),
+        ] {
             stream.write_u16(question.len() as u16).await.unwrap();
             stream.write_all(&question).await.unwrap();
-            if kind == 65 {
-                let (mut upstream, _) = tcp.accept().await.unwrap();
-                let n = upstream.read_u16().await.unwrap() as usize;
-                upstream.read_exact(&mut buf[..n]).await.unwrap();
-                assert_eq!(&buf[..n], question);
-                let reply = answer(&buf[..n], &question, Some(data));
-                upstream.write_u16(reply.len() as u16).await.unwrap();
-                upstream.write_all(&reply).await.unwrap();
+            if let Some(over_tcp) = upstream_tcp {
+                respond(&question, Some(data), over_tcp).await;
             }
             let n = stream.read_u16().await.unwrap() as usize;
             stream.read_exact(&mut buf[..n]).await.unwrap();
             assert_eq!(&buf[..2], &question[..2]);
-            if kind == 65 {
+            if data == https {
                 assert_eq!(&buf[..n], answer(&question, &question, Some(https)));
             } else {
                 assert!(buf[..n].ends_with(data));

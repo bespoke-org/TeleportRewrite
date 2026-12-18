@@ -33,21 +33,22 @@ struct ProxyRoutes {
     dns: BTreeMap<String, Vec<IpAddr>>,
 }
 
-impl ProxyRoutes {
-    // An endpoint's physical /32 takes precedence over the tunnel, even for an
-    // idle group member. Never install a resolver whose queries would bypass Xray.
-    fn tunnel_dns(&self, has_ipv4_gateway: bool) -> Result<IpAddr, ErrorBody> {
-        [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)]
-            .into_iter()
-            .find(|ip| !has_ipv4_gateway || !self.bypass.contains(ip))
-            .map(IpAddr::V4)
-            .ok_or_else(|| {
-                ErrorBody::new(
-                    ErrorCode::Conflict,
-                    "Both tunnel DNS addresses are used by this portal. Choose another portal.",
-                )
-            })
-    }
+// A physical /32 takes precedence over the tunnel, even for an idle group member.
+// Check literal addresses before switching, and the full set after resolving names.
+pub(super) fn tunnel_dns(
+    has_ipv4_gateway: bool,
+    bypass: &BTreeSet<Ipv4Addr>,
+) -> Result<IpAddr, ErrorBody> {
+    [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)]
+        .into_iter()
+        .find(|ip| !has_ipv4_gateway || !bypass.contains(ip))
+        .map(IpAddr::V4)
+        .ok_or_else(|| {
+            ErrorBody::new(
+                ErrorCode::Conflict,
+                "Both tunnel DNS addresses are used by this portal. Choose another portal.",
+            )
+        })
 }
 
 /// Resolve each distinct host once, before system DNS moves into the tunnel. Lookups run
@@ -278,7 +279,7 @@ impl Session {
             )
             .await;
 
-        let dns_server_addr = proxy.tunnel_dns(physical.ipv4.is_some())?;
+        let dns_server_addr = tunnel_dns(physical.ipv4.is_some(), &proxy.bypass)?;
         // A pre-existing subnet route can outrank the tunnel's /1. The helper checks
         // exact host route conflicts and rolls this route back with the others.
         let mut default_routes = TUN_DEFAULT_ROUTES
@@ -416,18 +417,18 @@ mod tests {
 
     #[test]
     fn dns_avoids_only_installed_bypass_routes() {
-        let mut routes = ProxyRoutes::default();
+        let mut bypass = BTreeSet::new();
         let primary = Ipv4Addr::new(1, 1, 1, 1);
         let alternate = Ipv4Addr::new(1, 0, 0, 1);
-        assert_eq!(routes.tunnel_dns(true).unwrap(), primary);
-        routes.bypass.insert(primary);
-        assert_eq!(routes.tunnel_dns(true).unwrap(), alternate);
-        routes.bypass.insert(alternate);
+        assert_eq!(tunnel_dns(true, &bypass).unwrap(), primary);
+        bypass.insert(primary);
+        assert_eq!(tunnel_dns(true, &bypass).unwrap(), alternate);
+        bypass.insert(alternate);
         assert_eq!(
-            routes.tunnel_dns(true).unwrap_err().code,
+            tunnel_dns(true, &bypass).unwrap_err().code,
             ErrorCode::Conflict
         );
-        assert_eq!(routes.tunnel_dns(false).unwrap(), primary);
+        assert_eq!(tunnel_dns(false, &bypass).unwrap(), primary);
     }
 
     #[tokio::test]

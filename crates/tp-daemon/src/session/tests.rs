@@ -492,39 +492,65 @@ async fn disconnect_after_helper_restart() {
 
 #[tokio::test]
 async fn incompatible_tunnel_target_preserves_active_and_recovering_sessions() {
-    async fn assert_rejected(f: &Fixture, request: Request) {
+    use serde_json::json;
+    async fn assert_rejected(f: &Fixture, request: Request, code: ErrorCode) {
         let before = f.status().await;
-        assert_eq!(
-            f.client.request(request).await.unwrap_err().code,
-            ErrorCode::InvalidRequest
-        );
+        assert_eq!(f.client.request(request).await.unwrap_err().code, code);
         assert_eq!(f.status().await, before);
-        let Response::Settings(settings) = f.client.request(Request::GetSettings).await.unwrap()
-        else {
-            panic!("expected settings")
-        };
-        assert_eq!(settings.selected_node.as_ref(), Some(&f.nodes[0]));
+        assert_eq!(
+            tp_settings::load(&f.config.settings_path())
+                .unwrap()
+                .selected_node
+                .as_ref(),
+            Some(&f.nodes[0])
+        );
     }
 
     Fixture::recovery("reject-switch", async |f, old, _tunnel| {
-        let profile = serde_json::json!({"outbounds":[{
-            "protocol":"trojan","settings":{"servers":[{"address":"127.0.0.1","port":445,"password":"test"}]},
-            "streamSettings":{"network":"xhttp","xhttpSettings":{"extra":{
-                "downloadSettings":{"address":"down.test"}
-            }}}
-        }]});
-        let import = Request::ImportNodes { payload: profile.to_string() };
-        let Response::NodesImported { ids, .. } = f.client.request(import).await.unwrap() else {
-            panic!("expected imported portal")
+        let member = |tag: &str, address: &str| {
+            json!({"tag":tag, "protocol":"trojan",
+            "settings":{"servers":[{"address":address,"port":445,"password":"test"}]}})
         };
-        let node_id = ids[0].clone();
-        let switch = Request::SwitchNode { node_id: node_id.clone() };
-        assert_rejected(f, switch.clone()).await;
+        let group = json!({
+            "outbounds":[member("pool-1","1.1.1.1"), member("pool-2","1.0.0.1")],
+            "routing":{"balancers":[{"tag":"auto","selector":["pool-"]}],
+                "rules":[{"network":"tcp,udp","balancerTag":"auto"}]}
+        });
+        let mut invalid = member("invalid", "portal.test");
+        invalid["streamSettings"] = json!({"sockopt":{"addressPortStrategy":"TxtPortOnly"}});
+        let payload = json!([group, {"outbounds":[invalid]}]).to_string();
+        let Response::NodesImported { ids, .. } = f
+            .client
+            .request(Request::ImportNodes { payload })
+            .await
+            .unwrap()
+        else {
+            panic!("expected imported portals")
+        };
+        assert_eq!(ids.len(), 2);
+        let collision = Request::SwitchNode {
+            node_id: ids[0].clone(),
+        };
+        assert_rejected(f, collision, ErrorCode::Conflict).await;
+        let node_id = ids[1].clone();
+        let switch = Request::SwitchNode {
+            node_id: node_id.clone(),
+        };
+        assert_rejected(f, switch.clone(), ErrorCode::InvalidRequest).await;
         f.offline().await;
-        assert_rejected(f, switch).await;
+        assert_rejected(f, switch, ErrorCode::InvalidRequest).await;
         f.disconnect(old).await;
-        assert_rejected(f, Request::Connect { node_id, mode: RunMode::Tun }).await;
-    }).await;
+        assert_rejected(
+            f,
+            Request::Connect {
+                node_id,
+                mode: RunMode::Tun,
+            },
+            ErrorCode::InvalidRequest,
+        )
+        .await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -782,7 +808,7 @@ fn ipv6_router_change_advances_the_revision_with_unchanged_ipv4() {
 
 #[test]
 fn continuous_changes_cannot_delay_recovery_beyond_four_seconds() {
-    let mut recovery = super::Recovery::new(NodeId::new("test"));
+    let mut recovery = super::Recovery::new(NodeId::new("test"), Network::default());
     let start = Instant::now();
     for millis in [0, 750, 1500, 2250, 3000, 3750] {
         recovery.schedule(true, start + Duration::from_millis(millis));

@@ -152,6 +152,18 @@ fn finish_session(
         set_socket_option(&mut direct, "interface", &tun.physical_interface)?;
         let server = tun.dns_server_addr;
         let mut dns = json!({"servers":[server], "tag":DNS_UPSTREAM});
+        let mut dns_settings =
+            json!({"rules":[{"qType":"1,28","action":"hijack"},{"action":"direct"}]});
+        // HTTP CONNECT cannot carry UDP. Any member (including a fallback) can
+        // receive either an address lookup or a relayed record.
+        if outbounds.iter().any(|o| {
+            o["protocol"]
+                .as_str()
+                .is_some_and(|p| p.eq_ignore_ascii_case("http"))
+        }) {
+            dns["servers"] = json!([format!("tcp://{}", SocketAddr::new(server, 53))]);
+            dns_settings["rewriteNetwork"] = json!("tcp");
+        }
         if !tun.proxy_dns.is_empty() {
             // Preserve the original transport and TLS names. Only the dialer uses the pinned IPs.
             for proxy in &mut outbounds {
@@ -173,8 +185,7 @@ fn finish_session(
         // Its "direct" action forwards the original query via the dialer, so send that
         // dialer back through routing instead of opening a socket on the physical uplink.
         outbounds.push(json!({
-            "tag":handler, "protocol":"dns",
-            "settings":{"rules":[{"qType":"1,28","action":"hijack"},{"action":"direct"}]},
+            "tag":handler, "protocol":"dns", "settings":dns_settings,
             "streamSettings":{"sockopt":{"dialerProxy":relay}}
         }));
         outbounds.push(json!({
@@ -268,16 +279,21 @@ fn add_portal(
 }
 
 fn set_socket_option(proxy: &mut Value, name: &str, value: &str) -> Result<(), ErrorBody> {
-    let stream = &mut proxy["streamSettings"];
-    if !stream.is_null() && !stream.is_object() {
-        return Err(bad_request("Expected a streamSettings object"));
+    // Update the provider's existing objects even if their spelling differs.
+    let mut sockopt = proxy;
+    for key in ["streamSettings", "sockopt"] {
+        let existing = sockopt
+            .as_object()
+            .and_then(|fields| fields.keys().find(|k| k.eq_ignore_ascii_case(key)))
+            .cloned();
+        sockopt = &mut sockopt[existing.as_deref().unwrap_or(key)];
+        if !sockopt.is_null() && !sockopt.is_object() {
+            return Err(bad_request(format!("Expected a {key} object")));
+        }
     }
-    let sockopt = &mut stream["sockopt"];
     // Xray reads keys case-insensitively. A later "domainstrategy" can undo ForceIP.
     if let Some(fields) = sockopt.as_object_mut() {
         fields.retain(|key, _| !key.eq_ignore_ascii_case(name));
-    } else if !sockopt.is_null() {
-        return Err(bad_request("Expected a sockopt object"));
     }
     sockopt[name] = json!(value);
     Ok(())
@@ -795,6 +811,26 @@ mod tests {
 
         input.selected.outbound["streamSettings"]["sockopt"] = json!("invalid");
         assert!(generate_tun(&input).is_err());
+    }
+
+    #[test]
+    fn http_members_require_tcp_for_both_dns_paths() {
+        let mut input = tun_inputs(spec("node", "http"));
+        let http = json!({"tag":"backup","protocol":"http","settings":{"servers":[{"address":"127.0.0.1","port":8080}]}});
+        input.selected.outbound = http.clone();
+        let single = tun_config(&input);
+        input.selected.outbound = json!({
+            "outbounds":[{"tag":"pool-1","protocol":"vless"},http],
+            "routing":{"balancers":[{"tag":"auto","selector":["pool-"],"fallbackTag":"backup"}]}
+        });
+        for config in [single, tun_config(&input)] {
+            assert_eq!(config["dns"]["servers"], json!(["tcp://1.1.1.1:53"]));
+            assert_eq!(
+                outbound(&config, "dns")["settings"]["rewriteNetwork"],
+                "tcp"
+            );
+            assert_eq!(tun_inbound(&config)["settings"]["dns"], json!(["1.1.1.1"]));
+        }
     }
 
     #[test]

@@ -170,10 +170,37 @@ fn prefixes(value: &Value) -> Option<Vec<&str>> {
     Some(selectors)
 }
 
+// Xray's Go decoder also folds long S and the Kelvin sign onto ASCII keys.
+// Reject these aliases in config objects we inspect, leaving header names and values alone.
+fn fields(value: &Value) -> Result<&serde_json::Map<String, Value>, &'static str> {
+    let fields = value
+        .as_object()
+        .ok_or("expected an Xray settings object")?;
+    if fields.keys().any(|key| key.contains(['ſ', 'K'])) {
+        return Err("ambiguous Xray settings key");
+    }
+    Ok(fields)
+}
+
+// Follow Xray's case-insensitive lookup, but never guess between duplicate spellings.
+pub(super) fn field<'a>(object: &'a Value, name: &str) -> Result<&'a Value, &'static str> {
+    if object.is_null() {
+        return Ok(&Value::Null);
+    }
+    let mut matching = fields(object)?
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name));
+    match (matching.next(), matching.next()) {
+        (None, _) => Ok(&Value::Null),
+        (Some((_, value)), None) => Ok(value),
+        _ => Err("duplicate Xray settings"),
+    }
+}
+
 // Xray matches JSON keys without regard to case. Do not let a second spelling override
 // a validated selector, fallback, protocol or probe destination.
 fn canonical_keys(value: &Value, names: &[&str]) -> bool {
-    value.as_object().is_some_and(|fields| {
+    fields(value).is_ok_and(|fields| {
         fields.keys().all(|key| {
             names
                 .iter()
@@ -234,12 +261,12 @@ fn group(profile: &Value) -> Option<ParsedNode> {
             }
             continue;
         }
-        let stream = &outbound["streamSettings"];
+        let stream = field(outbound, "streamSettings").ok()?;
         if !valid_label(name)
             || matches!(name, "api" | "direct")
             || earlier.iter().any(|rule| rule["outboundTag"] == name)
-            || invalid_option(stream, &["tlsSettings", "masterKeyLog"])
-            || invalid_option(stream, &["realitySettings", "masterKeyLog"])
+            || !text_field(field(stream, "tlsSettings").ok()?, "masterKeyLog")?.is_empty()
+            || !text_field(field(stream, "realitySettings").ok()?, "masterKeyLog")?.is_empty()
         {
             return None;
         }
@@ -329,39 +356,35 @@ fn add_observer(
 // casing and gives a flat settings.address precedence over vnext/servers.
 fn dial_endpoint<'a>(member: &'a Value, protocol: &str) -> Option<(&'a str, u16)> {
     let settings = &member["settings"];
-    let stream = &member["streamSettings"];
+    let stream = field(member, "streamSettings").ok()?;
     let [server] = servers(member, protocol).ok()? else {
         return None;
     };
-    if !canonical_keys(member, &["tag", "protocol", "settings", "streamSettings"])
+    if !canonical_keys(member, &["tag", "protocol", "settings"])
         || !canonical_keys(settings, &["address", "port", "vnext", "servers"])
         || !canonical_keys(server, &["address", "port"])
         || (protocol != "hysteria" && !settings["address"].is_null())
-        || invalid_option(member, &["proxySettings"])
-        || invalid_option(stream, &["sockopt", "dialerProxy"])
-        || ["xhttpSettings", "splithttpSettings"].iter().any(|key| {
-            invalid_option(stream, &[key, "downloadSettings"])
-                || invalid_option(stream, &[key, "extra", "downloadSettings"])
-        })
+        || !field(member, "proxySettings").ok()?.is_null()
+        || !text_field(field(stream, "sockopt").ok()?, "dialerProxy")?.is_empty()
     {
         return None;
+    }
+    for key in ["xhttpSettings", "splithttpSettings"] {
+        let options = field(stream, key).ok()?;
+        for source in [options, field(options, "extra").ok()?] {
+            if !field(source, "downloadSettings").ok()?.is_null() {
+                return None;
+            }
+        }
     }
     server_address(server).ok()
 }
 
-// Match Xray's case-insensitive keys, including duplicates. Headers can have
-// the same names as dial options and must not affect tunnel compatibility.
-fn invalid_option(value: &Value, path: &[&str]) -> bool {
-    let Some((name, rest)) = path.split_first() else {
-        return !value.is_null() && value != "";
-    };
-    // Every intermediate field must be an object or null, even under a second spelling.
-    let Some(fields) = value.as_object() else {
-        return !value.is_null();
-    };
-    fields
-        .iter()
-        .any(|(key, field)| key.eq_ignore_ascii_case(name) && invalid_option(field, rest))
+fn text_field<'a>(object: &'a Value, name: &str) -> Option<&'a str> {
+    match field(object, name).ok()? {
+        Value::Null => Some(""),
+        value => value.as_str(),
+    }
 }
 
 /// Check a stored proxy or group without consulting the network. Startup repeats
@@ -387,7 +410,18 @@ pub fn tunnel_hosts(outbound: &Value) -> Result<BTreeSet<&str>, ErrorBody> {
 pub fn member_host(member: &Value) -> Option<&str> {
     let protocol = member["protocol"].as_str()?.to_ascii_lowercase();
     let (host, _) = dial_endpoint(member, &protocol)?;
-    Some(host.trim_matches(['[', ']']))
+    let host = host.trim_matches(['[', ']']);
+    // These lookups run outside Xray's static host table, before the proxy is usable.
+    let stream = field(member, "streamSettings").ok()?;
+    let strategy = text_field(field(stream, "sockopt").ok()?, "addressPortStrategy")?;
+    if !strategy.is_empty()
+        && !strategy.eq_ignore_ascii_case("none")
+        && host.parse::<std::net::IpAddr>().is_err()
+    {
+        return None;
+    }
+    let ech = text_field(field(stream, "tlsSettings").ok()?, "echConfigList")?;
+    (!ech.contains("://")).then_some(host)
 }
 
 fn display_name(value: Option<&Value>) -> Option<&str> {
@@ -525,6 +559,10 @@ mod tests {
         assert_eq!(member_host(&proxy), Some("portal.test"));
         for stream in [
             json!({"sockopt":"invalid"}),
+            json!({"ſockopt":{"dialerProxy":"direct"}}),
+            json!({"sockopt":{"domainſtrategy":"AsIs"}}),
+            json!({"socKopt":{"dialerProxy":"direct"}}),
+            json!({"xhttpSettings":{"downloadSettings":""}}),
             json!({"sockopt":{},"SockOpt":"invalid"}),
             json!({"sockopt":{},"SockOpt":{"DialerProxy":"direct"}}),
             json!({"splitHTTPSettings":{"DownloadSettings":{"address":"down.test"}}}),
@@ -533,6 +571,44 @@ mod tests {
             proxy["streamSettings"] = stream;
             assert_eq!(member_host(&proxy), None);
         }
+    }
+
+    #[test]
+    fn tunnel_bootstrap_never_needs_another_dns_query() {
+        let proxy = json!({"protocol":"trojan","settings":{"servers":[
+            {"address":"portal.test","port":443,"password":"test"}]},
+            "streamsettings":{"SockOpt":{"addressPortStrategy":"NoNe","dialerProxy":""},
+                "TLSSettings":{"echConfigList":"AAEC"}}});
+        assert_eq!(member_host(&proxy), Some("portal.test"));
+        for strategy in ["TxtAddressOnly", "srvPortOnly", "txtPortAndAddress"] {
+            let mut other = proxy.clone();
+            other["streamsettings"]["SockOpt"] = json!({"ADDRESSPORTSTRATEGY":strategy});
+            assert_eq!(member_host(&other), None);
+            other["settings"]["servers"][0]["address"] = json!("192.0.2.1");
+            assert_eq!(member_host(&other), Some("192.0.2.1"));
+        }
+        for options in [
+            json!({"addressPortStrategy":[]}),
+            json!({"addressPortStrategy":"none","AddressPortStrategy":"srvPortOnly"}),
+        ] {
+            let mut other = proxy.clone();
+            other["settings"]["servers"][0]["address"] = json!("192.0.2.1");
+            other["streamsettings"]["SockOpt"] = options;
+            assert_eq!(member_host(&other), None);
+        }
+        let mut other = proxy.clone();
+        other["streamsettings"]["TLSSettings"] =
+            json!({"ECHConfigList":"portal.test+https://dns.test/dns-query"});
+        assert_eq!(member_host(&other), None);
+        let mut other = proxy.clone();
+        other["streamSettings"] = json!({});
+        assert_eq!(member_host(&other), None);
+        let mut other = proxy.clone();
+        other["proxySettings"] = json!("");
+        assert_eq!(member_host(&other), None);
+        let mut other = proxy;
+        other["settings"]["servers"][0]["addreſs"] = json!("other.test");
+        assert_eq!(member_host(&other), None);
     }
 
     #[test]
