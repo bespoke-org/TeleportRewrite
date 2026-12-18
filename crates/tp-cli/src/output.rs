@@ -73,10 +73,7 @@ pub(super) fn label(nodes: &[NodeView], id: &NodeId) -> String {
     }
 }
 
-fn metrics(text: &mut String, view: &ConnectionView, now: u64) {
-    if let Some(since) = view.connected_since_ms {
-        writeln!(text, "  Duration   {}", duration(now.saturating_sub(since))).unwrap();
-    }
+fn traffic(text: &mut String, view: &ConnectionView) {
     if let Some(stats) = view.stats {
         writeln!(text, "  Download   {}", bytes(stats.downlink_bytes)).unwrap();
         writeln!(text, "  Upload     {}", bytes(stats.uplink_bytes)).unwrap();
@@ -98,45 +95,40 @@ pub(super) fn status(
         Stage::WaitingForNetwork => ("◌", 33, "Waiting for network"),
         Stage::Disconnecting => ("◌", 33, "Disconnecting"),
     };
-    let heading = if color {
+    let mut text = if color {
         format!("\x1b[{tint}m{dot}\x1b[0m {title}")
     } else {
         format!("{dot} {title}")
     };
-    let idle = view.stage == Stage::Disconnected;
-    let width = if idle && portal.is_some() { 17 } else { 11 };
-    let mut text = String::new();
     if let Some(p) = portal {
-        let label = if idle { "Next connection" } else { "Portal" };
-        writeln!(text, "  {label:width$}{}", p.label).unwrap();
-        writeln!(text, "  {:width$}{}", "Source", p.source).unwrap();
-        if !idle || verbose {
-            writeln!(
-                text,
-                "  {:width$}{}",
-                "Protocol",
-                clean(&p.node.protocol).to_ascii_uppercase()
-            )
-            .unwrap();
+        match view.stage {
+            Stage::Disconnected => write!(text, "\n  Next connection: {} · {}", p.label, p.source),
+            Stage::WaitingForNetwork => write!(text, " · {}", p.label),
+            Stage::Disconnecting => write!(text, " from {}", p.label),
+            _ => write!(text, " to {}", p.label),
         }
-    } else if !idle {
-        if let Some(id) = &view.node_id {
-            writeln!(text, "  Portal ID  {}", clean(id.as_str())).unwrap();
+        .unwrap();
+    }
+    if view.stage == Stage::Connected {
+        if let Some(since) = view.connected_since_ms {
+            write!(text, " for {}", duration(now.saturating_sub(since))).unwrap();
         }
     }
-    if !idle {
+    text.push('\n');
+    if view.stage != Stage::Disconnected {
+        if let Some(p) = portal {
+            let protocol = clean(&p.node.protocol).to_ascii_uppercase();
+            writeln!(text, "  {protocol} · {}", p.source).unwrap();
+        } else if let Some(id) = &view.node_id {
+            writeln!(text, "  Portal ID  {}", clean(id.as_str())).unwrap();
+        }
         match view.mode {
             Some(RunMode::Proxy) => writeln!(text, "  Mode       Local proxy").unwrap(),
             Some(RunMode::Tun) if verbose => writeln!(text, "  Mode       TUN").unwrap(),
             _ => {}
         }
     }
-    if view.stage == Stage::Connected {
-        metrics(&mut text, view, now);
-        if let Some(sample) = portal.and_then(|p| p.node.probe.as_ref()) {
-            writeln!(text, "  Latency    {} (cached)", latency(Some(sample))).unwrap();
-        }
-    } else if let Some(phase) = view
+    if let Some(phase) = view
         .phase
         .filter(|_| matches!(view.stage, Stage::Connecting | Stage::Reconnecting))
     {
@@ -146,18 +138,26 @@ pub(super) fn status(
             ConnectPhase::AwaitingReady => "Waiting for the tunnel",
             ConnectPhase::CommittingRoutes => "Configuring network routes",
         };
-        writeln!(text, "  Stage      {step}").unwrap();
+        writeln!(text, "  {step}…").unwrap();
     }
     if verbose {
+        if view.stage == Stage::Connected {
+            traffic(&mut text, view);
+            if let Some(sample) = portal.and_then(|p| p.node.probe.as_ref()) {
+                writeln!(text, "  Latency    {} (cached)", latency(Some(sample))).unwrap();
+            }
+        }
         if let Some(p) = portal {
-            writeln!(text, "  {:width$}{}", "Endpoint", clean(&p.node.endpoint)).unwrap();
-            writeln!(
-                text,
-                "  {:width$}{}",
-                "Portal ID",
-                clean(p.node.id.as_str())
-            )
-            .unwrap();
+            if view.stage == Stage::Disconnected {
+                writeln!(
+                    text,
+                    "  Protocol   {}",
+                    clean(&p.node.protocol).to_ascii_uppercase()
+                )
+                .unwrap();
+            }
+            writeln!(text, "  Endpoint   {}", clean(&p.node.endpoint)).unwrap();
+            writeln!(text, "  Portal ID  {}", clean(p.node.id.as_str())).unwrap();
         }
         if let Some(version) = view
             .datapath
@@ -165,37 +165,31 @@ pub(super) fn status(
             .as_deref()
             .and_then(|s| s.lines().next())
         {
-            writeln!(text, "  {:width$}{}", "Version", clean(version)).unwrap();
+            writeln!(text, "  Version    {}", clean(version)).unwrap();
         }
         if let Some(pid) = view.datapath.pid {
-            writeln!(text, "  {:width$}{pid}", "Xray PID").unwrap();
+            writeln!(text, "  Xray PID   {pid}").unwrap();
         }
     }
     if let Some(error) = &view.last_error {
-        writeln!(text, "  {:width$}{}", "Last error", clean(&error.message)).unwrap();
+        writeln!(text, "  Last error: {}", clean(&error.message)).unwrap();
         if verbose {
-            writeln!(text, "  {:width$}{}", "Error code", error.code).unwrap();
+            writeln!(text, "  Error code {}", error.code).unwrap();
         }
     }
     let hint = match view.stage {
         Stage::Disconnected if view.last_error.is_some() => {
             Some("Run `tp daemon logs 20` for details.")
         }
-        Stage::Disconnected if portal.is_some() => Some("Run `tp connect` to connect."),
-        Stage::Disconnected => Some("Run `tp portal list` to choose a portal."),
+        Stage::Disconnected if portal.is_none() => Some("Run `tp portal list` to choose a portal."),
         Stage::Reconnecting => Some("Traffic may bypass the VPN while reconnecting."),
         Stage::WaitingForNetwork => Some("Teleport will reconnect automatically."),
         _ => None,
     };
-    let mut result = format!("{heading}\n");
-    if !text.is_empty() {
-        writeln!(result).unwrap();
-        result.push_str(&text);
-    }
     if let Some(hint) = hint {
-        writeln!(result, "\n{hint}").unwrap();
+        writeln!(text, "  {hint}").unwrap();
     }
-    result
+    text
 }
 
 pub(super) fn confirmation(
@@ -223,7 +217,10 @@ pub(super) fn confirmation(
             )
             .unwrap();
         }
-        metrics(&mut text, view, now);
+        if let Some(since) = view.connected_since_ms {
+            writeln!(text, "  Duration   {}", duration(now.saturating_sub(since))).unwrap();
+        }
+        traffic(&mut text, view);
     }
     if let Some(error) = &view.last_error {
         writeln!(

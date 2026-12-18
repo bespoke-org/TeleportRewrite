@@ -88,7 +88,11 @@ pub(super) struct StatusPortal {
     pub source: String,
 }
 
-pub(super) async fn status_portal(client: &Client, view: &ConnectionView) -> Option<StatusPortal> {
+pub(super) async fn status_portal(
+    client: &Client,
+    view: &ConnectionView,
+    verbose: bool,
+) -> Option<StatusPortal> {
     // A saved selection can differ from the live session or its recovery target.
     let id = if view.stage == Stage::Disconnected {
         settings(client).await.ok()?.selected_node?
@@ -107,7 +111,7 @@ pub(super) async fn status_portal(client: &Client, view: &ConnectionView) -> Opt
             .unwrap_or_else(|| "Subscription".into()),
         _ => "Standalone".into(),
     };
-    if view.stage == Stage::Connected {
+    if verbose && view.stage == Stage::Connected {
         node.probe = cached_probes(client, std::slice::from_ref(&node))
             .await
             .remove(&id);

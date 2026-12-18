@@ -349,7 +349,7 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
             if cli.json {
                 print_json(&view)?;
             } else {
-                let portal = portals::status_portal(&client, &view).await;
+                let portal = portals::status_portal(&client, &view, cli.verbose).await;
                 let color = std::io::stdout().is_terminal()
                     && std::env::var_os("NO_COLOR").is_none()
                     && std::env::var("TERM").as_deref() != Ok("dumb");
@@ -1098,7 +1098,10 @@ mod tests {
             output::status(view, Some(&p), verbose, false, 4_980_001)
         };
         let mut view = ConnectionView::default();
-        assert_eq!(render(&view, false), "○ Disconnected\n\n  Next connection  Berlin\n  Source           Personal\n\nRun `tp connect` to connect.\n");
+        assert_eq!(
+            render(&view, false),
+            "○ Disconnected\n  Next connection: Berlin · Personal\n"
+        );
         assert!(output::status(&view, None, false, false, 0).contains("tp portal list"));
         view.last_error = Some(conflict("Tunnel failed\nagain"));
         let failed = render(&view, false);
@@ -1114,7 +1117,10 @@ mod tests {
             ..Default::default()
         };
         let text = render(&view, false);
-        assert_eq!(text, "● Connected\n\n  Portal     Berlin\n  Source     Personal\n  Protocol   VLESS\n  Duration   1h 23m\n  Latency    42 ms (cached)\n");
+        assert_eq!(
+            text,
+            "● Connected to Berlin for 1h 23m\n  VLESS · Personal\n"
+        );
         assert!(output::status(&view, None, false, false, 0).contains("Portal ID  abc"));
         assert!(output::status(&view, None, false, true, 0).starts_with("\x1b[32m●\x1b[0m"));
         view.datapath.pid = Some(42);
@@ -1124,6 +1130,7 @@ mod tests {
             downlink_bytes: 1_240_000_000,
             sampled_at_ms: 2,
         });
+        assert_eq!(render(&view, false), text);
         let details = render(&view, true);
         for value in [
             "TUN",
@@ -1131,6 +1138,7 @@ mod tests {
             "Portal ID  abc",
             "Xray 1.0",
             "Xray PID   42",
+            "42 ms (cached)",
             "1.24 GB",
             "0 B",
         ] {
@@ -1149,9 +1157,7 @@ mod tests {
             assert!(text.starts_with("◌ ") && text.contains(message));
             assert!(text.contains("Berlin"));
             assert!(
-                !text.contains("Duration")
-                    && !text.contains("Download")
-                    && !text.contains("Latency")
+                !text.contains("1h 23m") && !text.contains("Download") && !text.contains("Latency")
             );
         }
     }
