@@ -20,6 +20,8 @@ Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-
 4. For `connect`, `switch_node` and `disconnect`, an `accepted` reply starts the wait for completion. Swift sends commands on separate connections, so the matching state can arrive first. Confirm the desired node and TUN mode for connect and switch.
 5. After losing the observation socket, reconnect, subscribe and fetch a fresh snapshot. Never replay a command merely because its reply was lost.
 
+For local diagnostics only, add `"diagnostics":true` to the hello request. Supporting daemons include a `diagnostics` object with `portal_count`, `xray_available` and `helper_available`. The daemon checks its configured executable without launching it. On the managed macOS socket it requests helper status with a two-second timeout. Standalone daemons skip the helper and send `null`. Ordinary handshakes perform neither check.
+
 The CLI subscribes to `state` and `notice` for connection changes, to `probe` for `tp portal test`, and to all topics for `tp daemon events`. Other commands skip subscription. Every Rust client reserves room for a recovered snapshot plus the daemon’s full backlog because subscriptions can change after the handshake.
 
 The daemon assigns sequence numbers after filtering events for each client. Overflow in the shared buffer therefore leaves no sequence gap. If a subscriber to `state` missed the latest connection state, the daemon sends that snapshot before the retained events. All retained events keep their original order. Earlier lost transitions, logs, notices and probe results cannot be replayed.
@@ -90,7 +92,7 @@ The picker uses `list_nodes` without a `source` to show each destination once. S
 
 IPC v8 adds the `portal_sharing` capability. The standalone list includes `"shareable":true` for portals with a saved original link. It omits the redundant `source` field to stay within the frame limit. The unfiltered picker list keeps `source` and omits sharing hints. Only request the link when the user chooses Share. Send `{"op":"share_link","target":{"kind":"portal","id":"…"}}` for a standalone import or use `"kind":"subscription"` with a remote subscription ID for the entire provider URL. The daemon looks up standalone portals only in manual imports, even if a subscription contains the same node ID. Local files have no shareable subscription URL. The `{"result":"share_link","link":"…"}` response returns the original URL unchanged and can contain credentials. Keep it out of logs and persistent UI state.
 
-Use `delete_node` with `node_id` for manual imports and `delete_subscription` with `id` for remote subscriptions. Both return `ok` after saving. The CLI exposes them as `just cli portal delete <id>` and `just cli subscription delete <id>`. The daemon rejects deletion during connection changes or when the target supplies the active connection. The `local` subscription belongs to the external file and cannot be deleted through IPC.
+Use `delete_node` with `node_id` for manual imports and `delete_subscription` with `id` for remote subscriptions. Both return `ok` after saving. The CLI exposes them as `just cli portal delete <id>` and `just cli subscription delete <name-or-id>`. The daemon rejects deletion during connection changes or when the target supplies the active connection. The `local` subscription belongs to the external file and cannot be deleted through IPC.
 
 ## CLI command changes
 
@@ -100,12 +102,12 @@ The CLI now groups portal, subscription, settings and daemon commands. Update sc
 | --- | --- |
 | `tp nodes` | `tp portal list` |
 | `tp import-nodes <payload>` | `tp portal add <payload>` |
-| `tp probe <id>…` | `tp portal test <id>…` |
+| `tp probe <id>…` | `tp portal test --id <id>…` |
 | `tp delete-node <id>` | `tp portal delete <id>` |
 | `tp subscriptions` | `tp subscription list` |
 | `tp add-subscription <url>` | `tp subscription add <url>` |
-| `tp refresh-subscription <id>` | `tp subscription refresh <id>` |
-| `tp delete-subscription <id>` | `tp subscription delete <id>` |
+| `tp refresh-subscription <id>` | `tp subscription refresh --id <id>` |
+| `tp delete-subscription <id>` | `tp subscription delete --id <id>` |
 | `tp get-settings` | `tp settings get` |
 | `tp patch-settings` | `tp settings set` |
 | `tp hello` or `tp info` | `tp daemon info` |
@@ -114,20 +116,28 @@ The CLI now groups portal, subscription, settings and daemon commands. Update sc
 
 Both `add` commands accept `-` to read from stdin. Text output shows subscription titles or hostnames. Read a URL from stdin with `tp subscription add - < subscription-url.txt` to keep it out of shell history.
 
-`tp connect`, `tp switch` and `tp portal test` accept case-sensitive portal names or IDs. If a name matches multiple portals or another portal’s ID, the CLI lists the candidates and stops. Pass `--id` to select by ID only. For example, `tp portal test --id <id1> <id2>` tests two specific portals. Deletion still takes a standalone portal ID. Connecting without an argument reads the saved ID from `get_settings`. Only the connected state confirms an active connection.
+`tp portal search <query>` matches a substring of the portal name or source, ignoring case. Search and list accept `--source` and `--protocol` for exact case-insensitive matches. Apply `--sort latency` (fastest first, missing and failed tests last) or `--sort name`, then `--limit <count>`. With no matches, JSON output is an empty array and the command succeeds. Search, list and show only read cached results.
+
+`tp subscription show`, `refresh` and `delete` accept an exact name or ID. The name is the profile title, falling back to the hostname. Use `tp subscription list -v` and `--id <id>` to disambiguate. Scripts should pass IDs with `--id` so a stale ID cannot match a new title. Show reads cached details, including usage and UTC expiry when supplied. Refresh contacts the provider. Delete removes the subscription and its cached portals.
+
+`tp portal show`, `tp connect`, `tp switch` and `tp portal test` accept case-sensitive portal names or IDs. If a name matches multiple portals or another portal’s ID, the CLI lists the candidates and stops. Pass `--id` to select by ID only. For example, `tp portal test --id <id1> <id2>` tests two specific portals. Deletion still takes a standalone portal ID. Connecting without an argument reads the saved ID from `get_settings`. Only the connected state confirms an active connection.
 
 Human-readable output has changed. Use `tp portal list --verbose` for endpoints and IDs, `tp status --verbose` for connection details and `tp daemon info --verbose` for daemon capabilities. Scripts can read IDs from `tp --json portal list` and pass them to `tp connect --id <id>`. The text table gets latency from `cached_probes` when available. A dash means no sample is available and `Failed` means the last measurement failed.
 
 `tp status` shows the session portal while connected and the target during recovery. When disconnected, “Next connection” names the saved portal for `tp connect`. The source comes from the current catalog and may change if a subscription refresh moves a portal. Use `tp status --verbose` for cached latency and sampled traffic totals when available. Reading status never starts a probe.
 
-`tp status --quiet` (or `-q`) suppresses all output, including errors, and takes precedence over `--json` and `--verbose`. It exits with 0 for `stage == "connected"`, 1 for every other stage and 2 if the daemon cannot provide status within `--timeout-ms` (default 30000). This checks the daemon's state only. Use `tp status --json` for the raw snapshot, including the mode when available. Both forms skip portal, settings and latency lookups.
+`tp status --quiet` (or `-q`) suppresses all output, including errors, and takes precedence over `--json` and `--verbose`. It exits with 0 for `stage == "connected"`, 1 for every other stage and 2 if the daemon cannot provide status within `--timeout-ms` (default 30000). Quiet mode skips portal, settings and latency lookups.
+
+`tp doctor` checks daemon and IPC compatibility, local components, portal count and connection stage. It never tests a portal or changes the connection. A failed component check exits with 1. Disconnection, zero portals and skipped checks are informational. Older daemons omit diagnostics, so component checks appear as skipped. In JSON, `null` means unchecked and `ok` indicates no reported failures. Failure to contact the daemon produces a command error. The overall check honors `--timeout-ms`.
 
 Use `tp settings set --portal "New York"` to save a name or ID without changing the current tunnel. For duplicate names, use `tp settings set --selected-node <id>`. Listener and log level changes take effect on the next connection.
 
 ### JSON changes for scripts
 
-- `tp subscription list --json` omits the `url` field. Scripts that need the original field must pass `--include-urls` as well. Full URLs can contain access tokens. Subscription listings omit `last_error`, including when the daemon still sends it. The CLI omits raw input snippets (`detail.raw` and `detail.head`) from command errors. Treat provider metadata and logs as private even when the URL field is absent.
-- `tp subscription refresh --json <id>` and `tp settings set --json …` now return `{"result":"ok"}` on success. If already disconnected, `tp disconnect --json` returns the current connection snapshot and sends no disconnect request.
+- `tp status --json` retains the raw snapshot, including `stage`. While connected it adds `duration_seconds` and, when available, `portal`, `latency_ms` and `latency_tested_at_ms`. A saved selection while disconnected appears as `next_portal`. Other stages use `target_portal`. Portal details include ID, name, protocol, source and endpoint. These extra lookups have a one-second budget.
+- `tp portal list --json` and `tp portal search --json <query>` return arrays of portal records. `tp portal show --json <name>` returns one record. Each adds `source_name`, `connected` (null if unavailable), `latency_ms` and `latency_tested_at_ms`. A timestamp with null latency means the last test failed.
+- Subscription list and show JSON include `name` and omit `url`. Scripts that need URLs must use `tp subscription list --json --include-urls`. Full URLs can contain access tokens. Subscription listings omit `last_error`, including when the daemon still sends it. The CLI omits raw input snippets (`detail.raw` and `detail.head`) from command errors. Treat provider metadata and logs as private even when the URL field is absent.
+- `tp subscription refresh --json --id <id>` and `tp settings set --json …` now return `{"result":"ok"}` on success. If already disconnected, `tp disconnect --json` returns the current connection snapshot and sends no disconnect request.
 - `tp daemon events --json` writes one compact JSON object per line. When the daemon disconnects, the CLI drains queued events and exits with an I/O error. `tp daemon logs` defaults to 50 lines. Use `--verbose` for epoch milliseconds in text logs.
 - `tp portal test` returns success once all requested measurements have results. Check each result’s `error` or `ttfb_ms` to distinguish a failed measurement from a successful one. A timeout or lost stream still fails the command.
 

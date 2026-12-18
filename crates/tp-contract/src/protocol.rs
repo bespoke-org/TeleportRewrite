@@ -43,6 +43,9 @@ pub enum Request {
     Hello {
         client_version: String,
         protocol_version: u32,
+        /// Request local component checks. Ordinary handshakes do no extra work.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        diagnostics: bool,
     },
     /// Subscribe this connection to the listed event topics.
     Subscribe {

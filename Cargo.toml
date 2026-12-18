@@ -41,6 +41,7 @@ uuid = { version = "1", default-features = false, features = ["v4"] }
 base64 = "0.22"
 url = "2.5.9"
 unicode-width = "0.2.2"
+chrono = { version = "0.4.45", default-features = false, features = ["alloc"] }
 terminal_size = "0.4.4"
 percent-encoding = "2"
 serde_yaml = "0.9"

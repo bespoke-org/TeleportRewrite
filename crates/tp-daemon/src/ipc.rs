@@ -7,7 +7,7 @@ use crate::{
 use std::sync::Arc;
 use tp_bus::EventStream;
 use tp_contract::error::{bad_request, ErrorBody};
-use tp_contract::model::{Capability, DaemonHello};
+use tp_contract::model::{Capability, DaemonDiagnostics, DaemonHello};
 use tp_contract::protocol::{Event, Frame, Outcome, PortalTarget, Request, Response};
 use tp_ipc::Connection;
 
@@ -43,7 +43,31 @@ impl Shared {
             ],
             pid: std::process::id(),
             started_at_ms: self.started_at_ms,
+            diagnostics: None,
         }
+    }
+}
+
+async fn diagnose(
+    config: &crate::DaemonConfig,
+    portal_count: usize,
+    helper_socket: Option<&std::path::Path>,
+) -> DaemonDiagnostics {
+    // Resolve the configured executable without launching it. The helper handshake sends Status only.
+    let xray_available = config.resolve_xray_bin().is_ok();
+    let helper_available = if let Some(path) = helper_socket {
+        let check = crate::helper::HelperClient::connect(path);
+        Some(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), check).await,
+            Ok(Ok(_))
+        ))
+    } else {
+        None
+    };
+    DaemonDiagnostics {
+        portal_count,
+        xray_available,
+        helper_available,
     }
 }
 
@@ -55,9 +79,19 @@ pub(super) async fn handle_connection(shared: Arc<Shared>, session: Handle, mut 
     };
     let hello = match request {
         Request::Hello {
-            protocol_version, ..
+            protocol_version,
+            diagnostics,
+            ..
         } if protocol_version == tp_contract::PROTOCOL_VERSION => {
-            Outcome::ok(Response::Hello(shared.hello()))
+            let mut hello = shared.hello();
+            if diagnostics {
+                // A full catalog can exceed the IPC frame limit. Only send the count.
+                let count = shared.catalog.lock().await.unique_nodes().count();
+                hello.diagnostics = Some(
+                    diagnose(&shared.config, count, shared.diagnostic_helper.as_deref()).await,
+                );
+            }
+            Outcome::ok(Response::Hello(hello))
         }
         Request::Hello {
             protocol_version, ..
@@ -217,4 +251,34 @@ async fn dispatch(
             logs: shared.tail_logs(lines).await,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helper::tests::{accept_status, daemon_config};
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn diagnostics_check_the_executable_and_only_request_helper_status() {
+        let mut config = daemon_config("doctor");
+        let path = config.state_dir.join("helper");
+        config.xray_bin = config.state_dir.join("missing");
+        let missing = diagnose(&config, 3, Some(&path)).await;
+        assert!(!missing.xray_available);
+        assert_eq!(missing.helper_available, Some(false));
+
+        config.xray_bin = std::env::current_exe().unwrap();
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(diagnose(&config, 3, None).await.helper_available, None);
+        let helper = async {
+            let mut socket = accept_status(&listener, None).await;
+            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (report, ()) = tokio::join!(diagnose(&config, 3, Some(&path)), helper);
+        assert_eq!(report.portal_count, 3);
+        assert!(report.xray_available);
+        assert_eq!(report.helper_available, Some(true));
+        std::fs::remove_dir_all(&config.state_dir).unwrap();
+    }
 }

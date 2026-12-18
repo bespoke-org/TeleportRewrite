@@ -278,6 +278,23 @@ impl Client {
         client_version: &str,
         topics: &[Topic],
     ) -> Result<Client, ErrorBody> {
+        Self::open(path, client_version, topics, false).await
+    }
+
+    /// Ask for local component checks only when a user runs diagnostics.
+    pub async fn connect_for_diagnostics(
+        path: &Path,
+        client_version: &str,
+    ) -> Result<Client, ErrorBody> {
+        Self::open(path, client_version, &[], true).await
+    }
+
+    async fn open(
+        path: &Path,
+        client_version: &str,
+        topics: &[Topic],
+        diagnostics: bool,
+    ) -> Result<Client, ErrorBody> {
         let stream = UnixStream::connect(path)
             .await
             .map_err(|e| io_error(format!("Could not connect to {}", path.display()), e))?;
@@ -293,6 +310,7 @@ impl Client {
                 Request::Hello {
                     client_version: client_version.to_string(),
                     protocol_version: tp_contract::PROTOCOL_VERSION,
+                    diagnostics,
                 },
             ),
         )

@@ -20,3 +20,4 @@ serde_json.workspace = true
 terminal_size.workspace = true
 unicode-width.workspace = true
 url.workspace = true
+chrono.workspace = true

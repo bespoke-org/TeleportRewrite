@@ -51,6 +51,7 @@ fn hello(protocol_version: u32) -> DaemonHello {
         capabilities: vec![Capability::ProxyMode, Capability::Stats],
         pid: std::process::id(),
         started_at_ms: 1,
+        diagnostics: None,
     }
 }
 

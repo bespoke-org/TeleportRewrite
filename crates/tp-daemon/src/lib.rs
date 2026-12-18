@@ -116,6 +116,7 @@ struct Shared {
     probe_lock: Mutex<()>,
     probe_interface: Mutex<Option<String>>,
     started_at_ms: u64,
+    diagnostic_helper: Option<PathBuf>,
 }
 
 impl Shared {
@@ -185,8 +186,16 @@ impl Daemon {
 
         let catalog = catalog::load(&config).await;
         let node_count = catalog.unique_nodes().count();
+        #[cfg(target_os = "macos")]
+        let diagnostic_helper = tp_ipc::service_socket()
+            .ok()
+            .filter(|socket| *socket == config.socket_path)
+            .map(|_| helper_socket.to_owned());
+        #[cfg(not(target_os = "macos"))]
+        let diagnostic_helper = None;
         let shared = Arc::new(Shared {
             _state_dir_lock: directory,
+            diagnostic_helper,
             config,
             bus: Bus::new(tp_ipc::EVENT_BACKLOG),
             catalog: Mutex::new(catalog),

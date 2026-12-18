@@ -30,6 +30,7 @@ fn round_trip(wire: &str) {
 fn request_shapes() {
     for wire in [
         r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":8}}"#,
+        r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":8,"diagnostics":true}}"#,
         r#"{"kind":"request","id":2,"request":{"op":"subscribe","topics":["state","log","probe","notice"]}}"#,
         r#"{"kind":"request","id":3,"request":{"op":"status"}}"#,
         r#"{"kind":"request","id":4,"request":{"op":"connect","node_id":"n1","mode":"proxy"}}"#,
@@ -99,6 +100,7 @@ fn response_shapes() {
         r#"{"kind":"response","id":4,"outcome":{"status":"ok","response":{"result":"status","stage":"connected","datapath":{}}}}"#,
         r#"{"kind":"response","id":5,"outcome":{"status":"ok","response":{"result":"status","stage":"connecting","phase":"starting_core","datapath":{"pid":4242}}}}"#,
         r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":8,"capabilities":["proxy_mode","stats"],"pid":1,"started_at_ms":1}}}"#,
+        r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":8,"capabilities":["proxy_mode","stats"],"pid":1,"started_at_ms":1,"diagnostics":{"portal_count":42,"xray_available":true,"helper_available":null}}}}"#,
         r#"{"kind":"response","id":7,"outcome":{"status":"ok","response":{"result":"subscribed","topics":["state"]}}}"#,
         r#"{"kind":"response","id":8,"outcome":{"status":"ok","response":{"result":"settings","socks_listen":"127.0.0.1:1080","log_level":"info"}}}"#,
         r#"{"kind":"response","id":21,"outcome":{"status":"ok","response":{"result":"share_link","link":"https://demo.example/sub"}}}"#,

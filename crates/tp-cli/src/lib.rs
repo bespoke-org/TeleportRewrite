@@ -22,8 +22,10 @@ use tp_contract::model::{
 use tp_contract::protocol::{Event, Request, Response};
 use tp_ipc::Client;
 
+mod doctor;
 mod output;
 mod portals;
+mod subscriptions;
 
 /// The mode requested by `connect`.
 ///
@@ -47,11 +49,13 @@ const LABEL_TIMEOUT: Duration = Duration::from_secs(1);
     after_help = "Examples:
   tp portal add - < portals.txt
   tp subscription add - < subscription-url.txt
-  tp portal list
+  tp portal search Berlin
+  tp portal show Berlin
   tp connect Berlin
   tp switch \"New York\"
   tp status
   tp disconnect
+  tp doctor
 
 Run tp <command> --help for details."
 )]
@@ -68,7 +72,7 @@ pub struct Cli {
     #[arg(short, long, global = true, display_order = 102)]
     pub verbose: bool,
 
-    /// Timeout for connection changes, tests and quiet status.
+    /// Timeout for connection changes, tests, doctor and quiet status.
     #[arg(long, global = true, display_order = 103, value_name = "MS", default_value_t = DEFAULT_TIMEOUT_MS)]
     pub timeout_ms: u64,
 
@@ -114,10 +118,12 @@ pub enum CliCommand {
     },
     /// Disconnect the VPN and stop automatic reconnection.
     Disconnect,
-    /// List, add, test or delete portals.
+    /// Check local VPN components without connecting or contacting providers.
+    Doctor,
+    /// Find, inspect, add, test or delete portals.
     #[command(subcommand)]
     Portal(PortalCommand),
-    /// List, add, refresh or delete subscriptions.
+    /// Inspect, add, refresh or delete subscriptions.
     #[command(subcommand)]
     Subscription(SubscriptionCommand),
     /// Read or update settings.
@@ -145,7 +151,27 @@ pub enum DaemonCommand {
 #[derive(Subcommand, Debug)]
 pub enum PortalCommand {
     /// List portals and cached latency. Use --verbose for IDs and endpoints.
-    List,
+    List(PortalFilters),
+    /// Find portals by part of a name or source, ignoring case.
+    #[command(
+        after_help = "Examples:\n  tp portal search berlin\n  tp portal search vpn --sort latency --limit 5"
+    )]
+    Search {
+        /// Text or emoji to find.
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        query: String,
+        #[command(flatten)]
+        filters: PortalFilters,
+    },
+    /// Show a portal, its endpoint, connection state and last cached test.
+    Show {
+        /// Exact portal name or ID.
+        #[arg(required_unless_present = "id", conflicts_with = "id")]
+        portal: Option<String>,
+        /// Select by ID only.
+        #[arg(long)]
+        id: Option<String>,
+    },
     /// Add standalone portals from links or a configuration.
     #[command(after_help = "Example:\n  tp portal add - < portals.txt")]
     Add {
@@ -174,14 +200,48 @@ pub enum PortalCommand {
     },
 }
 
+#[derive(clap::Args, Debug, Default)]
+pub struct PortalFilters {
+    /// Match a source name exactly, ignoring case.
+    #[arg(long)]
+    source: Option<String>,
+    /// Match a protocol such as vless or trojan.
+    #[arg(long)]
+    protocol: Option<String>,
+    /// Sort by name or fastest cached latency first.
+    #[arg(long, value_enum)]
+    sort: Option<PortalSort>,
+    /// Maximum number of matching portals.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    limit: Option<u32>,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+enum PortalSort {
+    Name,
+    Latency,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct SubscriptionTarget {
+    /// Exact name or ID from tp subscription list -v.
+    #[arg(required_unless_present = "id", conflicts_with = "id")]
+    subscription: Option<String>,
+    /// Select by ID only.
+    #[arg(long)]
+    id: Option<String>,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum SubscriptionCommand {
-    /// List subscriptions, portal counts and IDs.
+    /// List subscriptions and portal counts. Use -v for IDs.
     List {
         /// Include full URLs in JSON. These may contain credentials.
         #[arg(long)]
         include_urls: bool,
     },
+    /// Show a subscription, including usage and expiration when supplied.
+    Show(SubscriptionTarget),
     /// Fetch and save a subscription.
     #[command(after_help = "Example:\n  tp subscription add - < subscription-url.txt")]
     Add {
@@ -189,16 +249,12 @@ pub enum SubscriptionCommand {
         url: String,
     },
     /// Fetch a subscription again and replace its cached portals.
-    #[command(after_help = "Example:\n  tp subscription list\n  tp subscription refresh <id>")]
-    Refresh {
-        /// Subscription ID from tp subscription list.
-        id: String,
-    },
-    /// Delete a remote subscription and its cached portals.
-    Delete {
-        /// Subscription ID from tp subscription list.
-        id: String,
-    },
+    #[command(
+        after_help = "Examples:\n  tp subscription refresh Personal\n  tp subscription refresh --id <id>"
+    )]
+    Refresh(SubscriptionTarget),
+    /// Delete one remote subscription and its cached portals.
+    Delete(SubscriptionTarget),
 }
 
 #[derive(Subcommand, Debug)]
@@ -300,6 +356,20 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
     let open = |required| connect(cli.socket.as_deref(), required, topics);
     let client;
     match cli.command {
+        CliCommand::Doctor => return doctor::run(&cli).await,
+        CliCommand::Subscription(SubscriptionCommand::Show(target)) => {
+            client = open(Some(Capability::Subscriptions)).await?;
+            let subscriptions = portals::subscriptions(&client).await?;
+            let sub = subscriptions::select(&subscriptions, &target)?;
+            if cli.json {
+                print_json(&subscriptions::json(sub, false)?)?;
+            } else {
+                print!(
+                    "{}",
+                    output::subscription_details(sub, timestamp_ms(SystemTime::now()))
+                );
+            }
+        }
         CliCommand::Subscription(SubscriptionCommand::List { include_urls }) => {
             if include_urls && !cli.json {
                 return Err(bad_request(
@@ -309,12 +379,17 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
             client = open(Some(Capability::Subscriptions)).await?;
             let subscriptions = portals::subscriptions(&client).await?;
             if cli.json {
-                print_json(&subscription_json(&subscriptions, include_urls)?)?;
+                let items = subscriptions
+                    .iter()
+                    .map(|sub| subscriptions::json(sub, include_urls))
+                    .collect::<Result<Vec<_>, _>>()?;
+                print_json(&items)?;
             } else {
                 print!(
                     "{}",
                     output::subscription_list(
                         &subscriptions,
+                        cli.verbose,
                         timestamp_ms(SystemTime::now()),
                         output::columns()
                     )
@@ -331,12 +406,12 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
             if cli.json {
                 print_json(&reply)?;
             } else {
-                subscription_confirmation(&client, "Added", id).await;
+                subscription_confirmation(&client, "Added", id, cli.verbose).await;
             }
         }
-        CliCommand::Subscription(SubscriptionCommand::Refresh { id }) => {
+        CliCommand::Subscription(SubscriptionCommand::Refresh(target)) => {
             client = open(Some(Capability::SubscriptionFetch)).await?;
-            let id = SubscriptionId::new(id);
+            let id = subscriptions::resolve(&client, target).await?;
             expect_ok(
                 client
                     .request(Request::RefreshSubscription { id: id.clone() })
@@ -345,7 +420,7 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
             if cli.json {
                 print_json(&Response::Ok)?;
             } else {
-                subscription_confirmation(&client, "Refreshed", &id).await;
+                subscription_confirmation(&client, "Refreshed", &id, cli.verbose).await;
             }
         }
         CliCommand::Portal(PortalCommand::Delete { id }) => {
@@ -364,9 +439,10 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
                 println!("Deleted portal {}", output::clean(node_id.as_str()));
             }
         }
-        CliCommand::Subscription(SubscriptionCommand::Delete { id }) => {
+        CliCommand::Subscription(SubscriptionCommand::Delete(target)) => {
             client = open(Some(Capability::PortalDeletion)).await?;
-            let id = SubscriptionId::new(id);
+            let label = target.subscription.clone();
+            let id = subscriptions::resolve(&client, target).await?;
             expect_ok(
                 client
                     .request(Request::DeleteSubscription { id: id.clone() })
@@ -377,7 +453,7 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
             } else {
                 println!(
                     "Deleted subscription {} and its cached portals",
-                    output::clean(id.as_str())
+                    output::clean(label.as_deref().unwrap_or(id.as_str()))
                 );
             }
         }
@@ -435,10 +511,19 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
                 client.close().await;
                 return Ok(i32::from(view.stage != Stage::Connected));
             }
+            let portal = tokio::time::timeout(
+                LABEL_TIMEOUT,
+                portals::status_portal(&client, &view, cli.verbose || cli.json),
+            )
+            .await
+            .unwrap_or_default();
             if cli.json {
-                print_json(&view)?;
+                print_json(&portals::status_json(
+                    &view,
+                    portal.as_ref(),
+                    timestamp_ms(SystemTime::now()),
+                ))?;
             } else {
-                let portal = portals::status_portal(&client, &view, cli.verbose).await;
                 let color = std::io::stdout().is_terminal()
                     && std::env::var_os("NO_COLOR").is_none()
                     && std::env::var("TERM").as_deref() != Ok("dumb");
@@ -454,13 +539,38 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
                 );
             }
         }
-        CliCommand::Portal(PortalCommand::List) => {
+        CliCommand::Portal(PortalCommand::List(filters)) => {
             client = open(None).await?;
-            let nodes = portals::list(&client).await?;
+            portals::display(&client, None, &filters, cli.json, cli.verbose).await?;
+        }
+        CliCommand::Portal(PortalCommand::Search { query, filters }) => {
+            client = open(None).await?;
+            portals::display(&client, Some(&query), &filters, cli.json, cli.verbose).await?;
+        }
+        CliCommand::Portal(PortalCommand::Show { portal, id }) => {
+            client = open(None).await?;
+            let mut nodes = portals::list(&client).await?;
+            let id = match id {
+                Some(id) => NodeId::new(id),
+                None => portals::resolve(&nodes, portal.as_deref().unwrap_or_default(), "--id")?,
+            };
+            nodes.retain(|node| node.id == id);
+            let item = portals::overview(&client, nodes)
+                .await
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    tp_contract::error::not_found(
+                        "Portal not found. Run `tp portal list -v` to see IDs.",
+                    )
+                })?;
             if cli.json {
-                print_json(&nodes)?;
+                print_json(&item)?;
             } else {
-                print!("{}", portals::summary(&client, &nodes, cli.verbose).await);
+                print!(
+                    "{}",
+                    output::portal_details(&item, timestamp_ms(SystemTime::now()))
+                );
             }
         }
         CliCommand::Connect { ref portal, ref id } | CliCommand::Switch { ref portal, ref id } => {
@@ -645,25 +755,12 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
     Ok(0)
 }
 
-fn subscription_json(
-    subscriptions: &[tp_contract::model::SubscriptionView],
-    include_urls: bool,
-) -> Result<serde_json::Value, ErrorBody> {
-    let mut list = serde_json::to_value(subscriptions).map_err(|e| internal(e.to_string()))?;
-    if !include_urls {
-        for sub in list
-            .as_array_mut()
-            .ok_or_else(|| internal("Expected a subscription list"))?
-        {
-            sub.as_object_mut()
-                .ok_or_else(|| internal("Expected subscription fields"))?
-                .remove("url");
-        }
-    }
-    Ok(list)
-}
-
-async fn subscription_confirmation(client: &Client, action: &str, id: &SubscriptionId) {
+async fn subscription_confirmation(
+    client: &Client,
+    action: &str,
+    id: &SubscriptionId,
+    verbose: bool,
+) {
     let lookup = async {
         if !client
             .hello()
@@ -692,7 +789,9 @@ async fn subscription_confirmation(client: &Client, action: &str, id: &Subscript
             output::subscription_name(&sub),
             sub.node_count
         );
-        println!("  ID  {}", output::clean(id.as_str()));
+        if verbose {
+            println!("  ID  {}", output::clean(id.as_str()));
+        }
     } else {
         println!("{action} subscription {}", output::clean(id.as_str()));
     }
@@ -1067,6 +1166,34 @@ mod tests {
             );
         }
         parse(&["tp", "status"]);
+        parse(&["tp", "doctor", "--json"]);
+        parse(&["tp", "portal", "show", "Berlin"]);
+        parse(&[
+            "tp",
+            "portal",
+            "search",
+            "🇩🇪",
+            "--protocol",
+            "VLESS",
+            "--sort",
+            "latency",
+            "--limit",
+            "3",
+        ]);
+        assert!(Cli::try_parse_from(["tp", "portal", "list", "--limit", "0"]).is_err());
+        for command in ["show", "refresh", "delete"] {
+            parse(&["tp", "subscription", command, "Personal"]);
+            parse(&["tp", "subscription", command, "--id", "sub-1"]);
+            assert!(Cli::try_parse_from([
+                "tp",
+                "subscription",
+                command,
+                "Personal",
+                "--id",
+                "sub-1"
+            ])
+            .is_err());
+        }
         parse(&["tp", "connect", "node-1"]);
         parse(&["tp", "disconnect"]);
         parse(&["tp", "switch", "node-2"]);
@@ -1117,7 +1244,7 @@ mod tests {
         assert_eq!(cli.timeout_ms, DEFAULT_TIMEOUT_MS);
         assert!(matches!(
             cli.command,
-            CliCommand::Portal(PortalCommand::List)
+            CliCommand::Portal(PortalCommand::List(_))
         ));
     }
 
@@ -1178,6 +1305,7 @@ mod tests {
             capabilities,
             pid: 1,
             started_at_ms: 1,
+            diagnostics: None,
         };
         conn.send(Frame::response(id, Outcome::ok(Response::Hello(hello))))
             .await
@@ -1262,6 +1390,54 @@ mod tests {
     }
 
     #[test]
+    fn search_combines_filters_before_sorting_and_limiting_cached_results() {
+        let sub: tp_contract::model::SubscriptionView = serde_json::from_value(serde_json::json!({
+            "id": "sub", "url": "https://example.invalid/private", "node_count": 4,
+            "profile_title": "Personal"
+        }))
+        .unwrap();
+        let mut nodes = vec![
+            portal("a", "🇩🇪 Берлин"),
+            portal("b", "Берлин 2"),
+            portal("c", "Paris"),
+            portal("d", "Берлин 3"),
+            portal("e", "Берлин 4"),
+        ];
+        for n in &mut nodes[..4] {
+            n.source = Some(tp_contract::model::NodeSource::Subscription { id: sub.id.clone() });
+        }
+        nodes[3].protocol = "trojan".into();
+        let samples = [("a", 55), ("b", 22), ("c", 1), ("d", 2), ("e", 3)]
+            .map(|(id, ms)| {
+                (
+                    NodeId::new(id),
+                    ProbeResult::measured(NodeId::new(id), ms, 1),
+                )
+            })
+            .into();
+        let mut rows = portals::rows(nodes, &[sub], &samples, None);
+        portals::filter(&mut rows, Some("SONAL"), &PortalFilters::default());
+        assert_eq!(rows.len(), 4);
+        rows[0].latency_ms = None;
+        let filters = PortalFilters {
+            source: Some("personal".into()),
+            protocol: Some("VLESS".into()),
+            sort: Some(PortalSort::Latency),
+            limit: Some(1),
+        };
+        portals::filter(&mut rows, Some("бЕР"), &filters);
+        assert_eq!(rows.len(), 1);
+        let row = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(row["name"], "Берлин 2");
+        assert_eq!(row["source_name"], "Personal");
+        assert_eq!(row["latency_ms"], 22);
+        assert!(row["connected"].is_null());
+        assert!(!row.to_string().contains("private"));
+        portals::filter(&mut rows, Some("absent"), &filters);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
     fn status_separates_saved_portals_from_sessions_and_recovery() {
         use tp_contract::model::{ConnectPhase, StatsView};
         let mut node = portal("abc", "Berlin");
@@ -1279,6 +1455,9 @@ mod tests {
             render(&view, false),
             "○ Disconnected\n  Next connection: Berlin · Personal\n"
         );
+        let json = portals::status_json(&view, Some(&p), 0);
+        assert_eq!(json["next_portal"]["name"], "Berlin");
+        assert!(json.get("portal").is_none());
         assert!(output::status(&view, None, false, false, 0).contains("tp portal list"));
         view.last_error = Some(conflict("Tunnel failed\nagain"));
         let failed = render(&view, false);
@@ -1308,6 +1487,13 @@ mod tests {
             sampled_at_ms: 2,
         });
         assert_eq!(render(&view, false), text);
+        let json = portals::status_json(&view, Some(&p), 4_980_001);
+        assert_eq!(json["stage"], "connected");
+        assert_eq!(json["node_id"], "abc");
+        assert_eq!(json["portal"]["source"], "Personal");
+        assert_eq!(json["duration_seconds"], 4980);
+        assert_eq!(json["latency_ms"], 42);
+        assert_eq!(json["latency_tested_at_ms"], 1);
         let details = render(&view, true);
         for value in [
             "TUN",
@@ -1330,6 +1516,9 @@ mod tests {
             (Stage::Disconnecting, "Disconnecting"),
         ] {
             view.stage = stage;
+            let json = portals::status_json(&view, Some(&p), 0);
+            assert_eq!(json["target_portal"]["id"], "abc");
+            assert!(json.get("portal").is_none() && json.get("duration_seconds").is_none());
             let text = render(&view, false);
             assert!(text.starts_with("◌ ") && text.contains(message));
             assert!(text.contains("Berlin"));
@@ -1391,18 +1580,15 @@ mod tests {
         }))
         .unwrap();
         let subscriptions = std::slice::from_ref(&sub);
-        let safe = subscription_json(subscriptions, false).unwrap();
-        assert_eq!(safe[0]["id"], "remote");
+        let safe = subscriptions::json(&sub, false).unwrap();
+        assert_eq!(safe["id"], "remote");
         for include_urls in [false, true] {
-            let item = &subscription_json(subscriptions, include_urls).unwrap()[0];
+            let item = &subscriptions::json(&sub, include_urls).unwrap();
             assert!(item.get("last_error").is_none());
         }
-        assert!(safe[0].get("url").is_none() && !safe.to_string().contains("secret"));
-        assert_eq!(
-            subscription_json(subscriptions, true).unwrap()[0]["url"],
-            sub.url
-        );
-        let list = output::subscription_list(subscriptions, 0, 80);
+        assert!(safe.get("url").is_none() && !safe.to_string().contains("secret"));
+        assert_eq!(subscriptions::json(&sub, true).unwrap()["url"], sub.url);
+        let list = output::subscription_list(subscriptions, false, 0, 80);
         assert!(list.contains("example.invalid") && !list.contains("secret"));
         assert!(!list.contains("stale failure"));
         let mut nodes = [
@@ -1422,7 +1608,13 @@ mod tests {
             ),
         ]
         .into();
-        let text = output::portal_list(&nodes, Some(&nodes[0].id), &[sub], &samples, false, 80);
+        let view = ConnectionView {
+            stage: Stage::Connected,
+            node_id: Some(nodes[0].id.clone()),
+            ..Default::default()
+        };
+        let rows = portals::rows(nodes.into(), &[sub], &samples, Some(&view));
+        let text = output::portal_list(&rows, false, 80);
         assert!(text.contains("● 東京") && text.contains("example.invalid"));
         assert!(!text.contains("secret") && !text.contains('\x1b'));
         assert!(text.contains("42 ms") && text.contains("Failed") && text.contains("—"));
@@ -1444,6 +1636,61 @@ mod tests {
         conn.send(Frame::response(id, Outcome::ok(response)))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn doctor_requests_only_diagnostics_and_status_and_reports_component_failures() {
+        use tp_contract::model::{DaemonDiagnostics, DaemonHello};
+        let dir = std::env::temp_dir().join(format!("tp-cli-doctor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
+        for (xray_available, helper_available, code) in [
+            (true, None, 0),
+            (true, Some(false), 1),
+            (false, Some(true), 1),
+        ] {
+            let daemon = async {
+                let mut conn = server.accept().await.unwrap();
+                reply(
+                    &mut conn,
+                    Request::Hello {
+                        client_version: CLIENT_VERSION.into(),
+                        protocol_version: tp_contract::PROTOCOL_VERSION,
+                        diagnostics: true,
+                    },
+                    Response::Hello(DaemonHello {
+                        daemon_version: "test".into(),
+                        protocol_version: tp_contract::PROTOCOL_VERSION,
+                        capabilities: vec![],
+                        pid: 1,
+                        started_at_ms: 1,
+                        diagnostics: Some(DaemonDiagnostics {
+                            portal_count: 50000,
+                            xray_available,
+                            helper_available,
+                        }),
+                    }),
+                )
+                .await;
+                reply(
+                    &mut conn,
+                    Request::Status,
+                    Response::Status(ConnectionView::default()),
+                )
+                .await;
+                assert!(conn.next_frame().await.is_err());
+            };
+            let cli = parse(&[
+                "tp",
+                "--socket",
+                server.path().to_str().unwrap(),
+                "doctor",
+                "--json",
+            ]);
+            let (actual, ()) = tokio::join!(execute(cli), daemon);
+            assert_eq!(actual.unwrap(), code);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1477,7 +1724,8 @@ mod tests {
         };
         let render = async {
             let client = connect(Some(server.path()), None, &[]).await.unwrap();
-            portals::summary(&client, &nodes, true).await
+            let rows = portals::overview(&client, nodes.clone()).await;
+            output::portal_list(&rows, true, 120)
         };
         let (text, ()) = tokio::join!(render, daemon);
         std::fs::remove_dir_all(dir).unwrap();

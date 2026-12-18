@@ -111,14 +111,7 @@ pub(super) async fn status_portal(
     let label = output::label(&nodes, &id);
     let mut node = nodes.into_iter().find(|n| n.id == id)?;
     let subscriptions = sources(client, std::slice::from_ref(&node)).await;
-    let source = match &node.source {
-        Some(NodeSource::Subscription { id }) => subscriptions
-            .iter()
-            .find(|s| s.id == *id)
-            .map(output::subscription_name)
-            .unwrap_or_else(|| "Subscription".into()),
-        _ => "Standalone".into(),
-    };
+    let source = source_name(&node, &source_names(&subscriptions));
     if verbose && view.stage == Stage::Connected {
         node.probe = cached_probes(client, std::slice::from_ref(&node))
             .await
@@ -131,22 +124,172 @@ pub(super) async fn status_portal(
     })
 }
 
-pub(super) async fn summary(client: &Client, nodes: &[NodeView], verbose: bool) -> String {
-    let sources = sources(client, nodes).await;
-    let samples = cached_probes(client, nodes).await;
-    let active = status(client)
-        .await
-        .ok()
-        .filter(|v| v.stage == Stage::Connected)
-        .and_then(|v| v.node_id);
-    output::portal_list(
-        nodes,
-        active.as_ref(),
-        &sources,
-        &samples,
-        verbose,
-        output::columns(),
-    )
+fn source_names(
+    subscriptions: &[SubscriptionView],
+) -> HashMap<&tp_contract::model::SubscriptionId, String> {
+    // The catalog uses the last populated record for each subscription ID.
+    subscriptions
+        .iter()
+        .filter(|sub| sub.node_count > 0)
+        .map(|sub| (&sub.id, output::subscription_name(sub)))
+        .collect()
+}
+
+fn source_name(
+    node: &NodeView,
+    titles: &HashMap<&tp_contract::model::SubscriptionId, String>,
+) -> String {
+    match &node.source {
+        Some(NodeSource::Subscription { id }) => titles
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| "Subscription".into()),
+        _ => "Standalone".into(),
+    }
+}
+
+pub(super) fn status_json(
+    view: &ConnectionView,
+    portal: Option<&StatusPortal>,
+    now: u64,
+) -> serde_json::Value {
+    use serde_json::json;
+    let mut result = json!(view);
+    if view.stage == Stage::Connected {
+        result["duration_seconds"] = json!(view
+            .connected_since_ms
+            .map(|since| now.saturating_sub(since) / 1000));
+    }
+    if let Some(p) = portal {
+        let field = match view.stage {
+            Stage::Connected => "portal",
+            Stage::Disconnected => "next_portal",
+            _ => "target_portal",
+        };
+        result[field] = json!({
+            "id": p.node.id, "name": p.node.name, "protocol": p.node.protocol,
+            "source": p.source, "endpoint": p.node.endpoint,
+        });
+        if view.stage == Stage::Connected {
+            result["latency_ms"] = json!(p.node.probe.as_ref().and_then(|sample| sample.ttfb_ms));
+            result["latency_tested_at_ms"] =
+                json!(p.node.probe.as_ref().map(|sample| sample.at_ms));
+        }
+    }
+    result
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct PortalRow {
+    #[serde(flatten)]
+    pub node: NodeView,
+    pub source_name: String,
+    pub connected: Option<bool>,
+    pub latency_ms: Option<u32>,
+    pub latency_tested_at_ms: Option<u64>,
+}
+
+impl PortalRow {
+    pub fn latency(&self) -> String {
+        match (self.latency_ms, self.latency_tested_at_ms) {
+            (Some(ms), _) => format!("{ms} ms"),
+            (None, Some(_)) => "Failed".into(),
+            _ => "—".into(),
+        }
+    }
+}
+
+pub(super) fn rows(
+    nodes: Vec<NodeView>,
+    subscriptions: &[SubscriptionView],
+    samples: &HashMap<NodeId, ProbeResult>,
+    view: Option<&ConnectionView>,
+) -> Vec<PortalRow> {
+    let names = source_names(subscriptions);
+    nodes
+        .into_iter()
+        .map(|node| {
+            let sample = samples.get(&node.id).or(node.probe.as_ref());
+            PortalRow {
+                connected: view.and_then(|v| {
+                    if v.stage == Stage::Connected {
+                        v.node_id.as_ref().map(|id| *id == node.id)
+                    } else {
+                        Some(false)
+                    }
+                }),
+                latency_ms: sample.and_then(|s| s.ttfb_ms),
+                latency_tested_at_ms: sample.map(|s| s.at_ms),
+                source_name: source_name(&node, &names),
+                node,
+            }
+        })
+        .collect()
+}
+
+pub(super) async fn overview(client: &Client, nodes: Vec<NodeView>) -> Vec<PortalRow> {
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let subscriptions = sources(client, &nodes).await;
+    let samples = cached_probes(client, &nodes).await;
+    let view = status(client).await.ok();
+    rows(nodes, &subscriptions, &samples, view.as_ref())
+}
+
+pub(super) fn filter(
+    rows: &mut Vec<PortalRow>,
+    query: Option<&str>,
+    filters: &crate::PortalFilters,
+) {
+    let query = query.map(str::to_lowercase);
+    let source = filters.source.as_deref().map(str::to_lowercase);
+    rows.retain(|row| {
+        filters
+            .protocol
+            .as_ref()
+            .is_none_or(|p| row.node.protocol.eq_ignore_ascii_case(p))
+            && source
+                .as_ref()
+                .is_none_or(|s| row.source_name.to_lowercase() == *s)
+            && query.as_ref().is_none_or(|q| {
+                row.node.name.to_lowercase().contains(q)
+                    || row.source_name.to_lowercase().contains(q)
+            })
+    });
+    match filters.sort {
+        Some(crate::PortalSort::Latency) => {
+            rows.sort_by_key(|row| (row.latency_ms.is_none(), row.latency_ms))
+        }
+        Some(crate::PortalSort::Name) => {
+            rows.sort_by_cached_key(|row| row.node.name.to_lowercase())
+        }
+        None => {}
+    }
+    if let Some(limit) = filters.limit {
+        rows.truncate(limit as usize);
+    }
+}
+
+pub(super) async fn display(
+    client: &Client,
+    query: Option<&str>,
+    filters: &crate::PortalFilters,
+    json: bool,
+    verbose: bool,
+) -> Result<(), ErrorBody> {
+    let nodes = list(client).await?;
+    let mut rows = overview(client, nodes).await;
+    let empty_catalog = rows.is_empty();
+    filter(&mut rows, query, filters);
+    if json {
+        crate::print_json(&rows)?;
+    } else if rows.is_empty() && !empty_catalog {
+        println!("No matching portals.");
+    } else {
+        print!("{}", output::portal_list(&rows, verbose, output::columns()));
+    }
+    Ok(())
 }
 
 async fn cached_probes(client: &Client, nodes: &[NodeView]) -> HashMap<NodeId, ProbeResult> {

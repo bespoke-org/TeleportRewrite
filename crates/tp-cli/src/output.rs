@@ -1,9 +1,7 @@
-use std::collections::HashMap;
 use std::fmt::Write;
 
 use tp_contract::model::{
-    ConnectPhase, ConnectionView, NodeId, NodeSource, NodeView, ProbeResult, RunMode, Stage,
-    SubscriptionView,
+    ConnectPhase, ConnectionView, NodeId, NodeView, ProbeResult, RunMode, Stage, SubscriptionView,
 };
 use unicode_width::UnicodeWidthStr;
 use url::Url;
@@ -255,8 +253,74 @@ pub(super) fn latency(sample: Option<&ProbeResult>) -> String {
     }
 }
 
+pub(super) fn subscription_details(sub: &SubscriptionView, now: u64) -> String {
+    let count = sub.node_count;
+    let unit = if count == 1 { "portal" } else { "portals" };
+    let mut text = format!("{}\n  {count} {unit}", subscription_name(sub));
+    if let Some(at) = sub.fetched_at_ms {
+        write!(text, " · updated {} ago", duration(now.saturating_sub(at))).unwrap();
+    }
+    writeln!(text).unwrap();
+    if let Some(usage) = &sub.usage {
+        let used = usage
+            .used_bytes
+            .and_then(|n| u64::try_from(n).ok())
+            .map(bytes);
+        let limit = usage
+            .total_bytes
+            .and_then(|n| u64::try_from(n).ok())
+            .map(|n| if n == 0 { "Unlimited".into() } else { bytes(n) });
+        match (used, limit) {
+            (Some(used), Some(limit)) => writeln!(text, "  Usage      {used} / {limit}").unwrap(),
+            (Some(used), None) => writeln!(text, "  Usage      {used}").unwrap(),
+            (None, Some(limit)) => writeln!(text, "  Limit      {limit}").unwrap(),
+            _ => {}
+        }
+        if let Some(time) = usage
+            .expires_at_ms
+            .and_then(|ms| i64::try_from(ms).ok())
+            .and_then(chrono::DateTime::from_timestamp_millis)
+        {
+            writeln!(text, "  Expires    {}", time.format("%Y-%m-%d %H:%M UTC")).unwrap();
+        }
+    }
+    writeln!(text, "  ID         {}", clean(sub.id.as_str())).unwrap();
+    text
+}
+
+pub(super) fn portal_details(row: &crate::portals::PortalRow, now: u64) -> String {
+    let node = &row.node;
+    let mut text = format!(
+        "{}\n  {} · {}\n",
+        clean(&node.name),
+        clean(&node.protocol).to_ascii_uppercase(),
+        row.source_name
+    );
+    writeln!(text, "  Endpoint   {}", clean(&node.endpoint)).unwrap();
+    if let Some(at) = row.latency_tested_at_ms {
+        writeln!(
+            text,
+            "  Latency    {} · tested {} ago",
+            row.latency(),
+            duration(now.saturating_sub(at))
+        )
+        .unwrap();
+    } else {
+        writeln!(text, "  Latency    No cached test").unwrap();
+    }
+    let connected = match row.connected {
+        Some(true) => "Yes",
+        Some(false) => "No",
+        None => "Unknown",
+    };
+    writeln!(text, "  Connected  {connected}").unwrap();
+    writeln!(text, "  ID         {}", clean(node.id.as_str())).unwrap();
+    text
+}
+
 pub(super) fn subscription_list(
     subscriptions: &[SubscriptionView],
+    verbose: bool,
     now: u64,
     columns: usize,
 ) -> String {
@@ -267,19 +331,20 @@ pub(super) fn subscription_list(
         "SUBSCRIPTION".into(),
         "PORTALS".into(),
         "UPDATED".into(),
-        "ID".into(),
     ]];
+    if verbose {
+        rows[0].push("ID".into());
+    }
     for sub in subscriptions {
         let age = sub.fetched_at_ms.map_or_else(
             || "never".into(),
             |ms| format!("{} ago", duration(now.saturating_sub(ms))),
         );
-        rows.push(vec![
-            subscription_name(sub),
-            sub.node_count.to_string(),
-            age,
-            clean(sub.id.as_str()),
-        ]);
+        let mut row = vec![subscription_name(sub), sub.node_count.to_string(), age];
+        if verbose {
+            row.push(clean(sub.id.as_str()));
+        }
+        rows.push(row);
     }
     table(&rows, columns)
 }
@@ -337,20 +402,13 @@ pub(super) fn columns() -> usize {
 }
 
 pub(super) fn portal_list(
-    nodes: &[NodeView],
-    active: Option<&NodeId>,
-    subscriptions: &[SubscriptionView],
-    samples: &HashMap<NodeId, ProbeResult>,
+    portals: &[crate::portals::PortalRow],
     verbose: bool,
     columns: usize,
 ) -> String {
-    if nodes.is_empty() {
+    if portals.is_empty() {
         return "No portals available. Use `tp portal add` or `tp subscription add`.\n".into();
     }
-    let titles: HashMap<_, _> = subscriptions
-        .iter()
-        .map(|s| (&s.id, subscription_name(s)))
-        .collect();
     let mut rows = vec![vec![
         "  NAME".to_string(),
         "PROTOCOL".into(),
@@ -360,20 +418,18 @@ pub(super) fn portal_list(
     if verbose {
         rows[0].extend(["ENDPOINT".into(), "ID".into()]);
     }
-    for node in nodes {
-        let marker = if active == Some(&node.id) { "●" } else { " " };
-        let source = match &node.source {
-            Some(NodeSource::Subscription { id }) => titles
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| "Subscription".into()),
-            _ => "Standalone".into(),
+    for portal in portals {
+        let node = &portal.node;
+        let marker = if portal.connected == Some(true) {
+            "●"
+        } else {
+            " "
         };
         let mut row = vec![
             format!("{marker} {}", clean(&node.name)),
             clean(&node.protocol).to_ascii_uppercase(),
-            source,
-            latency(samples.get(&node.id)),
+            portal.source_name.clone(),
+            portal.latency(),
         ];
         if verbose {
             row.extend([clean(&node.endpoint), clean(node.id.as_str())]);

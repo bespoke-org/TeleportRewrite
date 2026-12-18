@@ -37,7 +37,8 @@ After [installing `tp`](docs/macos.md#command-line-tool), use `tp portal list` t
 ```sh
 tp portal add - < portals.txt
 tp subscription add - < subscription-url.txt
-tp portal list
+tp portal search ber --sort latency --limit 5
+tp portal show Berlin
 tp connect Berlin
 tp switch "New York"
 tp status
@@ -46,13 +47,19 @@ tp disconnect
 
 `portal add` saves standalone portals from links or configuration text. `subscription add` fetches a remote subscription from a single URL.
 
-Use the exact name shown by the CLI. Mac app nicknames are local to the app. If names repeat, use `tp portal list --verbose` to find the ID, then `tp connect --id <id>`. Run `tp connect` alone to use the saved selection from `tp settings get`. Use `tp settings set --portal Berlin` to save a destination without switching the current tunnel. A failed `tp switch` can leave you disconnected.
+Search matches part of a portal name or source, ignoring case. Use `--source Personal`, `--protocol vless`, `--sort name|latency` and `--limit 5` with either `portal list` or `portal search`. Use `tp portal show Berlin` to see the full endpoint, connection state and age of the last test.
+
+Use the exact name shown by the CLI for commands that select a portal. Mac app nicknames are local to the app. If names repeat, use `tp portal list --verbose` to find the ID, then `tp connect --id <id>`. Run `tp connect` alone to use the saved selection from `tp settings get`. Use `tp settings set --portal Berlin` to save a destination without switching the current tunnel. A failed `tp switch` can leave you disconnected.
 
 Use `tp status -v` for cached latency, endpoint and technical details. When disconnected, `tp status` shows where `tp connect` will go if a saved portal is available. For scripts, `tp status -q` prints nothing and exits with 0 when connected, 1 when disconnected or in transition, and 2 when the status is unavailable.
 
 `tp portal test Berlin` starts a [new latency check](docs/ipc.md#portal-latency). It contacts the portal directly, even with the VPN connected.
 
-Use `tp subscription list` to find the ID for `tp subscription refresh <id>`. JSON output omits subscription URLs by default because they can contain credentials.
+Use `tp subscription list` to find a name. Run `tp subscription show Personal` to see cached usage and expiry when available. `tp subscription refresh Personal` contacts the provider and replaces its cached portals. If names repeat, use `tp subscription list -v` and select with `--id <id>`. JSON output omits subscription URLs by default because they can contain credentials.
+
+For automation, `tp status --json` includes the current portal, duration and cached latency when available. `tp portal list --json` includes each portal’s source name, connection state and cached latency.
+
+Run `tp doctor` to check the local daemon, protocol, Xray executable and network helper. It reports the portal count and connection state without contacting providers or changing your connection.
 
 Use `tp daemon info` to check the background service, `tp daemon logs` to read the last 50 lines and `tp daemon events --json` to stream one JSON event per line. See the [command changes](docs/ipc.md#cli-command-changes) when updating scripts.
 
