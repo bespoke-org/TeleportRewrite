@@ -239,8 +239,12 @@ sys.exit(1)
             serde_json::from_slice(&std::fs::read(self.config.active_config_path()).unwrap())
                 .unwrap();
         assert_eq!(
-            config["dns"]["servers"],
+            config["inbounds"][0]["settings"]["dns"],
             serde_json::json!(args.dns_servers)
+        );
+        assert_eq!(
+            config["dns"]["servers"],
+            serde_json::json!([format!("tcp://{}:53", args.dns_servers[0])])
         );
         assert_eq!(
             config["inbounds"][0]["settings"]["gateway"],

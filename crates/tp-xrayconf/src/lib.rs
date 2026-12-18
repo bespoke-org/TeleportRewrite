@@ -151,17 +151,19 @@ fn finish_session(
     if let Some(tun) = tun {
         direct["streamSettings"]["sockopt"]["interface"] = json!(tun.physical_interface);
         let server = tun.dns_server_addr;
-        let mut dns = json!({"servers":[server], "tag":DNS_UPSTREAM});
+        // Xray's UDP resolver can turn a second truncated reply into an empty
+        // answer. Use TCP for address lookups regardless of the app's transport.
+        let upstream = SocketAddr::new(server, 53);
+        let mut dns = json!({"servers":[format!("tcp://{upstream}")], "tag":DNS_UPSTREAM});
         let mut dns_settings =
             json!({"rules":[{"qType":"1,28","action":"hijack"},{"action":"direct"}]});
-        // HTTP CONNECT and TCP-only SOCKS servers cannot carry UDP. A SOCKS
-        // UDP relay can itself need DNS. Cover fallback members and relayed records.
+        // Other record types keep their transport unless a possible proxy
+        // requires TCP or would need to resolve a separate SOCKS UDP relay.
         if outbounds.iter().any(|o| {
             o["protocol"]
                 .as_str()
                 .is_some_and(|p| p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("socks"))
         }) {
-            dns["servers"] = json!([format!("tcp://{}", SocketAddr::new(server, 53))]);
             dns_settings["rewriteNetwork"] = json!("tcp");
         }
         let pin_hosts = !tun.proxy_dns.is_empty();
@@ -623,7 +625,7 @@ mod tests {
         assert!(proxy.get("dns").is_none());
         assert_eq!(
             tun["dns"],
-            json!({"servers":["1.1.1.1"],"tag":"dns-upstream"})
+            json!({"servers":["tcp://1.1.1.1:53"],"tag":"dns-upstream"})
         );
         assert_eq!(
             outbound(&tun, "freedom")["streamSettings"]["sockopt"]["interface"],

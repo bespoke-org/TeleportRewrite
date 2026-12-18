@@ -2261,37 +2261,38 @@ async fn check_tunnel_dns(protocol: &str) {
         bytes.extend([0, kind, 0, 1]);
         bytes
     };
-    let answer = |request: &[u8], question: &[u8], data: Option<&[u8]>| {
+    let answer = |request: &[u8], question: &[u8], records: &[&[u8]]| {
         // Preserve the upstream transaction ID, skipping any EDNS options.
         assert_eq!(&request[12..question.len()], &question[12..]);
         let mut reply = request[..2].to_vec();
-        let Some(data) = data else {
-            reply.extend(b"\x81\x82\0\x01\0\0\0\0\0\0"); // SERVFAIL
-            reply.extend(&question[12..]);
-            return reply;
-        };
-        reply.extend(b"\x81\x80\0\x01\0\x01\0\0\0\0");
+        let flags: u16 = if records.is_empty() { 0x8182 } else { 0x8180 }; // SERVFAIL or success
+        reply.extend(flags.to_be_bytes());
+        reply.extend(1_u16.to_be_bytes());
+        reply.extend((records.len() as u16).to_be_bytes());
+        reply.extend([0; 4]);
         reply.extend(&question[12..]);
-        reply.extend([0xc0, 12]); // Compressed pointer to the name in the question.
-        reply.extend(&question[question.len() - 4..]); // Type and class.
-        reply.extend(60_u32.to_be_bytes());
-        reply.extend((data.len() as u16).to_be_bytes());
-        reply.extend(data);
+        for &data in records {
+            reply.extend([0xc0, 12]); // Compressed pointer to the name in the question.
+            reply.extend(&question[question.len() - 4..]); // Type and class.
+            reply.extend(60_u32.to_be_bytes());
+            reply.extend((data.len() as u16).to_be_bytes());
+            reply.extend(data);
+        }
         reply
     };
-    let respond = async |question: &[u8], data: Option<&[u8]>, over_tcp: bool| {
+    let respond = async |question: &[u8], records: &[&[u8]], over_tcp: bool| {
         let mut buf = [0; 512];
         if over_tcp {
             let (mut upstream, _) = tcp.accept().await.unwrap();
             let n = upstream.read_u16().await.unwrap() as usize;
             upstream.read_exact(&mut buf[..n]).await.unwrap();
-            let reply = answer(&buf[..n], question, data);
+            let reply = answer(&buf[..n], question, records);
             upstream.write_u16(reply.len() as u16).await.unwrap();
             upstream.write_all(&reply).await.unwrap();
             reply
         } else {
             let (n, peer) = udp.recv_from(&mut buf).await.unwrap();
-            let reply = answer(&buf[..n], question, data);
+            let reply = answer(&buf[..n], question, records);
             udp.send_to(&reply, peer).await.unwrap();
             reply
         }
@@ -2300,7 +2301,7 @@ async fn check_tunnel_dns(protocol: &str) {
     let ipv6 = &[0x20; 16][..];
     let https = &[0, 1, 0][..];
     tokio::time::timeout(CONNECT_DEADLINE, async {
-        let mut buf = [0; 512];
+        let mut buf = [0; 2048];
         // App queries share Xray's static endpoint pins. No upstream answer is available yet.
         let pinned = query(b"server", 1, 42);
         socket.send_to(&pinned, address).await.unwrap();
@@ -2316,7 +2317,8 @@ async fn check_tunnel_dns(protocol: &str) {
         ] {
             let question = query(name, kind, if data.is_none() { 99 } else { kind });
             socket.send_to(&question, address).await.unwrap();
-            let reply = respond(&question, data, tcp_only).await;
+            let over_tcp = matches!(kind, 1 | 28) || tcp_only;
+            let reply = respond(&question, data.as_slice(), over_tcp).await;
             let n = socket.recv(&mut buf).await.unwrap();
             assert!(n >= 12);
             assert_eq!(&buf[..2], &question[..2]);
@@ -2329,25 +2331,31 @@ async fn check_tunnel_dns(protocol: &str) {
 
         // Repeating the A and AAAA lookups over TCP must hit the cache without another upstream answer.
         let mut stream = TcpStream::connect(address).await.unwrap();
-        for (name, kind, id, data) in [
-            (&b"shop"[..], 1, 101, ipv4),
-            (b"shop", 28, 102, ipv6),
-            (b"fresh", 1, 103, ipv4),
-            (b"shop", 65, 104, https),
+        // A fresh answer larger than Xray's 1350-byte EDNS retry must arrive intact.
+        let addresses: Vec<_> = (1..=85).map(|i| [192, 0, 2, i]).collect();
+        let large: Vec<_> = addresses.iter().map(|ip| ip.as_slice()).collect();
+        for (name, kind, id, records) in [
+            (&b"shop"[..], 1, 101, &[ipv4][..]),
+            (b"shop", 28, 102, &[ipv6]),
+            (b"large", 1, 103, large.as_slice()),
+            (b"shop", 65, 104, &[https]),
         ] {
             let question = query(name, kind, id);
             stream.write_u16(question.len() as u16).await.unwrap();
             stream.write_all(&question).await.unwrap();
-            if name == b"fresh" || kind == 65 {
-                respond(&question, Some(data), tcp_only || kind == 65).await;
+            if name == b"large" || kind == 65 {
+                respond(&question, records, true).await;
             }
             let n = stream.read_u16().await.unwrap() as usize;
             stream.read_exact(&mut buf[..n]).await.unwrap();
             assert_eq!(&buf[..2], &question[..2]);
+            assert_eq!(u16::from_be_bytes([buf[6], buf[7]]) as usize, records.len());
             if kind == 65 {
-                assert_eq!(&buf[..n], answer(&question, &question, Some(https)));
+                assert_eq!(&buf[..n], answer(&question, &question, records));
             } else {
-                assert!(buf[..n].ends_with(data));
+                for &ip in records {
+                    assert!(buf[..n].windows(ip.len()).any(|bytes| bytes == ip));
+                }
             }
         }
     })

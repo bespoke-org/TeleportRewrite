@@ -456,8 +456,9 @@ pub fn member_host(member: &Value) -> Result<&str, &'static str> {
     {
         return Err("Tunnel mode cannot use TXT or SRV overrides for a proxy hostname");
     }
-    let ech = text_field(field(stream, "tlsSettings")?, "echConfigList")?;
-    if ech.contains("://") {
+    if text_field(stream, "security")?.eq_ignore_ascii_case("tls")
+        && text_field(field(stream, "tlsSettings")?, "echConfigList")?.contains("://")
+    {
         return Err("Tunnel mode requires static ECH settings");
     }
     Ok(host)
@@ -656,7 +657,7 @@ mod tests {
     fn tunnel_bootstrap_never_needs_another_dns_query() {
         let proxy = json!({"protocol":"trojan","settings":{"servers":[
             {"address":"portal.test","port":443,"password":"test"}]},
-            "streamsettings":{"SockOpt":{"addressPortStrategy":"NoNe","dialerProxy":""},
+            "streamsettings":{"Security":"TLS","SockOpt":{"addressPortStrategy":"NoNe","dialerProxy":""},
                 "TLSSettings":{"echConfigList":"AAEC"}}});
         assert_eq!(member_host(&proxy), Ok("portal.test"));
         for strategy in ["TxtAddressOnly", "srvPortOnly", "txtPortAndAddress"] {
@@ -679,6 +680,10 @@ mod tests {
         other["streamsettings"]["TLSSettings"] =
             json!({"ECHConfigList":"portal.test+https://dns.test/dns-query"});
         assert!(tunnel_hosts(&other).unwrap_err().message.contains("ECH"));
+        for security in ["none", "reality", ""] {
+            other["streamsettings"]["Security"] = json!(security);
+            assert_eq!(member_host(&other), Ok("portal.test"));
+        }
         let mut other = proxy.clone();
         other["streamSettings"] = json!({});
         assert!(member_host(&other).is_err());
