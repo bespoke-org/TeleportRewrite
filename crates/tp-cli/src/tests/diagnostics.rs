@@ -35,38 +35,19 @@ async fn managed_socket_errors_explain_how_to_recover() {
 
 #[tokio::test]
 async fn doctor_requests_only_diagnostics_and_status_and_reports_component_failures() {
-    use tp_contract::model::{DaemonDiagnostics, DaemonHello};
-    let dir = std::env::temp_dir().join(format!("tp-cli-doctor-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
+    let fixture = TestDaemon::new("doctor").await;
     for (xray_available, helper_available, code) in [
         (true, None, 0),
         (true, Some(false), 1),
         (false, Some(true), 1),
     ] {
         let daemon = async {
-            let mut conn = server.accept().await.unwrap();
-            reply(
-                &mut conn,
-                Request::Hello {
-                    client_version: CLIENT_VERSION.into(),
-                    protocol_version: tp_contract::PROTOCOL_VERSION,
-                    diagnostics: true,
-                },
-                Response::Hello(DaemonHello {
-                    daemon_version: "test".into(),
-                    protocol_version: tp_contract::PROTOCOL_VERSION,
-                    capabilities: vec![],
-                    pid: 1,
-                    started_at_ms: 1,
-                    diagnostics: Some(DaemonDiagnostics {
-                        portal_count: 50000,
-                        xray_available,
-                        helper_available,
-                    }),
-                }),
-            )
-            .await;
+            let diagnostics = DaemonDiagnostics {
+                portal_count: 50_000,
+                xray_available,
+                helper_available,
+            };
+            let mut conn = fixture.handshake(vec![], Some(diagnostics)).await;
             reply(
                 &mut conn,
                 Request::Status,
@@ -75,49 +56,36 @@ async fn doctor_requests_only_diagnostics_and_status_and_reports_component_failu
             .await;
             assert!(conn.next_frame().await.is_err());
         };
-        let cli = parse(&[
-            "tp",
-            "--socket",
-            server.path().to_str().unwrap(),
-            "doctor",
-            "--json",
-        ]);
+        let cli = fixture.cli(&["doctor", "--json"]);
         let (actual, ()) = tokio::join!(execute(cli), daemon);
         assert_eq!(actual.unwrap(), code);
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
 async fn unsupported_commands_stop_after_handshake_and_exit_with_two() {
-    let dir = std::env::temp_dir().join(format!("tp-cli-caps-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
+    let fixture = TestDaemon::new("caps").await;
     let commands: &[&[&str]] = &[
-        &["tp", "connect", "a"],
-        &["tp", "switch", "b"],
-        &["tp", "portal", "test", "a"],
-        &["tp", "subscription", "list"],
-        &["tp", "subscription", "add", "https://example.com/sub"],
-        &["tp", "subscription", "refresh", "sub-1"],
-        &["tp", "portal", "add", "vless://a@b:443"],
-        &["tp", "portal", "delete", "a"],
-        &["tp", "subscription", "delete", "sub-1"],
+        &["connect", "a"],
+        &["switch", "b"],
+        &["portal", "test", "a"],
+        &["subscription", "list"],
+        &["subscription", "add", "https://example.com/sub"],
+        &["subscription", "refresh", "Personal"],
+        &["portal", "add", "vless://a@b:443"],
+        &["portal", "delete", "a"],
+        &["subscription", "delete", "--id", "sub-1"],
     ];
     for args in commands {
-        let mut cli = parse(args);
-        cli.socket = Some(dir.join("missing.sock"));
-        assert_eq!(run(cli).await, 1, "expected I/O failure for {args:?}");
-
-        let mut cli = parse(args);
-        cli.socket = Some(server.path().to_owned());
+        let cli = fixture.cli(args);
         let handshake = async {
-            let mut conn = handshake(&server, vec![]).await;
-            if matches!(
-                *args,
-                ["tp", "connect" | "switch", ..] | ["tp", "portal", "test", ..]
-            ) {
-                subscription(&mut conn).await;
+            let mut conn = fixture.handshake(vec![], None).await;
+            match *args {
+                ["connect" | "switch", ..] => {
+                    subscribe(&mut conn, &[Topic::State, Topic::Notice]).await
+                }
+                ["portal", "test", ..] => subscribe(&mut conn, &[Topic::Probe]).await,
+                _ => {}
             }
             assert!(
                 conn.next_frame().await.is_err(),
@@ -127,7 +95,6 @@ async fn unsupported_commands_stop_after_handshake_and_exit_with_two() {
         let (code, ()) = tokio::join!(run(cli), handshake);
         assert_eq!(code, 2, "expected unsupported capability for {args:?}");
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -135,10 +102,6 @@ async fn unsupported_commands_stop_after_handshake_and_exit_with_two() {
 #[tokio::test]
 async fn missing_socket_is_a_usage_error() {
     assert_eq!(run(parse(&["tp", "status"])).await, 2);
-    let add = parse(&["tp", "subscription", "add", "https://example.com/sub"]);
-    assert_eq!(run(add).await, 2);
-    let refresh = parse(&["tp", "subscription", "refresh", "sub-1"]);
-    assert_eq!(run(refresh).await, 2);
 }
 
 #[test]

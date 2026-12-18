@@ -1,15 +1,23 @@
 use super::*;
-use crate::connection::CONNECT_MODE;
 use tp_contract::model::{ConnectionView, RunMode, Stage};
 use tp_contract::protocol::Event;
+
+fn intent(action: &str, node_id: NodeId) -> Request {
+    match action {
+        "connect" => Request::Connect {
+            node_id,
+            mode: RunMode::Tun,
+        },
+        "switch" => Request::SwitchNode { node_id },
+        _ => panic!("unexpected action {action}"),
+    }
+}
 
 #[tokio::test]
 async fn connect_and_switch_resolve_before_sending_an_intent() {
     use tp_contract::model::SettingsView;
     use tp_contract::protocol::Frame;
-    let dir = std::env::temp_dir().join(format!("tp-cli-target-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
+    let fixture = TestDaemon::new("target").await;
     let nodes = vec![
         portal("a", "Berlin"),
         portal("b", "Berlin"),
@@ -24,11 +32,10 @@ async fn connect_and_switch_resolve_before_sending_an_intent() {
         (&["switch", "--id", "a"], Some("a")),
     ];
     for &(args, expected) in cases {
-        let mut cli = parse(&[&["tp"][..], args].concat());
-        cli.socket = Some(server.path().to_owned());
+        let cli = fixture.cli(args);
         let daemon = async {
-            let mut conn = handshake(&server, vec![Capability::TunMode]).await;
-            subscription(&mut conn).await;
+            let mut conn = fixture.handshake(vec![Capability::TunMode], None).await;
+            subscribe(&mut conn, &[Topic::State, Topic::Notice]).await;
             if args.len() == 1 {
                 let settings = SettingsView {
                     selected_node: expected.map(NodeId::new),
@@ -41,28 +48,13 @@ async fn connect_and_switch_resolve_before_sending_an_intent() {
                 )
                 .await;
             } else if args[1] != "--id" {
-                reply(
-                    &mut conn,
-                    Request::ListNodes { source: None },
-                    Response::Nodes {
-                        nodes: nodes.clone(),
-                    },
-                )
-                .await;
+                reply_nodes(&mut conn, nodes.clone()).await;
             }
             let Some(id) = expected else {
                 assert!(conn.next_frame().await.is_err());
                 return;
             };
-            let node_id = NodeId::new(id);
-            let request = if args[0] == "connect" {
-                Request::Connect {
-                    node_id,
-                    mode: RunMode::Tun,
-                }
-            } else {
-                Request::SwitchNode { node_id }
-            };
+            let request = intent(args[0], NodeId::new(id));
             reply(&mut conn, request, Response::Accepted).await;
             let view = ConnectionView {
                 stage: Stage::Connected,
@@ -91,16 +83,13 @@ async fn connect_and_switch_resolve_before_sending_an_intent() {
             assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
         }
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
 async fn clean_disconnect_requires_an_active_attempt_and_a_fresh_status() {
-    use tp_contract::protocol::{Frame, Outcome};
+    use tp_contract::protocol::Frame;
 
-    let dir = std::env::temp_dir().join(format!("tp-cli-switch-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
+    let fixture = TestDaemon::new("switch").await;
     for (action, outcome) in [
         ("switch", None),
         ("switch", Some(RunMode::Tun)),
@@ -110,21 +99,13 @@ async fn clean_disconnect_requires_an_active_attempt_and_a_fresh_status() {
         ("connect", Some(RunMode::Proxy)),
     ] {
         let cancelled = outcome.is_none();
-        let mut cli = parse(&["tp", "--json", action, "--id", "b", "--timeout-ms", "1000"]);
-        cli.socket = Some(server.path().to_owned());
+        let cli = fixture.cli(&["--json", action, "--id", "b", "--timeout-ms", "1000"]);
         let daemon = async {
-            let mut conn = handshake(&server, vec![Capability::TunMode]).await;
-            assert_eq!(subscription(&mut conn).await, [Topic::State, Topic::Notice]);
-            let Frame::Request { id, request } = conn.next_frame().await.unwrap() else {
-                panic!("expected command")
-            };
-            let node_id = match request {
-                Request::SwitchNode { node_id } | Request::Connect { node_id, .. } => node_id,
-                _ => panic!("expected connect or switch"),
-            };
-            conn.send(Frame::response(id, Outcome::ok(Response::Accepted)))
-                .await
-                .unwrap();
+            let mut conn = fixture.handshake(vec![Capability::TunMode], None).await;
+            subscribe(&mut conn, &[Topic::State, Topic::Notice]).await;
+            let node_id = NodeId::new("b");
+            let request = intent(action, node_id.clone());
+            reply(&mut conn, request, Response::Accepted).await;
             let idle = ConnectionView::default();
             let starting = ConnectionView {
                 stage: Stage::Connecting,
@@ -152,21 +133,12 @@ async fn clean_disconnect_requires_an_active_attempt_and_a_fresh_status() {
                 assert!(conn.next_frame().await.is_err());
                 return;
             }
-            let Frame::Request {
-                id,
-                request: Request::Status,
-            } = conn.next_frame().await.unwrap()
-            else {
-                panic!("expected status")
-            };
             let current = match outcome {
                 None => idle,
                 Some(RunMode::Tun) => starting,
                 Some(RunMode::Proxy) => connected.clone(),
             };
-            conn.send(Frame::response(id, Outcome::ok(Response::Status(current))))
-                .await
-                .unwrap();
+            reply(&mut conn, Request::Status, Response::Status(current)).await;
             if outcome == Some(RunMode::Tun) {
                 conn.send(Frame::event(2, Event::State { view: connected }))
                     .await
@@ -180,12 +152,4 @@ async fn clean_disconnect_requires_an_active_attempt_and_a_fresh_status() {
             result.unwrap();
         }
     }
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-/// The CLI must request TUN just like the UI. Requesting proxy here used to select SOCKS silently,
-/// similar to the silent downgrade in v1.2.2.
-#[test]
-fn connect_uses_tun_because_the_product_is_tun_only() {
-    assert_eq!(CONNECT_MODE, RunMode::Tun);
 }

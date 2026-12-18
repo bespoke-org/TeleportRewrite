@@ -5,9 +5,7 @@ use tp_contract::model::SubscriptionId;
 #[tokio::test]
 async fn tab_reads_only_the_requested_catalog_and_never_uses_saved_links() {
     use tp_contract::model::{NodeSource, SubscriptionView};
-    let dir = std::env::temp_dir().join(format!("tp-tab-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let server = tp_ipc::Server::bind(&dir.join("s")).await.unwrap();
+    let fixture = TestDaemon::new("tab").await;
     let sub: SubscriptionView = serde_json::from_value(serde_json::json!({
         "id": "sub-1", "profile_title": "My Network", "node_count": 1,
         "url": "https://example.invalid/private"
@@ -29,7 +27,7 @@ async fn tab_reads_only_the_requested_catalog_and_never_uses_saved_links() {
     let query = |args: &[&str]| {
         let mut words = vec![
             "tp".into(),
-            format!("--socket={}", server.path().display()).into(),
+            format!("--socket={}", fixture.server.path().display()).into(),
         ];
         words.extend(args.iter().map(std::ffi::OsString::from));
         tokio::task::spawn_blocking(move || completion::candidates(words).unwrap())
@@ -109,7 +107,9 @@ async fn tab_reads_only_the_requested_catalog_and_never_uses_saved_links() {
     ];
     for (args, requests, expected) in cases {
         let daemon = async {
-            let mut conn = handshake(&server, vec![Capability::Subscriptions]).await;
+            let mut conn = fixture
+                .handshake(vec![Capability::Subscriptions], None)
+                .await;
             for (request, response) in requests {
                 reply(&mut conn, request.clone(), response.clone()).await;
             }
@@ -124,11 +124,10 @@ async fn tab_reads_only_the_requested_catalog_and_never_uses_saved_links() {
     }
     // A listening daemon which never answers hello must not freeze the shell.
     let pending = query(&["connect", "N"]);
-    let _silent = server.accept().await.unwrap();
+    let _silent = fixture.server.accept().await.unwrap();
     assert!(tokio::time::timeout(Duration::from_secs(2), pending)
         .await
         .unwrap()
         .unwrap()
         .is_empty());
-    std::fs::remove_dir_all(dir).unwrap();
 }

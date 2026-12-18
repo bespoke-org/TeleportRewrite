@@ -1,6 +1,6 @@
 use super::*;
 use clap::Parser;
-use tp_contract::model::{NodeId, NodeView};
+use tp_contract::model::{DaemonDiagnostics, DaemonHello, NodeId, NodeView};
 use tp_contract::protocol::{Request, Response};
 
 mod arguments;
@@ -14,49 +14,62 @@ fn parse(args: &[&str]) -> Cli {
     Cli::try_parse_from(args).expect("valid arguments")
 }
 
-async fn handshake(server: &tp_ipc::Server, capabilities: Vec<Capability>) -> tp_ipc::Connection {
-    use tp_contract::model::DaemonHello;
-    use tp_contract::protocol::{Frame, Outcome};
-
-    let mut conn = server.accept().await.unwrap();
-    let Frame::Request {
-        id,
-        request: Request::Hello { .. },
-    } = conn.next_frame().await.unwrap()
-    else {
-        panic!("expected hello")
-    };
-    let hello = DaemonHello {
-        daemon_version: "test".into(),
-        protocol_version: tp_contract::PROTOCOL_VERSION,
-        capabilities,
-        pid: 1,
-        started_at_ms: 1,
-        diagnostics: None,
-    };
-    conn.send(Frame::response(id, Outcome::ok(Response::Hello(hello))))
-        .await
-        .unwrap();
-    conn
+struct TestDaemon {
+    server: tp_ipc::Server,
 }
 
-async fn subscription(conn: &mut tp_ipc::Connection) -> Vec<Topic> {
-    use tp_contract::protocol::{Frame, Outcome};
+impl TestDaemon {
+    async fn new(name: &str) -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("tp-{}-{name}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let server = tp_ipc::Server::bind(&dir.join("s")).await.unwrap();
+        Self { server }
+    }
 
-    let Frame::Request {
-        id,
-        request: Request::Subscribe { topics },
-    } = conn.next_frame().await.unwrap()
-    else {
-        panic!("expected subscribe")
-    };
-    let reply = Response::Subscribed {
+    fn cli(&self, args: &[&str]) -> Cli {
+        let path = self.server.path().to_str().unwrap();
+        parse(&[&["tp", "--socket", path][..], args].concat())
+    }
+
+    async fn handshake(
+        &self,
+        capabilities: Vec<Capability>,
+        diagnostics: Option<DaemonDiagnostics>,
+    ) -> tp_ipc::Connection {
+        let mut conn = self.server.accept().await.unwrap();
+        let hello = Request::Hello {
+            client_version: CLIENT_VERSION.into(),
+            protocol_version: tp_contract::PROTOCOL_VERSION,
+            diagnostics: diagnostics.is_some(),
+        };
+        let response = DaemonHello {
+            daemon_version: "test".into(),
+            protocol_version: tp_contract::PROTOCOL_VERSION,
+            capabilities,
+            pid: 1,
+            started_at_ms: 1,
+            diagnostics,
+        };
+        reply(&mut conn, hello, Response::Hello(response)).await;
+        conn
+    }
+}
+
+impl Drop for TestDaemon {
+    fn drop(&mut self) {
+        let path = self.server.path();
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
+    }
+}
+
+async fn subscribe(conn: &mut tp_ipc::Connection, topics: &[Topic]) {
+    let topics = topics.to_vec();
+    let request = Request::Subscribe {
         topics: topics.clone(),
     };
-    conn.send(Frame::response(id, Outcome::ok(reply)))
-        .await
-        .unwrap();
-    topics
+    reply(conn, request, Response::Subscribed { topics }).await;
 }
 
 fn portal(id: &str, name: &str) -> NodeView {
@@ -69,6 +82,11 @@ fn portal(id: &str, name: &str) -> NodeView {
         shareable: false,
         probe: None,
     }
+}
+
+async fn reply_nodes(conn: &mut tp_ipc::Connection, nodes: Vec<NodeView>) {
+    let request = Request::ListNodes { source: None };
+    reply(conn, request, Response::Nodes { nodes }).await;
 }
 
 async fn reply(conn: &mut tp_ipc::Connection, expected: Request, response: Response) {

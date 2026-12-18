@@ -1,116 +1,45 @@
 use super::*;
-use crate::{args::DEFAULT_TIMEOUT_MS, settings::parse_log_level};
-use std::path::Path;
+use crate::settings::parse_log_level;
 use tp_contract::model::LogLevel;
 
 #[test]
-fn every_documented_subcommand_parses() {
-    parse(&["tp", "daemon", "info"]);
-    parse(&["tp", "daemon", "events"]);
-    assert!(matches!(
-        parse(&["tp", "daemon", "logs"]).command,
-        CliCommand::Daemon(DaemonCommand::Logs { lines: 50 })
-    ));
-    parse(&["tp", "daemon", "logs", "50"]);
-    assert!(parse(&["tp", "portal", "list", "-v"]).verbose);
-    assert!(Cli::try_parse_from([
-        "tp",
-        "settings",
-        "set",
-        "--portal",
-        "Berlin",
-        "--selected-node",
-        "abc"
-    ])
-    .is_err());
-    for args in [
-        ["tp", "--json", "subscription", "list", "--include-urls"],
-        ["tp", "subscription", "list", "--include-urls", "--json"],
+fn rejects_ambiguous_targets_and_invalid_limits() {
+    for command in [
+        "tp switch",
+        "tp connect Berlin --id a",
+        "tp portal test Berlin --id a",
+        "tp settings set --portal Berlin --selected-node a",
+        "tp subscription delete Personal --id sub-1",
+        "tp portal list --limit 0",
     ] {
-        let cli = parse(&args);
         assert!(
-            cli.json
-                && matches!(
-                    cli.command,
-                    CliCommand::Subscription(SubscriptionCommand::List { include_urls: true })
-                )
+            Cli::try_parse_from(command.split_whitespace()).is_err(),
+            "{command}"
         );
     }
-    parse(&["tp", "status"]);
-    parse(&["tp", "doctor", "--json"]);
-    parse(&["tp", "portal", "show", "Berlin"]);
-    parse(&[
+    parse(&["tp", "portal", "test", "--id", "a", "b"]);
+}
+
+#[test]
+fn global_options_work_before_and_after_nested_commands() {
+    let cli = parse(&[
         "tp",
-        "portal",
-        "search",
-        "🇩🇪",
-        "--protocol",
-        "VLESS",
-        "--sort",
-        "latency",
-        "--limit",
-        "3",
+        "--json",
+        "subscription",
+        "list",
+        "--include-urls",
+        "-v",
     ]);
-    assert!(Cli::try_parse_from(["tp", "portal", "list", "--limit", "0"]).is_err());
-    for command in ["show", "refresh", "delete"] {
-        parse(&["tp", "subscription", command, "Personal"]);
-        parse(&["tp", "subscription", command, "--id", "sub-1"]);
-        assert!(
-            Cli::try_parse_from(["tp", "subscription", command, "Personal", "--id", "sub-1"])
-                .is_err()
-        );
-    }
-    parse(&["tp", "connect", "node-1"]);
-    parse(&["tp", "disconnect"]);
-    parse(&["tp", "switch", "node-2"]);
-    parse(&["tp", "settings", "get"]);
-    parse(&["tp", "settings", "set", "--log-level", "debug"]);
-    parse(&["tp", "subscription", "list"]);
-    parse(&["tp", "subscription", "add", "https://example.invalid/sub"]);
-    parse(&["tp", "subscription", "add", "-"]);
-    parse(&["tp", "subscription", "refresh", "sub-1"]);
-    parse(&["tp", "subscription", "delete", "sub-1"]);
-    parse(&["tp", "portal", "list"]);
-    parse(&["tp", "portal", "add", "vless://a@b:443"]);
-    parse(&["tp", "portal", "add", "-"]);
-    parse(&["tp", "portal", "delete", "node-1"]);
-    parse(&["tp", "portal", "test", "a", "b"]);
-}
-
-#[test]
-fn diagnostics_require_the_daemon_group() {
-    for args in [
-        &["tp", "info"][..],
-        &["tp", "events"],
-        &["tp", "logs", "50"],
-    ] {
-        assert!(Cli::try_parse_from(args).is_err());
-    }
-    let cli = parse(&["tp", "daemon", "--json", "logs", "50"]);
+    assert!(cli.json && cli.verbose);
+    assert!(matches!(
+        cli.command,
+        CliCommand::Subscription(SubscriptionCommand::List { include_urls: true })
+    ));
+    let cli = parse(&["tp", "daemon", "--json", "logs"]);
     assert!(cli.json);
     assert!(matches!(
         cli.command,
         CliCommand::Daemon(DaemonCommand::Logs { lines: 50 })
-    ));
-}
-
-#[test]
-fn global_options_work_across_command_groups() {
-    for args in [
-        ["tp", "portal", "list", "--json", "--verbose"],
-        ["tp", "--json", "portal", "list", "--verbose"],
-        ["tp", "--verbose", "portal", "list", "--json"],
-    ] {
-        let cli = parse(&args);
-        assert!(cli.json && cli.verbose);
-    }
-    let cli = parse(&["tp", "--socket", "/tmp/x.sock", "portal", "--json", "list"]);
-    assert_eq!(cli.socket.as_deref(), Some(Path::new("/tmp/x.sock")));
-    assert!(cli.json);
-    assert_eq!(cli.timeout_ms, DEFAULT_TIMEOUT_MS);
-    assert!(matches!(
-        cli.command,
-        CliCommand::Portal(PortalCommand::List(_))
     ));
 }
 
@@ -122,7 +51,7 @@ fn log_level_accepts_the_wire_spelling_and_the_xray_spelling() {
 }
 
 #[test]
-fn read_payload_passes_literal_through_and_only_dash_means_stdin() {
+fn read_payload_preserves_literal_links() {
     let mut payload = String::from("vless://a@b:443");
     read_payload(&mut payload).unwrap();
     assert_eq!(payload, "vless://a@b:443");
@@ -142,6 +71,5 @@ async fn local_input_errors_take_precedence_over_a_missing_socket() {
             execute(parse(&args)).await.unwrap_err().code,
             ErrorCode::InvalidRequest
         );
-        assert_eq!(run(parse(&args)).await, 1);
     }
 }

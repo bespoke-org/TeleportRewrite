@@ -499,21 +499,19 @@ mod tests {
 
     #[test]
     fn verbose_ids_do_not_squeeze_short_names() {
+        let id = "x".repeat(35);
         let rows = [
-            ["  NAME", "PROTOCOL", "SOURCE", "LATENCY", "ENDPOINT", "ID"]
-                .map(String::from)
-                .to_vec(),
+            ["  NAME", "PROTOCOL", "SOURCE", "LATENCY", "ENDPOINT", "ID"],
             [
                 "  Berlin",
                 "VLESS",
                 "Standalone",
                 "42 ms",
                 "127.0.0.1:443",
-                &"x".repeat(35),
-            ]
-            .map(String::from)
-            .to_vec(),
-        ];
+                &id,
+            ],
+        ]
+        .map(|row| row.map(String::from).to_vec());
         let text = table(&rows, 80);
         assert!(text.contains("  Berlin  VLESS"));
         assert_eq!(text.lines().count(), 2);
@@ -523,25 +521,11 @@ mod tests {
     fn long_portal_names_stay_copyable_and_columns_align() {
         let long = "● 🇨🇦 Тестовый маршрут через несколько городов — 東京 👩‍💻 02";
         let rows = [
-            vec![
-                "  NAME".into(),
-                "PROTOCOL".into(),
-                "SOURCE".into(),
-                "LATENCY".into(),
-            ],
-            vec![
-                "  Paris".into(),
-                "VLESS".into(),
-                "Standalone".into(),
-                "42 ms".into(),
-            ],
-            vec![
-                long.into(),
-                "TROJAN".into(),
-                "Standalone".into(),
-                "105 ms".into(),
-            ],
-        ];
+            ["  NAME", "PROTOCOL", "SOURCE", "LATENCY"],
+            ["  Paris", "VLESS", "Standalone", "42 ms"],
+            [long, "TROJAN", "Standalone", "105 ms"],
+        ]
+        .map(|row| row.map(String::from).to_vec());
         for columns in [80, 120] {
             let text = table(&rows, columns);
             assert!(text.contains(long));

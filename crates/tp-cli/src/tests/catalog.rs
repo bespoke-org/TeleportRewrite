@@ -1,5 +1,4 @@
 use super::*;
-use crate::args::PortalSort;
 use crate::ipc::connect;
 use tp_contract::model::{ConnectionView, ProbeResult, SettingsPatch, Stage};
 use tp_contract::protocol::Event;
@@ -31,9 +30,6 @@ fn exact_names_and_ids_never_guess_between_matches() {
         portals::resolve(&nodes, "a", "--id").unwrap_err().code,
         ErrorCode::Conflict
     );
-    assert!(Cli::try_parse_from(["tp", "switch"]).is_err());
-    assert!(Cli::try_parse_from(["tp", "connect", "Berlin", "--id", "a"]).is_err());
-    assert!(Cli::try_parse_from(["tp", "portal", "test", "--id", "a", "b"]).is_ok());
 }
 
 #[test]
@@ -67,7 +63,7 @@ fn search_combines_filters_before_sorting_and_limiting_cached_results() {
         n.source = Some(tp_contract::model::NodeSource::Subscription { id: sub.id.clone() });
     }
     nodes[3].protocol = "trojan".into();
-    let samples = [("a", 55), ("b", 22), ("c", 1), ("d", 2), ("e", 3)]
+    let samples = [("b", 22), ("c", 1), ("d", 2), ("e", 3)]
         .map(|(id, ms)| {
             (
                 NodeId::new(id),
@@ -75,17 +71,16 @@ fn search_combines_filters_before_sorting_and_limiting_cached_results() {
             )
         })
         .into();
+    let mut by_source = portals::rows(nodes.clone(), std::slice::from_ref(&sub), &samples, None);
+    portals::filter(&mut by_source, Some("SONAL"), &PortalFilters::default());
+    assert_eq!(by_source.len(), 4);
     let mut rows = portals::rows(nodes, &[sub], &samples, None);
-    portals::filter(&mut rows, Some("SONAL"), &PortalFilters::default());
-    assert_eq!(rows.len(), 4);
-    rows[0].latency_ms = None;
-    let filters = PortalFilters {
-        source: Some("personal".into()),
-        protocol: Some("VLESS".into()),
-        sort: Some(PortalSort::Latency),
-        limit: Some(1),
+    let search = "tp portal search бЕР --source personal --protocol VLESS --sort latency --limit 1";
+    let cli = Cli::try_parse_from(search.split_whitespace()).unwrap();
+    let CliCommand::Portal(PortalCommand::Search { query, filters }) = cli.command else {
+        panic!("expected search")
     };
-    portals::filter(&mut rows, Some("бЕР"), &filters);
+    portals::filter(&mut rows, Some(&query), &filters);
     assert_eq!(rows.len(), 1);
     let row = serde_json::to_value(&rows[0]).unwrap();
     assert_eq!(row["name"], "Берлин 2");
@@ -109,13 +104,11 @@ fn table_handles_unicode_and_keeps_source_urls_out_of_text() {
     .unwrap();
     let subscriptions = std::slice::from_ref(&sub);
     let safe = subscriptions::json(&sub, false).unwrap();
+    let full = subscriptions::json(&sub, true).unwrap();
     assert_eq!(safe["id"], "remote");
-    for include_urls in [false, true] {
-        let item = &subscriptions::json(&sub, include_urls).unwrap();
-        assert!(item.get("last_error").is_none());
-    }
+    assert!(safe.get("last_error").is_none() && full.get("last_error").is_none());
     assert!(safe.get("url").is_none() && !safe.to_string().contains("secret"));
-    assert_eq!(subscriptions::json(&sub, true).unwrap()["url"], sub.url);
+    assert_eq!(full["url"], sub.url);
     let list = output::subscription_list(subscriptions, false, 0, 80);
     assert!(list.contains("example.invalid") && !list.contains("secret"));
     assert!(!list.contains("stale failure"));
@@ -125,23 +118,18 @@ fn table_handles_unicode_and_keeps_source_urls_out_of_text() {
         portal("c", "Berlin"),
     ];
     nodes[0].source = Some(NodeSource::Subscription { id: sub.id.clone() });
-    let samples = [
-        (
-            nodes[0].id.clone(),
-            ProbeResult::measured(nodes[0].id.clone(), 42, 1),
-        ),
-        (
-            nodes[1].id.clone(),
-            ProbeResult::failed(nodes[1].id.clone(), internal("failed"), 1),
-        ),
-    ]
-    .into();
+    nodes[0].probe = Some(ProbeResult::measured(nodes[0].id.clone(), 42, 1));
+    nodes[1].probe = Some(ProbeResult::failed(
+        nodes[1].id.clone(),
+        internal("failed"),
+        1,
+    ));
     let view = ConnectionView {
         stage: Stage::Connected,
         node_id: Some(nodes[0].id.clone()),
         ..Default::default()
     };
-    let rows = portals::rows(nodes.into(), &[sub], &samples, Some(&view));
+    let rows = portals::rows(nodes.into(), &[sub], &Default::default(), Some(&view));
     let text = output::portal_list(&rows, false, 80);
     assert!(text.contains("● 東京") && text.contains("example.invalid"));
     assert!(!text.contains("secret") && !text.contains('\x1b'));
@@ -157,12 +145,10 @@ fn table_handles_unicode_and_keeps_source_urls_out_of_text() {
 
 #[tokio::test]
 async fn listing_uses_only_cached_batches_and_never_marks_a_reconnect_target_active() {
-    let dir = std::env::temp_dir().join(format!("tp-cli-list-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
+    let fixture = TestDaemon::new("list").await;
     let nodes: Vec<_> = (0..257).map(|i| portal(&i.to_string(), "Berlin")).collect();
     let daemon = async {
-        let mut conn = handshake(&server, vec![Capability::ProbeCache]).await;
+        let mut conn = fixture.handshake(vec![Capability::ProbeCache], None).await;
         for batch in nodes.chunks(256) {
             let node_ids = batch.iter().map(|n| n.id.clone()).collect();
             let results = vec![ProbeResult::measured(batch[0].id.clone(), 42, 1)];
@@ -185,12 +171,13 @@ async fn listing_uses_only_cached_batches_and_never_marks_a_reconnect_target_act
         .await;
     };
     let render = async {
-        let client = connect(Some(server.path()), None, &[]).await.unwrap();
+        let client = connect(Some(fixture.server.path()), None, &[])
+            .await
+            .unwrap();
         let rows = portals::overview(&client, nodes.clone()).await;
         output::portal_list(&rows, true, 120)
     };
     let (text, ()) = tokio::join!(render, daemon);
-    std::fs::remove_dir_all(dir).unwrap();
     assert_eq!(text.matches("42 ms").count(), 2);
     assert!(!text.contains('●'));
     assert!(text.contains("256.example.invalid:443"));
@@ -198,38 +185,23 @@ async fn listing_uses_only_cached_batches_and_never_marks_a_reconnect_target_act
 
 #[tokio::test]
 async fn saving_a_portal_resolves_before_patching_and_never_switches() {
-    let dir = std::env::temp_dir().join(format!("tp-cli-selection-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
+    let fixture = TestDaemon::new("selection").await;
     for name in ["Berlin", "Tokyo"] {
-        let mut cli = parse(&["tp", "settings", "set", "--portal", name, "--json"]);
-        cli.socket = Some(server.path().to_owned());
+        let cli = fixture.cli(&["settings", "set", "--portal", name, "--json"]);
         let daemon = async {
-            let mut conn = handshake(&server, vec![]).await;
-            reply(
-                &mut conn,
-                Request::ListNodes { source: None },
-                Response::Nodes {
-                    nodes: vec![
-                        portal("a", "Berlin"),
-                        portal("b", "Berlin"),
-                        portal("c", "Tokyo"),
-                    ],
-                },
-            )
-            .await;
+            let mut conn = fixture.handshake(vec![], None).await;
+            let nodes = vec![
+                portal("a", "Berlin"),
+                portal("b", "Berlin"),
+                portal("c", "Tokyo"),
+            ];
+            reply_nodes(&mut conn, nodes).await;
             if name == "Tokyo" {
-                reply(
-                    &mut conn,
-                    Request::PatchSettings {
-                        patch: SettingsPatch {
-                            selected_node: Some(NodeId::new("c")),
-                            ..Default::default()
-                        },
-                    },
-                    Response::Ok,
-                )
-                .await;
+                let patch = SettingsPatch {
+                    selected_node: Some(NodeId::new("c")),
+                    ..Default::default()
+                };
+                reply(&mut conn, Request::PatchSettings { patch }, Response::Ok).await;
             }
             assert!(conn.next_frame().await.is_err());
         };
@@ -240,18 +212,14 @@ async fn saving_a_portal_resolves_before_patching_and_never_switches() {
             assert_eq!(result.unwrap(), 0);
         }
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
 async fn probe_subscribes_only_to_results_before_submission() {
     use tp_contract::protocol::{Frame, Outcome};
 
-    let dir = std::env::temp_dir().join(format!("tp-cli-burst-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
-    let mut cli = parse(&[
-        "tp",
+    let fixture = TestDaemon::new("burst").await;
+    let cli = fixture.cli(&[
         "--json",
         "portal",
         "test",
@@ -260,18 +228,10 @@ async fn probe_subscribes_only_to_results_before_submission() {
         "--timeout-ms",
         "1000",
     ]);
-    cli.socket = Some(server.path().to_owned());
     let daemon = async {
-        let mut conn = handshake(&server, vec![Capability::Probe]).await;
-        assert_eq!(subscription(&mut conn).await, [Topic::Probe]);
-        reply(
-            &mut conn,
-            Request::ListNodes { source: None },
-            Response::Nodes {
-                nodes: vec![portal("target", "Berlin")],
-            },
-        )
-        .await;
+        let mut conn = fixture.handshake(vec![Capability::Probe], None).await;
+        subscribe(&mut conn, &[Topic::Probe]).await;
+        reply_nodes(&mut conn, vec![portal("target", "Berlin")]).await;
         let Frame::Request {
             id,
             request: Request::ProbeNodes { node_ids },
@@ -290,6 +250,5 @@ async fn probe_subscribes_only_to_results_before_submission() {
             .unwrap();
     };
     let (result, ()) = tokio::join!(execute(cli), daemon);
-    std::fs::remove_dir_all(dir).unwrap();
     result.unwrap();
 }

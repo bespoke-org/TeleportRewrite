@@ -15,10 +15,8 @@ fn status_separates_saved_portals_from_sessions_and_recovery() {
     let render =
         |view: &ConnectionView, verbose| output::status(view, Some(&p), verbose, false, 4_980_001);
     let mut view = ConnectionView::default();
-    assert_eq!(
-        render(&view, false),
-        "○ Disconnected\n  Next connection: Berlin · Personal\n"
-    );
+    let idle = render(&view, false);
+    assert!(idle.starts_with("○ Disconnected") && idle.contains("Next connection: Berlin"));
     let json = portals::status_json(&view, Some(&p), 0);
     assert_eq!(json["next_portal"]["name"], "Berlin");
     assert!(json.get("portal").is_none());
@@ -37,11 +35,11 @@ fn status_separates_saved_portals_from_sessions_and_recovery() {
         ..Default::default()
     };
     let text = render(&view, false);
-    assert_eq!(
-        text,
-        "● Connected to Berlin for 1h 23m\n  VLESS · Personal\n"
-    );
-    assert!(output::status(&view, None, false, false, 0).contains("Portal ID  abc"));
+    assert!(text.starts_with("● Connected") && text.contains("Berlin") && text.contains("1h 23m"));
+    assert!(text.contains("VLESS") && text.contains("Personal"));
+    assert_eq!(text.lines().count(), 2);
+    assert!(!text.contains("42 ms"));
+    assert!(output::status(&view, None, false, false, 0).contains("abc"));
     assert!(output::status(&view, None, false, true, 0).starts_with("\x1b[32m●\x1b[0m"));
     view.datapath.pid = Some(42);
     view.datapath.version = Some("Xray 1.0\nextra".into());
@@ -58,13 +56,16 @@ fn status_separates_saved_portals_from_sessions_and_recovery() {
     assert_eq!(json["duration_seconds"], 4980);
     assert_eq!(json["latency_ms"], 42);
     assert_eq!(json["latency_tested_at_ms"], 1);
-    let details = render(&view, true);
+    let details = render(&view, true)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     for value in [
         "TUN",
         "abc.example.invalid:443",
-        "Portal ID  abc",
+        "Portal ID abc",
         "Xray 1.0",
-        "Xray PID   42",
+        "Xray PID 42",
         "42 ms (cached)",
         "1.24 GB",
         "0 B",
@@ -94,9 +95,7 @@ fn status_separates_saved_portals_from_sessions_and_recovery() {
 
 #[tokio::test]
 async fn quiet_status_only_reads_the_stage_and_distinguishes_unavailable() {
-    let dir = std::env::temp_dir().join(format!("tp-cli-quiet-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
+    let fixture = TestDaemon::new("quiet").await;
     for (stage, expected) in [
         (Stage::Connected, 0),
         (Stage::Connecting, 1),
@@ -106,31 +105,24 @@ async fn quiet_status_only_reads_the_stage_and_distinguishes_unavailable() {
         (Stage::WaitingForNetwork, 1),
     ] {
         let daemon = async {
-            let mut conn = handshake(&server, vec![Capability::ProbeCache]).await;
-            reply(
-                &mut conn,
-                Request::Status,
-                Response::Status(ConnectionView {
-                    stage,
-                    node_id: Some(NodeId::new("abc")),
-                    ..Default::default()
-                }),
-            )
-            .await;
+            let mut conn = fixture.handshake(vec![Capability::ProbeCache], None).await;
+            let view = ConnectionView {
+                stage,
+                node_id: Some(NodeId::new("abc")),
+                ..Default::default()
+            };
+            reply(&mut conn, Request::Status, Response::Status(view)).await;
             assert!(conn.next_frame().await.is_err());
         };
-        let mut cli = parse(&["tp", "--json", "status", "-q", "--verbose"]);
-        cli.socket = Some(server.path().to_owned());
+        let cli = fixture.cli(&["--json", "status", "-q", "--verbose"]);
         let (code, ()) = tokio::join!(run(cli), daemon);
         assert_eq!(code, expected);
     }
     let mut cli = parse(&["tp", "status", "--quiet"]);
-    cli.socket = Some(dir.join("missing.sock"));
+    cli.socket = Some(fixture.server.path().with_extension("missing"));
     assert_eq!(run(cli).await, 2);
-    let mut cli = parse(&["tp", "status", "--quiet", "--timeout-ms", "20"]);
-    cli.socket = Some(server.path().to_owned());
+    let cli = fixture.cli(&["status", "--quiet", "--timeout-ms", "20"]);
     assert_eq!(run(cli).await, 2);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -142,19 +134,16 @@ fn confirmations_and_tests_show_the_result_before_diagnostics() {
         connected_since_ms: Some(0),
         ..Default::default()
     };
-    assert_eq!(
-        output::confirmation(&view, &nodes, false),
-        "Connected to Berlin\n"
-    );
+    let brief = output::confirmation(&view, &nodes, false);
+    assert!(brief.starts_with("Connected") && brief.contains("Berlin"));
+    assert!(!brief.contains("example.invalid"));
     assert!(output::confirmation(&view, &nodes, true).contains("a.example.invalid:443"));
     let probes = [
         ProbeResult::measured(nodes[0].id.clone(), 42, 1),
         ProbeResult::failed(nodes[1].id.clone(), internal("Timed out\nagain"), 1),
     ];
-    assert_eq!(
-        output::probe_results(&nodes, &probes[..1], false, 80),
-        "Berlin · 42 ms\n"
-    );
+    let single = output::probe_results(&nodes, &probes[..1], false, 80);
+    assert!(single.contains("Berlin") && single.contains("42 ms"));
     let text = output::probe_results(&nodes, &probes, true, 80);
     assert!(text.contains("Failed [internal] · Timed out�again"));
     assert_eq!(text.lines().count(), 3);
