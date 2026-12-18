@@ -3,7 +3,8 @@ use std::fmt::Write;
 
 use tp_contract::error::{conflict, not_found, ErrorBody};
 use tp_contract::model::{
-    Capability, NodeId, NodeSource, NodeView, ProbeResult, SettingsView, Stage, SubscriptionView,
+    Capability, ConnectionView, NodeId, NodeSource, NodeView, ProbeResult, SettingsView, Stage,
+    SubscriptionView,
 };
 use tp_contract::protocol::{Request, Response};
 use tp_ipc::Client;
@@ -61,11 +62,11 @@ pub(super) fn resolve(nodes: &[NodeView], value: &str) -> Result<NodeId, ErrorBo
     }
 }
 
-pub(super) async fn summary(client: &Client, nodes: &[NodeView], verbose: bool) -> String {
+async fn sources(client: &Client, nodes: &[NodeView]) -> Vec<SubscriptionView> {
     let has_subscriptions = nodes
         .iter()
         .any(|n| matches!(n.source, Some(NodeSource::Subscription { .. })));
-    let sources = if has_subscriptions
+    if has_subscriptions
         && client
             .hello()
             .capabilities
@@ -74,7 +75,48 @@ pub(super) async fn summary(client: &Client, nodes: &[NodeView], verbose: bool) 
         subscriptions(client).await.unwrap_or_default()
     } else {
         Vec::new()
+    }
+}
+
+pub(super) struct StatusPortal {
+    pub node: NodeView,
+    pub label: String,
+    pub source: String,
+}
+
+pub(super) async fn status_portal(client: &Client, view: &ConnectionView) -> Option<StatusPortal> {
+    // A saved selection can differ from the live session or its recovery target.
+    let id = if view.stage == Stage::Disconnected {
+        settings(client).await.ok()?.selected_node?
+    } else {
+        view.node_id.clone()?
     };
+    let nodes = list(client).await.ok()?;
+    let label = output::label(&nodes, &id);
+    let mut node = nodes.into_iter().find(|n| n.id == id)?;
+    let subscriptions = sources(client, std::slice::from_ref(&node)).await;
+    let source = match &node.source {
+        Some(NodeSource::Subscription { id }) => subscriptions
+            .iter()
+            .find(|s| s.id == *id)
+            .map(output::subscription_name)
+            .unwrap_or_else(|| "Subscription".into()),
+        _ => "Standalone".into(),
+    };
+    if view.stage == Stage::Connected {
+        node.probe = cached_probes(client, std::slice::from_ref(&node))
+            .await
+            .remove(&id);
+    }
+    Some(StatusPortal {
+        node,
+        label,
+        source,
+    })
+}
+
+pub(super) async fn summary(client: &Client, nodes: &[NodeView], verbose: bool) -> String {
+    let sources = sources(client, nodes).await;
     let samples = cached_probes(client, nodes).await;
     let active = status(client)
         .await

@@ -8,6 +8,7 @@
 //! bounds the wait. A timeout returns an `ErrorBody` and a nonzero exit status. A lagged stream also
 //! returns an error because the missing frames may include the final state.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -51,7 +52,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub verbose: bool,
 
-    /// Maximum time in milliseconds to wait for a final-state event.
+    /// Maximum wait in milliseconds for a final-state event or a quiet status check.
     #[arg(long, global = true, default_value_t = DEFAULT_TIMEOUT_MS)]
     pub timeout_ms: u64,
 
@@ -61,8 +62,12 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum CliCommand {
-    /// Show the current connection state.
-    Status,
+    /// Show the connection state and portal details without starting a latency test.
+    Status {
+        /// Print nothing. Exit 0 if connected, 1 otherwise, or 2 if status is unavailable.
+        #[arg(short, long)]
+        quiet: bool,
+    },
     /// Connect the VPN using a portal or the saved selection.
     Connect {
         /// Exact portal name or ID from `tp portal list`.
@@ -163,9 +168,15 @@ pub enum SettingsCommand {
     },
 }
 
-/// Parse the arguments and return an exit code: 0 for success, 1 for daemon or I/O errors, 2 for invalid
-/// usage or unsupported capability.
+/// Quiet status is a predicate. All other commands report whether the request succeeded.
 pub async fn run(cli: Cli) -> i32 {
+    if matches!(cli.command, CliCommand::Status { quiet: true }) {
+        let timeout = Duration::from_millis(cli.timeout_ms);
+        return match tokio::time::timeout(timeout, execute(cli)).await {
+            Ok(Ok(code)) => code,
+            _ => 2,
+        };
+    }
     #[cfg(not(target_os = "macos"))]
     if cli.socket.is_none() {
         eprintln!("--socket <path> is required (see --help)");
@@ -173,7 +184,7 @@ pub async fn run(cli: Cli) -> i32 {
     }
     let json = cli.json;
     match execute(cli).await {
-        Ok(()) => 0,
+        Ok(code) => code,
         Err(error) => {
             report_error(&error, json);
             match error.code {
@@ -200,7 +211,7 @@ fn report_error(error: &ErrorBody, json: bool) {
     }
 }
 
-async fn execute(cli: Cli) -> Result<(), ErrorBody> {
+async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
     // Each command finishes local input before opening its one daemon connection.
     let topics: &[Topic] = match cli.command {
         CliCommand::Connect { .. } | CliCommand::Switch { .. } | CliCommand::Disconnect => {
@@ -328,10 +339,31 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
                 }
             }
         }
-        CliCommand::Status => {
+        CliCommand::Status { quiet } => {
             client = open(None).await?;
             let view = status(&client).await?;
-            print_view(&client, &view, Vec::new(), cli.json, cli.verbose).await?;
+            if quiet {
+                client.close().await;
+                return Ok(i32::from(view.stage != Stage::Connected));
+            }
+            if cli.json {
+                print_json(&view)?;
+            } else {
+                let portal = portals::status_portal(&client, &view).await;
+                let color = std::io::stdout().is_terminal()
+                    && std::env::var_os("NO_COLOR").is_none()
+                    && std::env::var("TERM").as_deref() != Ok("dumb");
+                print!(
+                    "{}",
+                    output::status(
+                        &view,
+                        portal.as_ref(),
+                        cli.verbose,
+                        color,
+                        timestamp_ms(SystemTime::now())
+                    )
+                );
+            }
         }
         CliCommand::Portal(PortalCommand::List) => {
             client = open(None).await?;
@@ -517,7 +549,7 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
         }
     }
     client.close().await;
-    Ok(())
+    Ok(0)
 }
 
 async fn status(client: &Client) -> Result<ConnectionView, ErrorBody> {
@@ -769,7 +801,7 @@ async fn print_view(
     }
     print!(
         "{}",
-        output::connection(view, &nodes, verbose, timestamp_ms(SystemTime::now()))
+        output::confirmation(view, &nodes, verbose, timestamp_ms(SystemTime::now()))
     );
     Ok(())
 }
@@ -1040,46 +1072,116 @@ mod tests {
     }
 
     #[test]
-    fn readable_status_distinguishes_active_traffic_from_recovery() {
-        use tp_contract::model::StatsView;
-        let nodes = [portal("id-one", "Berlin")];
+    fn status_separates_saved_portals_from_sessions_and_recovery() {
+        use tp_contract::model::{ConnectPhase, StatsView};
+        let mut node = portal("abc", "Berlin");
+        node.probe = Some(ProbeResult::measured(node.id.clone(), 42, 1));
+        let p = portals::StatusPortal {
+            node,
+            label: "Berlin".into(),
+            source: "Personal".into(),
+        };
+        let render = |view: &ConnectionView, verbose| {
+            output::status(view, Some(&p), verbose, false, 4_980_001)
+        };
+        let mut view = ConnectionView::default();
+        assert_eq!(render(&view, false), "○ Disconnected\n\n  Next connection  Berlin\n  Source           Personal\n\nRun `tp connect` to connect.\n");
+        assert!(output::status(&view, None, false, false, 0).contains("tp portal list"));
+        view.last_error = Some(conflict("Tunnel failed\nagain"));
+        let failed = render(&view, false);
+        assert!(failed.contains("Tunnel failed�again"));
+        assert!(failed.contains("tp daemon logs 20") && !failed.contains("conflict"));
+        assert!(render(&view, true).contains("conflict"));
+
         let mut view = ConnectionView {
             stage: Stage::Connected,
-            node_id: Some(nodes[0].id.clone()),
             mode: Some(RunMode::Tun),
+            node_id: Some(p.node.id.clone()),
             connected_since_ms: Some(1),
             ..Default::default()
         };
-        let text = output::connection(&view, &nodes, false, 4_980_001);
-        assert!(text.contains("Connected to Berlin"));
-        assert!(text.contains("1h 23m"));
-        assert!(text.contains("Not sampled"));
-        assert!(!text.contains("id-one"));
+        let text = render(&view, false);
+        assert_eq!(text, "● Connected\n\n  Portal     Berlin\n  Source     Personal\n  Protocol   VLESS\n  Duration   1h 23m\n  Latency    42 ms (cached)\n");
+        assert!(output::status(&view, None, false, false, 0).contains("Portal ID  abc"));
+        assert!(output::status(&view, None, false, true, 0).starts_with("\x1b[32m●\x1b[0m"));
+        view.datapath.pid = Some(42);
+        view.datapath.version = Some("Xray 1.0\nextra".into());
         view.stats = Some(StatsView {
             uplink_bytes: 0,
             downlink_bytes: 1_240_000_000,
             sampled_at_ms: 2,
         });
-        let text = output::connection(&view, &nodes, true, 4_980_001);
-        assert!(text.contains("id-one"));
-        assert!(text.contains("Download   1.24 GB"));
-        assert!(text.contains("Upload     0 B"));
-        for stage in [
-            Stage::WaitingForNetwork,
-            Stage::Reconnecting,
-            Stage::Connecting,
-            Stage::Disconnecting,
+        let details = render(&view, true);
+        for value in [
+            "TUN",
+            "abc.example.invalid:443",
+            "Portal ID  abc",
+            "Xray 1.0",
+            "Xray PID   42",
+            "1.24 GB",
+            "0 B",
+        ] {
+            assert!(details.contains(value), "{details}");
+        }
+        assert!(!details.contains("extra"));
+        view.phase = Some(ConnectPhase::CommittingRoutes);
+        for (stage, message) in [
+            (Stage::Connecting, "Configuring network routes"),
+            (Stage::Reconnecting, "Traffic may bypass"),
+            (Stage::WaitingForNetwork, "reconnect automatically"),
+            (Stage::Disconnecting, "Disconnecting"),
         ] {
             view.stage = stage;
-            let text = output::connection(&view, &nodes, false, 5);
+            let text = render(&view, false);
+            assert!(text.starts_with("◌ ") && text.contains(message));
             assert!(text.contains("Berlin"));
-            assert!(!text.contains("Connected to") && !text.contains("Download"));
+            assert!(
+                !text.contains("Duration")
+                    && !text.contains("Download")
+                    && !text.contains("Latency")
+            );
         }
-        view.stage = Stage::Disconnected;
-        assert_eq!(
-            output::connection(&view, &nodes, false, 5),
-            "Disconnected\n"
-        );
+    }
+
+    #[tokio::test]
+    async fn quiet_status_only_reads_the_stage_and_distinguishes_unavailable() {
+        let dir = std::env::temp_dir().join(format!("tp-cli-quiet-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
+        for (stage, expected) in [
+            (Stage::Connected, 0),
+            (Stage::Connecting, 1),
+            (Stage::Disconnecting, 1),
+            (Stage::Disconnected, 1),
+            (Stage::Reconnecting, 1),
+            (Stage::WaitingForNetwork, 1),
+        ] {
+            let daemon = async {
+                let mut conn = handshake(&server, vec![Capability::ProbeCache]).await;
+                reply(
+                    &mut conn,
+                    Request::Status,
+                    Response::Status(ConnectionView {
+                        stage,
+                        node_id: Some(NodeId::new("abc")),
+                        ..Default::default()
+                    }),
+                )
+                .await;
+                assert!(conn.next_frame().await.is_err());
+            };
+            let mut cli = parse(&["tp", "--json", "status", "-q", "--verbose"]);
+            cli.socket = Some(server.path().to_owned());
+            let (code, ()) = tokio::join!(run(cli), daemon);
+            assert_eq!(code, expected);
+        }
+        let mut cli = parse(&["tp", "status", "--quiet"]);
+        cli.socket = Some(dir.join("missing.sock"));
+        assert_eq!(run(cli).await, 2);
+        let mut cli = parse(&["tp", "status", "--quiet", "--timeout-ms", "20"]);
+        cli.socket = Some(server.path().to_owned());
+        assert_eq!(run(cli).await, 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

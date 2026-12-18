@@ -48,6 +48,8 @@ tp disconnect
 
 Use the exact name shown by the CLI. Mac app nicknames are local to the app. If names repeat, use `tp portal list --verbose` to find the ID, then `tp connect --id <id>`. Run `tp connect` alone to use the saved selection from `tp settings get`.
 
+When disconnected, `tp status` shows where `tp connect` will go if a saved portal is available. For scripts, `tp status -q` prints nothing and exits with 0 when connected, 1 when disconnected or in transition, and 2 when the status is unavailable.
+
 `tp portal test Berlin` starts a [new latency check](docs/ipc.md#portal-latency). It contacts the portal directly, even with the VPN connected.
 
 Use `tp daemon info` to check the background service, `tp daemon logs 50` to read recent logs and `tp daemon events` to watch live events. See the [command changes](docs/ipc.md#cli-command-changes) when updating scripts.

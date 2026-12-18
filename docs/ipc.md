@@ -94,7 +94,7 @@ Use `delete_node` with `node_id` for manual imports and `delete_subscription` wi
 
 ## CLI command changes
 
-The CLI now groups portal, subscription, settings and daemon commands. Update scripts to use the new names. The old names have no aliases. The IPC operations, JSON field names and exit codes are unchanged.
+The CLI now groups portal, subscription, settings and daemon commands. Update scripts to use the new names. The old names have no aliases. The IPC operations, JSON field names and exit codes for existing commands are unchanged.
 
 | Previous command | Current command |
 | --- | --- |
@@ -117,6 +117,10 @@ Both `add` commands accept `-` to read from stdin. Text output shows subscriptio
 `tp connect`, `tp switch` and `tp portal test` accept case-sensitive portal names or IDs. If a name matches multiple portals or another portal’s ID, the CLI lists the candidates and stops. Pass `--id` to select by ID only. For example, `tp portal test --id <id1> <id2>` tests two specific portals. Deletion still takes a standalone portal ID. Connecting without an argument reads the saved ID from `get_settings`. Only the connected state confirms an active connection.
 
 Human-readable output has changed. Use `tp portal list --verbose` for endpoints and IDs, `tp status --verbose` for connection details and `tp daemon info --verbose` for daemon capabilities. Scripts can read IDs from `tp --json portal list` and pass them to `tp connect --id <id>`. JSON listings retain the original catalog fields. The text table gets latency from `cached_probes` when available. A dash means no sample is available and `Failed` means the last measurement failed.
+
+`tp status` shows the session portal while connected and the target during recovery. When disconnected, “Next connection” names the saved portal for `tp connect`. The source comes from the current catalog and may change if a subscription refresh moves a portal. Any latency shown comes from the cache. Reading status never starts a probe.
+
+`tp status --quiet` (or `-q`) suppresses all output, including errors, and takes precedence over `--json` and `--verbose`. It exits with 0 for `stage == "connected"`, 1 for every other stage and 2 if the daemon cannot provide status within `--timeout-ms` (default 30000). This checks the daemon's state only. Use `tp status --json` for the raw snapshot, including the mode when available. Both forms skip portal, settings and latency lookups.
 
 ## Standalone mode
 
