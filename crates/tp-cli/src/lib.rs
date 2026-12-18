@@ -9,17 +9,20 @@
 //! returns an error because the missing frames may include the final state.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use clap::{Parser, Subcommand};
 use tokio::sync::broadcast;
 use tp_contract::error::{bad_request, conflict, internal, unsupported, ErrorBody, ErrorCode};
 use tp_contract::model::{
-    Capability, ConnectionView, LogLevel, NodeId, NoticeSeverity, ProbeResult, RunMode,
-    SettingsPatch, SettingsView, Stage, SubscriptionId, Topic, ALL_TOPICS,
+    timestamp_ms, Capability, ConnectionView, LogLevel, NodeId, NodeView, NoticeSeverity,
+    ProbeResult, RunMode, SettingsPatch, Stage, SubscriptionId, Topic, ALL_TOPICS,
 };
 use tp_contract::protocol::{Event, Request, Response};
 use tp_ipc::Client;
+
+mod output;
+mod portals;
 
 /// The mode requested by `connect`.
 ///
@@ -44,6 +47,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Include technical details in text output, such as portal IDs and endpoints.
+    #[arg(long, global = true)]
+    pub verbose: bool,
+
     /// Maximum time in milliseconds to wait for a final-state event.
     #[arg(long, global = true, default_value_t = DEFAULT_TIMEOUT_MS)]
     pub timeout_ms: u64,
@@ -56,15 +63,23 @@ pub struct Cli {
 pub enum CliCommand {
     /// Show the current connection state.
     Status,
-    /// Connect the VPN through a portal. Requires the privileged helper.
+    /// Connect the VPN using a portal or the saved selection.
     Connect {
-        /// Portal ID from `tp portal list`.
-        portal: String,
+        /// Exact portal name or ID from `tp portal list`.
+        #[arg(conflicts_with = "id")]
+        portal: Option<String>,
+        /// Use only this portal ID.
+        #[arg(long)]
+        id: Option<String>,
     },
     /// Switch the VPN to another portal. A failed switch can leave you disconnected.
     Switch {
-        /// Portal ID from `tp portal list`.
-        portal: String,
+        /// Exact portal name or ID from `tp portal list`.
+        #[arg(required_unless_present = "id", conflicts_with = "id")]
+        portal: Option<String>,
+        /// Use only this portal ID.
+        #[arg(long)]
+        id: Option<String>,
     },
     /// Disconnect the VPN.
     Disconnect,
@@ -77,7 +92,7 @@ pub enum CliCommand {
     /// Read or update settings.
     #[command(subcommand)]
     Settings(SettingsCommand),
-    /// Show daemon version, PID, protocol version and capabilities.
+    /// Show daemon version and uptime. Use --verbose for capabilities and process details.
     Info,
     /// Read the last N log lines.
     Logs { lines: u32 },
@@ -87,7 +102,7 @@ pub enum CliCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum PortalCommand {
-    /// List available portals and their IDs.
+    /// List portals and cached latency. Use --verbose for IDs and endpoints.
     List,
     /// Add standalone portals from share links or configuration text.
     Add {
@@ -97,7 +112,11 @@ pub enum PortalCommand {
     },
     /// Measure latency by sending a request through each specified portal.
     Test {
-        /// Portal IDs from `tp portal list`.
+        /// Exact portal names or IDs from `tp portal list`.
+        #[arg(conflicts_with = "ids")]
+        portals: Vec<String>,
+        /// Use only portal IDs.
+        #[arg(long = "id", value_name = "ID", num_args = 1..)]
         ids: Vec<String>,
     },
     /// Delete one standalone portal by ID.
@@ -189,30 +208,36 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
     match cli.command {
         CliCommand::Subscription(SubscriptionCommand::List) => {
             client = open(Some(Capability::Subscriptions)).await?;
-            let subscriptions = match client.request(Request::ListSubscriptions).await? {
-                Response::Subscriptions { subscriptions } => subscriptions,
-                _ => return Err(unexpected("subscription list")),
-            };
+            let subscriptions = portals::subscriptions(&client).await?;
             if cli.json {
                 print_json(&subscriptions)?;
             } else if subscriptions.is_empty() {
-                println!(
-                    "(no subscriptions; no local subscription file or fetched remote subscription)"
-                );
+                println!("No subscriptions.");
             } else {
-                for subscription in subscriptions {
-                    // None means never fetched. Zero would look like a timestamp.
-                    let fetched = subscription
-                        .fetched_at_ms
-                        .map_or_else(|| "never fetched".to_string(), |ms| ms.to_string());
-                    print!(
-                        "{}\t{}\tnodes={}\tfetched_at_ms={}",
-                        subscription.id, subscription.url, subscription.node_count, fetched
+                let now = timestamp_ms(SystemTime::now());
+                for sub in subscriptions {
+                    let fetched = sub.fetched_at_ms.map_or_else(
+                        || "never fetched".to_string(),
+                        |ms| format!("updated {} ago", output::duration(now.saturating_sub(ms))),
                     );
-                    if let Some(error) = &subscription.last_error {
-                        print!("\tlast_error=[{}] {}", error.code, error.message);
+                    let unit = if sub.node_count == 1 {
+                        "portal"
+                    } else {
+                        "portals"
+                    };
+                    println!(
+                        "{}  ·  {} {unit}  ·  {fetched}  ·  {}",
+                        output::subscription_name(&sub),
+                        sub.node_count,
+                        sub.id
+                    );
+                    if let Some(error) = &sub.last_error {
+                        println!(
+                            "  Last error [{}] {}",
+                            error.code,
+                            output::clean(&error.message)
+                        );
                     }
-                    println!();
                 }
             }
         }
@@ -276,45 +301,58 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
             if cli.json {
                 print_json(hello)?;
             } else {
-                println!("daemon_version: {}", hello.daemon_version);
-                println!("protocol_version: {}", hello.protocol_version);
-                println!("pid: {}", hello.pid);
-                println!("started_at_ms: {}", hello.started_at_ms);
-                let capabilities: Vec<&str> = hello
-                    .capabilities
-                    .iter()
-                    .map(|c| capability_str(*c))
-                    .collect();
-                println!("capabilities: {}", capabilities.join(", "));
+                println!("Teleport daemon  {}", hello.daemon_version);
+                println!(
+                    "Uptime           {}",
+                    output::duration(
+                        timestamp_ms(SystemTime::now()).saturating_sub(hello.started_at_ms)
+                    )
+                );
+                if cli.verbose {
+                    println!("IPC version      {}", hello.protocol_version);
+                    println!("Process ID       {}", hello.pid);
+                    let capabilities: Vec<_> = hello
+                        .capabilities
+                        .iter()
+                        .copied()
+                        .map(capability_str)
+                        .collect();
+                    println!("Capabilities     {}", capabilities.join(", "));
+                }
             }
         }
         CliCommand::Status => {
             client = open(None).await?;
             let view = status(&client).await?;
-            print_view(&view, cli.json)?;
+            print_view(&client, &view, Vec::new(), cli.json, cli.verbose).await?;
         }
         CliCommand::Portal(PortalCommand::List) => {
             client = open(None).await?;
-            let nodes = match client.request(Request::ListNodes { source: None }).await? {
-                Response::Nodes { nodes } => nodes,
-                _ => return Err(unexpected("portal list")),
-            };
+            let nodes = portals::list(&client).await?;
             if cli.json {
                 print_json(&nodes)?;
-            } else if nodes.is_empty() {
-                println!("(no portals available)");
             } else {
-                for node in nodes {
-                    println!(
-                        "{}\t{}\t{}\t{}",
-                        node.id, node.protocol, node.endpoint, node.name
-                    );
-                }
+                print!("{}", portals::summary(&client, &nodes, cli.verbose).await);
             }
         }
-        CliCommand::Connect { ref portal } | CliCommand::Switch { ref portal } => {
+        CliCommand::Connect { ref portal, ref id } | CliCommand::Switch { ref portal, ref id } => {
             client = open(Some(Capability::TunMode)).await?;
-            let node_id = NodeId::new(portal.as_str());
+            let mut nodes = Vec::new();
+            let node_id = if let Some(portal) = portal {
+                nodes = portals::list(&client).await?;
+                portals::resolve(&nodes, portal)?
+            } else if let Some(id) = id {
+                NodeId::new(id)
+            } else {
+                portals::settings(&client)
+                    .await?
+                    .selected_node
+                    .ok_or_else(|| {
+                        conflict(
+                            "No portal selected. Run `tp portal list`, then `tp connect <portal>`.",
+                        )
+                    })?
+            };
             let request = if matches!(cli.command, CliCommand::Connect { .. }) {
                 Request::Connect {
                     node_id,
@@ -324,7 +362,7 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
                 Request::SwitchNode { node_id }
             };
             let view = change_connection(&client, request, cli.timeout_ms).await?;
-            print_view(&view, cli.json)?;
+            print_view(&client, &view, nodes, cli.json, cli.verbose).await?;
         }
         CliCommand::Disconnect => {
             client = open(None).await?;
@@ -334,15 +372,27 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
                 println!("Already disconnected (no disconnect request sent)");
             } else {
                 let view = change_connection(&client, Request::Disconnect, cli.timeout_ms).await?;
-                print_view(&view, cli.json)?;
+                print_view(&client, &view, Vec::new(), cli.json, cli.verbose).await?;
             }
         }
-        CliCommand::Portal(PortalCommand::Test { ids }) => {
-            if ids.is_empty() {
-                return Err(bad_request("portal test requires at least one portal ID"));
+        CliCommand::Portal(PortalCommand::Test { portals, ids }) => {
+            if portals.is_empty() && ids.is_empty() {
+                return Err(bad_request(
+                    "portal test requires at least one portal name or ID",
+                ));
             }
             client = open(Some(Capability::Probe)).await?;
-            let node_ids: Vec<NodeId> = ids.into_iter().map(NodeId::new).collect();
+            let mut nodes = if portals.is_empty() {
+                Vec::new()
+            } else {
+                portals::list(&client).await?
+            };
+            let mut node_ids: Vec<NodeId> = ids.into_iter().map(NodeId::new).collect();
+            for portal in portals {
+                node_ids.push(portals::resolve(&nodes, &portal)?);
+            }
+            let mut seen = std::collections::HashSet::new();
+            node_ids.retain(|id| seen.insert(id.clone()));
             let events = submit(
                 &client,
                 Request::ProbeNodes {
@@ -355,19 +405,22 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
             if cli.json {
                 print_json(&results)?;
             } else {
+                if nodes.is_empty() {
+                    nodes = portals::list(&client).await.unwrap_or_default();
+                }
                 for result in &results {
-                    match (&result.ttfb_ms, &result.error) {
-                        (Some(ttfb), _) => println!("{}\t{} ms", result.node_id, ttfb),
-                        (None, Some(error)) => println!(
-                            "{}\tfailed [{}] {}",
-                            result.node_id, error.code, error.message
-                        ),
-                        // The contract requires exactly one field to be Some. Report a violation if both
-                        // are missing.
-                        (None, None) => println!(
-                            "{}\tno result (inconsistent probe response)",
-                            result.node_id
-                        ),
+                    let mut name = output::label(&nodes, &result.node_id);
+                    if cli.verbose {
+                        name.push_str(&format!("  {}", output::clean(result.node_id.as_str())));
+                    }
+                    if let Some(error) = &result.error {
+                        println!(
+                            "{name}  Failed [{}] {}",
+                            error.code,
+                            output::clean(&error.message)
+                        );
+                    } else {
+                        println!("{name}  {}", output::latency(Some(result)));
                     }
                 }
             }
@@ -418,11 +471,22 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
         }
         CliCommand::Settings(SettingsCommand::Get) => {
             client = open(None).await?;
-            let settings = match client.request(Request::GetSettings).await? {
-                Response::Settings(settings) => settings,
-                _ => return Err(unexpected("settings get")),
-            };
-            print_settings(&settings, cli.json)?;
+            let settings = portals::settings(&client).await?;
+            if cli.json {
+                print_json(&settings)?;
+            } else {
+                if let Some(id) = &settings.selected_node {
+                    let nodes = portals::list(&client).await.unwrap_or_default();
+                    println!("Selected portal  {}", output::label(&nodes, id));
+                    if cli.verbose {
+                        println!("Portal ID        {}", output::clean(id.as_str()));
+                    }
+                } else {
+                    println!("Selected portal  None");
+                }
+                println!("Listener base    {}", settings.socks_listen);
+                println!("Log level        {}", settings.log_level.as_str());
+            }
         }
         CliCommand::Settings(SettingsCommand::Set {
             socks_listen,
@@ -682,37 +746,24 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-fn print_view(view: &ConnectionView, json: bool) -> Result<(), ErrorBody> {
+async fn print_view(
+    client: &Client,
+    view: &ConnectionView,
+    mut nodes: Vec<NodeView>,
+    json: bool,
+    verbose: bool,
+) -> Result<(), ErrorBody> {
     if json {
         return print_json(view);
     }
-    println!("stage: {}", view.stage.as_str());
-    if let Some(phase) = view.phase {
-        println!("phase: {}", phase.as_str());
+    // A catalog too large for IPC closes the socket. Optional labels must wait until the action finishes.
+    if nodes.is_empty() && view.node_id.is_some() {
+        nodes = portals::list(client).await.unwrap_or_default();
     }
-    if let Some(node) = &view.node_id {
-        println!("node_id: {node}");
-    }
-    if let Some(since) = view.connected_since_ms {
-        println!("connected_since_ms: {since}");
-    }
-    println!(
-        "pid: {}",
-        view.datapath
-            .pid
-            .map_or_else(|| "not running".into(), |p| p.to_string())
+    print!(
+        "{}",
+        output::connection(view, &nodes, verbose, timestamp_ms(SystemTime::now()))
     );
-    // A missing sample must remain distinguishable from zero traffic.
-    match &view.stats {
-        Some(stats) => println!(
-            "stats: up={} down={} @{}",
-            stats.uplink_bytes, stats.downlink_bytes, stats.sampled_at_ms
-        ),
-        None => println!("stats: not sampled"),
-    }
-    if let Some(error) = &view.last_error {
-        println!("last_error: [{}] {}", error.code, error.message);
-    }
     Ok(())
 }
 
@@ -731,22 +782,6 @@ fn capability_str(capability: Capability) -> &'static str {
         Capability::PortalDeletion => "portal_deletion",
         Capability::PortalSharing => "portal_sharing",
     }
-}
-
-fn print_settings(settings: &SettingsView, json: bool) -> Result<(), ErrorBody> {
-    if json {
-        return print_json(settings);
-    }
-    println!("socks_listen: {}", settings.socks_listen);
-    println!(
-        "selected_node: {}",
-        settings
-            .selected_node
-            .as_ref()
-            .map_or_else(|| "(none selected)".into(), |id| id.to_string())
-    );
-    println!("log_level: {}", settings.log_level.as_str());
-    Ok(())
 }
 
 fn print_event(event: &Event, json: bool) -> Result<(), ErrorBody> {
@@ -838,6 +873,14 @@ mod tests {
 
     #[test]
     fn global_options_work_across_command_groups() {
+        for args in [
+            ["tp", "portal", "list", "--json", "--verbose"],
+            ["tp", "--json", "portal", "list", "--verbose"],
+            ["tp", "--verbose", "portal", "list", "--json"],
+        ] {
+            let cli = parse(&args);
+            assert!(cli.json && cli.verbose);
+        }
         let cli = parse(&["tp", "--socket", "/tmp/x.sock", "portal", "--json", "list"]);
         assert_eq!(cli.socket.as_deref(), Some(Path::new("/tmp/x.sock")));
         assert!(cli.json);
@@ -931,6 +974,276 @@ mod tests {
         topics
     }
 
+    fn portal(id: &str, name: &str) -> NodeView {
+        NodeView {
+            id: NodeId::new(id),
+            name: name.into(),
+            protocol: "vless".into(),
+            endpoint: format!("{id}.example.invalid:443"),
+            source: Some(tp_contract::model::NodeSource::Manual),
+            shareable: false,
+            probe: None,
+        }
+    }
+
+    #[test]
+    fn exact_names_and_ids_never_guess_between_matches() {
+        let nodes = [
+            portal("a", "Berlin"),
+            portal("b", "Berlin"),
+            portal("c", "a"),
+            portal("d", "New York"),
+        ];
+        assert_eq!(portals::resolve(&nodes, "New York").unwrap(), nodes[3].id);
+        assert_eq!(portals::resolve(&nodes, "b").unwrap(), nodes[1].id);
+        for query in ["berlin", "New", "New York "] {
+            assert_eq!(
+                portals::resolve(&nodes, query).unwrap_err().code,
+                ErrorCode::NotFound
+            );
+        }
+        let ambiguous = portals::resolve(&nodes, "Berlin").unwrap_err();
+        assert!(ambiguous.message.contains("--id"));
+        assert!(ambiguous.message.contains("a.example.invalid"));
+        assert!(ambiguous.message.contains("b.example.invalid"));
+        assert_eq!(
+            portals::resolve(&nodes, "a").unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        assert!(Cli::try_parse_from(["tp", "switch"]).is_err());
+        assert!(Cli::try_parse_from(["tp", "connect", "Berlin", "--id", "a"]).is_err());
+        assert!(Cli::try_parse_from(["tp", "portal", "test", "--id", "a", "b"]).is_ok());
+    }
+
+    #[test]
+    fn readable_status_distinguishes_active_traffic_from_recovery() {
+        use tp_contract::model::StatsView;
+        let nodes = [portal("id-one", "Berlin")];
+        let mut view = ConnectionView {
+            stage: Stage::Connected,
+            node_id: Some(nodes[0].id.clone()),
+            mode: Some(RunMode::Tun),
+            connected_since_ms: Some(1),
+            ..Default::default()
+        };
+        let text = output::connection(&view, &nodes, false, 4_980_001);
+        assert!(text.contains("Connected to Berlin"));
+        assert!(text.contains("1h 23m"));
+        assert!(text.contains("Not sampled"));
+        assert!(!text.contains("id-one"));
+        view.stats = Some(StatsView {
+            uplink_bytes: 0,
+            downlink_bytes: 1_240_000_000,
+            sampled_at_ms: 2,
+        });
+        let text = output::connection(&view, &nodes, true, 4_980_001);
+        assert!(text.contains("id-one"));
+        assert!(text.contains("Download   1.24 GB"));
+        assert!(text.contains("Upload     0 B"));
+        for stage in [
+            Stage::WaitingForNetwork,
+            Stage::Reconnecting,
+            Stage::Connecting,
+            Stage::Disconnecting,
+        ] {
+            view.stage = stage;
+            let text = output::connection(&view, &nodes, false, 5);
+            assert!(text.contains("Berlin"));
+            assert!(!text.contains("Connected to") && !text.contains("Download"));
+        }
+        view.stage = Stage::Disconnected;
+        assert_eq!(
+            output::connection(&view, &nodes, false, 5),
+            "Disconnected\n"
+        );
+    }
+
+    #[test]
+    fn table_handles_unicode_and_keeps_source_urls_out_of_text() {
+        use tp_contract::model::{NodeSource, SubscriptionView};
+        use unicode_width::UnicodeWidthStr;
+        let sub = SubscriptionView {
+            id: SubscriptionId::new("remote"),
+            url: "https://user:secret@example.invalid/feed?token=secret".into(),
+            node_count: 1,
+            fetched_at_ms: None,
+            last_error: None,
+            announcement: None,
+            profile_title: None,
+            usage: None,
+        };
+        let mut nodes = [
+            portal("a", "東京"),
+            portal("b", "Paris\n\x1b"),
+            portal("c", "Berlin"),
+        ];
+        nodes[0].source = Some(NodeSource::Subscription { id: sub.id.clone() });
+        let samples = [
+            (
+                nodes[0].id.clone(),
+                ProbeResult::measured(nodes[0].id.clone(), 42, 1),
+            ),
+            (
+                nodes[1].id.clone(),
+                ProbeResult::failed(nodes[1].id.clone(), internal("failed"), 1),
+            ),
+        ]
+        .into();
+        let text = output::portal_list(&nodes, Some(&nodes[0].id), &[sub], &samples, false);
+        assert!(text.contains("● 東京") && text.contains("example.invalid"));
+        assert!(!text.contains("secret") && !text.contains('\x1b'));
+        assert!(text.contains("42 ms") && text.contains("Failed") && text.contains("—"));
+        let positions: Vec<_> = text
+            .lines()
+            .skip(1)
+            .map(|row| row.split_once("VLESS").unwrap().0.width())
+            .collect();
+        assert_eq!(positions.len(), 3);
+        assert!(positions.iter().all(|n| *n == positions[0]));
+    }
+
+    async fn reply(conn: &mut tp_ipc::Connection, expected: Request, response: Response) {
+        use tp_contract::protocol::{Frame, Outcome};
+        let Frame::Request { id, request } = conn.next_frame().await.unwrap() else {
+            panic!("expected request")
+        };
+        assert_eq!(request, expected);
+        conn.send(Frame::response(id, Outcome::ok(response)))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn listing_uses_only_cached_batches_and_never_marks_a_reconnect_target_active() {
+        let dir = std::env::temp_dir().join(format!("tp-cli-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
+        let nodes: Vec<_> = (0..257).map(|i| portal(&i.to_string(), "Berlin")).collect();
+        let daemon = async {
+            let mut conn = handshake(&server, vec![Capability::ProbeCache]).await;
+            for batch in nodes.chunks(256) {
+                let node_ids = batch.iter().map(|n| n.id.clone()).collect();
+                let results = vec![ProbeResult::measured(batch[0].id.clone(), 42, 1)];
+                reply(
+                    &mut conn,
+                    Request::CachedProbes { node_ids },
+                    Response::Probes { results },
+                )
+                .await;
+            }
+            reply(
+                &mut conn,
+                Request::Status,
+                Response::Status(ConnectionView {
+                    stage: Stage::Reconnecting,
+                    node_id: Some(nodes[0].id.clone()),
+                    ..Default::default()
+                }),
+            )
+            .await;
+        };
+        let render = async {
+            let client = connect(Some(server.path()), None, &[]).await.unwrap();
+            portals::summary(&client, &nodes, true).await
+        };
+        let (text, ()) = tokio::join!(render, daemon);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(text.matches("42 ms").count(), 2);
+        assert!(!text.contains('●'));
+        assert!(text.contains("256.example.invalid:443"));
+    }
+
+    #[tokio::test]
+    async fn connect_and_switch_resolve_before_sending_an_intent() {
+        use tp_contract::model::SettingsView;
+        use tp_contract::protocol::Frame;
+        let dir = std::env::temp_dir().join(format!("tp-cli-target-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
+        let nodes = vec![
+            portal("a", "Berlin"),
+            portal("b", "Berlin"),
+            portal("c", "New York"),
+        ];
+        let cases: &[(&[&str], Option<&str>)] = &[
+            (&["connect"], Some("b")),
+            (&["connect"], None),
+            (&["switch", "Berlin"], None),
+            (&["connect", "New York"], Some("c")),
+            (&["switch", "New York"], Some("c")),
+            (&["switch", "--id", "a"], Some("a")),
+        ];
+        for &(args, expected) in cases {
+            let mut cli = parse(&[&["tp"][..], args].concat());
+            cli.socket = Some(server.path().to_owned());
+            let daemon = async {
+                let mut conn = handshake(&server, vec![Capability::TunMode]).await;
+                subscription(&mut conn).await;
+                if args.len() == 1 {
+                    let settings = SettingsView {
+                        selected_node: expected.map(NodeId::new),
+                        ..Default::default()
+                    };
+                    reply(
+                        &mut conn,
+                        Request::GetSettings,
+                        Response::Settings(settings),
+                    )
+                    .await;
+                } else if args[1] != "--id" {
+                    reply(
+                        &mut conn,
+                        Request::ListNodes { source: None },
+                        Response::Nodes {
+                            nodes: nodes.clone(),
+                        },
+                    )
+                    .await;
+                }
+                let Some(id) = expected else {
+                    assert!(conn.next_frame().await.is_err());
+                    return;
+                };
+                let node_id = NodeId::new(id);
+                let request = if args[0] == "connect" {
+                    Request::Connect {
+                        node_id,
+                        mode: RunMode::Tun,
+                    }
+                } else {
+                    Request::SwitchNode { node_id }
+                };
+                reply(&mut conn, request, Response::Accepted).await;
+                let view = ConnectionView {
+                    stage: Stage::Connected,
+                    node_id: Some(NodeId::new(id)),
+                    mode: Some(RunMode::Tun),
+                    ..Default::default()
+                };
+                conn.send(Frame::event(1, Event::State { view }))
+                    .await
+                    .unwrap();
+                if args.len() == 1 || args[1] == "--id" {
+                    // Simulate a daemon closing the socket on a large catalog response.
+                    assert!(matches!(
+                        conn.next_frame().await.unwrap(),
+                        Frame::Request {
+                            request: Request::ListNodes { .. },
+                            ..
+                        }
+                    ));
+                }
+            };
+            let (result, ()) = tokio::join!(execute(cli), daemon);
+            if expected.is_some() {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn probe_subscribes_only_to_results_before_submission() {
         use tp_contract::protocol::{Frame, Outcome};
@@ -938,11 +1251,28 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tp-cli-burst-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
-        let mut cli = parse(&["tp", "portal", "test", "target", "--timeout-ms", "1000"]);
+        let mut cli = parse(&[
+            "tp",
+            "--json",
+            "portal",
+            "test",
+            "Berlin",
+            "target",
+            "--timeout-ms",
+            "1000",
+        ]);
         cli.socket = Some(server.path().to_owned());
         let daemon = async {
             let mut conn = handshake(&server, vec![Capability::Probe]).await;
             assert_eq!(subscription(&mut conn).await, [Topic::Probe]);
+            reply(
+                &mut conn,
+                Request::ListNodes { source: None },
+                Response::Nodes {
+                    nodes: vec![portal("target", "Berlin")],
+                },
+            )
+            .await;
             let Frame::Request {
                 id,
                 request: Request::ProbeNodes { node_ids },
@@ -950,6 +1280,7 @@ mod tests {
             else {
                 panic!("expected probe")
             };
+            assert_eq!(node_ids, [NodeId::new("target")]);
             // An immediate result may arrive before the acceptance reply.
             let result = ProbeResult::measured(node_ids[0].clone(), 42, 1);
             conn.send(Frame::event(1, Event::Probe { result }))
@@ -980,7 +1311,7 @@ mod tests {
             ("connect", Some(RunMode::Proxy)),
         ] {
             let cancelled = outcome.is_none();
-            let mut cli = parse(&["tp", action, "b", "--timeout-ms", "1000"]);
+            let mut cli = parse(&["tp", "--json", action, "--id", "b", "--timeout-ms", "1000"]);
             cli.socket = Some(server.path().to_owned());
             let daemon = async {
                 let mut conn = handshake(&server, vec![Capability::TunMode]).await;

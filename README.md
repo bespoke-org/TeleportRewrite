@@ -32,16 +32,23 @@ Quitting the app leaves the tunnel open. Use the power button to disconnect.
 
 ## Command line
 
-After [installing `tp`](docs/macos.md#command-line-tool), use `tp status` to check the VPN and `tp portal list` to find portal IDs. Pass an ID from the first column to `tp connect` or `tp switch`.
+After [installing `tp`](docs/macos.md#command-line-tool), use `tp portal list` to see portal names, protocols, sources and cached latency. A dot marks the connected portal. Listing portals never starts a latency test.
 
 ```sh
 tp portal add - < portals.txt
 tp subscription add - < subscription-url.txt
 tp portal list
+tp connect Berlin
+tp switch "New York"
 tp status
+tp disconnect
 ```
 
-`portal add` saves standalone portals from links or configuration text. `subscription add` fetches a remote subscription from a single URL. See the [command changes](docs/ipc.md#cli-command-changes) when updating scripts.
+`portal add` saves standalone portals from links or configuration text. `subscription add` fetches a remote subscription from a single URL.
+
+Use the exact name shown by the CLI. Mac app nicknames are local to the app. If names repeat, use `tp portal list --verbose` to find the ID, then `tp connect --id <id>`. Run `tp connect` alone to use the saved selection from `tp settings get`.
+
+`tp portal test Berlin` starts a [new latency check](docs/ipc.md#portal-latency). It contacts the portal directly, even with the VPN connected. See the [command changes](docs/ipc.md#cli-command-changes) when updating scripts.
 
 ## Privacy and security
 

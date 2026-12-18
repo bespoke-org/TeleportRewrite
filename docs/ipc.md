@@ -111,7 +111,11 @@ The CLI now groups portal, subscription and settings commands. Update scripts to
 | `tp hello` | `tp info` |
 | `tp tail-logs <lines>` | `tp logs <lines>` |
 
-Both `add` commands accept `-` to read from stdin. Keep `tp subscription list` output private because it includes full URLs, even with `--json`.
+Both `add` commands accept `-` to read from stdin. Text output shows subscription titles or hostnames. Keep `tp --json subscription list` private because it includes full URLs.
+
+`tp connect`, `tp switch` and `tp portal test` accept case-sensitive portal names or IDs. If a name matches multiple portals or another portal’s ID, the CLI lists the candidates and stops. Pass `--id` to select by ID only. For example, `tp portal test --id <id1> <id2>` tests two specific portals. Deletion still takes a standalone portal ID. Connecting without an argument reads the saved ID from `get_settings`. Only the connected state confirms an active connection.
+
+Human-readable output has changed. Use `tp portal list --verbose` for endpoints and IDs, `tp status --verbose` for connection details and `tp info --verbose` for daemon capabilities. Scripts can read IDs from `tp --json portal list` and pass them to `tp connect --id <id>`. JSON listings retain the original catalog fields. The text table gets latency from `cached_probes` when available. A dash means no sample is available and `Failed` means the last measurement failed.
 
 ## Standalone mode
 
