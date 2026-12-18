@@ -59,17 +59,7 @@ const TUN_NETMASK_V4: u32 = 0xFF_FE_00_00; // 255.254.0.0 (/15)
 /// Discard leftover tunnel resolvers from earlier sessions. An empty server list restores DHCP.
 pub(crate) fn backup(interface: &str) -> Result<DnsBackup, ErrorBody> {
     let service = service_for_interface(interface)?;
-    let current = get_dns(&service)?;
-
-    let (poisoned, servers): (Vec<String>, Vec<String>) =
-        current.into_iter().partition(|s| is_sentinel(s));
-    if !poisoned.is_empty() {
-        // Log to stderr because the helper does not depend on tracing.
-        eprintln!(
-            "tp-macosnet: service {service} still has tunnel resolvers {poisoned:?}; saving original resolvers {servers:?} (empty restores DHCP)"
-        );
-    }
-
+    let servers = usable_servers(&get_dns(&service)?);
     Ok(DnsBackup { service, servers })
 }
 
@@ -106,19 +96,19 @@ pub(crate) fn set(service: &str, servers: &[String]) -> Result<(), ErrorBody> {
 /// Filter the sentinel again because old snapshots may contain 198.18.0.2. Clear DNS for DHCP if filtering
 /// removes the entire list.
 pub(crate) fn restore(backup: &DnsBackup) -> Result<(), ErrorBody> {
-    let servers = restore_servers(&backup.servers);
-    if servers.len() != backup.servers.len() {
-        eprintln!("tp-macosnet: removed stale or invalid DNS addresses from the backup");
-    }
-    apply_servers(&backup.service, &servers)
+    apply_servers(&backup.service, &usable_servers(&backup.servers))
 }
 
-fn restore_servers(servers: &[String]) -> Vec<String> {
-    servers
+fn usable_servers(servers: &[String]) -> Vec<String> {
+    let usable: Vec<_> = servers
         .iter()
         .filter(|s| is_resolver(s) && !is_sentinel(s))
         .cloned()
-        .collect()
+        .collect();
+    if usable.len() != servers.len() {
+        eprintln!("tp-macosnet: ignored stale or invalid DNS addresses in the backup");
+    }
+    usable
 }
 
 // A link-local IPv6 resolver needs its original interface scope to be usable.
@@ -411,29 +401,15 @@ An asterisk (*) denotes that a network service is disabled.
     #[test]
     fn backup_drops_only_the_sentinel_from_a_mixed_list() {
         let now = parse_dns_list("198.18.0.2\n1.1.1.1\n");
-        let (poisoned, servers): (Vec<String>, Vec<String>) =
-            now.into_iter().partition(|s| is_sentinel(s));
-        assert_eq!(poisoned, vec!["198.18.0.2"]);
-        assert_eq!(
-            servers,
-            vec!["1.1.1.1"],
-            "remove only the sentinel and preserve the user's own DNS"
-        );
-
-        let only_sentinel = parse_dns_list("198.18.0.2\n");
-        let (_p, servers): (Vec<String>, Vec<String>) =
-            only_sentinel.into_iter().partition(|s| is_sentinel(s));
-        assert!(
-            servers.is_empty(),
-            "a lone sentinel means the original DNS is unset (DHCP)"
-        );
+        assert_eq!(usable_servers(&now), ["1.1.1.1"]);
+        assert!(usable_servers(&parse_dns_list("198.18.0.2\n")).is_empty());
     }
 
     #[test]
     fn restores_scoped_ipv6_and_filters_legacy_tunnel_addresses() {
         let saved = parse_dns_list("fe80::1%en0\n1.1.1.1\nfe80::2%4\n");
         assert_eq!(saved, ["fe80::1%en0", "1.1.1.1", "fe80::2%4"]);
-        assert_eq!(restore_servers(&saved), saved);
+        assert_eq!(usable_servers(&saved), saved);
         let mut mixed = saved.clone();
         mixed.extend(
             [
@@ -446,8 +422,7 @@ An asterisk (*) denotes that a network service is disabled.
             ]
             .map(String::from),
         );
-        assert_eq!(restore_servers(&mixed), saved);
-        assert!(restore_servers(&["198.18.0.2".into()]).is_empty());
+        assert_eq!(usable_servers(&mixed), saved);
     }
 
     /// set must reject invalid IPs and tunnel addresses.

@@ -59,7 +59,6 @@ async fn proxy_routes(spec: &OutboundSpec) -> Result<(OutboundSpec, ProxyRoutes)
     let hosts = tp_subs::tunnel_hosts(&spec.outbound)?;
     let mut lookups = tokio::task::JoinSet::new();
     for host in hosts {
-        let host = host.to_owned();
         lookups.spawn(async move {
             let ips = tokio::net::lookup_host((host.as_str(), 0))
                 .await
@@ -89,7 +88,7 @@ async fn proxy_routes(spec: &OutboundSpec) -> Result<(OutboundSpec, ProxyRoutes)
         let fallback = profile["routing"]["balancers"][0]["fallbackTag"].clone();
         let members = profile["outbounds"].as_array_mut().unwrap();
         members.retain(|member| {
-            tp_subs::member_host(member).is_ok_and(|h| routes.dns.contains_key(h))
+            tp_subs::member_host(member).is_ok_and(|h| routes.dns.contains_key(&h))
         });
         if fallback.as_str().is_some_and(|tag| !tag.is_empty())
             && !members.iter().any(|m| m["tag"] == fallback)
@@ -390,7 +389,8 @@ mod tests {
             sniffing: None,
             outbound: json!({
                 "outbounds":[member("pool-0","192.0.2.1"), member("pool-1","192.0.2.1"),
-                    member("pool-2","192.0.2.2"),member("pool-3","localhost"),bad],
+                    member("pool-2","192.0.2.2"),member("pool-3","localhost"),
+                    member("pool-5","LOCALHOST"),bad],
                 "routing":{"balancers":[{"tag":"auto","selector":["pool-"],"fallbackTag":"pool-4"}]}
             }),
         };
@@ -401,7 +401,8 @@ mod tests {
         );
         assert_eq!(routes.dns.len(), 1);
         assert!(routes.dns["localhost"].iter().all(IpAddr::is_loopback));
-        assert_eq!(live.outbound["outbounds"].as_array().unwrap().len(), 4);
+        assert_eq!(live.outbound["outbounds"].as_array().unwrap().len(), 5);
+        assert_eq!(live.outbound["outbounds"][4], member("pool-5", "LOCALHOST"));
         assert_eq!(
             live.outbound["routing"]["balancers"][0]["fallbackTag"],
             "pool-0"
@@ -410,7 +411,7 @@ mod tests {
             spec.outbound["routing"]["balancers"][0]["fallbackTag"],
             "pool-4"
         );
-        assert_eq!(spec.outbound["outbounds"].as_array().unwrap().len(), 5);
+        assert_eq!(spec.outbound["outbounds"].as_array().unwrap().len(), 6);
         spec.outbound["outbounds"] = json!([bad]);
         assert!(proxy_routes(&spec).await.is_err());
     }

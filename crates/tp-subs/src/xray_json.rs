@@ -378,15 +378,26 @@ fn dial_endpoint<'a>(
     {
         return Err("Tunnel mode cannot use chained proxies");
     }
-    for key in ["xhttpSettings", "splithttpSettings"] {
-        let options = field(stream, key)?;
-        for source in [options, field(options, "extra")?] {
-            if !field(source, "downloadSettings")?.is_null() {
-                return Err("Tunnel mode cannot use a separate XHTTP download connection");
+    let network = transport(stream)?;
+    if network.eq_ignore_ascii_case("xhttp") || network.eq_ignore_ascii_case("splithttp") {
+        for key in ["xhttpSettings", "splithttpSettings"] {
+            let options = field(stream, key)?;
+            for source in [options, field(options, "extra")?] {
+                if !field(source, "downloadSettings")?.is_null() {
+                    return Err("Tunnel mode cannot use a separate XHTTP download connection");
+                }
             }
         }
     }
     server_address(server).map_err(|_| "Invalid proxy address or port")
+}
+
+// Xray's method takes precedence over network when both are set.
+fn transport(stream: &Value) -> Result<&str, &'static str> {
+    match field(stream, "method")? {
+        Value::Null => text_field(stream, "network"),
+        method => method.as_str().ok_or("Invalid Xray transport method"),
+    }
 }
 
 fn text_field<'a>(object: &'a Value, name: &str) -> Result<&'a str, &'static str> {
@@ -398,7 +409,7 @@ fn text_field<'a>(object: &'a Value, name: &str) -> Result<&'a str, &'static str
 
 /// Check a stored proxy or group without consulting the network. Startup repeats
 /// this check because the subscription can change while a switch is in progress.
-pub fn tunnel_hosts(outbound: &Value) -> Result<BTreeSet<&str>, ErrorBody> {
+pub fn tunnel_hosts(outbound: &Value) -> Result<BTreeSet<String>, ErrorBody> {
     let members = if outbound.get("protocol").is_some() {
         std::slice::from_ref(outbound)
     } else {
@@ -416,7 +427,7 @@ pub fn tunnel_hosts(outbound: &Value) -> Result<BTreeSet<&str>, ErrorBody> {
 }
 
 /// Return the unique host that a tunnel can pin before switching DNS.
-pub fn member_host(member: &Value) -> Result<&str, &'static str> {
+pub fn member_host(member: &Value) -> Result<String, &'static str> {
     let protocol = member["protocol"]
         .as_str()
         .ok_or("Missing proxy protocol")?
@@ -433,11 +444,7 @@ pub fn member_host(member: &Value) -> Result<&str, &'static str> {
     }
 
     // XDrive dials storage service endpoints instead of the advertised server.
-    let network = match field(stream, "method")? {
-        Value::Null => text_field(stream, "network")?,
-        method => method.as_str().ok_or("Invalid Xray transport method")?,
-    };
-    if network.eq_ignore_ascii_case("xdrive") {
+    if transport(stream)?.eq_ignore_ascii_case("xdrive") {
         return Err("Tunnel mode cannot pin XDrive storage endpoints");
     }
     // These UDP masks contact their own resolvers or coordination servers.
@@ -461,7 +468,9 @@ pub fn member_host(member: &Value) -> Result<&str, &'static str> {
     {
         return Err("Tunnel mode requires static ECH settings");
     }
-    Ok(host)
+    // Fold case only for lookup. Keep the final dot for the system resolver
+    // and leave the original outbound spelling intact for TLS.
+    Ok(host.to_ascii_lowercase())
 }
 
 fn display_name(value: Option<&Value>) -> Option<&str> {
@@ -596,17 +605,17 @@ mod tests {
         proxy["streamSettings"] = json!({"network":"ws","wsSettings":{"headers":{
             "dialerProxy":"header","downloadSettings":"header","proxySettings":"header"
         }}});
-        assert_eq!(member_host(&proxy), Ok("portal.test"));
+        assert_eq!(member_host(&proxy), Ok("portal.test".into()));
         for stream in [
             json!({"sockopt":"invalid"}),
             json!({"ſockopt":{"dialerProxy":"direct"}}),
             json!({"sockopt":{"domainſtrategy":"AsIs"}}),
             json!({"socKopt":{"dialerProxy":"direct"}}),
-            json!({"xhttpSettings":{"downloadSettings":""}}),
+            json!({"network":"xhttp","xhttpSettings":{"downloadSettings":{}}}),
             json!({"sockopt":{},"SockOpt":"invalid"}),
             json!({"sockopt":{},"SockOpt":{"DialerProxy":"direct"}}),
-            json!({"splitHTTPSettings":{"DownloadSettings":{"address":"down.test"}}}),
-            json!({"xhttpSettings":{"Extra":{"downloadSettings":{}}}}),
+            json!({"network":"SplitHTTP","splitHTTPSettings":{"DownloadSettings":{"address":"down.test"}}}),
+            json!({"network":"tcp","Method":"XHTTP","xhttpSettings":{"Extra":{"downloadSettings":{}}}}),
         ] {
             proxy["streamSettings"] = stream;
             assert!(member_host(&proxy).is_err());
@@ -614,10 +623,38 @@ mod tests {
     }
 
     #[test]
+    fn inactive_xhttp_downloads_do_not_change_the_dial_endpoint() {
+        let mut proxy = json!({"protocol":"socks","settings":{"servers":[
+            {"address":"portal.test","port":443}]}});
+        for stream in [
+            json!({"xhttpSettings":{"downloadSettings":{}}}),
+            json!({"network":"tcp","splitHTTPSettings":{"extra":{"downloadSettings":{}}}}),
+            json!({"network":"xhttp","method":"tcp","xhttpSettings":{"downloadSettings":{}}}),
+        ] {
+            proxy["streamSettings"] = stream;
+            assert!(tunnel_hosts(&proxy).is_ok());
+        }
+    }
+
+    #[test]
+    fn tunnel_lookups_fold_case_but_keep_absolute_names_distinct() {
+        let member = |host: &str| {
+            json!({"protocol":"socks",
+            "settings":{"servers":[{"address":host,"port":443}]}})
+        };
+        let group = json!({"outbounds":[member("Portal.test"),member("portal.test"),
+            member("PORTAL.test."),member("portal.test.")]});
+        assert_eq!(
+            tunnel_hosts(&group).unwrap(),
+            BTreeSet::from(["portal.test".into(), "portal.test.".into()])
+        );
+    }
+
+    #[test]
     fn tunnel_pins_the_host_xray_dials() {
         let mut proxy = json!({"protocol":"trojan","settings":{"servers":[
             {"address":"[2001:db8::1]","port":443,"password":"test"}]}});
-        assert_eq!(member_host(&proxy), Ok("2001:db8::1"));
+        assert_eq!(member_host(&proxy), Ok("2001:db8::1".into()));
         for host in [
             "[[portal.test]]",
             "[portal.test",
@@ -646,7 +683,7 @@ mod tests {
         let mut proxy = json!({"protocol":"hysteria","settings":{"version":2,"address":"192.0.2.1","port":443},
             "streamSettings":{"network":"hysteria","security":"tls","hysteriaSettings":{"version":2,"auth":"test"},
                 "finalmask":{"udp":[{"type":"salamander","settings":{"password":"test"}}]}}});
-        assert_eq!(member_host(&proxy), Ok("192.0.2.1"));
+        assert_eq!(member_host(&proxy), Ok("192.0.2.1".into()));
         for kind in ["xdns", "realm"] {
             proxy["streamSettings"]["finalmask"]["udp"][0] = json!({"Type":kind});
             assert!(member_host(&proxy).unwrap_err().contains("extra servers"));
@@ -659,13 +696,13 @@ mod tests {
             {"address":"portal.test","port":443,"password":"test"}]},
             "streamsettings":{"Security":"TLS","SockOpt":{"addressPortStrategy":"NoNe","dialerProxy":""},
                 "TLSSettings":{"echConfigList":"AAEC"}}});
-        assert_eq!(member_host(&proxy), Ok("portal.test"));
+        assert_eq!(member_host(&proxy), Ok("portal.test".into()));
         for strategy in ["TxtAddressOnly", "srvPortOnly", "txtPortAndAddress"] {
             let mut other = proxy.clone();
             other["streamsettings"]["SockOpt"] = json!({"ADDRESSPORTSTRATEGY":strategy});
             assert!(tunnel_hosts(&other).unwrap_err().message.contains("TXT"));
             other["settings"]["servers"][0]["address"] = json!("192.0.2.1");
-            assert_eq!(member_host(&other), Ok("192.0.2.1"));
+            assert_eq!(member_host(&other), Ok("192.0.2.1".into()));
         }
         for options in [
             json!({"addressPortStrategy":[]}),
@@ -682,7 +719,7 @@ mod tests {
         assert!(tunnel_hosts(&other).unwrap_err().message.contains("ECH"));
         for security in ["none", "reality", ""] {
             other["streamsettings"]["Security"] = json!(security);
-            assert_eq!(member_host(&other), Ok("portal.test"));
+            assert_eq!(member_host(&other), Ok("portal.test".into()));
         }
         let mut other = proxy.clone();
         other["streamSettings"] = json!({});

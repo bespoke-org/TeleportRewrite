@@ -305,7 +305,7 @@ fn unsupported_groups_never_expose_their_members() {
         ),
         (
             "/outbounds/1/streamSettings",
-            json!({"xhttpSettings":{"extra":{"downloadSettings":{}}}}),
+            json!({"network":"xhttp","xhttpSettings":{"extra":{"downloadSettings":{}}}}),
         ),
         (
             "/outbounds/0/settings",
