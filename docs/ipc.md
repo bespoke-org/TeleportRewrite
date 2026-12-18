@@ -4,7 +4,7 @@ The [Rust protocol](../crates/tp-contract/src/protocol.rs) defines the wire form
 
 ## Client connections
 
-On macOS, open Teleport to start the LaunchAgent (`tp-daemon --user-service`). The menu bar app and `tp` use the same socket at `$(getconf DARWIN_USER_TEMP_DIR)dev.bespoke.teleport.sock`. After [installing the command line tool](macos.md#command-line-tool), run `tp status` or `tp nodes` without specifying a socket.
+On macOS, open Teleport to start the LaunchAgent (`tp-daemon --user-service`). The menu bar app and `tp` use the same socket at `$(getconf DARWIN_USER_TEMP_DIR)dev.bespoke.teleport.sock`. After [installing the command line tool](macos.md#command-line-tool), run `tp status` or `tp portal list` without specifying a socket.
 
 For a standalone daemon, pass `--socket` before or after the command. The CLI only tries the specified path. Other platforms require this option. The Swift app and `just cli` also accept `TP_SOCKET`. An explicit `--socket` takes precedence in `just cli`.
 
@@ -20,7 +20,7 @@ Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-
 4. For `connect`, `switch_node` and `disconnect`, an `accepted` reply starts the wait for completion. Swift sends commands on separate connections, so the matching state can arrive first. Confirm the desired node and TUN mode for connect and switch.
 5. After losing the observation socket, reconnect, subscribe and fetch a fresh snapshot. Never replay a command merely because its reply was lost.
 
-The CLI subscribes to `state` and `notice` for connection changes, to `probe` for `tp probe`, and to all topics for `tp events`. Other commands skip subscription. Every Rust client reserves room for a recovered snapshot plus the daemon’s full backlog because subscriptions can change after the handshake.
+The CLI subscribes to `state` and `notice` for connection changes, to `probe` for `tp portal test`, and to all topics for `tp events`. Other commands skip subscription. Every Rust client reserves room for a recovered snapshot plus the daemon’s full backlog because subscriptions can change after the handshake.
 
 The daemon assigns sequence numbers after filtering events for each client. Overflow in the shared buffer therefore leaves no sequence gap. If a subscriber to `state` missed the latest connection state, the daemon sends that snapshot before the retained events. All retained events keep their original order. Earlier lost transitions, logs, notices and probe results cannot be replayed.
 
@@ -34,7 +34,7 @@ A `datapath_unavailable` error with `detail.reason` set to `xray_unavailable` me
 
 With `probe_cache`, send `{"op":"cached_probes","node_ids":["n1"]}` for up to 256 IDs per request while loading the picker. This returns measurements without changing the queue or contacting portals. Separate replies keep the catalog within the frame size limit.
 
-The macOS menu reads a snapshot when the panel opens. To request a measurement explicitly, as `tp probe` does, subscribe to `probe` events and use `probe_nodes` with the `probe` capability. Events are shared and arrive in completion order. Match them by node ID.
+The macOS menu reads a snapshot when the panel opens. To request a measurement explicitly, as `tp portal test` does, subscribe to `probe` events and use `probe_nodes` with the `probe` capability. Events are shared and arrive in completion order. Match them by node ID.
 
 Every portal follows the same 24-hour interval, including failed probes. The background scheduler takes up to eight due portals per minute. It skips missed ticks after sleep. Opening or scrolling the picker leaves the schedule unchanged. Only an explicit probe can repeat a fresh measurement.
 
@@ -90,7 +90,28 @@ The picker uses `list_nodes` without a `source` to show each destination once. S
 
 IPC v8 adds the `portal_sharing` capability. The standalone list includes `"shareable":true` for portals with a saved original link. It omits the redundant `source` field to stay within the frame limit. The unfiltered picker list keeps `source` and omits sharing hints. Only request the link when the user chooses Share. Send `{"op":"share_link","target":{"kind":"portal","id":"…"}}` for a standalone import or use `"kind":"subscription"` with a remote subscription ID for the entire provider URL. The daemon looks up standalone portals only in manual imports, even if a subscription contains the same node ID. Local files have no shareable subscription URL. The `{"result":"share_link","link":"…"}` response returns the original URL unchanged and can contain credentials. Keep it out of logs and persistent UI state.
 
-Use `delete_node` with `node_id` for manual imports and `delete_subscription` with `id` for remote subscriptions. Both return `ok` after saving. The CLI exposes them as `just cli delete-node <id>` and `just cli delete-subscription <id>`. The daemon rejects deletion during connection changes or when the target supplies the active connection. The `local` subscription belongs to the external file and cannot be deleted through IPC.
+Use `delete_node` with `node_id` for manual imports and `delete_subscription` with `id` for remote subscriptions. Both return `ok` after saving. The CLI exposes them as `just cli portal delete <id>` and `just cli subscription delete <id>`. The daemon rejects deletion during connection changes or when the target supplies the active connection. The `local` subscription belongs to the external file and cannot be deleted through IPC.
+
+## CLI command changes
+
+The CLI now groups portal, subscription and settings commands. Update scripts to use the new names. The old names have no aliases. The IPC operations, JSON field names and exit codes are unchanged.
+
+| Previous command | Current command |
+| --- | --- |
+| `tp nodes` | `tp portal list` |
+| `tp import-nodes <payload>` | `tp portal add <payload>` |
+| `tp probe <id>…` | `tp portal test <id>…` |
+| `tp delete-node <id>` | `tp portal delete <id>` |
+| `tp subscriptions` | `tp subscription list` |
+| `tp add-subscription <url>` | `tp subscription add <url>` |
+| `tp refresh-subscription <id>` | `tp subscription refresh <id>` |
+| `tp delete-subscription <id>` | `tp subscription delete <id>` |
+| `tp get-settings` | `tp settings get` |
+| `tp patch-settings` | `tp settings set` |
+| `tp hello` | `tp info` |
+| `tp tail-logs <lines>` | `tp logs <lines>` |
+
+Both `add` commands accept `-` to read from stdin. Keep `tp subscription list` output private because it includes full URLs, even with `--json`.
 
 ## Standalone mode
 

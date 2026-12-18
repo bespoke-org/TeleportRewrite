@@ -34,12 +34,7 @@ pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Parser, Debug)]
-#[command(
-    name = "tp",
-    version,
-    about = "Headless Teleport client",
-    long_about = "Use `subscriptions` to list subscriptions, `add-subscription` or `refresh-subscription` to fetch them through the daemon, and `import-nodes` to import pasted nodes. Commands fail if the daemon does not advertise the required capability."
-)]
+#[command(name = "tp", version, about = "Manage the Teleport VPN")]
 pub struct Cli {
     /// Unix socket path. Defaults to the menu bar app's daemon on macOS. Required elsewhere.
     #[arg(long, global = true, value_name = "PATH")]
@@ -59,63 +54,86 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum CliCommand {
-    /// Show daemon version, PID, protocol version and capabilities.
-    Hello,
     /// Show the current connection state.
     Status,
-    /// List the node catalog.
-    Nodes,
-    /// Connect to the given node and wait for the final event. This release uses TUN and requires the
-    /// privileged helper.
+    /// Connect the VPN through a portal. Requires the privileged helper.
     Connect {
-        /// Node ID from `tp nodes`.
-        node: String,
+        /// Portal ID from `tp portal list`.
+        portal: String,
     },
-    /// Disconnect, reporting if already disconnected.
+    /// Switch the VPN to another portal. A failed switch can leave you disconnected.
+    Switch {
+        /// Portal ID from `tp portal list`.
+        portal: String,
+    },
+    /// Disconnect the VPN.
     Disconnect,
-    /// Switch to another node. A failed switch stops with an error.
-    Switch { node: String },
-    /// Measure time to first byte through the specified nodes.
-    Probe { ids: Vec<String> },
+    /// List, add, test or delete portals.
+    #[command(subcommand)]
+    Portal(PortalCommand),
+    /// List, add, refresh or delete subscriptions.
+    #[command(subcommand)]
+    Subscription(SubscriptionCommand),
+    /// Read or update settings.
+    #[command(subcommand)]
+    Settings(SettingsCommand),
+    /// Show daemon version, PID, protocol version and capabilities.
+    Info,
+    /// Read the last N log lines.
+    Logs { lines: u32 },
     /// Print events until Ctrl-C or daemon disconnect.
     Events,
-    /// Read the last N log lines.
-    TailLogs { lines: u32 },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PortalCommand {
+    /// List available portals and their IDs.
+    List,
+    /// Add standalone portals from share links or configuration text.
+    Add {
+        /// Portal definitions, or `-` to read from stdin.
+        #[arg(allow_hyphen_values = true)]
+        payload: String,
+    },
+    /// Measure latency by sending a request through each specified portal.
+    Test {
+        /// Portal IDs from `tp portal list`.
+        ids: Vec<String>,
+    },
+    /// Delete one standalone portal by ID.
+    Delete { id: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SubscriptionCommand {
+    /// List subscriptions and their IDs.
+    List,
+    /// Fetch and save a subscription.
+    Add {
+        /// HTTP or HTTPS subscription URL, or `-` to read it from stdin.
+        url: String,
+    },
+    /// Refresh a remote subscription and replace its cached portals.
+    Refresh {
+        /// Subscription ID from `tp subscription list`.
+        id: String,
+    },
+    /// Delete a remote subscription and its cached portals.
+    Delete { id: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SettingsCommand {
     /// Read settings.
-    GetSettings,
+    Get,
     /// Update only the settings supplied.
-    PatchSettings {
+    Set {
         #[arg(long)]
         socks_listen: Option<String>,
         #[arg(long)]
         selected_node: Option<String>,
         #[arg(long)]
         log_level: Option<String>,
-    },
-    /// List subscriptions known to the daemon, including the local file and added remote URLs.
-    Subscriptions,
-    /// Add a subscription. The daemon fetches, parses and saves it without logging the URL token.
-    AddSubscription {
-        /// Subscription URL (http:// or https://).
-        url: String,
-    },
-    /// Refresh a subscription and replace its nodes by ID.
-    RefreshSubscription {
-        /// Subscription ID from the first column of `tp subscriptions`.
-        id: String,
-    },
-    /// Delete one manually imported node by ID.
-    DeleteNode { node: String },
-    /// Delete a remote subscription and its cached nodes.
-    DeleteSubscription { id: String },
-    /// Import pasted node definitions or share links. Parses locally without network access.
-    ImportNodes {
-        /// Node text, or `-` to read from stdin. Use a pipe for subscriptions that exceed command-line
-        /// length limits.
-        ///
-        /// The payload may be base64 or a literal `-`. Allow hyphen values so clap accepts stdin input.
-        #[arg(allow_hyphen_values = true)]
-        payload: String,
     },
 }
 
@@ -162,18 +180,18 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
         CliCommand::Connect { .. } | CliCommand::Switch { .. } | CliCommand::Disconnect => {
             &[Topic::State, Topic::Notice]
         }
-        CliCommand::Probe { .. } => &[Topic::Probe],
+        CliCommand::Portal(PortalCommand::Test { .. }) => &[Topic::Probe],
         CliCommand::Events => &ALL_TOPICS,
         _ => &[],
     };
     let open = |required| connect(cli.socket.as_deref(), required, topics);
     let client;
     match cli.command {
-        CliCommand::Subscriptions => {
+        CliCommand::Subscription(SubscriptionCommand::List) => {
             client = open(Some(Capability::Subscriptions)).await?;
             let subscriptions = match client.request(Request::ListSubscriptions).await? {
                 Response::Subscriptions { subscriptions } => subscriptions,
-                _ => return Err(unexpected("subscriptions")),
+                _ => return Err(unexpected("subscription list")),
             };
             if cli.json {
                 print_json(&subscriptions)?;
@@ -198,11 +216,12 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
                 }
             }
         }
-        CliCommand::AddSubscription { url } => {
+        CliCommand::Subscription(SubscriptionCommand::Add { mut url }) => {
+            read_payload(&mut url)?;
             client = open(Some(Capability::SubscriptionFetch)).await?;
             let reply = client.request(Request::AddSubscription { url }).await?;
             let Response::SubscriptionAdded { id } = &reply else {
-                return Err(unexpected("add-subscription"));
+                return Err(unexpected("subscription add"));
             };
             if cli.json {
                 print_json(&reply)?;
@@ -210,7 +229,7 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
                 println!("Added subscription {id}.");
             }
         }
-        CliCommand::RefreshSubscription { id } => {
+        CliCommand::Subscription(SubscriptionCommand::Refresh { id }) => {
             client = open(Some(Capability::SubscriptionFetch)).await?;
             let outcome = client
                 .request(Request::RefreshSubscription {
@@ -218,17 +237,19 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
                 })
                 .await?;
             expect_ok(outcome)?;
-            println!("Refreshed subscription {id}. Use `tp subscriptions` to see its node count.");
+            println!(
+                "Refreshed subscription {id}. Use `tp subscription list` to see its portal count."
+            );
         }
-        CliCommand::DeleteNode { node } => {
+        CliCommand::Portal(PortalCommand::Delete { id }) => {
             client = open(Some(Capability::PortalDeletion)).await?;
-            let node_id = NodeId::new(node);
+            let node_id = NodeId::new(id);
             expect_ok(client.request(Request::DeleteNode { node_id }).await?)?;
             if cli.json {
                 print_json(&Response::Ok)?;
             }
         }
-        CliCommand::DeleteSubscription { id } => {
+        CliCommand::Subscription(SubscriptionCommand::Delete { id }) => {
             client = open(Some(Capability::PortalDeletion)).await?;
             let id = SubscriptionId::new(id);
             expect_ok(client.request(Request::DeleteSubscription { id }).await?)?;
@@ -236,20 +257,20 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
                 print_json(&Response::Ok)?;
             }
         }
-        CliCommand::ImportNodes { mut payload } => {
+        CliCommand::Portal(PortalCommand::Add { mut payload }) => {
             read_payload(&mut payload)?;
             client = open(Some(Capability::NodeImport)).await?;
             let reply = client.request(Request::ImportNodes { payload }).await?;
             let Response::NodesImported { ids } = &reply else {
-                return Err(unexpected("import-nodes"));
+                return Err(unexpected("portal add"));
             };
             if cli.json {
                 print_json(&reply)?;
             } else {
-                println!("New nodes imported: {}", ids.len());
+                println!("New portals added: {}", ids.len());
             }
         }
-        CliCommand::Hello => {
+        CliCommand::Info => {
             client = open(None).await?;
             let hello = client.hello();
             if cli.json {
@@ -272,16 +293,16 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
             let view = status(&client).await?;
             print_view(&view, cli.json)?;
         }
-        CliCommand::Nodes => {
+        CliCommand::Portal(PortalCommand::List) => {
             client = open(None).await?;
             let nodes = match client.request(Request::ListNodes { source: None }).await? {
                 Response::Nodes { nodes } => nodes,
-                _ => return Err(unexpected("nodes")),
+                _ => return Err(unexpected("portal list")),
             };
             if cli.json {
                 print_json(&nodes)?;
             } else if nodes.is_empty() {
-                println!("(empty catalog: no subscription file or manual nodes)");
+                println!("(no portals available)");
             } else {
                 for node in nodes {
                     println!(
@@ -291,9 +312,9 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
                 }
             }
         }
-        CliCommand::Connect { ref node } | CliCommand::Switch { ref node } => {
+        CliCommand::Connect { ref portal } | CliCommand::Switch { ref portal } => {
             client = open(Some(Capability::TunMode)).await?;
-            let node_id = NodeId::new(node.as_str());
+            let node_id = NodeId::new(portal.as_str());
             let request = if matches!(cli.command, CliCommand::Connect { .. }) {
                 Request::Connect {
                     node_id,
@@ -316,9 +337,9 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
                 print_view(&view, cli.json)?;
             }
         }
-        CliCommand::Probe { ids } => {
+        CliCommand::Portal(PortalCommand::Test { ids }) => {
             if ids.is_empty() {
-                return Err(bad_request("probe requires at least one node ID"));
+                return Err(bad_request("portal test requires at least one portal ID"));
             }
             client = open(Some(Capability::Probe)).await?;
             let node_ids: Vec<NodeId> = ids.into_iter().map(NodeId::new).collect();
@@ -327,7 +348,7 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
                 Request::ProbeNodes {
                     node_ids: node_ids.clone(),
                 },
-                "probe",
+                "portal test",
             )
             .await?;
             let results = wait_for_probes(events, cli.timeout_ms, node_ids).await?;
@@ -375,11 +396,11 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
                 }
             }
         }
-        CliCommand::TailLogs { lines } => {
+        CliCommand::Logs { lines } => {
             client = open(None).await?;
             let logs = match client.request(Request::TailLogs { lines }).await? {
                 Response::Logs { logs } => logs,
-                _ => return Err(unexpected("tail-logs")),
+                _ => return Err(unexpected("logs")),
             };
             if cli.json {
                 print_json(&logs)?;
@@ -395,22 +416,22 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
                 }
             }
         }
-        CliCommand::GetSettings => {
+        CliCommand::Settings(SettingsCommand::Get) => {
             client = open(None).await?;
             let settings = match client.request(Request::GetSettings).await? {
                 Response::Settings(settings) => settings,
-                _ => return Err(unexpected("get-settings")),
+                _ => return Err(unexpected("settings get")),
             };
             print_settings(&settings, cli.json)?;
         }
-        CliCommand::PatchSettings {
+        CliCommand::Settings(SettingsCommand::Set {
             socks_listen,
             selected_node,
             log_level,
-        } => {
+        }) => {
             if socks_listen.is_none() && selected_node.is_none() && log_level.is_none() {
                 return Err(bad_request(
-                    "patch-settings requires at least one field to change",
+                    "settings set requires at least one field to change",
                 ));
             }
             let log_level = log_level.as_deref().map(parse_log_level).transpose()?;
@@ -643,9 +664,9 @@ fn read_payload(payload: &mut String) -> Result<(), ErrorBody> {
     use std::io::Read;
     if payload == "-" {
         payload.clear();
-        std::io::stdin().read_to_string(payload).map_err(|err| {
-            internal(format!("Failed to read node definitions from stdin: {err}"))
-        })?;
+        std::io::stdin()
+            .read_to_string(payload)
+            .map_err(|err| internal(format!("Failed to read from stdin: {err}")))?;
     }
     Ok(())
 }
@@ -794,51 +815,37 @@ mod tests {
 
     #[test]
     fn every_documented_subcommand_parses() {
-        // Each required command must parse.
-        parse(&["tp", "--socket", "/tmp/x.sock", "hello"]);
-        parse(&["tp", "--socket", "/tmp/x.sock", "status"]);
-        parse(&["tp", "--socket", "/tmp/x.sock", "nodes"]);
-        parse(&["tp", "--socket", "/tmp/x.sock", "connect", "node-1"]);
-        parse(&["tp", "--socket", "/tmp/x.sock", "disconnect"]);
-        parse(&["tp", "--socket", "/tmp/x.sock", "switch", "node-2"]);
-        parse(&["tp", "--socket", "/tmp/x.sock", "probe", "a", "b"]);
-        parse(&["tp", "--socket", "/tmp/x.sock", "events"]);
-        parse(&["tp", "--socket", "/tmp/x.sock", "tail-logs", "50"]);
-        parse(&["tp", "--socket", "/tmp/x.sock", "get-settings"]);
-        parse(&[
-            "tp",
-            "--socket",
-            "/tmp/x.sock",
-            "patch-settings",
-            "--log-level",
-            "debug",
-        ]);
-        parse(&["tp", "--socket", "/tmp/x.sock", "subscriptions"]);
-        parse(&[
-            "tp",
-            "--socket",
-            "/tmp/x.sock",
-            "add-subscription",
-            "https://example.com/sub",
-        ]);
-        parse(&[
-            "tp",
-            "--socket",
-            "/tmp/x.sock",
-            "refresh-subscription",
-            "sub-1",
-        ]);
-        parse(&[
-            "tp",
-            "--socket",
-            "/tmp/x.sock",
-            "import-nodes",
-            "vless://a@b:443",
-        ]);
-        parse(&["tp", "--socket", "/tmp/x.sock", "import-nodes", "-"]);
-        let cli = parse(&["tp", "--socket", "/tmp/x.sock", "--json", "status"]);
+        parse(&["tp", "info"]);
+        parse(&["tp", "status"]);
+        parse(&["tp", "connect", "node-1"]);
+        parse(&["tp", "disconnect"]);
+        parse(&["tp", "switch", "node-2"]);
+        parse(&["tp", "events"]);
+        parse(&["tp", "logs", "50"]);
+        parse(&["tp", "settings", "get"]);
+        parse(&["tp", "settings", "set", "--log-level", "debug"]);
+        parse(&["tp", "subscription", "list"]);
+        parse(&["tp", "subscription", "add", "https://example.invalid/sub"]);
+        parse(&["tp", "subscription", "add", "-"]);
+        parse(&["tp", "subscription", "refresh", "sub-1"]);
+        parse(&["tp", "subscription", "delete", "sub-1"]);
+        parse(&["tp", "portal", "list"]);
+        parse(&["tp", "portal", "add", "vless://a@b:443"]);
+        parse(&["tp", "portal", "add", "-"]);
+        parse(&["tp", "portal", "delete", "node-1"]);
+        parse(&["tp", "portal", "test", "a", "b"]);
+    }
+
+    #[test]
+    fn global_options_work_across_command_groups() {
+        let cli = parse(&["tp", "--socket", "/tmp/x.sock", "portal", "--json", "list"]);
+        assert_eq!(cli.socket.as_deref(), Some(Path::new("/tmp/x.sock")));
         assert!(cli.json);
         assert_eq!(cli.timeout_ms, DEFAULT_TIMEOUT_MS);
+        assert!(matches!(
+            cli.command,
+            CliCommand::Portal(PortalCommand::List)
+        ));
     }
 
     #[cfg(target_os = "macos")]
@@ -931,7 +938,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tp-cli-burst-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
-        let mut cli = parse(&["tp", "probe", "target", "--timeout-ms", "1000"]);
+        let mut cli = parse(&["tp", "portal", "test", "target", "--timeout-ms", "1000"]);
         cli.socket = Some(server.path().to_owned());
         let daemon = async {
             let mut conn = handshake(&server, vec![Capability::Probe]).await;
@@ -1054,13 +1061,13 @@ mod tests {
         let commands: &[&[&str]] = &[
             &["tp", "connect", "a"],
             &["tp", "switch", "b"],
-            &["tp", "probe", "a"],
-            &["tp", "subscriptions"],
-            &["tp", "add-subscription", "https://example.com/sub"],
-            &["tp", "refresh-subscription", "sub-1"],
-            &["tp", "import-nodes", "vless://a@b:443"],
-            &["tp", "delete-node", "a"],
-            &["tp", "delete-subscription", "sub-1"],
+            &["tp", "portal", "test", "a"],
+            &["tp", "subscription", "list"],
+            &["tp", "subscription", "add", "https://example.com/sub"],
+            &["tp", "subscription", "refresh", "sub-1"],
+            &["tp", "portal", "add", "vless://a@b:443"],
+            &["tp", "portal", "delete", "a"],
+            &["tp", "subscription", "delete", "sub-1"],
         ];
         for args in commands {
             let mut cli = parse(args);
@@ -1071,7 +1078,10 @@ mod tests {
             cli.socket = Some(server.path().to_owned());
             let handshake = async {
                 let mut conn = handshake(&server, vec![]).await;
-                if matches!(args[1], "connect" | "switch" | "probe") {
+                if matches!(
+                    *args,
+                    ["tp", "connect" | "switch", ..] | ["tp", "portal", "test", ..]
+                ) {
                     subscription(&mut conn).await;
                 }
                 assert!(
@@ -1090,9 +1100,9 @@ mod tests {
     #[tokio::test]
     async fn missing_socket_is_a_usage_error() {
         assert_eq!(run(parse(&["tp", "status"])).await, 2);
-        let add = parse(&["tp", "add-subscription", "https://example.com/sub"]);
+        let add = parse(&["tp", "subscription", "add", "https://example.com/sub"]);
         assert_eq!(run(add).await, 2);
-        let refresh = parse(&["tp", "refresh-subscription", "sub-1"]);
+        let refresh = parse(&["tp", "subscription", "refresh", "sub-1"]);
         assert_eq!(run(refresh).await, 2);
     }
 
@@ -1142,9 +1152,9 @@ mod tests {
     async fn local_input_errors_take_precedence_over_a_missing_socket() {
         let path = std::env::temp_dir().join(format!("tp-cli-missing-{}.sock", std::process::id()));
         for args in [
-            &["patch-settings"][..],
-            &["patch-settings", "--log-level", "loud"],
-            &["probe"],
+            &["settings", "set"][..],
+            &["settings", "set", "--log-level", "loud"],
+            &["portal", "test"],
         ] {
             let args = [&["tp", "--socket", path.to_str().unwrap()][..], args].concat();
             assert_eq!(
