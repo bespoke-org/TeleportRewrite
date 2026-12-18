@@ -16,7 +16,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, oneshot, Mutex};
 
 use tp_contract::error::{bad_request, internal, ErrorBody, ErrorCode};
-use tp_contract::model::{DaemonHello, Notice, NoticeSeverity, Topic, ALL_TOPICS};
+use tp_contract::model::{Capability, DaemonHello, Notice, NoticeSeverity, Topic, ALL_TOPICS};
 use tp_contract::protocol::{Event, EventSeq, Frame, Outcome, Request, RequestId, Response};
 use tp_contract::MAX_FRAME_BYTES;
 
@@ -401,6 +401,11 @@ impl Client {
     /// Actual daemon version, PID and protocol version from the handshake.
     pub fn hello(&self) -> &DaemonHello {
         &self.inner.hello
+    }
+
+    /// Whether the daemon advertised the capability during the handshake.
+    pub fn supports(&self, capability: Capability) -> bool {
+        self.hello().capabilities.contains(&capability)
     }
 
     /// Close explicitly: stop the reader, close the writer so the peer sees EOF, then wake pending

@@ -113,7 +113,7 @@ fn print_event(event: &Event, json: bool, verbose: bool) -> Result<(), ErrorBody
                     output::clean(&error.message)
                 );
             } else {
-                println!("probe  {id} · {}", output::latency(Some(result)));
+                println!("probe  {id} · {}", output::latency(result.ttfb_ms));
             }
         }
         Event::Notice { notice } => println!(

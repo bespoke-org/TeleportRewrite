@@ -30,13 +30,13 @@ fn global_options_work_before_and_after_nested_commands() {
         "--include-urls",
         "-v",
     ]);
-    assert!(cli.json && cli.verbose);
+    assert!(cli.options.json && cli.options.verbose);
     assert!(matches!(
         cli.command,
         CliCommand::Subscription(SubscriptionCommand::List { include_urls: true })
     ));
     let cli = parse(&["tp", "daemon", "--json", "logs"]);
-    assert!(cli.json);
+    assert!(cli.options.json);
     assert!(matches!(
         cli.command,
         CliCommand::Daemon(DaemonCommand::Logs { lines: 50 })
@@ -48,13 +48,6 @@ fn log_level_accepts_the_wire_spelling_and_the_xray_spelling() {
     assert_eq!(parse_log_level("warn").expect("warn"), LogLevel::Warn);
     assert_eq!(parse_log_level("warning").expect("warning"), LogLevel::Warn);
     assert!(parse_log_level("loud").is_err());
-}
-
-#[test]
-fn read_payload_preserves_literal_links() {
-    let mut payload = String::from("vless://a@b:443");
-    read_payload(&mut payload).unwrap();
-    assert_eq!(payload, "vless://a@b:443");
 }
 
 #[tokio::test]

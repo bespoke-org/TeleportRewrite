@@ -154,7 +154,7 @@ pub(super) fn status(
         if view.stage == Stage::Connected {
             traffic(&mut text, view);
             if let Some(sample) = portal.and_then(|p| p.node.probe.as_ref()) {
-                writeln!(text, "  Latency    {} (cached)", latency(Some(sample))).unwrap();
+                writeln!(text, "  Latency    {} (cached)", latency(sample.ttfb_ms)).unwrap();
             }
         }
         if let Some(p) = portal {
@@ -256,13 +256,8 @@ pub(super) fn subscription_name(sub: &SubscriptionView) -> String {
         .unwrap_or_else(|| "Subscription".into())
 }
 
-pub(super) fn latency(sample: Option<&ProbeResult>) -> String {
-    match sample {
-        Some(result) => result
-            .ttfb_ms
-            .map_or_else(|| "Failed".into(), |ms| format!("{ms} ms")),
-        None => "—".into(),
-    }
+pub(super) fn latency(ms: Option<u32>) -> String {
+    ms.map_or_else(|| "Failed".into(), |ms| format!("{ms} ms"))
 }
 
 pub(super) fn subscription_details(sub: &SubscriptionView, now: u64) -> String {
@@ -313,7 +308,7 @@ pub(super) fn portal_details(row: &crate::portals::PortalRow, now: u64) -> Strin
         writeln!(
             text,
             "  Latency    {} · tested {} ago",
-            row.latency(),
+            latency(row.latency_ms),
             duration(now.saturating_sub(at))
         )
         .unwrap();
@@ -378,7 +373,7 @@ pub(super) fn probe_results(
         if verbose {
             row.push(clean(result.node_id.as_str()));
         }
-        let mut value = latency(Some(result));
+        let mut value = latency(result.ttfb_ms);
         if let Some(error) = &result.error {
             if verbose {
                 write!(value, " [{}]", error.code).unwrap();
@@ -441,7 +436,9 @@ pub(super) fn portal_list(
             format!("{marker} {}", clean(&node.name)),
             clean(&node.protocol).to_ascii_uppercase(),
             portal.source_name.clone(),
-            portal.latency(),
+            portal
+                .latency_tested_at_ms
+                .map_or_else(|| "—".into(), |_| latency(portal.latency_ms)),
         ];
         if verbose {
             row.extend([clean(&node.endpoint), clean(node.id.as_str())]);

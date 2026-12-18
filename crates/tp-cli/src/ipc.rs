@@ -69,7 +69,7 @@ pub(super) async fn connect(
     let Some(required) = required else {
         return Ok(client);
     };
-    if !client.hello().capabilities.contains(&required) {
+    if !client.supports(required) {
         return Err(unsupported(format!(
             "The daemon does not support {}",
             capability_str(required)

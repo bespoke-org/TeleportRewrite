@@ -32,80 +32,67 @@ async fn tab_reads_only_the_requested_catalog_and_never_uses_saved_links() {
         words.extend(args.iter().map(std::ffi::OsString::from));
         tokio::task::spawn_blocking(move || completion::candidates(words).unwrap())
     };
-    let subscriptions = || {
-        (
-            Request::ListSubscriptions,
-            Response::Subscriptions {
-                subscriptions: vec![sub.clone(), local.clone()],
-            },
-        )
-    };
-    let portals = || {
-        (
-            Request::ListNodes { source: None },
-            Response::Nodes {
-                nodes: nodes.clone(),
-            },
-        )
-    };
-    let cases: &[(&[&str], _, &[&str])] = &[
-        (&["connect", ""], vec![portals()], &["New York", "🇯🇵 東京"]),
-        (&["switch", "🇯🇵"], vec![portals()], &["🇯🇵 東京"]),
-        (&["portal", "show", "New "], vec![portals()], &["New York"]),
-        (
-            &["portal", "test", "--id", "a", "b"],
-            vec![portals()],
-            &["b"],
-        ),
-        (
-            &["portal", "delete", ""],
-            vec![(
-                Request::ListNodes {
-                    source: Some(NodeSource::Manual),
-                },
-                Response::Nodes {
-                    nodes: vec![manual],
-                },
-            )],
-            &["a"],
-        ),
+    let portals = (
+        Request::ListNodes { source: None },
+        Response::Nodes { nodes },
+    );
+    let standalone = (
+        Request::ListNodes {
+            source: Some(NodeSource::Manual),
+        },
+        Response::Nodes {
+            nodes: vec![manual],
+        },
+    );
+    let subscriptions = (
+        Request::ListSubscriptions,
+        Response::Subscriptions {
+            subscriptions: vec![sub, local],
+        },
+    );
+    let cases: &[(&[&str], &[&_], &[&str])] = &[
+        (&["connect", ""], &[&portals], &["New York", "🇯🇵 東京"]),
+        (&["switch", "🇯🇵"], &[&portals], &["🇯🇵 東京"]),
+        (&["portal", "show", "New "], &[&portals], &["New York"]),
+        (&["portal", "test", "--id", "a", "b"], &[&portals], &["b"]),
+        (&["portal", "delete", ""], &[&standalone], &["a"]),
         (
             &["portal", "list", "--protocol", ""],
-            vec![portals()],
+            &[&portals],
             &["vless"],
         ),
         (
             &["portal", "search", "old", "--source", ""],
-            vec![portals(), subscriptions()],
+            &[&portals, &subscriptions],
             &["Standalone", "My Network"],
         ),
         (
             &["settings", "set", "--portal", "N"],
-            vec![portals()],
+            &[&portals],
             &["New York"],
         ),
         (
             &["settings", "set", "--selected-node", "a"],
-            vec![portals()],
+            &[&portals],
             &["a"],
         ),
         (
             &["subscription", "show", ""],
-            vec![subscriptions()],
+            &[&subscriptions],
             &["My Network", "Local file"],
         ),
         (
             &["subscription", "delete", "--id", ""],
-            vec![subscriptions()],
+            &[&subscriptions],
             &["sub-1"],
         ),
         (
             &["subscription", "refresh", ""],
-            vec![subscriptions()],
+            &[&subscriptions],
             &["My Network"],
         ),
     ];
-    for (args, requests, expected) in cases {
+    for &(args, requests, expected) in cases {
         let daemon = async {
             let mut conn = fixture
                 .handshake(vec![Capability::Subscriptions], None)
@@ -120,7 +107,7 @@ async fn tab_reads_only_the_requested_catalog_and_never_uses_saved_links() {
         })
         .await
         .expect("completion stalled");
-        assert_eq!(values.unwrap(), *expected, "{args:?}");
+        assert_eq!(values.unwrap(), expected, "{args:?}");
     }
     // A listening daemon which never answers hello must not freeze the shell.
     let pending = query(&["connect", "N"]);

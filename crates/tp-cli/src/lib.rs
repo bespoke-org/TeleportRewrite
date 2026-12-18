@@ -8,12 +8,11 @@
 //! bounds the wait. A timeout returns an `ErrorBody` and a nonzero exit status. A lagged stream also
 //! returns an error because the missing frames may include the final state.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use tp_contract::error::{internal, ErrorBody, ErrorCode};
 use tp_contract::model::{Capability, Topic};
-use tp_contract::protocol::{Request, Response};
+use tp_contract::protocol::Response;
 use tp_ipc::Client;
 
 mod args;
@@ -31,7 +30,7 @@ mod subscriptions;
 mod tests;
 
 pub use args::{
-    Cli, CliCommand, DaemonCommand, PortalCommand, PortalFilters, SettingsCommand,
+    Cli, CliCommand, DaemonCommand, Options, PortalCommand, PortalFilters, SettingsCommand,
     SubscriptionCommand, SubscriptionTarget,
 };
 
@@ -40,13 +39,6 @@ pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // Once a change succeeds, a slow catalog must not delay confirmation indefinitely.
 const LABEL_TIMEOUT: Duration = Duration::from_secs(1);
-
-struct Options {
-    socket: Option<PathBuf>,
-    json: bool,
-    verbose: bool,
-    timeout_ms: u64,
-}
 
 impl Options {
     async fn open(
@@ -70,19 +62,19 @@ impl Options {
 /// Quiet status is a predicate. All other commands report whether the request succeeded.
 pub async fn run(cli: Cli) -> i32 {
     if matches!(cli.command, CliCommand::Status { quiet: true }) {
-        let timeout = Duration::from_millis(cli.timeout_ms);
+        let timeout = Duration::from_millis(cli.options.timeout_ms);
         return match tokio::time::timeout(timeout, execute(cli)).await {
             Ok(Ok(code)) => code,
             _ => 2,
         };
     }
     #[cfg(not(target_os = "macos"))]
-    if cli.socket.is_none() && !matches!(cli.command, CliCommand::Completion(_)) {
+    if cli.options.socket.is_none() && !matches!(cli.command, CliCommand::Completion(_)) {
         eprintln!("--socket <path> is required (see --help)");
         return 2;
     }
-    let json = cli.json;
-    let verbose = cli.verbose;
+    let json = cli.options.json;
+    let verbose = cli.options.verbose;
     match execute(cli).await {
         Ok(code) => code,
         Err(mut error) => {
@@ -130,25 +122,16 @@ fn report_error(error: &ErrorBody, json: bool, verbose: bool) {
 }
 
 async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
-    let opts = Options {
-        socket: cli.socket,
-        json: cli.json,
-        verbose: cli.verbose,
-        timeout_ms: cli.timeout_ms,
-    };
+    let opts = cli.options;
     match cli.command {
         CliCommand::Completion(command) => return completion::run(command).await,
         CliCommand::Doctor => return doctor::run(&opts).await,
         CliCommand::Status { quiet } => return connection::show_status(&opts, quiet).await,
         CliCommand::Connect { portal, id } => {
-            connection::start(&opts, portal, id, |node_id| Request::Connect {
-                node_id,
-                mode: connection::CONNECT_MODE,
-            })
-            .await?
+            connection::start(&opts, connection::Action::Connect, portal, id).await?
         }
         CliCommand::Switch { portal, id } => {
-            connection::start(&opts, portal, id, |node_id| Request::SwitchNode { node_id }).await?
+            connection::start(&opts, connection::Action::Switch, portal, id).await?
         }
         CliCommand::Disconnect => connection::disconnect(&opts).await?,
         CliCommand::Portal(command) => portals::run(&opts, command).await?,

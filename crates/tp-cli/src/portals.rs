@@ -162,12 +162,7 @@ async fn sources(client: &Client, nodes: &[NodeView]) -> Vec<SubscriptionView> {
     let has_subscriptions = nodes
         .iter()
         .any(|n| matches!(n.source, Some(NodeSource::Subscription { .. })));
-    if has_subscriptions
-        && client
-            .hello()
-            .capabilities
-            .contains(&Capability::Subscriptions)
-    {
+    if has_subscriptions && client.supports(Capability::Subscriptions) {
         subscriptions::list(client).await.unwrap_or_default()
     } else {
         Vec::new()
@@ -280,16 +275,6 @@ pub(super) struct PortalRow {
     pub latency_tested_at_ms: Option<u64>,
 }
 
-impl PortalRow {
-    pub fn latency(&self) -> String {
-        match (self.latency_ms, self.latency_tested_at_ms) {
-            (Some(ms), _) => format!("{ms} ms"),
-            (None, Some(_)) => "Failed".into(),
-            _ => "—".into(),
-        }
-    }
-}
-
 pub(super) fn rows(
     nodes: Vec<NodeView>,
     subscriptions: &[SubscriptionView],
@@ -379,11 +364,7 @@ async fn display(
 
 async fn cached_probes(client: &Client, nodes: &[NodeView]) -> HashMap<NodeId, ProbeResult> {
     let mut samples = HashMap::new();
-    if client
-        .hello()
-        .capabilities
-        .contains(&Capability::ProbeCache)
-    {
+    if client.supports(Capability::ProbeCache) {
         // The daemon limits cached_probes to 256 IDs. A missing sample must never trigger a test.
         for batch in nodes.chunks(256) {
             let node_ids = batch.iter().map(|n| n.id.clone()).collect();

@@ -119,7 +119,7 @@ async fn quiet_status_only_reads_the_stage_and_distinguishes_unavailable() {
         assert_eq!(code, expected);
     }
     let mut cli = parse(&["tp", "status", "--quiet"]);
-    cli.socket = Some(fixture.server.path().with_extension("missing"));
+    cli.options.socket = Some(fixture.server.path().with_extension("missing"));
     assert_eq!(run(cli).await, 2);
     let cli = fixture.cli(&["status", "--quiet", "--timeout-ms", "20"]);
     assert_eq!(run(cli).await, 2);

@@ -19,7 +19,7 @@ use crate::{
 /// As decided on 2026-10-16, the product exposes only TUN. The daemon retains its SOCKS data path for CI
 /// and headless debugging. Like the app, the CLI requests TUN and reports `helper_unavailable` when the
 /// helper is missing.
-pub(super) const CONNECT_MODE: RunMode = RunMode::Tun;
+const CONNECT_MODE: RunMode = RunMode::Tun;
 
 pub(super) async fn show_status(opts: &Options, quiet: bool) -> Result<i32, ErrorBody> {
     let client = opts.open(None, &[]).await?;
@@ -57,11 +57,16 @@ pub(super) async fn show_status(opts: &Options, quiet: bool) -> Result<i32, Erro
     Ok(0)
 }
 
+pub(super) enum Action {
+    Connect,
+    Switch,
+}
+
 pub(super) async fn start(
     opts: &Options,
+    action: Action,
     portal: Option<String>,
     id: Option<String>,
-    request: fn(NodeId) -> Request,
 ) -> Result<(), ErrorBody> {
     let client = opts
         .open(Some(Capability::TunMode), &[Topic::State, Topic::Notice])
@@ -78,7 +83,14 @@ pub(super) async fn start(
         })?
     };
 
-    let view = change_connection(&client, request(node_id), opts.timeout_ms).await?;
+    let request = match action {
+        Action::Connect => Request::Connect {
+            node_id,
+            mode: CONNECT_MODE,
+        },
+        Action::Switch => Request::SwitchNode { node_id },
+    };
+    let view = change_connection(&client, request, opts.timeout_ms).await?;
     print_view(&client, &view, nodes, opts.json, opts.verbose).await?;
 
     client.close().await;

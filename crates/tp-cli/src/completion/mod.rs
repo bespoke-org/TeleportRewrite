@@ -10,9 +10,9 @@ use std::time::Duration;
 use clap::{Command, CommandFactory, Subcommand, ValueEnum};
 use clap_complete::engine::{self, ArgValueCandidates, ArgValueCompleter, CompletionCandidate};
 use tp_contract::error::ErrorBody;
-use tp_contract::model::{Capability, LogLevel, NodeSource};
+use tp_contract::model::{Capability, NodeSource};
 
-use crate::{ipc::connect, output, portals, subscriptions, Cli};
+use crate::{ipc::connect, output, portals, settings::LOG_LEVELS, subscriptions, Cli};
 
 #[derive(Subcommand, Debug)]
 pub enum CompletionCommand {
@@ -83,14 +83,9 @@ impl clap::builder::ArgExt for Live {}
 
 pub(super) fn log_levels() -> ArgValueCandidates {
     ArgValueCandidates::new(|| {
-        [
-            LogLevel::Error,
-            LogLevel::Warn,
-            LogLevel::Info,
-            LogLevel::Debug,
-        ]
-        .map(|level| CompletionCandidate::new(level.as_str()))
-        .into()
+        LOG_LEVELS
+            .map(|level| CompletionCandidate::new(level.as_str()))
+            .into()
     })
 }
 
@@ -181,11 +176,7 @@ impl Live {
         let client = connect(socket, None, &[]).await?;
         let values = match self {
             Self::Subscription | Self::SubscriptionId => {
-                if !client
-                    .hello()
-                    .capabilities
-                    .contains(&Capability::Subscriptions)
-                {
+                if !client.supports(Capability::Subscriptions) {
                     return Ok(vec![]);
                 }
                 subscriptions::list(&client)

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use crate::completion::{self, CompletionCommand, Live};
 
-pub(super) const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -24,6 +24,15 @@ pub(super) const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 Run tp <command> --help for details."
 )]
 pub struct Cli {
+    #[command(flatten)]
+    pub options: Options,
+
+    #[command(subcommand)]
+    pub command: CliCommand,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct Options {
     /// Daemon socket (required outside macOS).
     #[arg(long, global = true, display_order = 100, value_name = "PATH")]
     pub socket: Option<PathBuf>,
@@ -39,9 +48,6 @@ pub struct Cli {
     /// Timeout for connection changes, tests, doctor and quiet status.
     #[arg(long, global = true, display_order = 103, value_name = "MS", default_value_t = DEFAULT_TIMEOUT_MS)]
     pub timeout_ms: u64,
-
-    #[command(subcommand)]
-    pub command: CliCommand,
 }
 
 #[derive(Subcommand, Debug)]

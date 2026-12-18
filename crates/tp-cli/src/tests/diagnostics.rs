@@ -15,7 +15,7 @@ fn managed_socket_matches_the_user_temporary_directory() {
     let directory = String::from_utf8(output.stdout).unwrap();
     assert_eq!(
         tp_ipc::service_socket().unwrap(),
-        PathBuf::from(directory.trim_end()).join("dev.bespoke.teleport.sock")
+        std::path::PathBuf::from(directory.trim_end()).join("dev.bespoke.teleport.sock")
     );
 }
 
@@ -106,13 +106,24 @@ async fn missing_socket_is_a_usage_error() {
 
 #[test]
 fn capability_names_match_the_wire_spelling() {
-    assert_eq!(
-        capability_str(Capability::SubscriptionFetch),
-        "subscription_fetch"
-    );
-    assert_eq!(capability_str(Capability::Subscriptions), "subscriptions");
-    assert_eq!(capability_str(Capability::NodeImport), "node_import");
-    assert_eq!(capability_str(Capability::ProxyMode), "proxy_mode");
+    use Capability::*;
+    for capability in [
+        ProxyMode,
+        TunMode,
+        Stats,
+        Probe,
+        ProbeCache,
+        Subscriptions,
+        SubscriptionFetch,
+        NodeImport,
+        PortalDeletion,
+        PortalSharing,
+    ] {
+        assert_eq!(
+            serde_json::to_value(capability).unwrap(),
+            capability_str(capability)
+        );
+    }
 }
 
 #[tokio::test]

@@ -100,11 +100,7 @@ pub(super) async fn list(client: &Client) -> Result<Vec<SubscriptionView>, Error
 
 async fn confirmation(client: &Client, action: &str, id: &SubscriptionId, verbose: bool) {
     let lookup = async {
-        if !client
-            .hello()
-            .capabilities
-            .contains(&Capability::Subscriptions)
-        {
+        if !client.supports(Capability::Subscriptions) {
             return None;
         }
         // A legacy catalog can have multiple rows for one ID. Only the daemon knows which changed.
@@ -182,11 +178,7 @@ fn duplicate_id() -> ErrorBody {
 }
 
 async fn resolve(client: &Client, target: SubscriptionTarget) -> Result<SubscriptionId, ErrorBody> {
-    if !client
-        .hello()
-        .capabilities
-        .contains(&Capability::Subscriptions)
-    {
+    if !client.supports(Capability::Subscriptions) {
         return target.id.map(SubscriptionId::new).ok_or_else(|| {
             unsupported("Subscription names require catalog access. Specify --id instead.")
         });

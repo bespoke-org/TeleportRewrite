@@ -75,14 +75,23 @@ pub(super) async fn get(client: &Client) -> Result<SettingsView, ErrorBody> {
     }
 }
 
+pub(super) const LOG_LEVELS: [LogLevel; 4] = [
+    LogLevel::Error,
+    LogLevel::Warn,
+    LogLevel::Info,
+    LogLevel::Debug,
+];
+
 pub(super) fn parse_log_level(text: &str) -> Result<LogLevel, ErrorBody> {
-    match text.to_ascii_lowercase().as_str() {
-        "error" => Ok(LogLevel::Error),
-        "warn" | "warning" => Ok(LogLevel::Warn),
-        "info" => Ok(LogLevel::Info),
-        "debug" => Ok(LogLevel::Debug),
-        other => Err(bad_request(format!(
-            "Unknown log level: {other} (expected error/warn/info/debug)"
-        ))),
+    let level = text.to_ascii_lowercase();
+    if level == "warning" {
+        return Ok(LogLevel::Warn);
     }
+    LOG_LEVELS
+        .into_iter()
+        .find(|candidate| candidate.as_str() == level)
+        .ok_or_else(|| {
+            let expected = LOG_LEVELS.map(LogLevel::as_str).join("/");
+            bad_request(format!("Unknown log level: {level} (expected {expected})"))
+        })
 }
