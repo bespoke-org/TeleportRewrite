@@ -237,10 +237,8 @@ fn group(profile: &Value) -> Option<ParsedNode> {
         if !valid_label(name)
             || matches!(name, "api" | "direct")
             || earlier.iter().any(|rule| rule["outboundTag"] == name)
+            || has_option(outbound, &["masterKeyLog"])
         {
-            return None;
-        }
-        if forbidden_dial_options(outbound) {
             return None;
         }
         let (host, port) = dial_endpoint(outbound, &protocol)?;
@@ -329,37 +327,30 @@ fn add_observer(
 // casing and gives a flat settings.address precedence over vnext/servers.
 fn dial_endpoint<'a>(member: &'a Value, protocol: &str) -> Option<(&'a str, u16)> {
     let settings = &member["settings"];
+    let [server] = servers(member, protocol).ok()? else {
+        return None;
+    };
     if !canonical_keys(member, &["tag", "protocol", "settings", "streamSettings"])
         || !canonical_keys(settings, &["address", "port", "vnext", "servers"])
+        || !canonical_keys(server, &["address", "port"])
+        || (protocol != "hysteria" && !settings["address"].is_null())
+        || has_option(
+            member,
+            &["proxySettings", "dialerProxy", "downloadSettings"],
+        )
     {
         return None;
     }
-    if protocol != "hysteria" {
-        let list = if matches!(protocol, "vless" | "vmess") {
-            "vnext"
-        } else {
-            "servers"
-        };
-        let [server] = settings[list].as_array()?.as_slice() else {
-            return None;
-        };
-        if settings.get("address").is_some() || !canonical_keys(server, &["address", "port"]) {
-            return None;
-        }
-    }
-    endpoint_from_settings(member, protocol).ok()
+    server_address(server).ok()
 }
 
-fn forbidden_dial_options(value: &Value) -> bool {
+fn has_option(value: &Value, names: &[&str]) -> bool {
     value.as_object().is_some_and(|fields| {
-        fields.iter().any(|(k, v)| {
-            if v.is_null() || v == "" {
-                return false;
-            }
-            matches!(
-                k.to_ascii_lowercase().as_str(),
-                "proxysettings" | "dialerproxy" | "downloadsettings" | "masterkeylog"
-            ) || forbidden_dial_options(v)
+        fields.iter().any(|(key, value)| {
+            !value.is_null()
+                && value != ""
+                && (names.iter().any(|name| key.eq_ignore_ascii_case(name))
+                    || has_option(value, names))
         })
     })
 }
@@ -428,7 +419,10 @@ fn convert(outbound: &Value, name: &str) -> Result<Option<ParsedNode>, String> {
     if infrastructure(&protocol) {
         return Ok(None);
     }
-    let (address, port) = endpoint_from_settings(outbound, &protocol)?;
+    let first = servers(outbound, &protocol)?
+        .first()
+        .ok_or("empty server list")?;
+    let (address, port) = server_address(first)?;
     let name = if name.trim().is_empty() {
         format!("{address}:{port}")
     } else {
@@ -452,32 +446,32 @@ fn convert(outbound: &Value, name: &str) -> Result<Option<ParsedNode>, String> {
     }))
 }
 
-/// Hysteria has one flat endpoint. Other protocols use the first vnext or servers entry.
-fn endpoint_from_settings<'a>(
-    outbound: &'a Value,
-    protocol: &str,
-) -> Result<(&'a str, u16), String> {
+/// Import can display the first server. Tunnel setup needs one unambiguous dial address.
+fn servers<'a>(outbound: &'a Value, protocol: &str) -> Result<&'a [Value], String> {
     let settings = outbound
         .get("settings")
         .ok_or("outbound is missing settings")?;
-    let first = match protocol {
+    let list = match protocol {
         "hysteria" => {
             crate::hysteria::validate(outbound)?;
-            settings
+            return Ok(std::slice::from_ref(settings));
         }
-        "vmess" | "vless" => settings["vnext"]
-            .get(0)
-            .ok_or("no server in settings.vnext")?,
-        "trojan" | "shadowsocks" | "ss" | "socks" | "http" => settings["servers"]
-            .get(0)
-            .ok_or("no server in settings.servers")?,
+        "vmess" | "vless" => "vnext",
+        "trojan" | "shadowsocks" | "ss" | "socks" | "http" => "servers",
         _ => return Err("unsupported Xray outbound protocol".into()),
     };
-    let address = first
+    settings[list]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| format!("no server in settings.{list}"))
+}
+
+fn server_address(server: &Value) -> Result<(&str, u16), String> {
+    let address = server
         .get("address")
         .and_then(Value::as_str)
         .ok_or("server is missing address")?;
-    let port = first
+    let port = server
         .get("port")
         .and_then(Value::as_u64)
         .ok_or("server is missing port")?;

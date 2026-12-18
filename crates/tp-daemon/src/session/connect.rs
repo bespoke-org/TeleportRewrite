@@ -55,18 +55,19 @@ impl ProxyRoutes {
 async fn proxy_routes(spec: &OutboundSpec) -> Result<(OutboundSpec, ProxyRoutes), ErrorBody> {
     let mut selected = spec.clone();
     let mut routes = ProxyRoutes::default();
-    let hosts = if spec.is_group() {
+    let members = if spec.is_group() {
         spec.outbound["outbounds"]
             .as_array()
             .ok_or_else(|| bad_request("Missing balancer members"))?
-            .iter()
-            .map(tp_subs::member_host)
-            .collect::<Option<BTreeSet<_>>>()
-            .ok_or_else(|| bad_request("Missing member address"))?
+            .as_slice()
     } else {
-        BTreeSet::from([tp_subs::member_host(&spec.outbound)
-            .ok_or_else(|| bad_request("Tunnel mode requires one unambiguous proxy address"))?])
+        std::slice::from_ref(&spec.outbound)
     };
+    let hosts = members
+        .iter()
+        .map(tp_subs::member_host)
+        .collect::<Option<BTreeSet<_>>>()
+        .ok_or_else(|| bad_request("Tunnel mode requires one unambiguous address per proxy"))?;
     let mut lookups = tokio::task::JoinSet::new();
     for host in hosts {
         let host = host.to_owned();
@@ -442,17 +443,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tunnel_rejects_an_overridden_server_address_before_lookup() {
+    async fn tunnel_requires_one_unambiguous_server_per_proxy() {
         let profile = json!({"outbounds":[{"protocol":"vless","settings":{
             "vnext":[{"address":"192.0.2.1","port":443}],
             "address":"192.0.2.2","port":443
         }}]});
         let node = tp_subs::parse(profile.to_string()).unwrap().nodes.remove(0);
-        let spec = OutboundSpec {
+        let mut spec = OutboundSpec {
             node_id: node.id,
             outbound: node.outbound,
             sniffing: node.sniffing,
         };
+        assert!(matches!(proxy_routes(&spec).await, Err(e) if e.code == ErrorCode::InvalidRequest));
+        spec.outbound["settings"]["address"] = json!(null);
+        assert!(proxy_routes(&spec).await.is_ok());
+        spec.outbound["streamSettings"] = json!({"network":"xhttp","xhttpSettings":{
+            "extra":{"downloadSettings":{"address":"down.test"}}
+        }});
         assert!(matches!(proxy_routes(&spec).await, Err(e) if e.code == ErrorCode::InvalidRequest));
     }
 }

@@ -2191,6 +2191,7 @@ async fn tunnel_dns_through_vless() {
         sniffing: None,
         outbound: json!({
             "outbounds":[{"tag":"pool-1","protocol":"vless",
+                "streamSettings":{"sockopt":{"domainstrategy":"AsIs"}},
                 "settings":{"vnext":[{"address":"server.test.","port":port,
                     "users":[{"id":UUID_1,"encryption":"none"}]}]}}],
             "routing":{"balancers":[{"tag":"auto","selector":["pool-"]}]}

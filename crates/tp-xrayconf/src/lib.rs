@@ -149,13 +149,13 @@ fn finish_session(
     let route = add_portal(&mut root, &mut outbounds, selected, sources)?;
     let mut direct = json!({"tag":DIRECT_TAG, "protocol":"freedom", "settings":{}});
     if let Some(tun) = tun {
-        socket_options(&mut direct)?["interface"] = json!(tun.physical_interface);
+        set_socket_option(&mut direct, "interface", &tun.physical_interface)?;
         let server = tun.dns_server_addr;
         let mut dns = json!({"servers":[server], "tag":DNS_UPSTREAM});
         if !tun.proxy_dns.is_empty() {
             // Preserve the original transport and TLS names. Only the dialer uses the pinned IPs.
             for proxy in &mut outbounds {
-                socket_options(proxy)?["domainStrategy"] = json!("ForceIP");
+                set_socket_option(proxy, "domainStrategy", "ForceIP")?;
             }
             dns["hosts"] = pinned_hosts(&tun.proxy_dns)?;
         }
@@ -267,16 +267,20 @@ fn add_portal(
     Ok(rule)
 }
 
-fn socket_options(proxy: &mut Value) -> Result<&mut Value, ErrorBody> {
+fn set_socket_option(proxy: &mut Value, name: &str, value: &str) -> Result<(), ErrorBody> {
     let stream = &mut proxy["streamSettings"];
     if !stream.is_null() && !stream.is_object() {
         return Err(bad_request("Expected a streamSettings object"));
     }
     let sockopt = &mut stream["sockopt"];
-    if !sockopt.is_null() && !sockopt.is_object() {
+    // Xray reads keys case-insensitively. A later "domainstrategy" can undo ForceIP.
+    if let Some(fields) = sockopt.as_object_mut() {
+        fields.retain(|key, _| !key.eq_ignore_ascii_case(name));
+    } else if !sockopt.is_null() {
         return Err(bad_request("Expected a sockopt object"));
     }
-    Ok(sockopt)
+    sockopt[name] = json!(value);
+    Ok(())
 }
 
 /// Generate a temporary probe config with one SOCKS inbound per node. Each inbound tag routes to one
@@ -336,7 +340,7 @@ pub fn generate_probe(
     }
     if let Some(interface) = interface {
         for outbound in &mut rendered {
-            socket_options(outbound)?["interface"] = json!(interface);
+            set_socket_option(outbound, "interface", interface)?;
         }
     }
     rendered.push(json!({ "tag": DIRECT_TAG, "protocol": "freedom", "settings": {} }));
@@ -779,12 +783,13 @@ mod tests {
             "A.Example.COM.".into(),
             vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()],
         );
+        let mut expected = outbound_with_tag(&input.selected).unwrap();
+        input.selected.outbound["streamSettings"]["sockopt"]["domainstrategy"] = json!("AsIs");
         let config = tun_config(&input);
         assert_eq!(
             config["dns"]["hosts"],
             json!({"full:a.example.com": ["192.0.2.1", "2001:db8::1"]})
         );
-        let mut expected = outbound_with_tag(&input.selected).unwrap();
         expected["streamSettings"]["sockopt"]["domainStrategy"] = json!("ForceIP");
         assert_eq!(config["outbounds"][0], expected);
 
