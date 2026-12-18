@@ -36,7 +36,7 @@ pub(super) async fn settings(client: &Client) -> Result<SettingsView, ErrorBody>
 }
 
 // A display name can also be the ID of another portal. Never guess which one the user meant.
-pub(super) fn resolve(nodes: &[NodeView], value: &str) -> Result<NodeId, ErrorBody> {
+pub(super) fn resolve(nodes: &[NodeView], value: &str, id_flag: &str) -> Result<NodeId, ErrorBody> {
     let matches: Vec<_> = nodes
         .iter()
         .filter(|node| node.id.as_str() == value || output::matches_label(node, value))
@@ -47,11 +47,12 @@ pub(super) fn resolve(nodes: &[NodeView], value: &str) -> Result<NodeId, ErrorBo
         ))),
         [node] if node.name == value || node.id.as_str() == value => Ok(node.id.clone()),
         [node] => Err(conflict(format!(
-            "The displayed name contains replacement characters. Use --id {}.",
+            "The displayed name contains replacement characters. Use {id_flag} {}.",
             clean(node.id.as_str())
         ))),
         _ => {
-            let mut message = format!("Multiple portals match {value:?}. Choose one with --id:");
+            let mut message =
+                format!("Multiple portals match {value:?}. Choose one with {id_flag}:");
             for node in matches {
                 let _ = write!(
                     message,
@@ -131,9 +132,14 @@ pub(super) async fn summary(client: &Client, nodes: &[NodeView], verbose: bool) 
         .ok()
         .filter(|v| v.stage == Stage::Connected)
         .and_then(|v| v.node_id);
-    let columns = terminal_size::terminal_size_of(std::io::stdout())
-        .map_or(120, |(width, _)| usize::from(width.0));
-    output::portal_list(nodes, active.as_ref(), &sources, &samples, verbose, columns)
+    output::portal_list(
+        nodes,
+        active.as_ref(),
+        &sources,
+        &samples,
+        verbose,
+        output::columns(),
+    )
 }
 
 async fn cached_probes(client: &Client, nodes: &[NodeView]) -> HashMap<NodeId, ProbeResult> {

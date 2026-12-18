@@ -94,7 +94,7 @@ Use `delete_node` with `node_id` for manual imports and `delete_subscription` wi
 
 ## CLI command changes
 
-The CLI now groups portal, subscription, settings and daemon commands. Update scripts to use the new names. The old names have no aliases. The IPC operations, JSON field names and exit codes for existing commands are unchanged.
+The CLI now groups portal, subscription, settings and daemon commands. Update scripts to use the new names. The old names have no aliases. IPC operations and exit codes for existing commands are unchanged. See the JSON changes below before updating scripts.
 
 | Previous command | Current command |
 | --- | --- |
@@ -112,15 +112,24 @@ The CLI now groups portal, subscription, settings and daemon commands. Update sc
 | `tp tail-logs <lines>` or `tp logs <lines>` | `tp daemon logs <lines>` |
 | `tp events` | `tp daemon events` |
 
-Both `add` commands accept `-` to read from stdin. Text output shows subscription titles or hostnames. Keep `tp --json subscription list` private because it includes full URLs.
+Both `add` commands accept `-` to read from stdin. Text output shows subscription titles or hostnames. Read a URL from stdin with `tp subscription add - < subscription-url.txt` to keep it out of shell history.
 
 `tp connect`, `tp switch` and `tp portal test` accept case-sensitive portal names or IDs. If a name matches multiple portals or another portal’s ID, the CLI lists the candidates and stops. Pass `--id` to select by ID only. For example, `tp portal test --id <id1> <id2>` tests two specific portals. Deletion still takes a standalone portal ID. Connecting without an argument reads the saved ID from `get_settings`. Only the connected state confirms an active connection.
 
-Human-readable output has changed. Use `tp portal list --verbose` for endpoints and IDs, `tp status --verbose` for connection details and `tp daemon info --verbose` for daemon capabilities. Scripts can read IDs from `tp --json portal list` and pass them to `tp connect --id <id>`. JSON listings retain the original catalog fields. The text table gets latency from `cached_probes` when available. A dash means no sample is available and `Failed` means the last measurement failed.
+Human-readable output has changed. Use `tp portal list --verbose` for endpoints and IDs, `tp status --verbose` for connection details and `tp daemon info --verbose` for daemon capabilities. Scripts can read IDs from `tp --json portal list` and pass them to `tp connect --id <id>`. The text table gets latency from `cached_probes` when available. A dash means no sample is available and `Failed` means the last measurement failed.
 
 `tp status` shows the session portal while connected and the target during recovery. When disconnected, “Next connection” names the saved portal for `tp connect`. The source comes from the current catalog and may change if a subscription refresh moves a portal. Use `tp status --verbose` for cached latency and sampled traffic totals when available. Reading status never starts a probe.
 
 `tp status --quiet` (or `-q`) suppresses all output, including errors, and takes precedence over `--json` and `--verbose`. It exits with 0 for `stage == "connected"`, 1 for every other stage and 2 if the daemon cannot provide status within `--timeout-ms` (default 30000). This checks the daemon's state only. Use `tp status --json` for the raw snapshot, including the mode when available. Both forms skip portal, settings and latency lookups.
+
+Use `tp settings set --portal "New York"` to save a name or ID without changing the current tunnel. For duplicate names, use `tp settings set --selected-node <id>`. Listener and log level changes take effect on the next connection.
+
+### JSON changes for scripts
+
+- `tp subscription list --json` omits the `url` field. Scripts that need the original field must pass `--include-urls` as well. Full URLs can contain access tokens. Treat provider metadata and logs as private even when the URL field is absent.
+- `tp subscription refresh --json <id>` and `tp settings set --json …` now return `{"result":"ok"}` on success. If already disconnected, `tp disconnect --json` returns the current connection snapshot and sends no disconnect request.
+- `tp daemon events --json` writes one compact JSON object per line. `tp daemon logs` defaults to 50 lines. Use `--verbose` for epoch milliseconds in text logs.
+- `tp portal test` returns success once all requested measurements have results. Check each result’s `error` or `ttfb_ms` to distinguish a failed measurement from a successful one. A timeout or lost stream still fails the command.
 
 ## Standalone mode
 

@@ -38,22 +38,36 @@ pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Parser, Debug)]
-#[command(name = "tp", version, about = "Teleport CLI for humans and agents")]
+#[command(
+    name = "tp",
+    version,
+    about = "Teleport CLI for humans and agents",
+    after_help = "Examples:
+  tp portal add - < portals.txt
+  tp subscription add - < subscription-url.txt
+  tp portal list
+  tp connect Berlin
+  tp switch \"New York\"
+  tp status
+  tp disconnect
+
+Run tp <command> --help for details."
+)]
 pub struct Cli {
-    /// Unix socket path. Defaults to the menu bar app's daemon on macOS. Required elsewhere.
-    #[arg(long, global = true, value_name = "PATH")]
+    /// Daemon socket (required outside macOS).
+    #[arg(long, global = true, display_order = 100, value_name = "PATH")]
     pub socket: Option<PathBuf>,
 
-    /// Print raw protocol JSON for scripts.
-    #[arg(long, global = true)]
+    /// Print JSON for scripts.
+    #[arg(long, global = true, display_order = 101)]
     pub json: bool,
 
-    /// Include technical details in text output, such as portal IDs and endpoints.
-    #[arg(long, global = true)]
+    /// Show IDs and technical details.
+    #[arg(short, long, global = true, display_order = 102)]
     pub verbose: bool,
 
-    /// Maximum wait in milliseconds for a final-state event or a quiet status check.
-    #[arg(long, global = true, default_value_t = DEFAULT_TIMEOUT_MS)]
+    /// Timeout for connection changes, tests and quiet status.
+    #[arg(long, global = true, display_order = 103, value_name = "MS", default_value_t = DEFAULT_TIMEOUT_MS)]
     pub timeout_ms: u64,
 
     #[command(subcommand)]
@@ -62,31 +76,41 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum CliCommand {
-    /// Show the connection state and portal details without starting a latency test.
+    /// Show the connection and current portal.
+    ///
+    /// Use --verbose for cached latency and connection details. This never starts a test.
     Status {
         /// Print nothing. Exit 0 if connected, 1 otherwise, or 2 if status is unavailable.
         #[arg(short, long)]
         quiet: bool,
     },
-    /// Connect the VPN using a portal or the saved selection.
+    /// Connect to a portal or use the saved selection.
+    ///
+    /// Changes system routing. Omit the portal to use the one saved in settings.
+    #[command(
+        after_help = "Examples:\n  tp connect\n  tp connect \"New York\"\n  tp connect --id <id>"
+    )]
     Connect {
-        /// Exact portal name or ID from `tp portal list`.
+        /// Exact name or ID from tp portal list --verbose.
         #[arg(conflicts_with = "id")]
         portal: Option<String>,
-        /// Use only this portal ID.
+        /// Select by ID when names repeat.
         #[arg(long)]
         id: Option<String>,
     },
-    /// Switch the VPN to another portal. A failed switch can leave you disconnected.
+    /// Switch the active VPN to another portal.
+    ///
+    /// This interrupts the current tunnel. A failed switch can leave you disconnected.
+    #[command(after_help = "Examples:\n  tp switch Berlin\n  tp switch --id <id>")]
     Switch {
-        /// Exact portal name or ID from `tp portal list`.
+        /// Exact name or ID from tp portal list --verbose.
         #[arg(required_unless_present = "id", conflicts_with = "id")]
         portal: Option<String>,
-        /// Use only this portal ID.
+        /// Select by ID when names repeat.
         #[arg(long)]
         id: Option<String>,
     },
-    /// Disconnect the VPN.
+    /// Disconnect the VPN and stop automatic reconnection.
     Disconnect,
     /// List, add, test or delete portals.
     #[command(subcommand)]
@@ -106,9 +130,13 @@ pub enum CliCommand {
 pub enum DaemonCommand {
     /// Show daemon version and uptime. Use --verbose for capabilities and process details.
     Info,
-    /// Read the last N log lines.
-    Logs { lines: u32 },
-    /// Print events until Ctrl-C or daemon disconnect.
+    /// Read recent daemon and Xray logs.
+    Logs {
+        /// Number of recent lines to show.
+        #[arg(default_value_t = 50)]
+        lines: u32,
+    },
+    /// Stream events until Ctrl-C. Use --json for one JSON object per line.
     Events,
 }
 
@@ -116,54 +144,81 @@ pub enum DaemonCommand {
 pub enum PortalCommand {
     /// List portals and cached latency. Use --verbose for IDs and endpoints.
     List,
-    /// Add standalone portals from share links or configuration text.
+    /// Add standalone portals from links or a configuration.
+    #[command(after_help = "Example:\n  tp portal add - < portals.txt")]
     Add {
-        /// Portal definitions, or `-` to read from stdin.
-        #[arg(allow_hyphen_values = true)]
+        /// Links or configuration text. Use - for stdin to keep secrets out of shell history.
         payload: String,
     },
-    /// Measure latency by sending a request through each specified portal.
+    /// Measure latency through one or more portals.
+    ///
+    /// Contacts each portal directly, even with the VPN active. Providers can see your
+    /// network's public IP. Use tp portal list for cached measurements.
+    #[command(
+        after_help = "Examples:\n  tp portal test Berlin \"New York\"\n  tp portal test --id <id> <id>"
+    )]
     Test {
-        /// Exact portal names or IDs from `tp portal list`.
-        #[arg(conflicts_with = "ids")]
+        /// Exact names or IDs from tp portal list --verbose.
+        #[arg(conflicts_with = "ids", value_name = "PORTAL")]
         portals: Vec<String>,
         /// Use only portal IDs.
         #[arg(long = "id", value_name = "ID", num_args = 1..)]
         ids: Vec<String>,
     },
     /// Delete one standalone portal by ID.
-    Delete { id: String },
+    Delete {
+        /// Standalone portal ID from tp portal list --verbose.
+        id: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum SubscriptionCommand {
-    /// List subscriptions and their IDs.
-    List,
+    /// List subscriptions, portal counts and IDs.
+    List {
+        /// Include full URLs in JSON. These may contain credentials.
+        #[arg(long)]
+        include_urls: bool,
+    },
     /// Fetch and save a subscription.
+    #[command(after_help = "Example:\n  tp subscription add - < subscription-url.txt")]
     Add {
-        /// HTTP or HTTPS subscription URL, or `-` to read it from stdin.
+        /// HTTP or HTTPS URL. Use - for stdin to keep secrets out of shell history.
         url: String,
     },
-    /// Refresh a remote subscription and replace its cached portals.
+    /// Fetch a subscription again and replace its cached portals.
+    #[command(after_help = "Example:\n  tp subscription list\n  tp subscription refresh <id>")]
     Refresh {
-        /// Subscription ID from `tp subscription list`.
+        /// Subscription ID from tp subscription list.
         id: String,
     },
     /// Delete a remote subscription and its cached portals.
-    Delete { id: String },
+    Delete {
+        /// Subscription ID from tp subscription list.
+        id: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum SettingsCommand {
-    /// Read settings.
+    /// Show the saved portal, listener and log level.
     Get,
-    /// Update only the settings supplied.
+    /// Save settings for the next connection.
+    #[command(
+        after_help = "Examples:\n  tp settings set --portal \"New York\"\n  tp settings set --log-level info"
+    )]
     Set {
-        #[arg(long)]
-        socks_listen: Option<String>,
-        #[arg(long)]
+        /// Save an exact portal name or ID for tp connect. Leaves the current tunnel alone.
+        #[arg(long, conflicts_with = "selected_node")]
+        portal: Option<String>,
+        /// Save a portal by ID only, from tp portal list --verbose.
+        #[arg(long, value_name = "ID")]
         selected_node: Option<String>,
-        #[arg(long)]
+        /// Base address for local listeners, e.g. 127.0.0.1:1080.
+        #[arg(long, value_name = "IP:PORT")]
+        socks_listen: Option<String>,
+        /// Xray logging level (error, warn, info or debug).
+        #[arg(long, value_name = "LEVEL")]
         log_level: Option<String>,
     },
 }
@@ -183,10 +238,11 @@ pub async fn run(cli: Cli) -> i32 {
         return 2;
     }
     let json = cli.json;
+    let verbose = cli.verbose;
     match execute(cli).await {
         Ok(code) => code,
         Err(error) => {
-            report_error(&error, json);
+            report_error(&error, json, verbose);
             match error.code {
                 ErrorCode::Unsupported => 2,
                 _ => 1,
@@ -195,7 +251,7 @@ pub async fn run(cli: Cli) -> i32 {
     }
 }
 
-fn report_error(error: &ErrorBody, json: bool) {
+fn report_error(error: &ErrorBody, json: bool, verbose: bool) {
     if json {
         match serde_json::to_string_pretty(error) {
             Ok(text) => eprintln!("{text}"),
@@ -204,9 +260,18 @@ fn report_error(error: &ErrorBody, json: bool) {
             ),
         }
     } else {
-        eprintln!("error [{}] {}", error.code, error.message);
-        if let Some(detail) = &error.detail {
-            eprintln!("  detail: {detail}");
+        let message = error
+            .message
+            .lines()
+            .map(output::clean)
+            .collect::<Vec<_>>()
+            .join("\n");
+        eprintln!("Error: {message}");
+        if verbose {
+            eprintln!("  Code    {}", error.code);
+            if let Some(detail) = &error.detail {
+                eprintln!("  Detail  {}", output::clean(&detail.to_string()));
+            }
         }
     }
 }
@@ -224,39 +289,25 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
     let open = |required| connect(cli.socket.as_deref(), required, topics);
     let client;
     match cli.command {
-        CliCommand::Subscription(SubscriptionCommand::List) => {
+        CliCommand::Subscription(SubscriptionCommand::List { include_urls }) => {
+            if include_urls && !cli.json {
+                return Err(bad_request(
+                    "--include-urls requires --json. Full URLs may contain credentials.",
+                ));
+            }
             client = open(Some(Capability::Subscriptions)).await?;
             let subscriptions = portals::subscriptions(&client).await?;
             if cli.json {
-                print_json(&subscriptions)?;
-            } else if subscriptions.is_empty() {
-                println!("No subscriptions.");
+                print_json(&subscription_json(&subscriptions, include_urls)?)?;
             } else {
-                let now = timestamp_ms(SystemTime::now());
-                for sub in subscriptions {
-                    let fetched = sub.fetched_at_ms.map_or_else(
-                        || "never fetched".to_string(),
-                        |ms| format!("updated {} ago", output::duration(now.saturating_sub(ms))),
-                    );
-                    let unit = if sub.node_count == 1 {
-                        "portal"
-                    } else {
-                        "portals"
-                    };
-                    println!(
-                        "{}  ·  {} {unit}  ·  {fetched}  ·  {}",
-                        output::subscription_name(&sub),
-                        sub.node_count,
-                        sub.id
-                    );
-                    if let Some(error) = &sub.last_error {
-                        println!(
-                            "  Last error [{}] {}",
-                            error.code,
-                            output::clean(&error.message)
-                        );
-                    }
-                }
+                print!(
+                    "{}",
+                    output::subscription_list(
+                        &subscriptions,
+                        timestamp_ms(SystemTime::now()),
+                        output::columns()
+                    )
+                );
             }
         }
         CliCommand::Subscription(SubscriptionCommand::Add { mut url }) => {
@@ -269,35 +320,54 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
             if cli.json {
                 print_json(&reply)?;
             } else {
-                println!("Added subscription {id}.");
+                subscription_confirmation(&client, "Added", id).await;
             }
         }
         CliCommand::Subscription(SubscriptionCommand::Refresh { id }) => {
             client = open(Some(Capability::SubscriptionFetch)).await?;
-            let outcome = client
-                .request(Request::RefreshSubscription {
-                    id: SubscriptionId::new(id.clone()),
-                })
-                .await?;
-            expect_ok(outcome)?;
-            println!(
-                "Refreshed subscription {id}. Use `tp subscription list` to see its portal count."
-            );
+            let id = SubscriptionId::new(id);
+            expect_ok(
+                client
+                    .request(Request::RefreshSubscription { id: id.clone() })
+                    .await?,
+            )?;
+            if cli.json {
+                print_json(&Response::Ok)?;
+            } else {
+                subscription_confirmation(&client, "Refreshed", &id).await;
+            }
         }
         CliCommand::Portal(PortalCommand::Delete { id }) => {
             client = open(Some(Capability::PortalDeletion)).await?;
             let node_id = NodeId::new(id);
-            expect_ok(client.request(Request::DeleteNode { node_id }).await?)?;
+            expect_ok(
+                client
+                    .request(Request::DeleteNode {
+                        node_id: node_id.clone(),
+                    })
+                    .await?,
+            )?;
             if cli.json {
                 print_json(&Response::Ok)?;
+            } else {
+                println!("Deleted portal {}", output::clean(node_id.as_str()));
             }
         }
         CliCommand::Subscription(SubscriptionCommand::Delete { id }) => {
             client = open(Some(Capability::PortalDeletion)).await?;
             let id = SubscriptionId::new(id);
-            expect_ok(client.request(Request::DeleteSubscription { id }).await?)?;
+            expect_ok(
+                client
+                    .request(Request::DeleteSubscription { id: id.clone() })
+                    .await?,
+            )?;
             if cli.json {
                 print_json(&Response::Ok)?;
+            } else {
+                println!(
+                    "Deleted subscription {} and its cached portals",
+                    output::clean(id.as_str())
+                );
             }
         }
         CliCommand::Portal(PortalCommand::Add { mut payload }) => {
@@ -310,7 +380,16 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
             if cli.json {
                 print_json(&reply)?;
             } else {
-                println!("New portals added: {}", ids.len());
+                match ids.len() {
+                    0 => println!("No new portals added"),
+                    1 => println!("Added 1 portal"),
+                    n => println!("Added {n} portals"),
+                }
+                if cli.verbose {
+                    for id in ids {
+                        println!("  {}", output::clean(id.as_str()));
+                    }
+                }
             }
         }
         CliCommand::Daemon(DaemonCommand::Info) => {
@@ -319,12 +398,11 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
             if cli.json {
                 print_json(hello)?;
             } else {
-                println!("Teleport daemon  {}", hello.daemon_version);
+                let uptime = timestamp_ms(SystemTime::now()).saturating_sub(hello.started_at_ms);
                 println!(
-                    "Uptime           {}",
-                    output::duration(
-                        timestamp_ms(SystemTime::now()).saturating_sub(hello.started_at_ms)
-                    )
+                    "Teleport daemon {} · up for {}",
+                    output::clean(&hello.daemon_version),
+                    output::duration(uptime)
                 );
                 if cli.verbose {
                     println!("IPC version      {}", hello.protocol_version);
@@ -379,7 +457,7 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
             let mut nodes = Vec::new();
             let node_id = if let Some(portal) = portal {
                 nodes = portals::list(&client).await?;
-                portals::resolve(&nodes, portal)?
+                portals::resolve(&nodes, portal, "--id")?
             } else if let Some(id) = id {
                 NodeId::new(id)
             } else {
@@ -408,7 +486,11 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
             // Read the current state first to avoid issuing a disconnect when already disconnected.
             let current = status(&client).await?;
             if current.stage == Stage::Disconnected {
-                println!("Already disconnected (no disconnect request sent)");
+                if cli.json {
+                    print_json(&current)?;
+                } else {
+                    println!("Already disconnected");
+                }
             } else {
                 let view = change_connection(&client, Request::Disconnect, cli.timeout_ms).await?;
                 print_view(&client, &view, Vec::new(), cli.json, cli.verbose).await?;
@@ -417,7 +499,7 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
         CliCommand::Portal(PortalCommand::Test { portals, ids }) => {
             if portals.is_empty() && ids.is_empty() {
                 return Err(bad_request(
-                    "portal test requires at least one portal name or ID",
+                    "Specify at least one portal. Run `tp portal list` to see available portals.",
                 ));
             }
             client = open(Some(Capability::Probe)).await?;
@@ -428,7 +510,7 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
             };
             let mut node_ids: Vec<NodeId> = ids.into_iter().map(NodeId::new).collect();
             for portal in portals {
-                node_ids.push(portals::resolve(&nodes, &portal)?);
+                node_ids.push(portals::resolve(&nodes, &portal, "--id")?);
             }
             let mut seen = std::collections::HashSet::new();
             node_ids.retain(|id| seen.insert(id.clone()));
@@ -447,21 +529,10 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
                 if nodes.is_empty() {
                     nodes = portals::list(&client).await.unwrap_or_default();
                 }
-                for result in &results {
-                    let mut name = output::label(&nodes, &result.node_id);
-                    if cli.verbose {
-                        name.push_str(&format!("  {}", output::clean(result.node_id.as_str())));
-                    }
-                    if let Some(error) = &result.error {
-                        println!(
-                            "{name}  Failed [{}] {}",
-                            error.code,
-                            output::clean(&error.message)
-                        );
-                    } else {
-                        println!("{name}  {}", output::latency(Some(result)));
-                    }
-                }
+                print!(
+                    "{}",
+                    output::probe_results(&nodes, &results, cli.verbose, output::columns())
+                );
             }
         }
         CliCommand::Daemon(DaemonCommand::Events) => {
@@ -470,7 +541,7 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
             loop {
                 tokio::select! {
                     received = events.recv() => match received {
-                        Ok(event) => print_event(&event, cli.json)?,
+                        Ok(event) => print_event(&event, cli.json, cli.verbose)?,
                         Err(broadcast::error::RecvError::Closed) => {
                             return Err(ErrorBody::new(ErrorCode::Io, "Event stream closed: daemon disconnected"));
                         }
@@ -482,7 +553,6 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
                     },
                     signal = tokio::signal::ctrl_c() => {
                         signal.map_err(|err| ErrorBody::new(ErrorCode::Io, format!("Failed to listen for Ctrl-C: {err}")))?;
-                        eprintln!("Received Ctrl-C; ending event output");
                         break;
                     }
                 }
@@ -497,14 +567,9 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
             if cli.json {
                 print_json(&logs)?;
             } else {
+                let now = timestamp_ms(SystemTime::now());
                 for line in logs {
-                    println!(
-                        "{} [{}] {} {}",
-                        line.ts_ms,
-                        line.level.as_str(),
-                        line.target,
-                        line.message
-                    );
+                    println!("{}", output::log_line(&line, cli.verbose, now));
                 }
             }
         }
@@ -516,40 +581,102 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
             } else {
                 if let Some(id) = &settings.selected_node {
                     let nodes = portals::list(&client).await.unwrap_or_default();
-                    println!("Selected portal  {}", output::label(&nodes, id));
+                    println!("Next connection  {}", output::label(&nodes, id));
                     if cli.verbose {
                         println!("Portal ID        {}", output::clean(id.as_str()));
                     }
                 } else {
-                    println!("Selected portal  None");
+                    println!("Next connection  None");
                 }
-                println!("Listener base    {}", settings.socks_listen);
+                println!("Listener base    {}", output::clean(&settings.socks_listen));
                 println!("Log level        {}", settings.log_level.as_str());
             }
         }
         CliCommand::Settings(SettingsCommand::Set {
             socks_listen,
+            portal,
             selected_node,
             log_level,
         }) => {
-            if socks_listen.is_none() && selected_node.is_none() && log_level.is_none() {
+            if socks_listen.is_none()
+                && portal.is_none()
+                && selected_node.is_none()
+                && log_level.is_none()
+            {
                 return Err(bad_request(
-                    "settings set requires at least one field to change",
+                    "Choose a setting to change. Run `tp settings set --help` for options.",
                 ));
             }
             let log_level = log_level.as_deref().map(parse_log_level).transpose()?;
             client = open(None).await?;
+            let selected_node = match portal {
+                Some(name) => Some(portals::resolve(
+                    &portals::list(&client).await?,
+                    &name,
+                    "--selected-node",
+                )?),
+                None => selected_node.map(NodeId::new),
+            };
             let patch = SettingsPatch {
                 socks_listen,
-                selected_node: selected_node.map(NodeId::new),
+                selected_node,
                 log_level,
             };
             expect_ok(client.request(Request::PatchSettings { patch }).await?)?;
-            println!("Settings updated");
+            if cli.json {
+                print_json(&Response::Ok)?;
+            } else {
+                println!("Settings saved for the next connection");
+            }
         }
     }
     client.close().await;
     Ok(0)
+}
+
+fn subscription_json(
+    subscriptions: &[tp_contract::model::SubscriptionView],
+    include_urls: bool,
+) -> Result<serde_json::Value, ErrorBody> {
+    let mut list = serde_json::to_value(subscriptions).map_err(|e| internal(e.to_string()))?;
+    if !include_urls {
+        for sub in list
+            .as_array_mut()
+            .ok_or_else(|| internal("Expected a subscription list"))?
+        {
+            sub.as_object_mut()
+                .ok_or_else(|| internal("Expected subscription fields"))?
+                .remove("url");
+        }
+    }
+    Ok(list)
+}
+
+async fn subscription_confirmation(client: &Client, action: &str, id: &SubscriptionId) {
+    // The change already succeeded. An unavailable catalog must not turn it into a failure.
+    if client
+        .hello()
+        .capabilities
+        .contains(&Capability::Subscriptions)
+    {
+        if let Ok(subscriptions) = portals::subscriptions(client).await {
+            if let Some(sub) = subscriptions.iter().find(|sub| sub.id == *id) {
+                let unit = if sub.node_count == 1 {
+                    "portal"
+                } else {
+                    "portals"
+                };
+                println!(
+                    "{action} {} · {} {unit}",
+                    output::subscription_name(sub),
+                    sub.node_count
+                );
+                println!("  ID  {}", output::clean(id.as_str()));
+                return;
+            }
+        }
+    }
+    println!("{action} subscription {}", output::clean(id.as_str()));
 }
 
 async fn status(client: &Client) -> Result<ConnectionView, ErrorBody> {
@@ -799,10 +926,7 @@ async fn print_view(
     if nodes.is_empty() && view.node_id.is_some() {
         nodes = portals::list(client).await.unwrap_or_default();
     }
-    print!(
-        "{}",
-        output::confirmation(view, &nodes, verbose, timestamp_ms(SystemTime::now()))
-    );
+    print!("{}", output::confirmation(view, &nodes, verbose));
     Ok(())
 }
 
@@ -823,9 +947,11 @@ fn capability_str(capability: Capability) -> &'static str {
     }
 }
 
-fn print_event(event: &Event, json: bool) -> Result<(), ErrorBody> {
+fn print_event(event: &Event, json: bool, verbose: bool) -> Result<(), ErrorBody> {
     if json {
-        return print_json(event);
+        let line = serde_json::to_string(event).map_err(|e| internal(e.to_string()))?;
+        println!("{line}");
+        return Ok(());
     }
     match event {
         Event::State { view } => {
@@ -834,30 +960,31 @@ fn print_event(event: &Event, json: bool) -> Result<(), ErrorBody> {
                 print!(" ({})", phase.as_str());
             }
             if let Some(node) = &view.node_id {
-                print!(" node={node}");
+                print!(" portal={}", output::clean(node.as_str()));
             }
             println!();
         }
         Event::Log { line } => println!(
-            "log [{}] {} {}",
-            line.level.as_str(),
-            line.target,
-            line.message
+            "log  {}",
+            output::log_line(line, verbose, timestamp_ms(SystemTime::now()))
         ),
-        Event::Probe { result } => match (&result.ttfb_ms, &result.error) {
-            (Some(ttfb), _) => println!("probe {} = {ttfb}ms", result.node_id),
-            (None, Some(error)) => println!(
-                "probe {} failed [{}] {}",
-                result.node_id, error.code, error.message
-            ),
-            (None, None) => println!(
-                "probe {} has no result (inconsistent response)",
-                result.node_id
-            ),
-        },
+        Event::Probe { result } => {
+            let id = output::clean(result.node_id.as_str());
+            if let Some(error) = &result.error {
+                println!(
+                    "probe  {id} · Failed [{}] {}",
+                    error.code,
+                    output::clean(&error.message)
+                );
+            } else {
+                println!("probe  {id} · {}", output::latency(Some(result)));
+            }
+        }
         Event::Notice { notice } => println!(
             "notice [{:?}] [{}] {}",
-            notice.severity, notice.code, notice.message
+            notice.severity,
+            notice.code,
+            output::clean(&notice.message)
         ),
     }
     Ok(())
@@ -891,7 +1018,35 @@ mod tests {
     fn every_documented_subcommand_parses() {
         parse(&["tp", "daemon", "info"]);
         parse(&["tp", "daemon", "events"]);
+        assert!(matches!(
+            parse(&["tp", "daemon", "logs"]).command,
+            CliCommand::Daemon(DaemonCommand::Logs { lines: 50 })
+        ));
         parse(&["tp", "daemon", "logs", "50"]);
+        assert!(parse(&["tp", "portal", "list", "-v"]).verbose);
+        assert!(Cli::try_parse_from([
+            "tp",
+            "settings",
+            "set",
+            "--portal",
+            "Berlin",
+            "--selected-node",
+            "abc"
+        ])
+        .is_err());
+        for args in [
+            ["tp", "--json", "subscription", "list", "--include-urls"],
+            ["tp", "subscription", "list", "--include-urls", "--json"],
+        ] {
+            let cli = parse(&args);
+            assert!(
+                cli.json
+                    && matches!(
+                        cli.command,
+                        CliCommand::Subscription(SubscriptionCommand::List { include_urls: true })
+                    )
+            );
+        }
         parse(&["tp", "status"]);
         parse(&["tp", "connect", "node-1"]);
         parse(&["tp", "disconnect"]);
@@ -1050,20 +1205,23 @@ mod tests {
             portal("c", "a"),
             portal("d", "New York"),
         ];
-        assert_eq!(portals::resolve(&nodes, "New York").unwrap(), nodes[3].id);
-        assert_eq!(portals::resolve(&nodes, "b").unwrap(), nodes[1].id);
+        assert_eq!(
+            portals::resolve(&nodes, "New York", "--id").unwrap(),
+            nodes[3].id
+        );
+        assert_eq!(portals::resolve(&nodes, "b", "--id").unwrap(), nodes[1].id);
         for query in ["berlin", "New", "New York "] {
             assert_eq!(
-                portals::resolve(&nodes, query).unwrap_err().code,
+                portals::resolve(&nodes, query, "--id").unwrap_err().code,
                 ErrorCode::NotFound
             );
         }
-        let ambiguous = portals::resolve(&nodes, "Berlin").unwrap_err();
+        let ambiguous = portals::resolve(&nodes, "Berlin", "--id").unwrap_err();
         assert!(ambiguous.message.contains("--id"));
         assert!(ambiguous.message.contains("a.example.invalid"));
         assert!(ambiguous.message.contains("b.example.invalid"));
         assert_eq!(
-            portals::resolve(&nodes, "a").unwrap_err().code,
+            portals::resolve(&nodes, "a", "--id").unwrap_err().code,
             ErrorCode::Conflict
         );
         assert!(Cli::try_parse_from(["tp", "switch"]).is_err());
@@ -1075,7 +1233,7 @@ mod tests {
     fn copied_names_cannot_silently_select_a_different_portal() {
         let nodes = [portal("a", "West\n1"), portal("b", "West�1")];
         for list in [&nodes[..1], &nodes[..]] {
-            let error = portals::resolve(list, "West�1").unwrap_err();
+            let error = portals::resolve(list, "West�1", "--id").unwrap_err();
             assert_eq!(error.code, ErrorCode::Conflict);
             assert!(error.message.contains("--id"));
         }
@@ -1217,6 +1375,16 @@ mod tests {
             profile_title: None,
             usage: None,
         };
+        let subscriptions = std::slice::from_ref(&sub);
+        let safe = subscription_json(subscriptions, false).unwrap();
+        assert_eq!(safe[0]["id"], "remote");
+        assert!(safe[0].get("url").is_none() && !safe.to_string().contains("secret"));
+        assert_eq!(
+            subscription_json(subscriptions, true).unwrap()[0]["url"],
+            sub.url
+        );
+        let list = output::subscription_list(subscriptions, 0, 80);
+        assert!(list.contains("example.invalid") && !list.contains("secret"));
         let mut nodes = [
             portal("a", "東京"),
             portal("b", "Paris\n\x1b"),
@@ -1296,6 +1464,80 @@ mod tests {
         assert_eq!(text.matches("42 ms").count(), 2);
         assert!(!text.contains('●'));
         assert!(text.contains("256.example.invalid:443"));
+    }
+
+    #[tokio::test]
+    async fn saving_a_portal_resolves_before_patching_and_never_switches() {
+        let dir = std::env::temp_dir().join(format!("tp-cli-selection-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = tp_ipc::Server::bind(&dir.join("test.sock")).await.unwrap();
+        for name in ["Berlin", "Tokyo"] {
+            let mut cli = parse(&["tp", "settings", "set", "--portal", name, "--json"]);
+            cli.socket = Some(server.path().to_owned());
+            let daemon = async {
+                let mut conn = handshake(&server, vec![]).await;
+                reply(
+                    &mut conn,
+                    Request::ListNodes { source: None },
+                    Response::Nodes {
+                        nodes: vec![
+                            portal("a", "Berlin"),
+                            portal("b", "Berlin"),
+                            portal("c", "Tokyo"),
+                        ],
+                    },
+                )
+                .await;
+                if name == "Tokyo" {
+                    reply(
+                        &mut conn,
+                        Request::PatchSettings {
+                            patch: SettingsPatch {
+                                selected_node: Some(NodeId::new("c")),
+                                ..Default::default()
+                            },
+                        },
+                        Response::Ok,
+                    )
+                    .await;
+                }
+                assert!(conn.next_frame().await.is_err());
+            };
+            let (result, ()) = tokio::join!(execute(cli), daemon);
+            if name == "Berlin" {
+                assert!(result.unwrap_err().message.contains("--selected-node"));
+            } else {
+                assert_eq!(result.unwrap(), 0);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn confirmations_and_tests_show_the_result_before_diagnostics() {
+        let nodes = [portal("a", "Berlin"), portal("b", "Tokyo")];
+        let view = ConnectionView {
+            stage: Stage::Connected,
+            node_id: Some(nodes[0].id.clone()),
+            connected_since_ms: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            output::confirmation(&view, &nodes, false),
+            "Connected to Berlin\n"
+        );
+        assert!(output::confirmation(&view, &nodes, true).contains("a.example.invalid:443"));
+        let probes = [
+            ProbeResult::measured(nodes[0].id.clone(), 42, 1),
+            ProbeResult::failed(nodes[1].id.clone(), internal("Timed out\nagain"), 1),
+        ];
+        assert_eq!(
+            output::probe_results(&nodes, &probes[..1], false, 80),
+            "Berlin · 42 ms\n"
+        );
+        let text = output::probe_results(&nodes, &probes, true, 80);
+        assert!(text.contains("Failed [internal] · Timed out�again"));
+        assert_eq!(text.lines().count(), 3);
     }
 
     #[tokio::test]
@@ -1628,6 +1870,7 @@ mod tests {
     async fn local_input_errors_take_precedence_over_a_missing_socket() {
         let path = std::env::temp_dir().join(format!("tp-cli-missing-{}.sock", std::process::id()));
         for args in [
+            &["subscription", "list", "--include-urls"][..],
             &["settings", "set"][..],
             &["settings", "set", "--log-level", "loud"],
             &["portal", "test"],

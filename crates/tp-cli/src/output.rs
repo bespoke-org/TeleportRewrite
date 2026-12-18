@@ -192,12 +192,7 @@ pub(super) fn status(
     text
 }
 
-pub(super) fn confirmation(
-    view: &ConnectionView,
-    nodes: &[NodeView],
-    verbose: bool,
-    now: u64,
-) -> String {
+pub(super) fn confirmation(view: &ConnectionView, nodes: &[NodeView], verbose: bool) -> String {
     let mut text = String::new();
     if view.stage == Stage::Disconnected {
         writeln!(text, "Disconnected").unwrap();
@@ -209,35 +204,27 @@ pub(super) fn confirmation(
             .map(|id| label(nodes, id))
             .unwrap_or_else(|| "unknown portal".into());
         writeln!(text, "Connected to {target}").unwrap();
-        if let Some(node) = nodes.iter().find(|n| Some(&n.id) == view.node_id.as_ref()) {
-            writeln!(
-                text,
-                "  Protocol   {}",
-                clean(&node.protocol).to_ascii_uppercase()
-            )
-            .unwrap();
+        if verbose {
+            if let Some(node) = nodes.iter().find(|n| Some(&n.id) == view.node_id.as_ref()) {
+                writeln!(
+                    text,
+                    "  Protocol   {}",
+                    clean(&node.protocol).to_ascii_uppercase()
+                )
+                .unwrap();
+                writeln!(text, "  Endpoint   {}", clean(&node.endpoint)).unwrap();
+            }
+            if let Some(id) = &view.node_id {
+                writeln!(text, "  Portal ID  {}", clean(id.as_str())).unwrap();
+            }
+            if let Some(pid) = view.datapath.pid {
+                writeln!(text, "  Xray PID   {pid}").unwrap();
+            }
+            traffic(&mut text, view);
         }
-        if let Some(since) = view.connected_since_ms {
-            writeln!(text, "  Duration   {}", duration(now.saturating_sub(since))).unwrap();
-        }
-        traffic(&mut text, view);
     }
     if let Some(error) = &view.last_error {
-        writeln!(
-            text,
-            "  Last error [{}] {}",
-            error.code,
-            clean(&error.message)
-        )
-        .unwrap();
-    }
-    if verbose {
-        if let Some(id) = &view.node_id {
-            writeln!(text, "  Portal ID  {}", clean(id.as_str())).unwrap();
-        }
-        if let Some(pid) = view.datapath.pid {
-            writeln!(text, "  Xray PID   {pid}").unwrap();
-        }
+        writeln!(text, "  Last error: {}", clean(&error.message)).unwrap();
     }
     text
 }
@@ -266,6 +253,100 @@ pub(super) fn latency(sample: Option<&ProbeResult>) -> String {
             .map_or_else(|| "Failed".into(), |ms| format!("{ms} ms")),
         None => "—".into(),
     }
+}
+
+pub(super) fn subscription_list(
+    subscriptions: &[SubscriptionView],
+    now: u64,
+    columns: usize,
+) -> String {
+    if subscriptions.is_empty() {
+        return "No subscriptions. Use `tp subscription add -` to read a URL from stdin.\n".into();
+    }
+    let mut rows = vec![vec![
+        "SUBSCRIPTION".into(),
+        "PORTALS".into(),
+        "UPDATED".into(),
+        "ID".into(),
+    ]];
+    for sub in subscriptions {
+        let age = sub.fetched_at_ms.map_or_else(
+            || "never".into(),
+            |ms| format!("{} ago", duration(now.saturating_sub(ms))),
+        );
+        rows.push(vec![
+            subscription_name(sub),
+            sub.node_count.to_string(),
+            age,
+            clean(sub.id.as_str()),
+        ]);
+    }
+    let mut text = table(&rows, columns);
+    for sub in subscriptions {
+        if let Some(error) = &sub.last_error {
+            writeln!(
+                text,
+                "  {} ({}): {}",
+                subscription_name(sub),
+                clean(sub.id.as_str()),
+                clean(&error.message)
+            )
+            .unwrap();
+        }
+    }
+    text
+}
+
+pub(super) fn probe_results(
+    nodes: &[NodeView],
+    results: &[ProbeResult],
+    verbose: bool,
+    columns: usize,
+) -> String {
+    let mut header = vec!["PORTAL".into()];
+    if verbose {
+        header.push("ID".into());
+    }
+    header.push("LATENCY".into());
+    let mut rows = vec![header];
+    for result in results {
+        let mut row = vec![label(nodes, &result.node_id)];
+        if verbose {
+            row.push(clean(result.node_id.as_str()));
+        }
+        let mut value = latency(Some(result));
+        if let Some(error) = &result.error {
+            if verbose {
+                write!(value, " [{}]", error.code).unwrap();
+            }
+            write!(value, " · {}", clean(&error.message)).unwrap();
+        }
+        row.push(value);
+        if results.len() == 1 {
+            return format!("{}\n", row.join(" · "));
+        }
+        rows.push(row);
+    }
+    table(&rows, columns)
+}
+
+pub(super) fn log_line(line: &tp_contract::model::LogLine, verbose: bool, now: u64) -> String {
+    let time = if verbose {
+        line.ts_ms.to_string()
+    } else {
+        format!("{} ago", duration(now.saturating_sub(line.ts_ms)))
+    };
+    format!(
+        "{time:>12}  {:<5}  {}  {}",
+        line.level.as_str().to_ascii_uppercase(),
+        clean(&line.target),
+        clean(&line.message)
+    )
+}
+
+pub(super) fn columns() -> usize {
+    terminal_size::terminal_size_of(std::io::stdout())
+        .map_or(120, |(width, _)| usize::from(width.0))
 }
 
 pub(super) fn portal_list(
