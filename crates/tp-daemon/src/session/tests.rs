@@ -235,13 +235,12 @@ sys.exit(1)
         let config: serde_json::Value =
             serde_json::from_slice(&std::fs::read(self.config.active_config_path()).unwrap())
                 .unwrap();
-        assert_eq!(args.dns_servers, ["1.1.1.1"]);
+        assert_eq!(args.dns_servers.len(), 1);
+        assert!(!args
+            .bypass_routes
+            .contains(&format!("{}/32", args.dns_servers[0])));
         assert_eq!(
             config["dns"]["servers"],
-            serde_json::json!(args.dns_servers)
-        );
-        assert_eq!(
-            config["routing"]["rules"][1]["ip"],
             serde_json::json!(args.dns_servers)
         );
         assert_eq!(
@@ -495,7 +494,7 @@ async fn disconnect_after_helper_restart() {
 #[tokio::test]
 async fn switch_waits_for_teardown_and_preserves_mode() {
     timeout(DEADLINE, async {
-        let mut f = Fixture::start("switch").await;
+        let mut f = Fixture::start_at("switch", "1.1.1.1").await;
         let first = session("first");
         let second = session("second");
         let _old = f.connect(&first).await;
