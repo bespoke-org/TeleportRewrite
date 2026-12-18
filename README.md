@@ -30,6 +30,19 @@ The build downloads and verifies [Xray-core](https://github.com/XTLS/Xray-core) 
 
 Quitting the app leaves the tunnel open. Use the power button to disconnect.
 
+## Command line
+
+After [installing `tp`](docs/macos.md#command-line-tool), use `tp status` to check the VPN and `tp portal list` to find portal IDs. Pass an ID from the first column to `tp connect` or `tp switch`.
+
+```sh
+tp portal add - < portals.txt
+tp subscription add - < subscription-url.txt
+tp portal list
+tp status
+```
+
+`portal add` saves standalone portals from links or configuration text. `subscription add` fetches a remote subscription from a single URL. See the [command changes](docs/ipc.md#cli-command-changes) when updating scripts.
+
 ## Privacy and security
 
 - Teleport has no kill switch. Traffic can bypass the proxy while Teleport reconnects.
