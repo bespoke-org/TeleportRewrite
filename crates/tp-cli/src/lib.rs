@@ -1089,7 +1089,7 @@ mod tests {
             ),
         ]
         .into();
-        let text = output::portal_list(&nodes, Some(&nodes[0].id), &[sub], &samples, false);
+        let text = output::portal_list(&nodes, Some(&nodes[0].id), &[sub], &samples, false, 80);
         assert!(text.contains("● 東京") && text.contains("example.invalid"));
         assert!(!text.contains("secret") && !text.contains('\x1b'));
         assert!(text.contains("42 ms") && text.contains("Failed") && text.contains("—"));

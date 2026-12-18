@@ -168,6 +168,7 @@ pub(super) fn portal_list(
     subscriptions: &[SubscriptionView],
     samples: &HashMap<NodeId, ProbeResult>,
     verbose: bool,
+    columns: usize,
 ) -> String {
     if nodes.is_empty() {
         return "No portals available. Use `tp portal add` or `tp subscription add`.\n".into();
@@ -205,25 +206,115 @@ pub(super) fn portal_list(
         }
         rows.push(row);
     }
-    table(&rows)
+    table(&rows, columns)
 }
 
-fn table(rows: &[Vec<String>]) -> String {
-    let mut widths = vec![0; rows[0].len()];
-    for row in rows {
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(cell.width().min(40));
-        }
+fn table(rows: &[Vec<String>], columns: usize) -> String {
+    const GAP: usize = 2;
+    let mut widths: Vec<_> = rows[0].iter().map(|cell| cell.width()).collect();
+    let minimum = widths.iter().sum::<usize>() + GAP * (widths.len() - 1);
+    let mut spare = columns.saturating_sub(minimum);
+    // Reserve room for the details first. The last field needs no padding, and a long
+    // verbose ID should never squeeze the preceding fields.
+    let last = widths.len() - 1;
+    for (i, width) in widths[..last].iter_mut().enumerate().rev() {
+        let widest = rows
+            .iter()
+            .map(|row| row[i].width())
+            .filter(|&w| w <= *width + spare)
+            .max()
+            .unwrap_or(*width);
+        spare -= widest - *width;
+        *width = widest;
     }
+
     let mut text = String::new();
     for row in rows {
+        let mut start = 0;
         for (i, cell) in row.iter().enumerate() {
             text.push_str(cell);
-            if i + 1 < row.len() {
-                text.push_str(&" ".repeat(widths[i].saturating_sub(cell.width()) + 2));
+            if i == last {
+                break;
+            }
+            start += widths[i] + GAP;
+            let used = cell.width();
+            if used > widths[i] {
+                // Keep names intact for exact selection. Continue under the next heading.
+                text.push('\n');
+                text.push_str(&" ".repeat(start));
+            } else {
+                text.push_str(&" ".repeat(widths[i] - used + GAP));
             }
         }
         text.push('\n');
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbose_ids_do_not_squeeze_short_names() {
+        let rows = [
+            ["  NAME", "PROTOCOL", "SOURCE", "LATENCY", "ENDPOINT", "ID"]
+                .map(String::from)
+                .to_vec(),
+            [
+                "  Berlin",
+                "VLESS",
+                "Standalone",
+                "42 ms",
+                "127.0.0.1:443",
+                &"x".repeat(35),
+            ]
+            .map(String::from)
+            .to_vec(),
+        ];
+        let text = table(&rows, 80);
+        assert!(text.contains("  Berlin  VLESS"));
+        assert_eq!(text.lines().count(), 2);
+    }
+
+    #[test]
+    fn long_portal_names_stay_copyable_and_columns_align() {
+        let long = "● 🇨🇦 Тестовый маршрут через несколько городов — 東京 👩‍💻 02";
+        let rows = [
+            vec![
+                "  NAME".into(),
+                "PROTOCOL".into(),
+                "SOURCE".into(),
+                "LATENCY".into(),
+            ],
+            vec![
+                "  Paris".into(),
+                "VLESS".into(),
+                "Standalone".into(),
+                "42 ms".into(),
+            ],
+            vec![
+                long.into(),
+                "TROJAN".into(),
+                "Standalone".into(),
+                "105 ms".into(),
+            ],
+        ];
+        for columns in [80, 120] {
+            let text = table(&rows, columns);
+            assert!(text.contains(long));
+            assert!(text.lines().all(|l| l.width() <= columns));
+            let offset = |field: &str| {
+                text.lines()
+                    .find_map(|line| line.split_once(field))
+                    .unwrap()
+                    .0
+                    .width()
+            };
+            assert_eq!(offset("PROTOCOL"), offset("TROJAN"));
+            assert_eq!(offset("SOURCE"), offset("Standalone"));
+            assert_eq!(offset("LATENCY"), offset("105 ms"));
+            assert_eq!(text.lines().count(), if columns == 80 { 4 } else { 3 });
+        }
+    }
 }

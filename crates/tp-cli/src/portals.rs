@@ -81,7 +81,9 @@ pub(super) async fn summary(client: &Client, nodes: &[NodeView], verbose: bool) 
         .ok()
         .filter(|v| v.stage == Stage::Connected)
         .and_then(|v| v.node_id);
-    output::portal_list(nodes, active.as_ref(), &sources, &samples, verbose)
+    let columns = terminal_size::terminal_size_of(std::io::stdout())
+        .map_or(120, |(width, _)| usize::from(width.0));
+    output::portal_list(nodes, active.as_ref(), &sources, &samples, verbose, columns)
 }
 
 async fn cached_probes(client: &Client, nodes: &[NodeView]) -> HashMap<NodeId, ProbeResult> {
