@@ -143,6 +143,8 @@ pub enum PortalCommand {
     #[command(after_help = "Example:\n  tp portal add - < portals.txt")]
     Add {
         /// Links or configuration text. Use - for stdin to keep secrets out of shell history.
+        // A pasted YAML document can start with the --- marker.
+        #[arg(allow_hyphen_values = true)]
         payload: String,
     },
     /// Measure latency through one or more portals.
