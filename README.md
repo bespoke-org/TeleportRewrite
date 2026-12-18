@@ -63,6 +63,20 @@ Run `tp doctor` to check the local daemon, protocol, Xray executable and network
 
 Use `tp daemon info` to check the background service, `tp daemon logs` to read the last 50 lines and `tp daemon events --json` to stream one JSON event per line. See the [command changes](docs/ipc.md#cli-command-changes) when updating scripts.
 
+### Shell completions
+
+Generate a script for your shell. Each command writes to stdout and leaves your shell configuration alone.
+
+```sh
+tp completion generate zsh
+tp completion generate bash
+tp completion generate fish
+```
+
+To try completions in the current Zsh session with `compinit` enabled, run `source <(tp completion generate zsh)`. For Bash use `source /dev/stdin <<<"$(tp completion generate bash)"`. In Fish use `tp completion generate fish | source`. Keep the same version of `tp` on your PATH.
+
+Press Tab after `tp connect `, `tp subscription show ` or `tp portal list --source ` for live suggestions. The [completion scripts](docs/ipc.md#shell-completions) read the local catalog on demand. Commands, flags and fixed values like `--sort latency` work even when the daemon is offline.
+
 ## Privacy and security
 
 - Teleport has no kill switch. Traffic can bypass the proxy while Teleport reconnects.

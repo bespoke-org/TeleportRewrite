@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use clap::{Parser, Subcommand};
+use completion::{CompletionCommand, Live};
 use tokio::sync::broadcast;
 use tp_contract::error::{bad_request, conflict, internal, unsupported, ErrorBody, ErrorCode};
 use tp_contract::model::{
@@ -21,6 +22,7 @@ use tp_contract::model::{
 use tp_contract::protocol::{Event, Request, Response};
 use tp_ipc::Client;
 
+mod completion;
 mod doctor;
 mod output;
 mod portals;
@@ -97,10 +99,10 @@ pub enum CliCommand {
     )]
     Connect {
         /// Exact name or ID from tp portal list --verbose.
-        #[arg(conflicts_with = "id")]
+        #[arg(conflicts_with = "id", add = Live::Portal)]
         portal: Option<String>,
         /// Select by ID when names repeat.
-        #[arg(long)]
+        #[arg(long, add = Live::PortalId)]
         id: Option<String>,
     },
     /// Switch the active VPN to another portal.
@@ -109,10 +111,10 @@ pub enum CliCommand {
     #[command(after_help = "Examples:\n  tp switch Berlin\n  tp switch --id <id>")]
     Switch {
         /// Exact name or ID from tp portal list --verbose.
-        #[arg(required_unless_present = "id", conflicts_with = "id")]
+        #[arg(required_unless_present = "id", conflicts_with = "id", add = Live::Portal)]
         portal: Option<String>,
         /// Select by ID when names repeat.
-        #[arg(long)]
+        #[arg(long, add = Live::PortalId)]
         id: Option<String>,
     },
     /// Disconnect the VPN and stop automatic reconnection.
@@ -128,6 +130,9 @@ pub enum CliCommand {
     /// Read or update settings.
     #[command(subcommand)]
     Settings(SettingsCommand),
+    /// Generate shell completions for tp.
+    #[command(subcommand)]
+    Completion(CompletionCommand),
     /// Inspect the background service.
     #[command(subcommand)]
     Daemon(DaemonCommand),
@@ -165,10 +170,10 @@ pub enum PortalCommand {
     /// Show a portal, its endpoint, connection state and last cached test.
     Show {
         /// Exact portal name or ID.
-        #[arg(required_unless_present = "id", conflicts_with = "id")]
+        #[arg(required_unless_present = "id", conflicts_with = "id", add = Live::Portal)]
         portal: Option<String>,
         /// Select by ID only.
-        #[arg(long)]
+        #[arg(long, add = Live::PortalId)]
         id: Option<String>,
     },
     /// Add standalone portals from links or a configuration.
@@ -186,15 +191,16 @@ pub enum PortalCommand {
     )]
     Test {
         /// Exact names or IDs from tp portal list --verbose.
-        #[arg(conflicts_with = "ids", value_name = "PORTAL")]
+        #[arg(conflicts_with = "ids", value_name = "PORTAL", add = Live::Portal)]
         portals: Vec<String>,
         /// Use only portal IDs.
-        #[arg(long = "id", value_name = "ID", num_args = 1..)]
+        #[arg(long = "id", value_name = "ID", num_args = 1.., add = Live::PortalId)]
         ids: Vec<String>,
     },
     /// Delete one standalone portal by ID.
     Delete {
         /// Standalone portal ID from tp portal list --verbose.
+        #[arg(add = Live::StandaloneId)]
         id: String,
     },
 }
@@ -202,10 +208,10 @@ pub enum PortalCommand {
 #[derive(clap::Args, Debug, Default)]
 pub struct PortalFilters {
     /// Match a source name exactly, ignoring case.
-    #[arg(long)]
+    #[arg(long, add = Live::Source)]
     source: Option<String>,
     /// Match a protocol such as vless or trojan.
-    #[arg(long)]
+    #[arg(long, add = Live::Protocol)]
     protocol: Option<String>,
     /// Sort by name or fastest cached latency first.
     #[arg(long, value_enum)]
@@ -224,10 +230,10 @@ enum PortalSort {
 #[derive(clap::Args, Debug)]
 pub struct SubscriptionTarget {
     /// Exact name or ID from tp subscription list -v.
-    #[arg(required_unless_present = "id", conflicts_with = "id")]
+    #[arg(required_unless_present = "id", conflicts_with = "id", add = Live::Subscription)]
     subscription: Option<String>,
     /// Select by ID only.
-    #[arg(long)]
+    #[arg(long, add = Live::SubscriptionId)]
     id: Option<String>,
 }
 
@@ -266,16 +272,16 @@ pub enum SettingsCommand {
     )]
     Set {
         /// Save an exact portal name or ID for tp connect. Leaves the current tunnel alone.
-        #[arg(long, conflicts_with = "selected_node")]
+        #[arg(long, conflicts_with = "selected_node", add = Live::Portal)]
         portal: Option<String>,
         /// Save a portal by ID only, from tp portal list --verbose.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, value_name = "ID", add = Live::PortalId)]
         selected_node: Option<String>,
         /// Base address for local listeners, e.g. 127.0.0.1:1080.
         #[arg(long, value_name = "IP:PORT")]
         socks_listen: Option<String>,
         /// Xray logging level (error, warn, info or debug).
-        #[arg(long, value_name = "LEVEL")]
+        #[arg(long, value_name = "LEVEL", add = completion::log_levels())]
         log_level: Option<String>,
     },
 }
@@ -290,7 +296,7 @@ pub async fn run(cli: Cli) -> i32 {
         };
     }
     #[cfg(not(target_os = "macos"))]
-    if cli.socket.is_none() {
+    if cli.socket.is_none() && !matches!(cli.command, CliCommand::Completion(_)) {
         eprintln!("--socket <path> is required (see --help)");
         return 2;
     }
@@ -355,6 +361,7 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
     let open = |required| connect(cli.socket.as_deref(), required, topics);
     let client;
     match cli.command {
+        CliCommand::Completion(command) => return completion::run(command).await,
         CliCommand::Doctor => return doctor::run(&cli).await,
         CliCommand::Subscription(SubscriptionCommand::Show(target)) => {
             client = open(Some(Capability::Subscriptions)).await?;
@@ -1632,6 +1639,137 @@ mod tests {
         conn.send(Frame::response(id, Outcome::ok(response)))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tab_reads_only_the_requested_catalog_and_never_uses_saved_links() {
+        use tp_contract::model::{NodeSource, SubscriptionView};
+        let dir = std::env::temp_dir().join(format!("tp-tab-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = tp_ipc::Server::bind(&dir.join("s")).await.unwrap();
+        let sub: SubscriptionView = serde_json::from_value(serde_json::json!({
+            "id": "sub-1", "profile_title": "My Network", "node_count": 1,
+            "url": "https://example.invalid/private"
+        }))
+        .unwrap();
+        let mut local = sub.clone();
+        local.id = SubscriptionId::new("local");
+        let mut subscribed = portal("b", "🇯🇵 東京");
+        subscribed.source = Some(NodeSource::Subscription { id: sub.id.clone() });
+        let manual = portal("a", "New York");
+        let nodes = vec![
+            manual.clone(),
+            subscribed,
+            portal("c", "New York"),
+            portal("d", "Bad\nname"),
+            portal("e", "--help"),
+            portal("f", "https://example.invalid/secret"),
+        ];
+        let query = |args: &[&str]| {
+            let mut words = vec![
+                "tp".into(),
+                format!("--socket={}", server.path().display()).into(),
+            ];
+            words.extend(args.iter().map(std::ffi::OsString::from));
+            tokio::task::spawn_blocking(move || completion::candidates(words).unwrap())
+        };
+        let subscriptions = || {
+            (
+                Request::ListSubscriptions,
+                Response::Subscriptions {
+                    subscriptions: vec![sub.clone(), local.clone()],
+                },
+            )
+        };
+        let portals = || {
+            (
+                Request::ListNodes { source: None },
+                Response::Nodes {
+                    nodes: nodes.clone(),
+                },
+            )
+        };
+        let cases: &[(&[&str], _, &[&str])] = &[
+            (&["connect", ""], vec![portals()], &["New York", "🇯🇵 東京"]),
+            (&["switch", "🇯🇵"], vec![portals()], &["🇯🇵 東京"]),
+            (&["portal", "show", "New "], vec![portals()], &["New York"]),
+            (
+                &["portal", "test", "--id", "a", "b"],
+                vec![portals()],
+                &["b"],
+            ),
+            (
+                &["portal", "delete", ""],
+                vec![(
+                    Request::ListNodes {
+                        source: Some(NodeSource::Manual),
+                    },
+                    Response::Nodes {
+                        nodes: vec![manual],
+                    },
+                )],
+                &["a"],
+            ),
+            (
+                &["portal", "list", "--protocol", ""],
+                vec![portals()],
+                &["vless"],
+            ),
+            (
+                &["portal", "search", "old", "--source", ""],
+                vec![portals(), subscriptions()],
+                &["Standalone", "My Network"],
+            ),
+            (
+                &["settings", "set", "--portal", "N"],
+                vec![portals()],
+                &["New York"],
+            ),
+            (
+                &["settings", "set", "--selected-node", "a"],
+                vec![portals()],
+                &["a"],
+            ),
+            (
+                &["subscription", "show", ""],
+                vec![subscriptions()],
+                &["My Network", "Local file"],
+            ),
+            (
+                &["subscription", "delete", "--id", ""],
+                vec![subscriptions()],
+                &["sub-1"],
+            ),
+            (
+                &["subscription", "refresh", ""],
+                vec![subscriptions()],
+                &["My Network"],
+            ),
+        ];
+        for (args, requests, expected) in cases {
+            let daemon = async {
+                let mut conn = handshake(&server, vec![Capability::Subscriptions]).await;
+                for (request, response) in requests {
+                    reply(&mut conn, request.clone(), response.clone()).await;
+                }
+                assert!(conn.next_frame().await.is_err());
+            };
+            let (values, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(query(args), daemon)
+            })
+            .await
+            .expect("completion stalled");
+            assert_eq!(values.unwrap(), *expected, "{args:?}");
+        }
+        // A listening daemon which never answers hello must not freeze the shell.
+        let pending = query(&["connect", "N"]);
+        let _silent = server.accept().await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

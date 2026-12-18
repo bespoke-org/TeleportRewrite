@@ -141,6 +141,14 @@ Use `tp settings set --portal "New York"` to save a name or ID without changing 
 - `tp daemon events --json` writes one compact JSON object per line. When the daemon disconnects, the CLI drains queued events and exits with an I/O error. `tp daemon logs` defaults to 50 lines. Use `--verbose` for epoch milliseconds in text logs.
 - `tp portal test` returns success once all requested measurements have results. Check each result’s `error` or `ttfb_ms` to distinguish a failed measurement from a successful one. A timeout or lost stream still fails the command.
 
+## Shell completions
+
+`tp completion generate <zsh|bash|fish>` prints a script without opening a socket. The script contains no portal or subscription data. At completion time it passes words through the cursor to `tp completion candidates` on stdin. The CLI uses its command definitions for commands, options and fixed values.
+
+For portal names, protocols and IDs the CLI reads `list_nodes`. Portal deletion only suggests standalone IDs. Subscription names and IDs come from `list_subscriptions`. Refresh and delete omit the local file. Source suggestions use both lists. Ambiguous names still require `--id` when executing a command.
+
+For a standalone daemon, put `--socket <path>` before the word being completed. A missing daemon or a lookup taking longer than 150 ms yields no live suggestions. Completion never probes a portal, contacts a provider, saves the catalog or changes a connection.
+
 ## Standalone mode
 
 Run a separate daemon with an isolated state directory. The standalone socket defaults to `/tmp/teleport.sock` when omitted. Use a short private path for parallel instances.

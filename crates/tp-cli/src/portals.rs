@@ -15,7 +15,14 @@ use crate::{
 };
 
 pub(super) async fn list(client: &Client) -> Result<Vec<NodeView>, ErrorBody> {
-    match client.request(Request::ListNodes { source: None }).await? {
+    list_from(client, None).await
+}
+
+pub(super) async fn list_from(
+    client: &Client,
+    source: Option<NodeSource>,
+) -> Result<Vec<NodeView>, ErrorBody> {
+    match client.request(Request::ListNodes { source }).await? {
         Response::Nodes { nodes } => Ok(nodes),
         _ => Err(unexpected("portal list")),
     }
@@ -122,6 +129,13 @@ pub(super) async fn status_portal(
         label,
         source,
     })
+}
+
+pub(super) async fn source_labels(client: &Client) -> Result<Vec<String>, ErrorBody> {
+    let nodes = list(client).await?;
+    let subscriptions = sources(client, &nodes).await;
+    let titles = source_names(&subscriptions);
+    Ok(nodes.iter().map(|n| source_name(n, &titles)).collect())
 }
 
 fn source_names(
