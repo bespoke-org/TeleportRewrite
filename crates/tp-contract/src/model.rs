@@ -333,8 +333,6 @@ pub struct SubscriptionView {
     pub usage: Option<SubscriptionUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<crate::error::ErrorBody>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

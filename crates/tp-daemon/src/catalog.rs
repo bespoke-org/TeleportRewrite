@@ -209,7 +209,6 @@ impl Shared {
     }
 
     /// Fetch a subscription again and replace its nodes.
-    /// Persist last_error for later inspection and report the failure to the caller immediately.
     pub(super) async fn refresh_subscription(&self, id: SubscriptionId) -> Result<(), ErrorBody> {
         if id.as_str() == "local" {
             return Err(bad_request(
@@ -226,11 +225,11 @@ impl Shared {
             .ok_or_else(|| not_found(format!("Subscription {id} does not exist")))?
             .url
             .clone();
-        let result = subs::fetch(&url).await;
+        let parsed = subs::fetch(&url).await?;
         let (node_count, warning) = self.catalog.lock().await.refresh(
             &id,
             &url,
-            result,
+            parsed,
             &self.config.subscriptions_path(),
         )?;
         self.report_skipped_profiles(warning).await;
@@ -248,7 +247,7 @@ impl Shared {
 
 /// Read the local subscription file into the catalog.
 /// On startup replace the previous local record with the current file, respecting edits and
-/// deletion. Parse failures allow startup to proceed but appear in last_error and in the log.
+/// deletion. A malformed local file must not block startup or replace other subscriptions.
 async fn load_subscription(config: &DaemonConfig, subscriptions: &mut Vec<SubscriptionRecord>) {
     subscriptions.retain(|record| record.id != "local");
     let path = &config.subscription_file;
@@ -260,25 +259,22 @@ async fn load_subscription(config: &DaemonConfig, subscriptions: &mut Vec<Subscr
     match tokio::fs::read(path).await {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
         Err(err) => {
-            record.last_error = Some(ErrorBody::new(
-                ErrorCode::Io,
-                format!("Could not read subscription file: {err}"),
-            ))
+            tracing::error!(%err, "Could not read the local subscription file");
         }
-        Ok(body) => {
-            record.fetched_at_ms = file_mtime_ms(path);
-            match tp_subs::parse(&body) {
-                Ok(parsed) => {
-                    if let Some(message) = parsed.warning {
-                        tracing::warn!("{message}");
-                    }
-                    record.announcement = parsed.announcement;
-                    record.usage = parsed.usage;
-                    record.nodes = parsed.nodes;
+        Ok(body) => match tp_subs::parse(&body) {
+            Ok(parsed) => {
+                record.fetched_at_ms = file_mtime_ms(path);
+                if let Some(message) = parsed.warning {
+                    tracing::warn!("{message}");
                 }
-                Err(error) => record.last_error = Some(error),
+                record.announcement = parsed.announcement;
+                record.usage = parsed.usage;
+                record.nodes = parsed.nodes;
             }
-        }
+            Err(error) => {
+                tracing::error!(code = %error.code, "Could not parse the local subscription file")
+            }
+        },
     }
     subscriptions.push(record);
 }

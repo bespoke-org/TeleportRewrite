@@ -50,9 +50,6 @@ pub(crate) struct SubscriptionRecord {
     /// Persist fetched nodes so the catalog is available offline after startup.
     #[serde(default)]
     pub nodes: Vec<ParsedNode>,
-    /// Most recent fetch error, cleared on success.
-    #[serde(default)]
-    pub last_error: Option<ErrorBody>,
 }
 
 impl SubscriptionRecord {
@@ -65,7 +62,6 @@ impl SubscriptionRecord {
             profile_title: parsed.profile_title,
             usage: parsed.usage,
             nodes: parsed.nodes,
-            last_error: None,
         }
     }
 }
@@ -89,7 +85,6 @@ pub(crate) fn view(record: &SubscriptionRecord) -> SubscriptionView {
         usage: record.usage.clone(),
         node_count: record.nodes.len() as u32,
         fetched_at_ms: record.fetched_at_ms,
-        last_error: record.last_error.clone(),
     }
 }
 
@@ -370,7 +365,6 @@ mod tests {
         let view = view(&one);
         assert_eq!(view.node_count, 1);
         assert_eq!(view.id.as_str(), "sub-1");
-        assert!(view.last_error.is_none());
     }
 
     /// Check the on-disk round trip and enforce mode 0600 for token-bearing data.

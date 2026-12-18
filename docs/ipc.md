@@ -80,7 +80,7 @@ The `import_nodes` reply is `{"result":"nodes_imported","ids":["n1","n2"]}`. It 
 
 The `add_subscription` reply is `{"result":"subscription_added","id":"1ac6d581-4eed-478a-983a-94b2666dd89d"}`, regardless of how many nodes it contains. The daemon generates a fresh UUID for each new subscription. Use the returned ID for refresh and deletion. Refreshing a subscription returns `ok`.
 
-Each `list_subscriptions` entry can include an optional `announcement`. Display it as untrusted plain text. The daemon prefers the final response’s `announce` header and falls back to a `#announce:` line in a plain or Base64-encoded link list or a leading Clash YAML comment. Both accept UTF-8 text or a `base64:` value. A successful refresh replaces the message or clears it if no valid notice remains. A failed refresh keeps the previous message with the saved portals.
+Each `list_subscriptions` entry can include an optional `announcement`. Display it as untrusted plain text. The daemon prefers the final response’s `announce` header and falls back to a `#announce:` line in a plain or Base64-encoded link list or a leading Clash YAML comment. Both accept UTF-8 text or a `base64:` value. A successful refresh replaces the message or clears it if no valid notice remains. A failed refresh returns the error to the caller and leaves the saved portals, metadata and last successful fetch time unchanged. The daemon ignores legacy subscription errors and drops them on the next successful write to the subscription file.
 
 The optional `profile_title` field names the subscription as a whole. The daemon reads the final response’s `profile-title` header as plain UTF-8 or `base64:` text. A successful refresh clears a missing or invalid title. Failed refreshes preserve the last valid title.
 
@@ -126,7 +126,7 @@ Use `tp settings set --portal "New York"` to save a name or ID without changing 
 
 ### JSON changes for scripts
 
-- `tp subscription list --json` omits the `url` field. Scripts that need the original field must pass `--include-urls` as well. Full URLs can contain access tokens. The CLI omits raw input snippets (`detail.raw` and `detail.head`) from command errors and saved subscription errors. Treat provider metadata and logs as private even when the URL field is absent.
+- `tp subscription list --json` omits the `url` field. Scripts that need the original field must pass `--include-urls` as well. Full URLs can contain access tokens. Subscription listings omit `last_error`, including when the daemon still sends it. The CLI omits raw input snippets (`detail.raw` and `detail.head`) from command errors. Treat provider metadata and logs as private even when the URL field is absent.
 - `tp subscription refresh --json <id>` and `tp settings set --json …` now return `{"result":"ok"}` on success. If already disconnected, `tp disconnect --json` returns the current connection snapshot and sends no disconnect request.
 - `tp daemon events --json` writes one compact JSON object per line. When the daemon disconnects, the CLI drains queued events and exits with an I/O error. `tp daemon logs` defaults to 50 lines. Use `--verbose` for epoch milliseconds in text logs.
 - `tp portal test` returns success once all requested measurements have results. Check each result’s `error` or `ttfb_ms` to distinguish a failed measurement from a successful one. A timeout or lost stream still fails the command.

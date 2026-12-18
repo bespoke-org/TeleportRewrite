@@ -281,20 +281,7 @@ pub(super) fn subscription_list(
             clean(sub.id.as_str()),
         ]);
     }
-    let mut text = table(&rows, columns);
-    for sub in subscriptions {
-        if let Some(error) = &sub.last_error {
-            writeln!(
-                text,
-                "  {} ({}): {}",
-                subscription_name(sub),
-                clean(sub.id.as_str()),
-                clean(&error.message)
-            )
-            .unwrap();
-        }
-    }
-    text
+    table(&rows, columns)
 }
 
 pub(super) fn probe_results(

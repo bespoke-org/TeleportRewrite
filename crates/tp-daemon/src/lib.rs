@@ -185,18 +185,6 @@ impl Daemon {
 
         let catalog = catalog::load(&config).await;
         let node_count = catalog.unique_nodes().count();
-        let broken: Vec<_> = catalog
-            .subscriptions()
-            .iter()
-            .filter_map(|record| {
-                let error = record.last_error.as_ref()?;
-                Some(format!(
-                    "Subscription {} has an error: {}",
-                    subs::redact_url(&record.url),
-                    error.message
-                ))
-            })
-            .collect();
         let shared = Arc::new(Shared {
             _state_dir_lock: directory,
             config,
@@ -215,9 +203,6 @@ impl Daemon {
                 format!("Daemon initialized with {node_count} nodes"),
             )
             .await;
-        for line in broken {
-            shared.log_daemon(LogLevel::Error, line).await;
-        }
         Ok(Daemon { shared, tun })
     }
 

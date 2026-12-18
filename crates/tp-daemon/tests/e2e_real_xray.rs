@@ -1539,10 +1539,6 @@ async fn remote_subscription_add_list_and_refresh() {
         fetched_at_ms > 1_700_000_000_000,
         "fetched_at_ms must be a real timestamp: {fetched_at_ms}"
     );
-    assert!(
-        remote.last_error.is_none(),
-        "successful fetch must clear errors: {remote:?}"
-    );
 
     // Fetched nodes must enter the catalog under their subscription for grouping in the UI.
     let nodes = list_nodes(&harness.client).await;
@@ -1589,10 +1585,6 @@ async fn remote_subscription_add_list_and_refresh() {
     assert!(
         remote.fetched_at_ms.is_some(),
         "successful refresh must update fetched_at_ms: {remote:?}"
-    );
-    assert!(
-        remote.last_error.is_none(),
-        "successful refresh must clear the last error: {remote:?}"
     );
 
     // 3. File-backed subscriptions cannot be refreshed remotely.
@@ -1676,7 +1668,6 @@ async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
     assert_eq!(refreshed[0].id, selected);
     let view = &list_subscriptions(client).await[0];
     assert_eq!(view.node_count, 2);
-    assert!(view.last_error.is_none());
     let Response::Logs { logs } = client
         .request(Request::TailLogs { lines: 20 })
         .await
@@ -1754,6 +1745,7 @@ async fn provider_metadata_follows_the_last_successful_subscription() {
     });
     let harness = ControlHarness::start("metadata", None).await;
     let id = add_subscription(&harness.client, &format!("http://{origin}/sub")).await;
+    let path = harness.dir.join("subscriptions.json");
     for (index, (notice, usage, title, failed)) in [
         (Some("Tonight"), Some(&initial), Some("North"), false),
         (Some("Tomorrow"), Some(&refreshed), Some("South"), false),
@@ -1766,6 +1758,8 @@ async fn provider_metadata_follows_the_last_successful_subscription() {
     .into_iter()
     .enumerate()
     {
+        let previous = std::fs::read(&path).unwrap();
+        let before = list_subscriptions(&harness.client).await;
         if index > 0 {
             let result = harness
                 .client
@@ -1779,11 +1773,20 @@ async fn provider_metadata_follows_the_last_successful_subscription() {
         assert_eq!(views[0].announcement.as_deref(), notice, "step {index}");
         assert_eq!(views[0].profile_title.as_deref(), title, "step {index}");
         assert_eq!(views[0].usage.as_ref(), usage, "step {index}");
-        assert_eq!(views[0].last_error.is_some(), failed);
         assert_eq!(views[0].node_count, 1);
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(harness.dir.join("subscriptions.json")).unwrap())
-                .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        if failed {
+            assert_eq!(
+                views, before,
+                "failed refresh changed subscription metadata"
+            );
+            assert!(
+                bytes == previous,
+                "failed refresh rewrote the cached subscription"
+            );
+        }
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(saved[0].get("last_error").is_none());
         assert_eq!(saved[0]["announcement"].as_str(), notice);
         assert_eq!(saved[0]["profile_title"].as_str(), title);
         assert_eq!(saved[0]["usage"], serde_json::json!(usage));
@@ -1840,6 +1843,41 @@ async fn remote_subscription_failure_never_leaks_the_url() {
         "failed fetch must not persist a subscription record"
     );
 
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_subscription_errors_are_ignored_and_dropped_on_save() {
+    let dir = temp_dir("subs-legacy-error");
+    let path = dir.join("subscriptions.json");
+    let saved = json!([{
+        "id": "old", "url": "https://example.invalid/sub", "fetched_at_ms": 123,
+        "last_error": {"code": "io", "message": "stale failure"}
+    }]);
+    std::fs::write(&path, saved.to_string()).unwrap();
+    let harness = ControlHarness::start_in(dir).await;
+    let client = &harness.client;
+    let views = list_subscriptions(client).await;
+    assert_eq!(views[0].fetched_at_ms, Some(123));
+    let Response::Logs { logs } = client
+        .request(Request::TailLogs { lines: 50 })
+        .await
+        .unwrap()
+    else {
+        panic!("expected logs")
+    };
+    assert!(!logs
+        .iter()
+        .any(|line| line.message.contains("stale failure")));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved.to_string());
+
+    let (origin, _) = start_subscription_server("trojan://fake@node.example:443#Portal".into());
+    add_subscription(client, &format!("http://{origin}/sub")).await;
+    let records: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(records[0]["id"], "old");
+    assert_eq!(records[0]["fetched_at_ms"], 123);
+    assert!(records[0].get("last_error").is_none());
     harness.shutdown().await;
 }
 

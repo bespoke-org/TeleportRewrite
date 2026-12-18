@@ -650,12 +650,11 @@ fn subscription_json(
     include_urls: bool,
 ) -> Result<serde_json::Value, ErrorBody> {
     let mut list = serde_json::to_value(subscriptions).map_err(|e| internal(e.to_string()))?;
-    for sub in list
-        .as_array_mut()
-        .ok_or_else(|| internal("Expected a subscription list"))?
-    {
-        strip_input(sub.pointer_mut("/last_error/detail"));
-        if !include_urls {
+    if !include_urls {
+        for sub in list
+            .as_array_mut()
+            .ok_or_else(|| internal("Expected a subscription list"))?
+        {
             sub.as_object_mut()
                 .ok_or_else(|| internal("Expected subscription fields"))?
                 .remove("url");
@@ -1382,26 +1381,18 @@ mod tests {
     fn table_handles_unicode_and_keeps_source_urls_out_of_text() {
         use tp_contract::model::{NodeSource, SubscriptionView};
         use unicode_width::UnicodeWidthStr;
-        let sub = SubscriptionView {
-            id: SubscriptionId::new("remote"),
-            url: "https://user:secret@example.invalid/feed?token=secret".into(),
-            node_count: 1,
-            fetched_at_ms: None,
-            last_error: Some(
-                bad_request("Malformed entry").with_detail(serde_json::json!({
-                    "raw": "secret link", "head": "secret header", "line": 1
-                })),
-            ),
-            announcement: None,
-            profile_title: None,
-            usage: None,
-        };
+        // An older daemon can still send the obsolete error field.
+        let sub: SubscriptionView = serde_json::from_value(serde_json::json!({
+            "id": "remote", "url": "https://user:secret@example.invalid/feed?token=secret",
+            "node_count": 1, "last_error": {"code": "io", "message": "stale failure"}
+        }))
+        .unwrap();
         let subscriptions = std::slice::from_ref(&sub);
         let safe = subscription_json(subscriptions, false).unwrap();
         assert_eq!(safe[0]["id"], "remote");
         for include_urls in [false, true] {
             let item = &subscription_json(subscriptions, include_urls).unwrap()[0];
-            assert_eq!(item["last_error"]["detail"], serde_json::json!({"line": 1}));
+            assert!(item.get("last_error").is_none());
         }
         assert!(safe[0].get("url").is_none() && !safe.to_string().contains("secret"));
         assert_eq!(
@@ -1410,6 +1401,7 @@ mod tests {
         );
         let list = output::subscription_list(subscriptions, 0, 80);
         assert!(list.contains("example.invalid") && !list.contains("secret"));
+        assert!(!list.contains("stale failure"));
         let mut nodes = [
             portal("a", "東京"),
             portal("b", "Paris\n\x1b"),
