@@ -53,17 +53,23 @@ fn bytes(count: u64) -> String {
     format!("{value:.2} {unit}")
 }
 
+// Terminal-safe names can collide with literal replacement characters.
+pub(super) fn matches_label(node: &NodeView, value: &str) -> bool {
+    node.name == value || (value.contains('�') && clean(&node.name) == value)
+}
+
 pub(super) fn label(nodes: &[NodeView], id: &NodeId) -> String {
     let Some(node) = nodes.iter().find(|n| n.id == *id) else {
         return clean(id.as_str());
     };
+    let name = clean(&node.name);
     if nodes
         .iter()
-        .any(|other| other.id != *id && other.name == node.name)
+        .any(|other| other.id != *id && matches_label(other, &name))
     {
-        format!("{} ({})", clean(&node.name), clean(&node.endpoint))
+        format!("{name} ({})", clean(&node.endpoint))
     } else {
-        clean(&node.name)
+        name
     }
 }
 

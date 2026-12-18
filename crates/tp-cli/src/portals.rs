@@ -39,13 +39,17 @@ pub(super) async fn settings(client: &Client) -> Result<SettingsView, ErrorBody>
 pub(super) fn resolve(nodes: &[NodeView], value: &str) -> Result<NodeId, ErrorBody> {
     let matches: Vec<_> = nodes
         .iter()
-        .filter(|node| node.name == value || node.id.as_str() == value)
+        .filter(|node| node.id.as_str() == value || output::matches_label(node, value))
         .collect();
     match matches.as_slice() {
         [] => Err(not_found(format!(
             "No portal matches {value:?}. Run `tp portal list` to see available portals."
         ))),
-        [node] => Ok(node.id.clone()),
+        [node] if node.name == value || node.id.as_str() == value => Ok(node.id.clone()),
+        [node] => Err(conflict(format!(
+            "The displayed name contains replacement characters. Use --id {}.",
+            clean(node.id.as_str())
+        ))),
         _ => {
             let mut message = format!("Multiple portals match {value:?}. Choose one with --id:");
             for node in matches {

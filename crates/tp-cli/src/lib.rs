@@ -1072,6 +1072,19 @@ mod tests {
     }
 
     #[test]
+    fn copied_names_cannot_silently_select_a_different_portal() {
+        let nodes = [portal("a", "West\n1"), portal("b", "West�1")];
+        for list in [&nodes[..1], &nodes[..]] {
+            let error = portals::resolve(list, "West�1").unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert!(error.message.contains("--id"));
+        }
+        for node in &nodes {
+            assert!(output::label(&nodes, &node.id).contains(&node.endpoint));
+        }
+    }
+
+    #[test]
     fn status_separates_saved_portals_from_sessions_and_recovery() {
         use tp_contract::model::{ConnectPhase, StatsView};
         let mut node = portal("abc", "Berlin");
