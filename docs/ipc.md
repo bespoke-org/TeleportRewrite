@@ -20,7 +20,7 @@ Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-
 4. For `connect`, `switch_node` and `disconnect`, an `accepted` reply starts the wait for completion. Swift sends commands on separate connections, so the matching state can arrive first. Confirm the desired node and TUN mode for connect and switch.
 5. After losing the observation socket, reconnect, subscribe and fetch a fresh snapshot. Never replay a command merely because its reply was lost.
 
-The CLI subscribes to `state` and `notice` for connection changes, to `probe` for `tp portal test`, and to all topics for `tp events`. Other commands skip subscription. Every Rust client reserves room for a recovered snapshot plus the daemon’s full backlog because subscriptions can change after the handshake.
+The CLI subscribes to `state` and `notice` for connection changes, to `probe` for `tp portal test`, and to all topics for `tp daemon events`. Other commands skip subscription. Every Rust client reserves room for a recovered snapshot plus the daemon’s full backlog because subscriptions can change after the handshake.
 
 The daemon assigns sequence numbers after filtering events for each client. Overflow in the shared buffer therefore leaves no sequence gap. If a subscriber to `state` missed the latest connection state, the daemon sends that snapshot before the retained events. All retained events keep their original order. Earlier lost transitions, logs, notices and probe results cannot be replayed.
 
@@ -94,7 +94,7 @@ Use `delete_node` with `node_id` for manual imports and `delete_subscription` wi
 
 ## CLI command changes
 
-The CLI now groups portal, subscription and settings commands. Update scripts to use the new names. The old names have no aliases. The IPC operations, JSON field names and exit codes are unchanged.
+The CLI now groups portal, subscription, settings and daemon commands. Update scripts to use the new names. The old names have no aliases. The IPC operations, JSON field names and exit codes are unchanged.
 
 | Previous command | Current command |
 | --- | --- |
@@ -108,14 +108,15 @@ The CLI now groups portal, subscription and settings commands. Update scripts to
 | `tp delete-subscription <id>` | `tp subscription delete <id>` |
 | `tp get-settings` | `tp settings get` |
 | `tp patch-settings` | `tp settings set` |
-| `tp hello` | `tp info` |
-| `tp tail-logs <lines>` | `tp logs <lines>` |
+| `tp hello` or `tp info` | `tp daemon info` |
+| `tp tail-logs <lines>` or `tp logs <lines>` | `tp daemon logs <lines>` |
+| `tp events` | `tp daemon events` |
 
 Both `add` commands accept `-` to read from stdin. Text output shows subscription titles or hostnames. Keep `tp --json subscription list` private because it includes full URLs.
 
 `tp connect`, `tp switch` and `tp portal test` accept case-sensitive portal names or IDs. If a name matches multiple portals or another portal’s ID, the CLI lists the candidates and stops. Pass `--id` to select by ID only. For example, `tp portal test --id <id1> <id2>` tests two specific portals. Deletion still takes a standalone portal ID. Connecting without an argument reads the saved ID from `get_settings`. Only the connected state confirms an active connection.
 
-Human-readable output has changed. Use `tp portal list --verbose` for endpoints and IDs, `tp status --verbose` for connection details and `tp info --verbose` for daemon capabilities. Scripts can read IDs from `tp --json portal list` and pass them to `tp connect --id <id>`. JSON listings retain the original catalog fields. The text table gets latency from `cached_probes` when available. A dash means no sample is available and `Failed` means the last measurement failed.
+Human-readable output has changed. Use `tp portal list --verbose` for endpoints and IDs, `tp status --verbose` for connection details and `tp daemon info --verbose` for daemon capabilities. Scripts can read IDs from `tp --json portal list` and pass them to `tp connect --id <id>`. JSON listings retain the original catalog fields. The text table gets latency from `cached_probes` when available. A dash means no sample is available and `Failed` means the last measurement failed.
 
 ## Standalone mode
 

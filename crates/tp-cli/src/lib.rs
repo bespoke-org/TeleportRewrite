@@ -92,6 +92,13 @@ pub enum CliCommand {
     /// Read or update settings.
     #[command(subcommand)]
     Settings(SettingsCommand),
+    /// Inspect the background service.
+    #[command(subcommand)]
+    Daemon(DaemonCommand),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DaemonCommand {
     /// Show daemon version and uptime. Use --verbose for capabilities and process details.
     Info,
     /// Read the last N log lines.
@@ -200,7 +207,7 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
             &[Topic::State, Topic::Notice]
         }
         CliCommand::Portal(PortalCommand::Test { .. }) => &[Topic::Probe],
-        CliCommand::Events => &ALL_TOPICS,
+        CliCommand::Daemon(DaemonCommand::Events) => &ALL_TOPICS,
         _ => &[],
     };
     let open = |required| connect(cli.socket.as_deref(), required, topics);
@@ -295,7 +302,7 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
                 println!("New portals added: {}", ids.len());
             }
         }
-        CliCommand::Info => {
+        CliCommand::Daemon(DaemonCommand::Info) => {
             client = open(None).await?;
             let hello = client.hello();
             if cli.json {
@@ -425,7 +432,7 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
                 }
             }
         }
-        CliCommand::Events => {
+        CliCommand::Daemon(DaemonCommand::Events) => {
             client = open(None).await?;
             let mut events = client.events();
             loop {
@@ -449,11 +456,11 @@ async fn execute(cli: Cli) -> Result<(), ErrorBody> {
                 }
             }
         }
-        CliCommand::Logs { lines } => {
+        CliCommand::Daemon(DaemonCommand::Logs { lines }) => {
             client = open(None).await?;
             let logs = match client.request(Request::TailLogs { lines }).await? {
                 Response::Logs { logs } => logs,
-                _ => return Err(unexpected("logs")),
+                _ => return Err(unexpected("daemon logs")),
             };
             if cli.json {
                 print_json(&logs)?;
@@ -850,13 +857,13 @@ mod tests {
 
     #[test]
     fn every_documented_subcommand_parses() {
-        parse(&["tp", "info"]);
+        parse(&["tp", "daemon", "info"]);
+        parse(&["tp", "daemon", "events"]);
+        parse(&["tp", "daemon", "logs", "50"]);
         parse(&["tp", "status"]);
         parse(&["tp", "connect", "node-1"]);
         parse(&["tp", "disconnect"]);
         parse(&["tp", "switch", "node-2"]);
-        parse(&["tp", "events"]);
-        parse(&["tp", "logs", "50"]);
         parse(&["tp", "settings", "get"]);
         parse(&["tp", "settings", "set", "--log-level", "debug"]);
         parse(&["tp", "subscription", "list"]);
@@ -869,6 +876,23 @@ mod tests {
         parse(&["tp", "portal", "add", "-"]);
         parse(&["tp", "portal", "delete", "node-1"]);
         parse(&["tp", "portal", "test", "a", "b"]);
+    }
+
+    #[test]
+    fn diagnostics_require_the_daemon_group() {
+        for args in [
+            &["tp", "info"][..],
+            &["tp", "events"],
+            &["tp", "logs", "50"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        let cli = parse(&["tp", "daemon", "--json", "logs", "50"]);
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            CliCommand::Daemon(DaemonCommand::Logs { lines: 50 })
+        ));
     }
 
     #[test]

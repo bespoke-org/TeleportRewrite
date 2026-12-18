@@ -41,7 +41,7 @@ cli +args:
 # Read recent daemon log lines.
 [group('Diagnostics')]
 logs lines="100":
-    @just cli logs "$1"
+    @just cli daemon logs "$1"
 
 # Run Rust, Swift and integration tests without Xray.
 [group('Quality')]
