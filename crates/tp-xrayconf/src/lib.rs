@@ -122,7 +122,11 @@ fn finish_session(
                 .with_detail(json!({ "api_listen": api })),
         );
     }
-    let tag = if tun.is_some() { TUN_TAG } else { SOCKS_TAG };
+    let (tag, sources): (_, &[&str]) = if tun.is_some() {
+        (TUN_TAG, &[TUN_TAG, DNS_UPSTREAM])
+    } else {
+        (SOCKS_TAG, &[SOCKS_TAG])
+    };
     inbound["tag"] = json!(tag);
     if let Some(sniffing) = &selected.sniffing {
         inbound["sniffing"] = sniffing.clone();
@@ -142,7 +146,7 @@ fn finish_session(
     let mut outbounds = Vec::new();
     let api_rule = json!({"type":"field", "inboundTag":[API_TAG], "outboundTag":API_TAG});
     let mut rules = vec![api_rule];
-    let mut route = add_portal(&mut root, &mut outbounds, selected, tag)?;
+    let route = add_portal(&mut root, &mut outbounds, selected, sources)?;
     let mut direct = json!({"tag":DIRECT_TAG, "protocol":"freedom", "settings":{}});
     if let Some(tun) = tun {
         socket_options(&mut direct)?["interface"] = json!(tun.physical_interface);
@@ -153,24 +157,10 @@ fn finish_session(
             for proxy in &mut outbounds {
                 socket_options(proxy)?["domainStrategy"] = json!("ForceIP");
             }
-            // Xray strips the final dot and folds case before looking up static hosts.
-            // A missed pin would ask the tunnel to resolve its own endpoint.
-            let mut hosts = BTreeMap::new();
-            for (host, ips) in &tun.proxy_dns {
-                let name = host.strip_suffix('.').unwrap_or(host).to_lowercase();
-                if hosts
-                    .insert(format!("full:{name}"), ips)
-                    .is_some_and(|old| old != ips)
-                {
-                    return Err(bad_request(
-                        "Conflicting addresses for the same proxy hostname",
-                    ));
-                }
-            }
-            dns["hosts"] = json!(hosts);
+            dns["hosts"] = pinned_hosts(&tun.proxy_dns)?;
         }
         root.insert("dns".into(), dns);
-        let (handler, relay) = dns_tags(&root, &outbounds)?;
+        let (handler, relay) = dns_tags(&selected.outbound, &outbounds)?;
 
         // Match only the resolver installed by the helper. Xray's own queries and relayed
         // records enter under a different tag and share the portal's node or balancer.
@@ -178,7 +168,6 @@ fn finish_session(
             "type":"field", "inboundTag":[TUN_TAG], "ip":[server], "port":53,
             "network":"tcp,udp", "outboundTag":handler
         }));
-        route["inboundTag"] = json!([TUN_TAG, DNS_UPSTREAM]);
 
         // Xray's DNS outbound returns empty answers for non-address records by default.
         // Its "direct" action forwards the original query via the dialer, so send that
@@ -200,13 +189,31 @@ fn finish_session(
     serialize(root)
 }
 
+fn pinned_hosts(pins: &BTreeMap<String, Vec<IpAddr>>) -> Result<Value, ErrorBody> {
+    // Xray strips the final dot and folds case before looking up static hosts.
+    // A missed pin would ask the tunnel to resolve its own endpoint.
+    let mut hosts = BTreeMap::new();
+    for (host, ips) in pins {
+        let name = host.strip_suffix('.').unwrap_or(host).to_lowercase();
+        if hosts
+            .insert(format!("full:{name}"), ips)
+            .is_some_and(|old| old != ips)
+        {
+            return Err(bad_request(
+                "Conflicting addresses for the same proxy hostname",
+            ));
+        }
+    }
+    Ok(json!(hosts))
+}
+
 // A balancer or health check can select any outbound by prefix. Pick an initial
 // absent from both the runtime selectors and member tags, including fallback members.
-fn dns_tags(root: &Map<String, Value>, outbounds: &[Value]) -> Result<(String, String), ErrorBody> {
+fn dns_tags(profile: &Value, outbounds: &[Value]) -> Result<(String, String), ErrorBody> {
     let selectors = [
-        root.get("routing").map(|r| &r["balancers"][0]["selector"]),
-        root.get("observatory").map(|o| &o["subjectSelector"]),
-        root.get("burstObservatory").map(|o| &o["subjectSelector"]),
+        profile.pointer("/routing/balancers/0/selector"),
+        profile.pointer("/observatory/subjectSelector"),
+        profile.pointer("/burstObservatory/subjectSelector"),
     ];
     let used: BTreeSet<_> = selectors
         .into_iter()
@@ -228,9 +235,9 @@ fn add_portal(
     root: &mut Map<String, Value>,
     outbounds: &mut Vec<Value>,
     spec: &OutboundSpec,
-    inbound: &str,
+    inbound_tags: &[&str],
 ) -> Result<Value, ErrorBody> {
-    let mut rule = json!({"type":"field","inboundTag":[inbound]});
+    let mut rule = json!({"type":"field","inboundTag":inbound_tags});
     if spec.is_group() {
         let profile = &spec.outbound;
         let members = profile["outbounds"]
@@ -325,7 +332,7 @@ pub fn generate_probe(
             "protocol": "socks",
             "settings": { "auth": "noauth", "udp": false, "userLevel": 0 }
         }));
-        rules.push(add_portal(&mut root, &mut rendered, spec, &inbound_tag)?);
+        rules.push(add_portal(&mut root, &mut rendered, spec, &[&inbound_tag])?);
     }
     if let Some(interface) = interface {
         for outbound in &mut rendered {
@@ -769,7 +776,7 @@ mod tests {
             "sockopt": {"tcpFastOpen": false}
         });
         input.proxy_dns.insert(
-            "a.example.com".into(),
+            "A.Example.COM.".into(),
             vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()],
         );
         let config = tun_config(&input);
@@ -786,15 +793,31 @@ mod tests {
     }
 
     #[test]
+    fn aliases_must_pin_the_same_addresses() {
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let mut pins = BTreeMap::from([
+            ("Server.test.".into(), vec![ip]),
+            ("server.test".into(), vec![ip]),
+        ]);
+        assert_eq!(
+            pinned_hosts(&pins).unwrap(),
+            json!({"full:server.test":[ip]})
+        );
+        pins.insert("server.test".into(), vec![[192, 0, 2, 2].into()]);
+        assert!(pinned_hosts(&pins).is_err());
+    }
+
+    #[test]
     fn tunnel_dns_never_becomes_a_group_member_or_probe_target() {
-        let mut selectors = vec!["pool-".to_owned(), "dns".to_owned()];
-        selectors.extend(('a'..='z').chain('0'..='9').map(|c| format!("{c}-")));
+        let member = |tag: &str| {
+            json!({"tag":tag,"protocol":"trojan","settings":{"servers":[
+            {"address":"192.0.2.1","port":443,"password":"test"}]}})
+        };
         let profile = json!({
-            "outbounds":[{"tag":"pool-1","protocol":"trojan","settings":{"servers":[
-                {"address":"192.0.2.1","port":443,"password":"test"}]}}],
-            "routing":{"balancers":[{"tag":"auto","selector":selectors}],
+            "outbounds":[member("pool-1"), member("c-dns-out")],
+            "routing":{"balancers":[{"tag":"auto","selector":["pool-","a-"],"fallbackTag":"c-dns-out"}],
                 "rules":[{"network":"tcp,udp","balancerTag":"auto"}]},
-            "observatory":{"subjectSelector":["pool-","A"],"probeURL":"https://probe.test/"}
+            "observatory":{"subjectSelector":["pool-","b-"],"probeURL":"https://probe.test/"}
         });
         let node = tp_subs::parse(profile.to_string()).unwrap().nodes.remove(0);
         let config = tun_config(&tun_inputs(OutboundSpec {
@@ -806,7 +829,8 @@ mod tests {
         let relay = outbound(&config, "loopback");
         for outbound in [handler, relay] {
             let tag = outbound["tag"].as_str().unwrap();
-            assert!(!tag.starts_with('A') && !selectors.iter().any(|s| tag.starts_with(s)));
+            assert!(!tag.starts_with("a-") && !tag.starts_with("b-"));
+            assert_ne!(tag, "c-dns-out");
         }
         assert_eq!(config["routing"]["rules"][1]["outboundTag"], handler["tag"]);
         assert_eq!(

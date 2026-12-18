@@ -224,9 +224,12 @@ sys.exit(1)
             panic!("expected TunUp")
         };
         assert_eq!(args.physical, uplink.routers());
+        assert_eq!(args.dns_servers.len(), 1);
+        let dns_route = format!("{}/32", args.dns_servers[0]);
+        assert!(!args.bypass_routes.contains(&dns_route));
         assert_eq!(
             args.default_routes,
-            ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]
+            ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1", &dns_route]
         );
         assert_eq!(
             args.addresses,
@@ -235,10 +238,6 @@ sys.exit(1)
         let config: serde_json::Value =
             serde_json::from_slice(&std::fs::read(self.config.active_config_path()).unwrap())
                 .unwrap();
-        assert_eq!(args.dns_servers.len(), 1);
-        assert!(!args
-            .bypass_routes
-            .contains(&format!("{}/32", args.dns_servers[0])));
         assert_eq!(
             config["dns"]["servers"],
             serde_json::json!(args.dns_servers)

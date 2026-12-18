@@ -2230,15 +2230,15 @@ async fn tunnel_dns_through_vless() {
         bytes.extend([0, kind, 0, 1]);
         bytes
     };
-    let answer = |request: &[u8], question: &[u8], data: &[u8]| {
+    let answer = |request: &[u8], question: &[u8], data: Option<&[u8]>| {
         // Preserve the upstream transaction ID, skipping any EDNS options.
         assert_eq!(&request[12..question.len()], &question[12..]);
         let mut reply = request[..2].to_vec();
-        if data.is_empty() {
+        let Some(data) = data else {
             reply.extend(b"\x81\x82\0\x01\0\0\0\0\0\0"); // SERVFAIL
             reply.extend(&question[12..]);
             return reply;
-        }
+        };
         reply.extend(b"\x81\x80\0\x01\0\x01\0\0\0\0");
         reply.extend(&question[12..]);
         reply.extend([0xc0, 12]); // Compressed pointer to the name in the question.
@@ -2253,28 +2253,26 @@ async fn tunnel_dns_through_vless() {
     let https = &[0, 1, 0][..];
     tokio::time::timeout(CONNECT_DEADLINE, async {
         let mut buf = [0; 512];
-        for (kind, data) in [(1, ipv4), (28, ipv6), (16, b"\x02ok")] {
-            let question = query(b"shop", kind, kind);
+        for (kind, name, data) in [
+            (1, &b"shop"[..], Some(ipv4)),
+            (28, b"shop", Some(ipv6)),
+            (16, b"shop", Some(&b"\x02ok"[..])),
+            (1, b"failure", None),
+        ] {
+            let question = query(name, kind, if data.is_none() { 99 } else { kind });
             socket.send_to(&question, address).await.unwrap();
             let (n, peer) = udp.recv_from(&mut buf).await.unwrap();
-            udp.send_to(&answer(&buf[..n], &question, data), peer)
-                .await
-                .unwrap();
+            let reply = answer(&buf[..n], &question, data);
+            udp.send_to(&reply, peer).await.unwrap();
             let n = socket.recv(&mut buf).await.unwrap();
+            assert!(n >= 12);
             assert_eq!(&buf[..2], &question[..2]);
-            assert!(buf[..n].ends_with(data));
+            match data {
+                None => assert_eq!(buf[3] & 15, 2),                    // SERVFAIL
+                Some(_) if kind == 16 => assert_eq!(&buf[..n], reply), // TXT
+                Some(data) => assert!(buf[..n].ends_with(data)),
+            }
         }
-        // A fresh name must report the upstream failure, without a successful fallback.
-        let failed = query(b"failure", 1, 99);
-        socket.send_to(&failed, address).await.unwrap();
-        let (n, peer) = udp.recv_from(&mut buf).await.unwrap();
-        udp.send_to(&answer(&buf[..n], &failed, &[]), peer)
-            .await
-            .unwrap();
-        let n = socket.recv(&mut buf).await.unwrap();
-        assert!(n >= 12);
-        assert_eq!(&buf[..2], &failed[..2]);
-        assert_eq!(buf[3] & 15, 2);
 
         // Repeating the A and AAAA lookups over TCP must hit the cache without another upstream answer.
         let mut stream = TcpStream::connect(address).await.unwrap();
@@ -2287,14 +2285,18 @@ async fn tunnel_dns_through_vless() {
                 let n = upstream.read_u16().await.unwrap() as usize;
                 upstream.read_exact(&mut buf[..n]).await.unwrap();
                 assert_eq!(&buf[..n], question);
-                let reply = answer(&buf[..n], &question, data);
+                let reply = answer(&buf[..n], &question, Some(data));
                 upstream.write_u16(reply.len() as u16).await.unwrap();
                 upstream.write_all(&reply).await.unwrap();
             }
             let n = stream.read_u16().await.unwrap() as usize;
             stream.read_exact(&mut buf[..n]).await.unwrap();
             assert_eq!(&buf[..2], &question[..2]);
-            assert!(buf[..n].ends_with(data));
+            if kind == 65 {
+                assert_eq!(&buf[..n], answer(&question, &question, Some(https)));
+            } else {
+                assert!(buf[..n].ends_with(data));
+            }
         }
     })
     .await

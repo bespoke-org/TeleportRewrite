@@ -240,7 +240,14 @@ fn group(profile: &Value) -> Option<ParsedNode> {
         {
             return None;
         }
-        let endpoint = member_endpoint(outbound, &protocol)?;
+        if forbidden_dial_options(outbound) {
+            return None;
+        }
+        let (host, port) = dial_endpoint(outbound, &protocol)?;
+        let endpoint = endpoint_of(host, port);
+        if !valid_label(&endpoint) {
+            return None;
+        }
         // Xray defaults to its first outbound when no fallback is configured.
         if matches || name == fallback || (fallback.is_empty() && members.is_empty()) {
             selected |= matches;
@@ -320,11 +327,10 @@ fn add_observer(
 
 // A member must have one independent dial destination. Xray accepts alternate key
 // casing and gives a flat settings.address precedence over vnext/servers.
-fn member_endpoint(member: &Value, protocol: &str) -> Option<String> {
+fn dial_endpoint<'a>(member: &'a Value, protocol: &str) -> Option<(&'a str, u16)> {
     let settings = &member["settings"];
     if !canonical_keys(member, &["tag", "protocol", "settings", "streamSettings"])
         || !canonical_keys(settings, &["address", "port", "vnext", "servers"])
-        || forbidden_dial_options(member)
     {
         return None;
     }
@@ -341,9 +347,7 @@ fn member_endpoint(member: &Value, protocol: &str) -> Option<String> {
             return None;
         }
     }
-    let (host, port) = endpoint_from_settings(member, protocol).ok()?;
-    let endpoint = endpoint_of(host, port);
-    valid_label(&endpoint).then_some(endpoint)
+    endpoint_from_settings(member, protocol).ok()
 }
 
 fn forbidden_dial_options(value: &Value) -> bool {
@@ -360,10 +364,10 @@ fn forbidden_dial_options(value: &Value) -> bool {
     })
 }
 
-/// Resolve a group member using the same endpoint rules as subscription import.
+/// Return the unique host that a tunnel can pin before switching DNS.
 pub fn member_host(member: &Value) -> Option<&str> {
     let protocol = member["protocol"].as_str()?.to_ascii_lowercase();
-    let (host, _) = endpoint_from_settings(member, &protocol).ok()?;
+    let (host, _) = dial_endpoint(member, &protocol)?;
     Some(host.trim_matches(['[', ']']))
 }
 
