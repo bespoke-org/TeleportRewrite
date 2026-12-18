@@ -672,11 +672,14 @@ async fn subscription_confirmation(client: &Client, action: &str, id: &Subscript
         {
             return None;
         }
-        portals::subscriptions(client)
+        // A legacy catalog can have multiple rows for one ID. Only the daemon knows which changed.
+        let mut matches = portals::subscriptions(client)
             .await
             .ok()?
             .into_iter()
-            .find(|sub| sub.id == *id)
+            .filter(|sub| sub.id == *id);
+        let sub = matches.next()?;
+        matches.next().is_none().then_some(sub)
     };
     if let Ok(Some(sub)) = tokio::time::timeout(LABEL_TIMEOUT, lookup).await {
         let unit = if sub.node_count == 1 {
