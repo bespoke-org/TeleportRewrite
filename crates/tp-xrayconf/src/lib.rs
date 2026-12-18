@@ -43,6 +43,7 @@ pub const API_TAG: &str = "api";
 pub const DIRECT_TAG: &str = "direct";
 /// TUN inbound tag used by backend-3 to filter statistics.
 pub const TUN_TAG: &str = "tun-in";
+const DNS_UPSTREAM: &str = "dns-upstream";
 
 /// Minimum MTU. Smaller values, such as 576, can fragment handshakes and make transfers fail after
 /// connection. u16 supplies the upper bound of 65535.
@@ -89,7 +90,7 @@ pub struct TunConfigInputs {
     /// utun gateway: the host portion of `addresses[0]`, for example 198.18.0.1.
     pub gateway: String,
     pub mtu: u16,
-    /// Tunnel DNS sentinel, for example 198.18.0.2. Omit dns when empty.
+    /// System DNS destination and upstream resolver. Empty disables interception.
     pub dns_server_addr: String,
     /// Physical interface name, for example en0. Bind outgoing sockets to it to prevent route loops.
     pub physical_interface: String,
@@ -140,7 +141,8 @@ fn finish_session(
     );
     let mut outbounds = Vec::new();
     let api_rule = json!({"type":"field", "inboundTag":[API_TAG], "outboundTag":API_TAG});
-    let route = add_portal(&mut root, &mut outbounds, selected, tag)?;
+    let mut rules = vec![api_rule];
+    let mut route = add_portal(&mut root, &mut outbounds, selected, tag)?;
     let mut direct = json!({"tag":DIRECT_TAG, "protocol":"freedom", "settings":{}});
     if let Some(tun) = tun {
         socket_options(&mut direct)?["interface"] = json!(tun.physical_interface);
@@ -158,10 +160,68 @@ fn finish_session(
         }
     }
     outbounds.push(direct);
+    if let Some(tun) = tun.filter(|t| !t.dns_server_addr.trim().is_empty()) {
+        let server = tun.dns_server_addr.trim();
+        let (handler, relay) = dns_tags(selected)?;
+        let dns = root.entry("dns").or_insert_with(|| json!({}));
+        dns["servers"] = json!([server]);
+        dns["queryStrategy"] = json!("UseIP");
+        dns["tag"] = json!(DNS_UPSTREAM);
+
+        // Match only the resolver installed by the helper. Xray's own queries and relayed
+        // records enter under a different tag and share the portal's node or balancer.
+        rules.push(json!({
+            "type":"field", "inboundTag":[TUN_TAG], "ip":[server], "port":53,
+            "network":"tcp,udp", "outboundTag":handler
+        }));
+        route["inboundTag"] = json!([TUN_TAG, DNS_UPSTREAM]);
+
+        // Xray's DNS outbound returns empty answers for non-address records by default.
+        // Its "direct" action forwards the original query via the dialer, so send that
+        // dialer back through routing instead of opening a socket on the physical uplink.
+        outbounds.push(json!({
+            "tag":handler, "protocol":"dns",
+            "settings":{"rules":[{"qType":"1,28","action":"hijack"},{"action":"direct"}]},
+            "streamSettings":{"sockopt":{"dialerProxy":relay}}
+        }));
+        outbounds.push(json!({
+            "tag":relay, "protocol":"loopback", "settings":{"inboundTag":DNS_UPSTREAM}
+        }));
+    }
+    rules.push(route);
     root.insert("outbounds".into(), Value::Array(outbounds));
-    root.entry("routing").or_insert_with(|| json!({}))["rules"] = json!([api_rule, route]);
+    root.entry("routing").or_insert_with(|| json!({}))["rules"] = Value::Array(rules);
     root["routing"]["domainStrategy"] = json!("IPIfNonMatch");
     serialize(root)
+}
+
+// Xray's selectors match every outbound by prefix, including internal handlers.
+// A group selecting the relay could send its own traffic back to the same group.
+fn dns_tags(selected: &OutboundSpec) -> Result<(String, String), ErrorBody> {
+    let profile = &selected.outbound;
+    let selectors = [
+        &profile["routing"]["balancers"][0]["selector"],
+        &profile["observatory"]["subjectSelector"],
+        &profile["burstObservatory"]["subjectSelector"],
+    ];
+    let prefixes = selectors
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str);
+    let members = profile["outbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["tag"].as_str());
+    let conflicts = |tag: &str| {
+        prefixes.clone().any(|s| tag.starts_with(s)) || members.clone().any(|name| name == tag)
+    };
+    let prefix = std::iter::once(String::new())
+        .chain(('a'..='z').chain('0'..='9').map(|c| format!("{c}-")))
+        .find(|p| !conflicts(&format!("{p}dns-out")) && !conflicts(&format!("{p}dns-relay")))
+        .ok_or_else(|| bad_request("Group selectors conflict with tunnel DNS handlers"))?;
+    Ok((format!("{prefix}dns-out"), format!("{prefix}dns-relay")))
 }
 
 // Preserve member tags so prefix selectors, regular expressions and weights keep Xray semantics.
@@ -302,7 +362,7 @@ pub fn generate_tun(input: &TunConfigInputs) -> Result<String, ErrorBody> {
         "sniffing": { "enabled": true, "destOverride": ["http", "tls"] }
     });
     if !input.dns_server_addr.trim().is_empty() {
-        inbound["settings"]["dns"] = json!([input.dns_server_addr]);
+        inbound["settings"]["dns"] = json!([input.dns_server_addr.trim()]);
     }
     finish_session(
         inbound,
@@ -353,10 +413,8 @@ fn validate_tun(input: &TunConfigInputs) -> Result<(), ErrorBody> {
 
     let dns = input.dns_server_addr.trim();
     if !dns.is_empty() && dns.parse::<IpAddr>().is_err() {
-        return Err(
-            bad_request(format!("Invalid tunnel DNS sentinel IP: {dns}"))
-                .with_detail(json!({ "dns_server_addr": input.dns_server_addr.clone() })),
-        );
+        return Err(bad_request(format!("Invalid tunnel DNS server IP: {dns}"))
+            .with_detail(json!({ "dns_server_addr": input.dns_server_addr.clone() })));
     }
 
     Ok(())
@@ -520,7 +578,13 @@ mod tests {
         let tun = tun_config(&tun_inputs(node.clone()));
         let target = node_tag(&node.node_id);
         assert!(proxy["inbounds"][0].get("sniffing").is_none());
-        assert!(tun.get("dns").is_none());
+        assert!(proxy.get("dns").is_none());
+        assert_eq!(
+            tun["dns"],
+            json!({"servers":["1.1.1.1"],"queryStrategy":"UseIP","tag":"dns-upstream"})
+        );
+        assert_eq!(tun["outbounds"][2]["protocol"], "dns");
+        assert_eq!(tun["outbounds"][3]["protocol"], "loopback");
         assert_eq!(
             tun["outbounds"][1]["streamSettings"]["sockopt"]["interface"],
             "en0"
@@ -548,17 +612,31 @@ mod tests {
                 assert_eq!(config["policy"]["system"][key], true, "{key}");
             }
             let outbounds = config["outbounds"].as_array().unwrap();
-            assert_eq!(outbounds.len(), 2);
+            assert_eq!(outbounds.len(), if tag == TUN_TAG { 4 } else { 2 });
             assert_eq!(outbounds[0]["tag"], target);
             assert_eq!(outbounds[0]["protocol"], "vless");
             assert_eq!(outbounds[1]["tag"], DIRECT_TAG);
             assert_eq!(outbounds[1]["protocol"], "freedom");
+            let rules = config["routing"]["rules"].as_array().unwrap();
             assert_eq!(
-                config["routing"]["rules"],
-                json!([
-                    {"type":"field","inboundTag":[API_TAG],"outboundTag":API_TAG},
-                    {"type":"field","inboundTag":[tag],"outboundTag":target}
-                ])
+                rules[0],
+                json!({"type":"field","inboundTag":[API_TAG],"outboundTag":API_TAG})
+            );
+            let sources = if tag == TUN_TAG {
+                assert_eq!(rules.len(), 3);
+                assert_eq!(
+                    rules[1],
+                    json!({"type":"field","inboundTag":[TUN_TAG],
+                    "network":"tcp,udp","ip":["1.1.1.1"],"port":53,"outboundTag":"dns-out"})
+                );
+                json!([TUN_TAG, "dns-upstream"])
+            } else {
+                assert_eq!(rules.len(), 2);
+                json!([SOCKS_TAG])
+            };
+            assert_eq!(
+                rules.last().unwrap(),
+                &json!({"type":"field","inboundTag":sources,"outboundTag":target})
             );
         }
     }
@@ -633,7 +711,7 @@ mod tests {
             addresses: vec!["198.18.0.1/15".to_string()],
             gateway: "198.18.0.1".to_string(),
             mtu: 1500,
-            dns_server_addr: "198.18.0.2".to_string(),
+            dns_server_addr: "1.1.1.1".to_string(),
             physical_interface: "en0".to_string(),
         }
     }
@@ -665,7 +743,7 @@ mod tests {
         assert_eq!(tun["settings"]["mtu"], json!(1500));
         assert_eq!(tun["settings"]["userLevel"], json!(0));
         assert_eq!(tun["settings"]["gateway"], json!(["198.18.0.1/15"]));
-        assert_eq!(tun["settings"]["dns"], json!(["198.18.0.2"]));
+        assert_eq!(tun["settings"]["dns"], json!(["1.1.1.1"]));
         // Explicitly emit an empty array. The helper manages system routes.
         assert_eq!(tun["settings"]["autoSystemRoutingTable"], json!([]));
         assert_eq!(tun["settings"]["autoOutboundsInterface"], json!("en0"));
@@ -713,13 +791,41 @@ mod tests {
     }
 
     #[test]
-    fn tun_omits_dns_when_the_sentinel_is_empty() {
+    fn tunnel_dns_never_becomes_a_group_member_or_probe_target() {
+        let mut group = spec("group", "vless");
+        group.outbound = json!({
+            "outbounds":[{"tag":"dns-out"},{"tag":"alpha"},{"tag":"b-dns-relay"}],
+            "routing":{"balancers":[{"tag":"auto","selector":["dns"]}]},
+            "observatory":{"subjectSelector":["a-","alpha"]}
+        });
+        let config = tun_config(&tun_inputs(group));
+        let outbounds = config["outbounds"].as_array().unwrap();
+        let handler = &outbounds[4];
+        let relay = &outbounds[5];
+        for outbound in [handler, relay] {
+            let tag = outbound["tag"].as_str().unwrap();
+            assert!(!tag.starts_with("dns") && !tag.starts_with("a-"));
+            assert!(!outbounds[..3].iter().any(|m| m["tag"] == tag));
+        }
+        assert_eq!(config["routing"]["rules"][1]["outboundTag"], handler["tag"]);
+        assert_eq!(
+            handler["streamSettings"]["sockopt"]["dialerProxy"],
+            relay["tag"]
+        );
+        assert_eq!(relay["settings"]["inboundTag"], config["dns"]["tag"]);
+    }
+
+    #[test]
+    fn tun_omits_dns_when_the_server_is_empty() {
         let mut input = tun_inputs(spec("a", "vless"));
         input.dns_server_addr = "   ".to_string();
         let config = tun_config(&input);
+        assert!(config.get("dns").is_none());
+        assert_eq!(config["routing"]["rules"].as_array().unwrap().len(), 2);
+        assert_eq!(config["outbounds"].as_array().unwrap().len(), 2);
         assert!(
             tun_inbound(&config)["settings"].get("dns").is_none(),
-            "empty sentinel should omit the dns field"
+            "empty DNS server should omit the dns field"
         );
     }
 
@@ -796,7 +902,7 @@ mod tests {
         input.dns_server_addr = "dns.local".into();
         assert_eq!(
             generate_tun(&input)
-                .expect_err("DNS sentinel must be an IP")
+                .expect_err("DNS server must be an IP")
                 .code,
             ErrorCode::InvalidRequest
         );

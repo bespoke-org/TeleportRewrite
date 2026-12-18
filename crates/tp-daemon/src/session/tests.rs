@@ -235,6 +235,15 @@ sys.exit(1)
         let config: serde_json::Value =
             serde_json::from_slice(&std::fs::read(self.config.active_config_path()).unwrap())
                 .unwrap();
+        assert_eq!(args.dns_servers, ["1.1.1.1"]);
+        assert_eq!(
+            config["dns"]["servers"],
+            serde_json::json!(args.dns_servers)
+        );
+        assert_eq!(
+            config["routing"]["rules"][1]["ip"],
+            serde_json::json!(args.dns_servers)
+        );
         assert_eq!(
             config["inbounds"][0]["settings"]["gateway"],
             serde_json::json!(args.addresses)

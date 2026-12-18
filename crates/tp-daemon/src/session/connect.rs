@@ -25,8 +25,8 @@ const STATS_WARMUP_DEADLINE: Duration = Duration::from_secs(5);
 const TUN_ADDRESSES: [&str; 2] = ["198.18.0.1/15", "fd65:6c65:706f:7274::1/128"];
 const TUN_GATEWAY: &str = "198.18.0.1";
 const TUN_MTU: u16 = 1420;
-// DNS packets follow the TUN route to the selected node. The destination must be a real resolver.
-// TODO: Support split DNS by routing tunnel DNS queries to Xray so it can select a resolver per domain.
+// The helper installs this address on macOS. Xray intercepts its port 53 traffic
+// and reaches the resolver through the selected portal.
 const TUN_DNS_SERVER: &str = "1.1.1.1";
 const TUN_DEFAULT_ROUTES: &[&str] = &["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"];
 
