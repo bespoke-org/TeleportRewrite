@@ -2152,3 +2152,232 @@ async fn failed_delete_keeps_the_portal_and_reflects_each_saved_change() {
     }
     harness.shutdown().await;
 }
+
+/// Exercise the generated DNS path without a utun, system DNS changes or public resolvers.
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn tunnel_dns_through_vless() {
+    check_tunnel_dns("vless").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn tunnel_dns_through_http_connect() {
+    check_tunnel_dns("http").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn tunnel_dns_through_tcp_only_socks() {
+    check_tunnel_dns("socks").await;
+}
+
+async fn check_tunnel_dns(protocol: &str) {
+    let dir = temp_dir(&format!("tunnel-dns-{protocol}"));
+    // DNS needs the same port on both transports. A free TCP port may have a UDP owner.
+    let dns_port = || {
+        (0..100)
+            .map(|_| free_port_pair())
+            .find(|port| std::net::UdpSocket::bind(("127.0.0.1", *port)).is_ok())
+            .expect("free TCP and UDP port")
+    };
+    let resolver = SocketAddr::from(([127, 0, 0, 1], dns_port()));
+    let udp = UdpSocket::bind(resolver).await.unwrap();
+    let tcp = TcpListener::bind(resolver).await.unwrap();
+    let port = free_port_pair();
+    let tcp_only = matches!(protocol, "http" | "socks");
+    let (listener, proxy) = if tcp_only {
+        (
+            if protocol == "socks" {
+                json!({"udp":false})
+            } else {
+                json!({})
+            },
+            json!({"servers":[{"address":"server.test.","port":port}]}),
+        )
+    } else {
+        (
+            json!({"clients":[{"id":UUID_1}],"decryption":"none"}),
+            json!({"vnext":[{"address":"server.test.","port":port,
+              "users":[{"id":UUID_1,"encryption":"none"}]}]}),
+        )
+    };
+    // Only the local proxy knows how to reach the test resolver.
+    let server = start_server(
+        &dir,
+        json!({
+            "inbounds":[{"listen":"127.0.0.1","port":port,"protocol":protocol,"settings":listener}],
+            "outbounds":[{"protocol":"freedom","settings":{
+                "redirect":resolver,
+                "finalRules":[{"action":"allow","ip":["127.0.0.1"],"port":resolver.port()}]
+            }}]
+        }),
+        port,
+        &[],
+    )
+    .await;
+
+    let listen = dns_port();
+    let selected = tp_xrayconf::OutboundSpec {
+        node_id: NodeId::new("dns-test"),
+        sniffing: None,
+        outbound: json!({
+            "outbounds":[{"tag":"pool-1","protocol":protocol,"settings":proxy,
+                "streamsettings":{"SockOpt":{"domainstrategy":"AsIs"}}}],
+            "routing":{"balancers":[{"tag":"auto","selector":["pool-"]}]}
+        }),
+    };
+    let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
+        api_listen: ([127, 0, 0, 1], listen + 1).into(),
+        selected,
+        proxy_dns: [("server.test.".into(), vec!["127.0.0.1".parse().unwrap()])].into(),
+        log_level: tp_contract::model::SettingsView::default().log_level,
+        addresses: vec!["198.18.0.1/15".into()],
+        gateway: "198.18.0.1".into(),
+        mtu: 1420,
+        dns_server_addr: [127, 0, 0, 1].into(),
+        physical_interface: "lo0".into(),
+    })
+    .unwrap();
+    let mut config: serde_json::Value = serde_json::from_str(&config).unwrap();
+    // Replace only the packet source. Fail unmatched traffic instead of falling back
+    // to the first group member if a generated routing rule is missing.
+    config["inbounds"][0] = json!({"tag":tp_xrayconf::TUN_TAG,"protocol":"dokodemo-door",
+        "listen":"127.0.0.1","port":listen,
+        "settings":{"address":"127.0.0.1","port":53,"network":"tcp,udp"}});
+    config["outbounds"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"tag":"deny","protocol":"blackhole"}));
+    let client = start_server(&dir, config, listen, &[listen + 1]).await;
+    let mut logs = client.logs();
+    let address = SocketAddr::from(([127, 0, 0, 1], listen));
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    // Keep a single client socket across query types.
+    let query = |name: &[u8], kind: u8, id: u8| {
+        let mut bytes = vec![0, id, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, name.len() as u8];
+        bytes.extend(name);
+        bytes.extend(b"\x04test\0");
+        bytes.extend([0, kind, 0, 1]);
+        bytes
+    };
+    let answer = |request: &[u8], question: &[u8], records: &[&[u8]]| {
+        // Preserve the upstream transaction ID, skipping any EDNS options.
+        assert_eq!(&request[12..question.len()], &question[12..]);
+        let mut reply = request[..2].to_vec();
+        let flags: u16 = if records.is_empty() { 0x8182 } else { 0x8180 }; // SERVFAIL or success
+        reply.extend(flags.to_be_bytes());
+        reply.extend(1_u16.to_be_bytes());
+        reply.extend((records.len() as u16).to_be_bytes());
+        reply.extend([0; 4]);
+        reply.extend(&question[12..]);
+        for &data in records {
+            reply.extend([0xc0, 12]); // Compressed pointer to the name in the question.
+            reply.extend(&question[question.len() - 4..]); // Type and class.
+            reply.extend(60_u32.to_be_bytes());
+            reply.extend((data.len() as u16).to_be_bytes());
+            reply.extend(data);
+        }
+        reply
+    };
+    let respond = async |question: &[u8], records: &[&[u8]], over_tcp: bool| {
+        let mut buf = [0; 512];
+        if over_tcp {
+            let (mut upstream, _) = tcp.accept().await.unwrap();
+            let n = upstream.read_u16().await.unwrap() as usize;
+            upstream.read_exact(&mut buf[..n]).await.unwrap();
+            let reply = answer(&buf[..n], question, records);
+            upstream.write_u16(reply.len() as u16).await.unwrap();
+            upstream.write_all(&reply).await.unwrap();
+            reply
+        } else {
+            let (n, peer) = udp.recv_from(&mut buf).await.unwrap();
+            let reply = answer(&buf[..n], question, records);
+            udp.send_to(&reply, peer).await.unwrap();
+            reply
+        }
+    };
+    let ipv4 = &[192, 0, 2, 7][..];
+    let ipv6 = &[0x20; 16][..];
+    let https = &[0, 1, 0][..];
+    tokio::time::timeout(CONNECT_DEADLINE, async {
+        let mut buf = [0; 2048];
+        // App queries share Xray's static endpoint pins. No upstream answer is available yet.
+        let pinned = query(b"server", 1, 42);
+        socket.send_to(&pinned, address).await.unwrap();
+        let n = socket.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..2], &pinned[..2]);
+        assert!(buf[..n].ends_with(&[127, 0, 0, 1]));
+
+        for (kind, name, data) in [
+            (1, &b"shop"[..], Some(ipv4)),
+            (28, b"shop", Some(ipv6)),
+            (16, b"shop", Some(&b"\x02ok"[..])),
+            (1, b"failure", None),
+        ] {
+            let question = query(name, kind, if data.is_none() { 99 } else { kind });
+            socket.send_to(&question, address).await.unwrap();
+            let over_tcp = matches!(kind, 1 | 28) || tcp_only;
+            let reply = respond(&question, data.as_slice(), over_tcp).await;
+            let n = socket.recv(&mut buf).await.unwrap();
+            assert!(n >= 12);
+            assert_eq!(&buf[..2], &question[..2]);
+            match data {
+                None => assert_eq!(buf[3] & 15, 2),                    // SERVFAIL
+                Some(_) if kind == 16 => assert_eq!(&buf[..n], reply), // TXT
+                Some(data) => assert!(buf[..n].ends_with(data)),
+            }
+        }
+
+        // Repeating the A and AAAA lookups over TCP must hit the cache without another upstream answer.
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        // A fresh answer larger than Xray's 1350-byte EDNS retry must arrive intact.
+        let addresses: Vec<_> = (1..=85).map(|i| [192, 0, 2, i]).collect();
+        let large: Vec<_> = addresses.iter().map(|ip| ip.as_slice()).collect();
+        for (name, kind, id, records) in [
+            (&b"shop"[..], 1, 101, &[ipv4][..]),
+            (b"shop", 28, 102, &[ipv6]),
+            (b"large", 1, 103, large.as_slice()),
+            (b"shop", 65, 104, &[https]),
+        ] {
+            let question = query(name, kind, id);
+            stream.write_u16(question.len() as u16).await.unwrap();
+            stream.write_all(&question).await.unwrap();
+            if name == b"large" || kind == 65 {
+                respond(&question, records, true).await;
+            }
+            let n = stream.read_u16().await.unwrap() as usize;
+            stream.read_exact(&mut buf[..n]).await.unwrap();
+            assert_eq!(&buf[..2], &question[..2]);
+            assert_eq!(u16::from_be_bytes([buf[6], buf[7]]) as usize, records.len());
+            if kind == 65 {
+                assert_eq!(&buf[..n], answer(&question, &question, records));
+            } else {
+                for &ip in records {
+                    assert!(buf[..n].windows(ip.len()).any(|bytes| bytes == ip));
+                }
+            }
+        }
+    })
+    .await
+    .expect("DNS over the loopback proxy");
+    client.stop().await.unwrap();
+    server.stop().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+
+    // This is the same stream the daemon forwards to TailLogs and subscribers.
+    loop {
+        let line = match logs.recv().await {
+            Ok(line) => line,
+            Err(RecvError::Closed) => break,
+            Err(RecvError::Lagged(_)) => panic!("missed Xray logs"),
+        };
+        for private in ["shop.test", "failure.test", "large.test", "192.0.2.7"] {
+            assert!(
+                !line.message.contains(private),
+                "DNS data in default Xray logs"
+            );
+        }
+    }
+}

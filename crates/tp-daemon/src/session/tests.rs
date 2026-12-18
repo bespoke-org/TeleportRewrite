@@ -224,9 +224,12 @@ sys.exit(1)
             panic!("expected TunUp")
         };
         assert_eq!(args.physical, uplink.routers());
+        assert_eq!(args.dns_servers.len(), 1);
+        let dns_route = format!("{}/32", args.dns_servers[0]);
+        assert!(!args.bypass_routes.contains(&dns_route));
         assert_eq!(
             args.default_routes,
-            ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]
+            ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1", &dns_route]
         );
         assert_eq!(
             args.addresses,
@@ -235,6 +238,14 @@ sys.exit(1)
         let config: serde_json::Value =
             serde_json::from_slice(&std::fs::read(self.config.active_config_path()).unwrap())
                 .unwrap();
+        assert_eq!(
+            config["inbounds"][0]["settings"]["dns"],
+            serde_json::json!(args.dns_servers)
+        );
+        assert_eq!(
+            config["dns"]["servers"],
+            serde_json::json!([format!("tcp://{}:53", args.dns_servers[0])])
+        );
         assert_eq!(
             config["inbounds"][0]["settings"]["gateway"],
             serde_json::json!(args.addresses)
@@ -484,9 +495,82 @@ async fn disconnect_after_helper_restart() {
 }
 
 #[tokio::test]
+async fn incompatible_tunnel_target_preserves_active_and_recovering_sessions() {
+    use serde_json::json;
+    async fn assert_rejected(f: &Fixture, request: Request, code: ErrorCode) {
+        let before = f.status().await;
+        assert_eq!(f.client.request(request).await.unwrap_err().code, code);
+        assert_eq!(f.status().await, before);
+        assert_eq!(
+            tp_settings::load(&f.config.settings_path())
+                .unwrap()
+                .selected_node
+                .as_ref(),
+            Some(&f.nodes[0])
+        );
+    }
+
+    Fixture::recovery("reject-switch", async |f, old, _tunnel| {
+        let member = |tag: &str, address: &str| {
+            json!({"tag":tag, "protocol":"trojan",
+            "settings":{"servers":[{"address":address,"port":445,"password":"test"}]}})
+        };
+        let group = json!({
+            "outbounds":[member("pool-1","1.1.1.1"), member("pool-2","1.0.0.1")],
+            "routing":{"balancers":[{"tag":"auto","selector":["pool-"]}],
+                "rules":[{"network":"tcp,udp","balancerTag":"auto"}]}
+        });
+        let mut invalid = member("invalid", "portal.test");
+        invalid["streamSettings"] = json!({"sockopt":{"addressPortStrategy":"TxtPortOnly"}});
+        let mut xdrive = member("storage", "storage.test");
+        xdrive["streamSettings"] = json!({"network":"xdrive"});
+        let payload = json!([group, {"outbounds":[invalid]}, {"outbounds":[xdrive]}]).to_string();
+        let Response::NodesImported { ids, .. } = f
+            .client
+            .request(Request::ImportNodes { payload })
+            .await
+            .unwrap()
+        else {
+            panic!("expected imported portals")
+        };
+        assert_eq!(ids.len(), 3);
+        assert_rejected(
+            f,
+            Request::SwitchNode {
+                node_id: ids[2].clone(),
+            },
+            ErrorCode::InvalidRequest,
+        )
+        .await;
+        let collision = Request::SwitchNode {
+            node_id: ids[0].clone(),
+        };
+        assert_rejected(f, collision, ErrorCode::Conflict).await;
+        let node_id = ids[1].clone();
+        let switch = Request::SwitchNode {
+            node_id: node_id.clone(),
+        };
+        assert_rejected(f, switch.clone(), ErrorCode::InvalidRequest).await;
+        f.offline().await;
+        assert_rejected(f, switch, ErrorCode::InvalidRequest).await;
+        f.disconnect(old).await;
+        assert_rejected(
+            f,
+            Request::Connect {
+                node_id,
+                mode: RunMode::Tun,
+            },
+            ErrorCode::InvalidRequest,
+        )
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn switch_waits_for_teardown_and_preserves_mode() {
     timeout(DEADLINE, async {
-        let mut f = Fixture::start("switch").await;
+        let mut f = Fixture::start_at("switch", "1.1.1.1").await;
         let first = session("first");
         let second = session("second");
         let _old = f.connect(&first).await;
@@ -738,7 +822,7 @@ fn ipv6_router_change_advances_the_revision_with_unchanged_ipv4() {
 
 #[test]
 fn continuous_changes_cannot_delay_recovery_beyond_four_seconds() {
-    let mut recovery = super::Recovery::new(NodeId::new("test"));
+    let mut recovery = super::Recovery::new(NodeId::new("test"), Network::default());
     let start = Instant::now();
     for millis in [0, 750, 1500, 2250, 3000, 3750] {
         recovery.schedule(true, start + Duration::from_millis(millis));

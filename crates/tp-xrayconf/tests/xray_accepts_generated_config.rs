@@ -209,7 +209,7 @@ fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
                 addresses: vec!["198.18.0.1/15".into()],
                 gateway: "198.18.0.1".into(),
                 mtu: 1420,
-                dns_server_addr: "1.1.1.1".into(),
+                dns_server_addr: [1, 1, 1, 1].into(),
                 physical_interface: "en0".into(),
             })
             .unwrap(),
@@ -233,7 +233,13 @@ fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
             );
             let rules = config["routing"]["rules"].as_array().unwrap();
             assert_eq!(rules.last().unwrap()["balancerTag"], "auto");
-            assert_eq!(rules.last().unwrap()["inboundTag"], json!([inbound]));
+            let tun = inbound == "tun-in";
+            let sources = if tun {
+                json!([inbound, "dns-upstream"])
+            } else {
+                json!([inbound])
+            };
+            assert_eq!(rules.last().unwrap()["inboundTag"], sources);
             if inbound != "socks-0" {
                 let inbounds = config["inbounds"].as_array().unwrap();
                 assert_eq!(inbounds.len(), 2);
@@ -241,13 +247,19 @@ fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
                 assert_eq!(inbounds[1]["listen"], "127.0.0.1");
                 assert_eq!(inbounds[1]["port"], 1091);
                 assert!(inbounds[1].get("sniffing").is_none());
-                assert_eq!(config["log"]["loglevel"], "info");
-                assert_eq!(rules.len(), 2);
+                assert_eq!(
+                    config["log"]["loglevel"],
+                    if tun { "warning" } else { "info" }
+                );
+                assert_eq!(rules.len(), if tun { 3 } else { 2 });
                 assert_eq!(rules[0]["outboundTag"], "api");
             }
             assert_eq!(config["burstObservatory"], observer);
             let members = profile["outbounds"].as_array().unwrap();
-            assert_eq!(config["outbounds"].as_array().unwrap().len(), members.len());
+            assert_eq!(
+                config["outbounds"].as_array().unwrap().len(),
+                members.len() + if tun { 2 } else { 0 }
+            );
             for (i, member) in members[..members.len() - 1].iter().enumerate() {
                 let mut expected = member.clone();
                 if inbound == "socks-0" {
@@ -296,7 +308,7 @@ fn unsupported_groups_never_expose_their_members() {
         ),
         (
             "/outbounds/1/streamSettings",
-            json!({"xhttpSettings":{"extra":{"downloadSettings":{}}}}),
+            json!({"network":"xhttp","xhttpSettings":{"extra":{"downloadSettings":{}}}}),
         ),
         (
             "/outbounds/0/settings",

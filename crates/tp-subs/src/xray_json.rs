@@ -7,7 +7,7 @@
 //! an unsupported profile as a unit so the picker never exposes individual balancer members.
 
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tp_contract::error::{bad_request, ErrorBody};
 
@@ -170,10 +170,37 @@ fn prefixes(value: &Value) -> Option<Vec<&str>> {
     Some(selectors)
 }
 
+// Xray's Go decoder also folds long S and the Kelvin sign onto ASCII keys.
+// Reject these aliases in config objects we inspect, leaving header names and values alone.
+fn fields(value: &Value) -> Result<&serde_json::Map<String, Value>, &'static str> {
+    let fields = value
+        .as_object()
+        .ok_or("expected an Xray settings object")?;
+    if fields.keys().any(|key| key.contains(['ſ', 'K'])) {
+        return Err("ambiguous Xray settings key");
+    }
+    Ok(fields)
+}
+
+// Follow Xray's case-insensitive lookup, but never guess between duplicate spellings.
+pub(super) fn field<'a>(object: &'a Value, name: &str) -> Result<&'a Value, &'static str> {
+    if object.is_null() {
+        return Ok(&Value::Null);
+    }
+    let mut matching = fields(object)?
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name));
+    match (matching.next(), matching.next()) {
+        (None, _) => Ok(&Value::Null),
+        (Some((_, value)), None) => Ok(value),
+        _ => Err("duplicate Xray settings"),
+    }
+}
+
 // Xray matches JSON keys without regard to case. Do not let a second spelling override
 // a validated selector, fallback, protocol or probe destination.
 fn canonical_keys(value: &Value, names: &[&str]) -> bool {
-    value.as_object().is_some_and(|fields| {
+    fields(value).is_ok_and(|fields| {
         fields.keys().all(|key| {
             names
                 .iter()
@@ -234,13 +261,23 @@ fn group(profile: &Value) -> Option<ParsedNode> {
             }
             continue;
         }
+        let stream = field(outbound, "streamSettings").ok()?;
         if !valid_label(name)
             || matches!(name, "api" | "direct")
             || earlier.iter().any(|rule| rule["outboundTag"] == name)
         {
             return None;
         }
-        let endpoint = member_endpoint(outbound, &protocol)?;
+        for key in ["tlsSettings", "realitySettings"] {
+            if text_field(field(stream, key).ok()?, "masterKeyLog") != Ok("") {
+                return None;
+            }
+        }
+        let (host, port) = dial_endpoint(outbound, &protocol, stream).ok()?;
+        let endpoint = endpoint_of(host, port);
+        if !valid_label(&endpoint) {
+            return None;
+        }
         // Xray defaults to its first outbound when no fallback is configured.
         if matches || name == fallback || (fallback.is_empty() && members.is_empty()) {
             selected |= matches;
@@ -320,51 +357,120 @@ fn add_observer(
 
 // A member must have one independent dial destination. Xray accepts alternate key
 // casing and gives a flat settings.address precedence over vnext/servers.
-fn member_endpoint(member: &Value, protocol: &str) -> Option<String> {
+fn dial_endpoint<'a>(
+    member: &'a Value,
+    protocol: &str,
+    stream: &Value,
+) -> Result<(&'a str, u16), &'static str> {
     let settings = &member["settings"];
-    if !canonical_keys(member, &["tag", "protocol", "settings", "streamSettings"])
+    let [server] = servers(member, protocol).map_err(|_| "Invalid proxy server settings")? else {
+        return Err("Tunnel mode requires one server per proxy");
+    };
+    if !canonical_keys(member, &["tag", "protocol", "settings"])
         || !canonical_keys(settings, &["address", "port", "vnext", "servers"])
-        || forbidden_dial_options(member)
+        || !canonical_keys(server, &["address", "port"])
+        || (protocol != "hysteria" && !settings["address"].is_null())
     {
-        return None;
+        return Err("Conflicting proxy address settings");
     }
-    if protocol != "hysteria" {
-        let list = if matches!(protocol, "vless" | "vmess") {
-            "vnext"
-        } else {
-            "servers"
-        };
-        let [server] = settings[list].as_array()?.as_slice() else {
-            return None;
-        };
-        if settings.get("address").is_some() || !canonical_keys(server, &["address", "port"]) {
-            return None;
+    if !field(member, "proxySettings")?.is_null()
+        || !text_field(field(stream, "sockopt")?, "dialerProxy")?.is_empty()
+    {
+        return Err("Tunnel mode cannot use chained proxies");
+    }
+    let network = transport(stream)?;
+    if network.eq_ignore_ascii_case("xhttp") || network.eq_ignore_ascii_case("splithttp") {
+        for key in ["xhttpSettings", "splithttpSettings"] {
+            let options = field(stream, key)?;
+            for source in [options, field(options, "extra")?] {
+                if !field(source, "downloadSettings")?.is_null() {
+                    return Err("Tunnel mode cannot use a separate XHTTP download connection");
+                }
+            }
         }
     }
-    let (host, port) = endpoint_from_settings(member, protocol).ok()?;
-    let endpoint = endpoint_of(host, port);
-    valid_label(&endpoint).then_some(endpoint)
+    server_address(server).map_err(|_| "Invalid proxy address or port")
 }
 
-fn forbidden_dial_options(value: &Value) -> bool {
-    value.as_object().is_some_and(|fields| {
-        fields.iter().any(|(k, v)| {
-            if v.is_null() || v == "" {
-                return false;
+// Xray's method takes precedence over network when both are set.
+fn transport(stream: &Value) -> Result<&str, &'static str> {
+    match field(stream, "method")? {
+        Value::Null => text_field(stream, "network"),
+        method => method.as_str().ok_or("Invalid Xray transport method"),
+    }
+}
+
+fn text_field<'a>(object: &'a Value, name: &str) -> Result<&'a str, &'static str> {
+    match field(object, name)? {
+        Value::Null => Ok(""),
+        value => value.as_str().ok_or("Expected an Xray text setting"),
+    }
+}
+
+/// Check a stored proxy or group without consulting the network. Startup repeats
+/// this check because the subscription can change while a switch is in progress.
+pub fn tunnel_hosts(outbound: &Value) -> Result<BTreeSet<String>, ErrorBody> {
+    let members = if outbound.get("protocol").is_some() {
+        std::slice::from_ref(outbound)
+    } else {
+        outbound["outbounds"]
+            .as_array()
+            .filter(|members| !members.is_empty())
+            .ok_or_else(|| bad_request("Missing balancer members"))?
+            .as_slice()
+    };
+    members
+        .iter()
+        .map(member_host)
+        .collect::<Result<_, _>>()
+        .map_err(bad_request)
+}
+
+/// Return the unique host that a tunnel can pin before switching DNS.
+pub fn member_host(member: &Value) -> Result<String, &'static str> {
+    let protocol = member["protocol"]
+        .as_str()
+        .ok_or("Missing proxy protocol")?
+        .to_ascii_lowercase();
+    let stream = field(member, "streamSettings")?;
+    let (host, _) = dial_endpoint(member, &protocol, stream)?;
+    // Xray strips only one matching pair. Never pin a different spelling.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.is_empty() || host.contains(['[', ']']) || host.trim() != host {
+        return Err("Invalid proxy hostname or IP address");
+    }
+
+    // XDrive dials storage service endpoints instead of the advertised server.
+    if transport(stream)?.eq_ignore_ascii_case("xdrive") {
+        return Err("Tunnel mode cannot pin XDrive storage endpoints");
+    }
+    // These UDP masks contact their own resolvers or coordination servers.
+    if let Some(masks) = field(field(stream, "finalmask")?, "udp")?.as_array() {
+        for mask in masks {
+            let kind = text_field(mask, "type")?;
+            if kind.eq_ignore_ascii_case("xdns") || kind.eq_ignore_ascii_case("realm") {
+                return Err("Tunnel mode cannot pin the extra servers used by XDNS or Realm");
             }
-            matches!(
-                k.to_ascii_lowercase().as_str(),
-                "proxysettings" | "dialerproxy" | "downloadsettings" | "masterkeylog"
-            ) || forbidden_dial_options(v)
-        })
-    })
-}
-
-/// Resolve a group member using the same endpoint rules as subscription import.
-pub fn member_host(member: &Value) -> Option<&str> {
-    let protocol = member["protocol"].as_str()?.to_ascii_lowercase();
-    let (host, _) = endpoint_from_settings(member, &protocol).ok()?;
-    Some(host.trim_matches(['[', ']']))
+        }
+    }
+    let strategy = text_field(field(stream, "sockopt")?, "addressPortStrategy")?;
+    if !strategy.is_empty()
+        && !strategy.eq_ignore_ascii_case("none")
+        && host.parse::<std::net::IpAddr>().is_err()
+    {
+        return Err("Tunnel mode cannot use TXT or SRV overrides for a proxy hostname");
+    }
+    if text_field(stream, "security")?.eq_ignore_ascii_case("tls")
+        && text_field(field(stream, "tlsSettings")?, "echConfigList")?.contains("://")
+    {
+        return Err("Tunnel mode requires static ECH settings");
+    }
+    // Fold case only for lookup. Keep the final dot for the system resolver
+    // and leave the original outbound spelling intact for TLS.
+    Ok(host.to_ascii_lowercase())
 }
 
 fn display_name(value: Option<&Value>) -> Option<&str> {
@@ -424,7 +530,10 @@ fn convert(outbound: &Value, name: &str) -> Result<Option<ParsedNode>, String> {
     if infrastructure(&protocol) {
         return Ok(None);
     }
-    let (address, port) = endpoint_from_settings(outbound, &protocol)?;
+    let first = servers(outbound, &protocol)?
+        .first()
+        .ok_or("empty server list")?;
+    let (address, port) = server_address(first)?;
     let name = if name.trim().is_empty() {
         format!("{address}:{port}")
     } else {
@@ -448,32 +557,32 @@ fn convert(outbound: &Value, name: &str) -> Result<Option<ParsedNode>, String> {
     }))
 }
 
-/// Hysteria has one flat endpoint. Other protocols use the first vnext or servers entry.
-fn endpoint_from_settings<'a>(
-    outbound: &'a Value,
-    protocol: &str,
-) -> Result<(&'a str, u16), String> {
+/// Import can display the first server. Tunnel setup needs one unambiguous dial address.
+fn servers<'a>(outbound: &'a Value, protocol: &str) -> Result<&'a [Value], String> {
     let settings = outbound
         .get("settings")
         .ok_or("outbound is missing settings")?;
-    let first = match protocol {
+    let list = match protocol {
         "hysteria" => {
             crate::hysteria::validate(outbound)?;
-            settings
+            return Ok(std::slice::from_ref(settings));
         }
-        "vmess" | "vless" => settings["vnext"]
-            .get(0)
-            .ok_or("no server in settings.vnext")?,
-        "trojan" | "shadowsocks" | "ss" | "socks" | "http" => settings["servers"]
-            .get(0)
-            .ok_or("no server in settings.servers")?,
+        "vmess" | "vless" => "vnext",
+        "trojan" | "shadowsocks" | "ss" | "socks" | "http" => "servers",
         _ => return Err("unsupported Xray outbound protocol".into()),
     };
-    let address = first
+    settings[list]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| format!("no server in settings.{list}"))
+}
+
+fn server_address(server: &Value) -> Result<(&str, u16), String> {
+    let address = server
         .get("address")
         .and_then(Value::as_str)
         .ok_or("server is missing address")?;
-    let port = first
+    let port = server
         .get("port")
         .and_then(Value::as_u64)
         .ok_or("server is missing port")?;
@@ -488,6 +597,140 @@ fn endpoint_from_settings<'a>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_dial_settings_can_override_the_tunnel_endpoint() {
+        let mut proxy = json!({"protocol":"trojan","settings":{"servers":[
+            {"address":"portal.test","port":443,"password":"test"}]}});
+        proxy["streamSettings"] = json!({"network":"ws","wsSettings":{"headers":{
+            "dialerProxy":"header","downloadSettings":"header","proxySettings":"header"
+        }}});
+        assert_eq!(member_host(&proxy), Ok("portal.test".into()));
+        for stream in [
+            json!({"sockopt":"invalid"}),
+            json!({"ſockopt":{"dialerProxy":"direct"}}),
+            json!({"sockopt":{"domainſtrategy":"AsIs"}}),
+            json!({"socKopt":{"dialerProxy":"direct"}}),
+            json!({"network":"xhttp","xhttpSettings":{"downloadSettings":{}}}),
+            json!({"sockopt":{},"SockOpt":"invalid"}),
+            json!({"sockopt":{},"SockOpt":{"DialerProxy":"direct"}}),
+            json!({"network":"SplitHTTP","splitHTTPSettings":{"DownloadSettings":{"address":"down.test"}}}),
+            json!({"network":"tcp","Method":"XHTTP","xhttpSettings":{"Extra":{"downloadSettings":{}}}}),
+        ] {
+            proxy["streamSettings"] = stream;
+            assert!(member_host(&proxy).is_err());
+        }
+    }
+
+    #[test]
+    fn inactive_xhttp_downloads_do_not_change_the_dial_endpoint() {
+        let mut proxy = json!({"protocol":"socks","settings":{"servers":[
+            {"address":"portal.test","port":443}]}});
+        for stream in [
+            json!({"xhttpSettings":{"downloadSettings":{}}}),
+            json!({"network":"tcp","splitHTTPSettings":{"extra":{"downloadSettings":{}}}}),
+            json!({"network":"xhttp","method":"tcp","xhttpSettings":{"downloadSettings":{}}}),
+        ] {
+            proxy["streamSettings"] = stream;
+            assert!(tunnel_hosts(&proxy).is_ok());
+        }
+    }
+
+    #[test]
+    fn tunnel_lookups_fold_case_but_keep_absolute_names_distinct() {
+        let member = |host: &str| {
+            json!({"protocol":"socks",
+            "settings":{"servers":[{"address":host,"port":443}]}})
+        };
+        let group = json!({"outbounds":[member("Portal.test"),member("portal.test"),
+            member("PORTAL.test."),member("portal.test.")]});
+        assert_eq!(
+            tunnel_hosts(&group).unwrap(),
+            BTreeSet::from(["portal.test".into(), "portal.test.".into()])
+        );
+    }
+
+    #[test]
+    fn tunnel_pins_the_host_xray_dials() {
+        let mut proxy = json!({"protocol":"trojan","settings":{"servers":[
+            {"address":"[2001:db8::1]","port":443,"password":"test"}]}});
+        assert_eq!(member_host(&proxy), Ok("2001:db8::1".into()));
+        for host in [
+            "[[portal.test]]",
+            "[portal.test",
+            "portal.test]",
+            "[]",
+            " portal.test",
+        ] {
+            proxy["settings"]["servers"][0]["address"] = json!(host);
+            assert!(tunnel_hosts(&proxy)
+                .unwrap_err()
+                .message
+                .contains("hostname"));
+        }
+        proxy["settings"]["servers"][0]["address"] = json!("portal.test");
+        for stream in [
+            json!({"network":"xdrive"}),
+            json!({"network":"tcp","Method":"XDrive"}),
+        ] {
+            proxy["streamSettings"] = stream;
+            assert!(tunnel_hosts(&proxy).unwrap_err().message.contains("XDrive"));
+        }
+    }
+
+    #[test]
+    fn udp_masks_must_use_the_pinned_endpoint() {
+        let mut proxy = json!({"protocol":"hysteria","settings":{"version":2,"address":"192.0.2.1","port":443},
+            "streamSettings":{"network":"hysteria","security":"tls","hysteriaSettings":{"version":2,"auth":"test"},
+                "finalmask":{"udp":[{"type":"salamander","settings":{"password":"test"}}]}}});
+        assert_eq!(member_host(&proxy), Ok("192.0.2.1".into()));
+        for kind in ["xdns", "realm"] {
+            proxy["streamSettings"]["finalmask"]["udp"][0] = json!({"Type":kind});
+            assert!(member_host(&proxy).unwrap_err().contains("extra servers"));
+        }
+    }
+
+    #[test]
+    fn tunnel_bootstrap_never_needs_another_dns_query() {
+        let proxy = json!({"protocol":"trojan","settings":{"servers":[
+            {"address":"portal.test","port":443,"password":"test"}]},
+            "streamsettings":{"Security":"TLS","SockOpt":{"addressPortStrategy":"NoNe","dialerProxy":""},
+                "TLSSettings":{"echConfigList":"AAEC"}}});
+        assert_eq!(member_host(&proxy), Ok("portal.test".into()));
+        for strategy in ["TxtAddressOnly", "srvPortOnly", "txtPortAndAddress"] {
+            let mut other = proxy.clone();
+            other["streamsettings"]["SockOpt"] = json!({"ADDRESSPORTSTRATEGY":strategy});
+            assert!(tunnel_hosts(&other).unwrap_err().message.contains("TXT"));
+            other["settings"]["servers"][0]["address"] = json!("192.0.2.1");
+            assert_eq!(member_host(&other), Ok("192.0.2.1".into()));
+        }
+        for options in [
+            json!({"addressPortStrategy":[]}),
+            json!({"addressPortStrategy":"none","AddressPortStrategy":"srvPortOnly"}),
+        ] {
+            let mut other = proxy.clone();
+            other["settings"]["servers"][0]["address"] = json!("192.0.2.1");
+            other["streamsettings"]["SockOpt"] = options;
+            assert!(member_host(&other).is_err());
+        }
+        let mut other = proxy.clone();
+        other["streamsettings"]["TLSSettings"] =
+            json!({"ECHConfigList":"portal.test+https://dns.test/dns-query"});
+        assert!(tunnel_hosts(&other).unwrap_err().message.contains("ECH"));
+        for security in ["none", "reality", ""] {
+            other["streamsettings"]["Security"] = json!(security);
+            assert_eq!(member_host(&other), Ok("portal.test".into()));
+        }
+        let mut other = proxy.clone();
+        other["streamSettings"] = json!({});
+        assert!(member_host(&other).is_err());
+        let mut other = proxy.clone();
+        other["proxySettings"] = json!("");
+        assert!(member_host(&other).is_err());
+        let mut other = proxy;
+        other["settings"]["servers"][0]["addreſs"] = json!("other.test");
+        assert!(member_host(&other).is_err());
+    }
 
     #[test]
     fn arrays_keep_single_proxies_and_report_skipped_positions() {

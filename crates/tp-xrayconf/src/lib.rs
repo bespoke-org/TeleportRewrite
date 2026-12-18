@@ -25,7 +25,7 @@
 //! verify the routing decision. autoOutboundsInterface and sockopt.interface on direct prevent route loops
 //! (see [`generate_tun`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 
 use serde_json::{json, Map, Value};
@@ -43,6 +43,7 @@ pub const API_TAG: &str = "api";
 pub const DIRECT_TAG: &str = "direct";
 /// TUN inbound tag used by backend-3 to filter statistics.
 pub const TUN_TAG: &str = "tun-in";
+const DNS_UPSTREAM: &str = "dns-upstream";
 
 /// Minimum MTU. Smaller values, such as 576, can fragment handshakes and make transfers fail after
 /// connection. u16 supplies the upper bound of 65535.
@@ -89,8 +90,8 @@ pub struct TunConfigInputs {
     /// utun gateway: the host portion of `addresses[0]`, for example 198.18.0.1.
     pub gateway: String,
     pub mtu: u16,
-    /// Tunnel DNS sentinel, for example 198.18.0.2. Omit dns when empty.
-    pub dns_server_addr: String,
+    /// System DNS destination and upstream resolver.
+    pub dns_server_addr: IpAddr,
     /// Physical interface name, for example en0. Bind outgoing sockets to it to prevent route loops.
     pub physical_interface: String,
 }
@@ -121,13 +122,17 @@ fn finish_session(
                 .with_detail(json!({ "api_listen": api })),
         );
     }
-    let tag = if tun.is_some() { TUN_TAG } else { SOCKS_TAG };
+    let (tag, sources): (_, &[&str]) = if tun.is_some() {
+        (TUN_TAG, &[TUN_TAG, DNS_UPSTREAM])
+    } else {
+        (SOCKS_TAG, &[SOCKS_TAG])
+    };
     inbound["tag"] = json!(tag);
     if let Some(sniffing) = &selected.sniffing {
         inbound["sniffing"] = sniffing.clone();
     }
     let mut root = Map::new();
-    root.insert("log".into(), log_section(log_level));
+    root.insert("log".into(), log_section(log_level, tun.is_some()));
     root.insert("api".into(), api_section());
     root.insert("stats".into(), json!({}));
     root.insert("policy".into(), policy_section());
@@ -140,28 +145,106 @@ fn finish_session(
     );
     let mut outbounds = Vec::new();
     let api_rule = json!({"type":"field", "inboundTag":[API_TAG], "outboundTag":API_TAG});
-    let route = add_portal(&mut root, &mut outbounds, selected, tag)?;
+    let mut rules = vec![api_rule];
+    let route = add_portal(&mut root, &mut outbounds, selected, sources)?;
     let mut direct = json!({"tag":DIRECT_TAG, "protocol":"freedom", "settings":{}});
     if let Some(tun) = tun {
-        socket_options(&mut direct)?["interface"] = json!(tun.physical_interface);
-        if !tun.proxy_dns.is_empty() {
-            // Preserve the original transport and TLS names. Only the dialer uses the pinned IPs.
-            for proxy in &mut outbounds {
-                socket_options(proxy)?["domainStrategy"] = json!("ForceIP");
-            }
-            let hosts: Map<_, _> = tun
-                .proxy_dns
-                .iter()
-                .map(|(host, ips)| (format!("full:{host}"), json!(ips)))
-                .collect();
-            root.insert("dns".into(), json!({"hosts": hosts}));
+        direct["streamSettings"]["sockopt"]["interface"] = json!(tun.physical_interface);
+        let server = tun.dns_server_addr;
+        // Xray's UDP resolver can turn a second truncated reply into an empty
+        // answer. Use TCP for address lookups regardless of the app's transport.
+        let upstream = SocketAddr::new(server, 53);
+        let mut dns = json!({"servers":[format!("tcp://{upstream}")], "tag":DNS_UPSTREAM});
+        let mut dns_settings =
+            json!({"rules":[{"qType":"1,28","action":"hijack"},{"action":"direct"}]});
+        // Other record types keep their transport unless a possible proxy
+        // requires TCP or would need to resolve a separate SOCKS UDP relay.
+        if outbounds.iter().any(|o| {
+            o["protocol"]
+                .as_str()
+                .is_some_and(|p| p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("socks"))
+        }) {
+            dns_settings["rewriteNetwork"] = json!("tcp");
         }
+        let pin_hosts = !tun.proxy_dns.is_empty();
+        if pin_hosts {
+            dns["hosts"] = pinned_hosts(&tun.proxy_dns)?;
+        }
+        for proxy in &mut outbounds {
+            // Preflight rejects TXT/SRV overrides on names. Xray ignores them
+            // on IPs, so omit them without enumerating Xray's strategies.
+            set_socket_option(proxy, "addressPortStrategy", None)?;
+            if pin_hosts {
+                set_socket_option(proxy, "domainStrategy", Some("ForceIP"))?;
+            }
+        }
+        root.insert("dns".into(), dns);
+        let (handler, relay) = dns_tags(&selected.outbound, &outbounds)?;
+
+        // Match only the resolver installed by the helper. Xray's own queries and relayed
+        // records enter under a different tag and share the portal's node or balancer.
+        rules.push(json!({
+            "type":"field", "inboundTag":[TUN_TAG], "ip":[server], "port":53,
+            "network":"tcp,udp", "outboundTag":handler
+        }));
+
+        // Xray's DNS outbound returns empty answers for non-address records by default.
+        // Its "direct" action forwards the original query via the dialer, so send that
+        // dialer back through routing instead of opening a socket on the physical uplink.
+        outbounds.push(json!({
+            "tag":handler, "protocol":"dns", "settings":dns_settings,
+            "streamSettings":{"sockopt":{"dialerProxy":relay}}
+        }));
+        outbounds.push(json!({
+            "tag":relay, "protocol":"loopback", "settings":{"inboundTag":DNS_UPSTREAM}
+        }));
     }
     outbounds.push(direct);
+    rules.push(route);
     root.insert("outbounds".into(), Value::Array(outbounds));
-    root.entry("routing").or_insert_with(|| json!({}))["rules"] = json!([api_rule, route]);
+    root.entry("routing").or_insert_with(|| json!({}))["rules"] = Value::Array(rules);
     root["routing"]["domainStrategy"] = json!("IPIfNonMatch");
     serialize(root)
+}
+
+fn pinned_hosts(pins: &BTreeMap<String, Vec<IpAddr>>) -> Result<Value, ErrorBody> {
+    // Xray strips the final dot and folds case before looking up static hosts.
+    // A missed pin would ask the tunnel to resolve its own endpoint.
+    let mut hosts = BTreeMap::new();
+    for (host, ips) in pins {
+        let name = host.strip_suffix('.').unwrap_or(host).to_lowercase();
+        if hosts
+            .insert(format!("full:{name}"), ips)
+            .is_some_and(|old| old != ips)
+        {
+            return Err(bad_request(
+                "Conflicting addresses for the same proxy hostname",
+            ));
+        }
+    }
+    Ok(json!(hosts))
+}
+
+// A balancer or health check can select any outbound by prefix. Pick an initial
+// absent from both the runtime selectors and member tags, including fallback members.
+fn dns_tags(profile: &Value, outbounds: &[Value]) -> Result<(String, String), ErrorBody> {
+    let selectors = [
+        profile.pointer("/routing/balancers/0/selector"),
+        profile.pointer("/observatory/subjectSelector"),
+        profile.pointer("/burstObservatory/subjectSelector"),
+    ];
+    let used: BTreeSet<_> = selectors
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .chain(outbounds.iter().map(|o| &o["tag"]))
+        .filter_map(|s| s.as_str()?.chars().next())
+        .collect();
+    let prefix = ('a'..=char::MAX)
+        .find(|c| c.is_alphanumeric() && !used.contains(c))
+        .ok_or_else(|| bad_request("No available DNS handler prefix"))?;
+    Ok((format!("{prefix}-dns-out"), format!("{prefix}-dns-relay")))
 }
 
 // Preserve member tags so prefix selectors, regular expressions and weights keep Xray semantics.
@@ -170,9 +253,9 @@ fn add_portal(
     root: &mut Map<String, Value>,
     outbounds: &mut Vec<Value>,
     spec: &OutboundSpec,
-    inbound: &str,
+    inbound_tags: &[&str],
 ) -> Result<Value, ErrorBody> {
-    let mut rule = json!({"type":"field","inboundTag":[inbound]});
+    let mut rule = json!({"type":"field","inboundTag":inbound_tags});
     if spec.is_group() {
         let profile = &spec.outbound;
         let members = profile["outbounds"]
@@ -202,16 +285,41 @@ fn add_portal(
     Ok(rule)
 }
 
-fn socket_options(proxy: &mut Value) -> Result<&mut Value, ErrorBody> {
-    let stream = &mut proxy["streamSettings"];
-    if !stream.is_null() && !stream.is_object() {
-        return Err(bad_request("Expected a streamSettings object"));
+// Xray merges differently cased objects in document order. Editing just
+// the first match could let another object undo a pin or interface binding.
+fn set_socket_option(
+    mut object: &mut Value,
+    option: &str,
+    value: Option<&str>,
+) -> Result<(), ErrorBody> {
+    for name in ["streamSettings", "sockopt"] {
+        let fields = object
+            .as_object_mut()
+            .ok_or_else(|| bad_request(format!("Expected an object containing {name}")))?;
+        let mut keys = fields.keys().filter(|key| key.eq_ignore_ascii_case(name));
+        let key = keys.next().map_or(name, String::as_str);
+        if keys.next().is_some() || fields.keys().any(|key| key.contains(['ſ', 'K'])) {
+            return Err(bad_request(format!("Ambiguous Xray {name} settings")));
+        }
+        if value.is_none() && fields.get(key).is_none_or(Value::is_null) {
+            return Ok(());
+        }
+        object = fields.entry(key.to_owned()).or_insert(Value::Null);
+        if object.is_null() {
+            *object = json!({});
+        }
     }
-    let sockopt = &mut stream["sockopt"];
-    if !sockopt.is_null() && !sockopt.is_object() {
-        return Err(bad_request("Expected a sockopt object"));
+    let options = object
+        .as_object_mut()
+        .ok_or_else(|| bad_request("Expected a sockopt object"))?;
+    if options.keys().any(|key| key.contains(['ſ', 'K'])) {
+        return Err(bad_request("Ambiguous Xray socket options"));
     }
-    Ok(sockopt)
+    options.retain(|key, _| !key.eq_ignore_ascii_case(option));
+    if let Some(value) = value {
+        options.insert(option.into(), json!(value));
+    }
+    Ok(())
 }
 
 /// Generate a temporary probe config with one SOCKS inbound per node. Each inbound tag routes to one
@@ -267,17 +375,17 @@ pub fn generate_probe(
             "protocol": "socks",
             "settings": { "auth": "noauth", "udp": false, "userLevel": 0 }
         }));
-        rules.push(add_portal(&mut root, &mut rendered, spec, &inbound_tag)?);
+        rules.push(add_portal(&mut root, &mut rendered, spec, &[&inbound_tag])?);
     }
     if let Some(interface) = interface {
         for outbound in &mut rendered {
-            socket_options(outbound)?["interface"] = json!(interface);
+            set_socket_option(outbound, "interface", Some(interface))?;
         }
     }
     rendered.push(json!({ "tag": DIRECT_TAG, "protocol": "freedom", "settings": {} }));
 
     // Only TTFB is needed during probes; suppress extra logging.
-    root.insert("log".into(), log_section(LogLevel::Warn));
+    root.insert("log".into(), log_section(LogLevel::Warn, false));
     root.insert("inbounds".into(), Value::Array(inbounds));
     root.insert("outbounds".into(), Value::Array(rendered));
     root.entry("routing").or_insert_with(|| json!({}))["rules"] = Value::Array(rules);
@@ -291,19 +399,16 @@ pub fn generate_probe(
 pub fn generate_tun(input: &TunConfigInputs) -> Result<String, ErrorBody> {
     validate_tun(input)?;
 
-    let mut inbound = json!({
+    let inbound = json!({
         "protocol": "tun",
         "settings": {
-            "mtu": input.mtu, "userLevel": 0, "gateway": input.addresses,
+            "mtu": input.mtu, "userLevel": 0, "gateway": input.addresses, "dns": [input.dns_server_addr],
             "autoSystemRoutingTable": [], "autoOutboundsInterface": input.physical_interface
         },
         // TUN connections originate locally. A partial first packet could be dropped with Fast Open.
         "streamSettings": { "sockopt": { "tcpFastOpen": false } },
         "sniffing": { "enabled": true, "destOverride": ["http", "tls"] }
     });
-    if !input.dns_server_addr.trim().is_empty() {
-        inbound["settings"]["dns"] = json!([input.dns_server_addr]);
-    }
     finish_session(
         inbound,
         input.api_listen,
@@ -349,14 +454,6 @@ fn validate_tun(input: &TunConfigInputs) -> Result<(), ErrorBody> {
         return Err(bad_request(
             "TUN mode requires a physical interface name to prevent direct traffic from looping through the tunnel",
         ));
-    }
-
-    let dns = input.dns_server_addr.trim();
-    if !dns.is_empty() && dns.parse::<IpAddr>().is_err() {
-        return Err(
-            bad_request(format!("Invalid tunnel DNS sentinel IP: {dns}"))
-                .with_detail(json!({ "dns_server_addr": input.dns_server_addr.clone() })),
-        );
     }
 
     Ok(())
@@ -416,10 +513,18 @@ fn outbound_with_tag(spec: &OutboundSpec) -> Result<Value, ErrorBody> {
     Ok(Value::Object(object))
 }
 
-fn log_section(level: LogLevel) -> Value {
-    // Empty access and error strings direct output to stdout/stderr for the daemon to capture as line
-    // events.
-    json!({ "loglevel": xray_log_level(level), "access": "", "error": "" })
+fn log_section(level: LogLevel, tunnel: bool) -> Value {
+    // Xray logs DNS questions and answers at Info even with dnsLog disabled.
+    // Access logs are independent of loglevel and can also contain destinations.
+    let (level, access) = match (tunnel, level) {
+        (_, LogLevel::Debug) => ("debug", ""),
+        (true, LogLevel::Error) => ("error", "none"),
+        (true, LogLevel::Info | LogLevel::Warn) => ("warning", "none"),
+        (false, LogLevel::Error) => ("error", ""),
+        (false, LogLevel::Warn) => ("warning", ""),
+        (false, LogLevel::Info) => ("info", ""),
+    };
+    json!({ "loglevel": level, "access": access, "error": "" })
 }
 
 /// Enable only StatsService. No client needs Handler, Logger or Routing; enabling them would unnecessarily
@@ -441,16 +546,6 @@ fn policy_section() -> Value {
             "statsOutboundDownlink": true
         }
     })
-}
-
-/// Translate the wire log level warn to Xray's required value warning. The core rejects warn.
-fn xray_log_level(level: LogLevel) -> &'static str {
-    match level {
-        LogLevel::Error => "error",
-        LogLevel::Warn => "warning",
-        LogLevel::Info => "info",
-        LogLevel::Debug => "debug",
-    }
 }
 
 fn validate_proxy(socks: SocketAddr, api: SocketAddr) -> Result<(), ErrorBody> {
@@ -520,9 +615,13 @@ mod tests {
         let tun = tun_config(&tun_inputs(node.clone()));
         let target = node_tag(&node.node_id);
         assert!(proxy["inbounds"][0].get("sniffing").is_none());
-        assert!(tun.get("dns").is_none());
+        assert!(proxy.get("dns").is_none());
         assert_eq!(
-            tun["outbounds"][1]["streamSettings"]["sockopt"]["interface"],
+            tun["dns"],
+            json!({"servers":["tcp://1.1.1.1:53"],"tag":"dns-upstream"})
+        );
+        assert_eq!(
+            outbound(&tun, "freedom")["streamSettings"]["sockopt"]["interface"],
             "en0"
         );
 
@@ -548,17 +647,30 @@ mod tests {
                 assert_eq!(config["policy"]["system"][key], true, "{key}");
             }
             let outbounds = config["outbounds"].as_array().unwrap();
-            assert_eq!(outbounds.len(), 2);
+            assert_eq!(outbounds.len(), if tag == TUN_TAG { 4 } else { 2 });
             assert_eq!(outbounds[0]["tag"], target);
             assert_eq!(outbounds[0]["protocol"], "vless");
-            assert_eq!(outbounds[1]["tag"], DIRECT_TAG);
-            assert_eq!(outbounds[1]["protocol"], "freedom");
+            assert_eq!(outbound(&config, "freedom")["tag"], DIRECT_TAG);
+            let rules = config["routing"]["rules"].as_array().unwrap();
             assert_eq!(
-                config["routing"]["rules"],
-                json!([
-                    {"type":"field","inboundTag":[API_TAG],"outboundTag":API_TAG},
-                    {"type":"field","inboundTag":[tag],"outboundTag":target}
-                ])
+                rules[0],
+                json!({"type":"field","inboundTag":[API_TAG],"outboundTag":API_TAG})
+            );
+            let sources = if tag == TUN_TAG {
+                assert_eq!(rules.len(), 3);
+                assert_eq!(
+                    rules[1],
+                    json!({"type":"field","inboundTag":[TUN_TAG],
+                    "network":"tcp,udp","ip":["1.1.1.1"],"port":53,"outboundTag":outbound(&config, "dns")["tag"]})
+                );
+                json!([TUN_TAG, "dns-upstream"])
+            } else {
+                assert_eq!(rules.len(), 2);
+                json!([SOCKS_TAG])
+            };
+            assert_eq!(
+                rules.last().unwrap(),
+                &json!({"type":"field","inboundTag":sources,"outboundTag":target})
             );
         }
     }
@@ -633,7 +745,7 @@ mod tests {
             addresses: vec!["198.18.0.1/15".to_string()],
             gateway: "198.18.0.1".to_string(),
             mtu: 1500,
-            dns_server_addr: "198.18.0.2".to_string(),
+            dns_server_addr: [1, 1, 1, 1].into(),
             physical_interface: "en0".to_string(),
         }
     }
@@ -641,6 +753,31 @@ mod tests {
     fn tun_config(input: &TunConfigInputs) -> Value {
         serde_json::from_str(&generate_tun(input).expect("generate TUN configuration"))
             .expect("valid JSON")
+    }
+
+    #[test]
+    fn tunnel_query_and_access_logs_require_debug() {
+        let mut input = tun_inputs(spec("a", "vless"));
+        for (level, expected, access) in [
+            (LogLevel::Info, "warning", "none"),
+            (LogLevel::Warn, "warning", "none"),
+            (LogLevel::Error, "error", "none"),
+            (LogLevel::Debug, "debug", ""),
+        ] {
+            input.log_level = level;
+            let log = &tun_config(&input)["log"];
+            assert_eq!(log["loglevel"], expected);
+            assert_eq!(log["access"], access);
+        }
+    }
+
+    fn outbound<'a>(config: &'a Value, protocol: &str) -> &'a Value {
+        config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["protocol"] == protocol)
+            .unwrap()
     }
 
     fn tun_inbound(config: &Value) -> &Value {
@@ -665,7 +802,7 @@ mod tests {
         assert_eq!(tun["settings"]["mtu"], json!(1500));
         assert_eq!(tun["settings"]["userLevel"], json!(0));
         assert_eq!(tun["settings"]["gateway"], json!(["198.18.0.1/15"]));
-        assert_eq!(tun["settings"]["dns"], json!(["198.18.0.2"]));
+        assert_eq!(tun["settings"]["dns"], json!(["1.1.1.1"]));
         // Explicitly emit an empty array. The helper manages system routes.
         assert_eq!(tun["settings"]["autoSystemRoutingTable"], json!([]));
         assert_eq!(tun["settings"]["autoOutboundsInterface"], json!("en0"));
@@ -696,15 +833,16 @@ mod tests {
             "sockopt": {"tcpFastOpen": false}
         });
         input.proxy_dns.insert(
-            "a.example.com".into(),
+            "A.Example.COM.".into(),
             vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()],
         );
+        let mut expected = outbound_with_tag(&input.selected).unwrap();
+        input.selected.outbound["streamSettings"]["sockopt"]["domainstrategy"] = json!("AsIs");
         let config = tun_config(&input);
         assert_eq!(
             config["dns"]["hosts"],
             json!({"full:a.example.com": ["192.0.2.1", "2001:db8::1"]})
         );
-        let mut expected = outbound_with_tag(&input.selected).unwrap();
         expected["streamSettings"]["sockopt"]["domainStrategy"] = json!("ForceIP");
         assert_eq!(config["outbounds"][0], expected);
 
@@ -713,14 +851,111 @@ mod tests {
     }
 
     #[test]
-    fn tun_omits_dns_when_the_sentinel_is_empty() {
-        let mut input = tun_inputs(spec("a", "vless"));
-        input.dns_server_addr = "   ".to_string();
+    fn tcp_proxies_require_tcp_for_both_dns_paths() {
+        for protocol in ["http", "socks"] {
+            let mut input = tun_inputs(spec("node", protocol));
+            let backup = json!({"tag":"backup","protocol":protocol,"settings":{"servers":[{"address":"127.0.0.1","port":8080}]}});
+            input.selected.outbound = backup.clone();
+            let single = tun_config(&input);
+            input.selected.outbound = json!({
+                "outbounds":[{"tag":"pool-1","protocol":"vless"},backup],
+                "routing":{"balancers":[{"tag":"auto","selector":["pool-"],"fallbackTag":"backup"}]}
+            });
+            for config in [single, tun_config(&input)] {
+                assert_eq!(config["dns"]["servers"], json!(["tcp://1.1.1.1:53"]));
+                assert_eq!(
+                    outbound(&config, "dns")["settings"]["rewriteNetwork"],
+                    "tcp"
+                );
+                assert_eq!(tun_inbound(&config)["settings"]["dns"], json!(["1.1.1.1"]));
+            }
+        }
+    }
+
+    #[test]
+    fn probe_and_tunnel_reject_ambiguous_socket_settings() {
+        for settings in [
+            json!({"streamSettings":{},"StreamSettings":{}}),
+            json!({"streamSettings":{"SockOpt":{},"sockopt":{"interface":"other"}}}),
+            json!({"streamSettings":{"socKopt":{"interface":"other"}}}),
+            json!({"streamSettings":{"sockopt":{"domainſtrategy":"AsIs"}}}),
+        ] {
+            let mut node = spec("node", "vless");
+            node.outbound
+                .as_object_mut()
+                .unwrap()
+                .extend(settings.as_object().unwrap().clone());
+            assert!(tp_subs::tunnel_hosts(&node.outbound).is_err());
+            assert!(generate_probe(std::slice::from_ref(&node), 21000, Some("lo0")).is_err());
+            assert!(generate_tun(&tun_inputs(node)).is_err());
+        }
+    }
+
+    #[test]
+    fn ip_endpoint_drops_inert_strategy_only_in_the_tunnel() {
+        let mut node = spec("node", "vless");
+        node.outbound["settings"]["vnext"][0]["address"] = json!("192.0.2.1");
+        node.outbound["streamSettings"]["SockOpt"] =
+            json!({"ADDRESSPORTSTRATEGY":"unknown","tcpFastOpen":true});
+        assert!(tp_subs::tunnel_hosts(&node.outbound).is_ok());
+        let input = tun_inputs(node);
         let config = tun_config(&input);
-        assert!(
-            tun_inbound(&config)["settings"].get("dns").is_none(),
-            "empty sentinel should omit the dns field"
+        assert_eq!(
+            config["outbounds"][0]["streamSettings"]["SockOpt"],
+            json!({"tcpFastOpen":true})
         );
+        assert_eq!(
+            input.selected.outbound["streamSettings"]["SockOpt"]["ADDRESSPORTSTRATEGY"],
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn aliases_must_pin_the_same_addresses() {
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let mut pins = BTreeMap::from([
+            ("Server.test.".into(), vec![ip]),
+            ("server.test".into(), vec![ip]),
+        ]);
+        assert_eq!(
+            pinned_hosts(&pins).unwrap(),
+            json!({"full:server.test":[ip]})
+        );
+        pins.insert("server.test".into(), vec![[192, 0, 2, 2].into()]);
+        assert!(pinned_hosts(&pins).is_err());
+    }
+
+    #[test]
+    fn tunnel_dns_never_becomes_a_group_member_or_probe_target() {
+        let member = |tag: &str| {
+            json!({"tag":tag,"protocol":"trojan","settings":{"servers":[
+            {"address":"192.0.2.1","port":443,"password":"test"}]}})
+        };
+        let profile = json!({
+            "outbounds":[member("pool-1"), member("c-dns-out")],
+            "routing":{"balancers":[{"tag":"auto","selector":["pool-","a-"],"fallbackTag":"c-dns-out"}],
+                "rules":[{"network":"tcp,udp","balancerTag":"auto"}]},
+            "observatory":{"subjectSelector":["pool-","b-"],"probeURL":"https://probe.test/"}
+        });
+        let node = tp_subs::parse(profile.to_string()).unwrap().nodes.remove(0);
+        let config = tun_config(&tun_inputs(OutboundSpec {
+            node_id: node.id,
+            outbound: node.outbound,
+            sniffing: node.sniffing,
+        }));
+        let handler = outbound(&config, "dns");
+        let relay = outbound(&config, "loopback");
+        for outbound in [handler, relay] {
+            let tag = outbound["tag"].as_str().unwrap();
+            assert!(!tag.starts_with("a-") && !tag.starts_with("b-"));
+            assert_ne!(tag, "c-dns-out");
+        }
+        assert_eq!(config["routing"]["rules"][1]["outboundTag"], handler["tag"]);
+        assert_eq!(
+            handler["streamSettings"]["sockopt"]["dialerProxy"],
+            relay["tag"]
+        );
+        assert_eq!(relay["settings"]["inboundTag"], config["dns"]["tag"]);
     }
 
     /// Every invalid input must return InvalidRequest rather than produce a configuration the core will
@@ -788,15 +1023,6 @@ mod tests {
         assert_eq!(
             generate_tun(&input)
                 .expect_err("missing physical interface must be rejected")
-                .code,
-            ErrorCode::InvalidRequest
-        );
-
-        let mut input = tun_inputs(node.clone());
-        input.dns_server_addr = "dns.local".into();
-        assert_eq!(
-            generate_tun(&input)
-                .expect_err("DNS sentinel must be an IP")
                 .code,
             ErrorCode::InvalidRequest
         );

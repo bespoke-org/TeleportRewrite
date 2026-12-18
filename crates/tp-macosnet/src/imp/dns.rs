@@ -32,23 +32,15 @@
 //! Use an absolute executable path ([`crate::imp::tools::NETWORKSETUP`]) and an argument array with
 //! [`crate::imp::run`]. Validate service names with [`crate::validate::validate_service_name`].
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use tp_contract::error::{ErrorBody, ErrorCode};
 
 use crate::imp::{args, run, run_ok, tools::NETWORKSETUP};
 use crate::model::DnsBackup;
-use crate::validate::validate_service_name;
+use crate::validate::{validate_interface_name, validate_service_name};
 
-/// Tunnel resolver address. The tunnel data path handles queries sent here.
-const SENTINEL_DNS: &str = "198.18.0.2";
-
-/// RFC 2544 reserved tunnel range containing the configurable sentinel.
 const TUN_NETWORK_PREFIX: &str = "198.18.0.0/15";
-
-/// Network address and mask for 198.18.0.0/15 as u32 values, avoiding repeated CIDR parsing.
-const TUN_NETWORK_V4: u32 = 0xC6_12_00_00; // 198.18.0.0
-const TUN_NETMASK_V4: u32 = 0xFF_FE_00_00; // 255.254.0.0 (/15)
 
 // ---------------------------------------------------------------------------
 // Public entry points used by imp/mod.rs
@@ -59,17 +51,7 @@ const TUN_NETMASK_V4: u32 = 0xFF_FE_00_00; // 255.254.0.0 (/15)
 /// Discard leftover tunnel resolvers from earlier sessions. An empty server list restores DHCP.
 pub(crate) fn backup(interface: &str) -> Result<DnsBackup, ErrorBody> {
     let service = service_for_interface(interface)?;
-    let current = get_dns(&service)?;
-
-    let (poisoned, servers): (Vec<String>, Vec<String>) =
-        current.into_iter().partition(|s| is_sentinel(s));
-    if !poisoned.is_empty() {
-        // Log to stderr because the helper does not depend on tracing.
-        eprintln!(
-            "tp-macosnet: service {service} still has tunnel resolvers {poisoned:?}; saving original resolvers {servers:?} (empty restores DHCP)"
-        );
-    }
-
+    let servers = get_dns(&service)?;
     Ok(DnsBackup { service, servers })
 }
 
@@ -78,7 +60,6 @@ pub(crate) fn backup(interface: &str) -> Result<DnsBackup, ErrorBody> {
 /// Every entry must parse as an IP address and be outside the tunnel range. Invalid entries return
 /// [`ErrorCode::InvalidRequest`].
 pub(crate) fn set(service: &str, servers: &[String]) -> Result<(), ErrorBody> {
-    let mut ips = Vec::with_capacity(servers.len());
     for raw in servers {
         let ip: IpAddr = raw.parse().map_err(|_| {
             ErrorBody::new(
@@ -97,10 +78,9 @@ pub(crate) fn set(service: &str, servers: &[String]) -> Result<(), ErrorBody> {
                 "reason": "tunnel_sentinel",
             })));
         }
-        ips.push(ip);
     }
 
-    apply_servers(service, &ips)
+    apply_servers(service, servers)
 }
 
 /// Restore DNS for the backed-up network service.
@@ -108,26 +88,25 @@ pub(crate) fn set(service: &str, servers: &[String]) -> Result<(), ErrorBody> {
 /// Filter the sentinel again because old snapshots may contain 198.18.0.2. Clear DNS for DHCP if filtering
 /// removes the entire list.
 pub(crate) fn restore(backup: &DnsBackup) -> Result<(), ErrorBody> {
-    validate_service_name(&backup.service)?;
+    apply_servers(&backup.service, &usable_servers(backup.servers.clone()))
+}
 
-    let ips: Vec<IpAddr> = backup
-        .servers
-        .iter()
-        .filter_map(|raw| match raw.parse::<IpAddr>() {
-            Ok(ip) if !is_sentinel_ip(ip) => Some(ip),
-            _ => None,
-        })
-        .collect();
-
-    if ips.len() != backup.servers.len() {
-        eprintln!(
-            "tp-macosnet: backup for service {} contains a tunnel sentinel or invalid addresses {:?}; restoring {ips:?} after filtering (empty restores DHCP)",
-            backup.service, backup.servers
-        );
+fn usable_servers(mut servers: Vec<String>) -> Vec<String> {
+    let count = servers.len();
+    servers.retain(|s| is_usable_resolver(s));
+    if servers.len() != count {
+        eprintln!("tp-macosnet: ignored stale or invalid DNS addresses in the backup");
     }
+    servers
+}
 
-    // Restore the service recorded in the backup, even if another service has since become primary.
-    apply_servers(&backup.service, &ips)
+// A link-local IPv6 resolver needs its original interface scope to be usable.
+// Keep the spelling networksetup returned, including the zone after '%'.
+fn is_usable_resolver(raw: &str) -> bool {
+    match raw.split_once('%') {
+        Some((ip, zone)) => ip.parse::<Ipv6Addr>().is_ok() && validate_interface_name(zone).is_ok(),
+        None => raw.parse::<IpAddr>().is_ok_and(|ip| !is_sentinel_ip(ip)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -146,7 +125,7 @@ fn service_for_interface(interface: &str) -> Result<String, ErrorBody> {
     })
 }
 
-/// Read the service's DNS addresses. Return an empty list when no line contains an IP.
+/// Read the service's DNS addresses, excluding stale tunnel resolvers.
 fn get_dns(service: &str) -> Result<Vec<String>, ErrorBody> {
     validate_service_name(service)?;
     let out = run(NETWORKSETUP, &args(&["-getdnsservers", service]))?;
@@ -154,14 +133,14 @@ fn get_dns(service: &str) -> Result<Vec<String>, ErrorBody> {
 }
 
 /// Write parsed addresses to the service. Use Empty for DHCP and flush caches on success.
-fn apply_servers(service: &str, ips: &[IpAddr]) -> Result<(), ErrorBody> {
+fn apply_servers(service: &str, servers: &[String]) -> Result<(), ErrorBody> {
     validate_service_name(service)?;
 
     let mut argv = vec!["-setdnsservers".to_string(), service.to_string()];
-    if ips.is_empty() {
+    if servers.is_empty() {
         argv.push("Empty".to_string());
     } else {
-        argv.extend(ips.iter().map(|ip| ip.to_string()));
+        argv.extend_from_slice(servers);
     }
     run_ok(NETWORKSETUP, &argv)?;
     flush_cache();
@@ -236,35 +215,19 @@ fn parse_dns_list(output: &str) -> Vec<String> {
     if output.contains("aren't any") {
         return Vec::new();
     }
-    output
+    let servers = output
         .lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .filter(|l| l.parse::<IpAddr>().is_ok())
-        .map(|l| l.to_string())
-        .collect()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    usable_servers(servers)
 }
 
-/// Match [`SENTINEL_DNS`] or another address in the tunnel subnet.
 fn is_sentinel_ip(ip: IpAddr) -> bool {
-    if SENTINEL_DNS
-        .parse::<IpAddr>()
-        .map(|s| s == ip)
-        .unwrap_or(false)
-    {
-        return true;
-    }
     match ip {
-        IpAddr::V4(a) => (u32::from(a) & TUN_NETMASK_V4) == TUN_NETWORK_V4,
+        IpAddr::V4(ip) => matches!(ip.octets(), [198, 18 | 19, ..]),
         IpAddr::V6(_) => false,
-    }
-}
-
-/// Check the sentinel using a textual address. Hostnames and invalid IPs cannot match.
-fn is_sentinel(server: &str) -> bool {
-    match server.parse::<IpAddr>() {
-        Ok(ip) => is_sentinel_ip(ip),
-        Err(_) => false,
     }
 }
 
@@ -381,27 +344,30 @@ An asterisk (*) denotes that a network service is disabled.
     // -----------------------------------------------------------------------
 
     #[test]
-    fn recognizes_the_tunnel_sentinel() {
-        assert!(is_sentinel("198.18.0.2"));
-        // The configurable sentinel can be any address in the tunnel range.
-        assert!(is_sentinel("198.18.0.1"));
-        assert!(is_sentinel("198.19.255.254"));
-        // Real resolvers are outside the sentinel range.
-        assert!(!is_sentinel("1.1.1.1"));
-        assert!(!is_sentinel("8.8.8.8"));
-        assert!(!is_sentinel("2606:4700:4700::1111"));
-        // Hostnames and malformed text cannot match.
-        assert!(!is_sentinel("dns.example.com"));
-        assert!(!is_sentinel(""));
-        // Adjacent addresses outside the range cannot match.
-        assert!(!is_sentinel("198.20.0.1"));
+    fn rejects_stale_resolvers_and_malformed_addresses() {
+        for raw in [
+            "198.18.0.2",
+            "198.18.0.1",
+            "198.19.255.254",
+            "dns.example.com",
+            "",
+        ] {
+            assert!(!is_usable_resolver(raw), "{raw}");
+        }
+        for raw in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "2606:4700:4700::1111",
+            "198.17.255.255",
+            "198.20.0.1",
+        ] {
+            assert!(is_usable_resolver(raw), "{raw}");
+        }
     }
 
     #[test]
     fn sentinel_is_inside_the_tunnel_prefix() {
-        // The sentinel constant must stay within the tunnel subnet so the two tests agree.
-        let sentinel: IpAddr = SENTINEL_DNS.parse().unwrap();
-        assert!(is_sentinel_ip(sentinel));
+        assert!(is_sentinel_ip("198.18.0.2".parse().unwrap()));
         assert!(is_sentinel_ip("198.18.0.0".parse().unwrap()));
         assert!(is_sentinel_ip("198.19.255.255".parse().unwrap()));
         assert!(!is_sentinel_ip("198.20.0.0".parse().unwrap()));
@@ -411,59 +377,29 @@ An asterisk (*) denotes that a network service is disabled.
     #[test]
     fn backup_drops_only_the_sentinel_from_a_mixed_list() {
         let now = parse_dns_list("198.18.0.2\n1.1.1.1\n");
-        let (poisoned, servers): (Vec<String>, Vec<String>) =
-            now.into_iter().partition(|s| is_sentinel(s));
-        assert_eq!(poisoned, vec!["198.18.0.2"]);
-        assert_eq!(
-            servers,
-            vec!["1.1.1.1"],
-            "remove only the sentinel and preserve the user's own DNS"
-        );
-
-        let only_sentinel = parse_dns_list("198.18.0.2\n");
-        let (_p, servers): (Vec<String>, Vec<String>) =
-            only_sentinel.into_iter().partition(|s| is_sentinel(s));
-        assert!(
-            servers.is_empty(),
-            "a lone sentinel means the original DNS is unset (DHCP)"
-        );
+        assert_eq!(now, ["1.1.1.1"]);
+        assert!(parse_dns_list("198.18.0.2\n").is_empty());
+        assert!(usable_servers(vec!["198.18.0.2".into()]).is_empty());
     }
 
-    /// Older snapshots can contain only 198.18.0.2. Restoring them should clear DNS instead of writing an
-    /// unreachable resolver.
     #[test]
-    fn restore_strips_sentinel_from_a_legacy_snapshot() {
-        let legacy = DnsBackup {
-            service: "Wi-Fi".to_string(),
-            servers: vec!["198.18.0.2".to_string()],
-        };
-        let ips: Vec<IpAddr> = legacy
-            .servers
-            .iter()
-            .filter_map(|raw| match raw.parse::<IpAddr>() {
-                Ok(ip) if !is_sentinel_ip(ip) => Some(ip),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            ips.is_empty(),
-            "an old backup containing only the sentinel should restore DHCP: {ips:?}"
+    fn restores_scoped_ipv6_and_filters_legacy_tunnel_addresses() {
+        let saved = parse_dns_list("fe80::1%en0\n1.1.1.1\nfe80::2%4\n");
+        assert_eq!(saved, ["fe80::1%en0", "1.1.1.1", "fe80::2%4"]);
+        assert_eq!(usable_servers(saved.clone()), saved);
+        let mut mixed = saved.clone();
+        mixed.extend(
+            [
+                "198.18.0.2",
+                "fe80::1%",
+                "1.1.1.1%en0",
+                "fe80::1%en0%en1",
+                "fe80::1%bad zone",
+                "not-an-address",
+            ]
+            .map(String::from),
         );
-
-        // Mixed list: preserve user values.
-        let mixed = DnsBackup {
-            service: "Wi-Fi".to_string(),
-            servers: vec!["198.18.0.2".to_string(), "1.1.1.1".to_string()],
-        };
-        let ips: Vec<IpAddr> = mixed
-            .servers
-            .iter()
-            .filter_map(|raw| match raw.parse::<IpAddr>() {
-                Ok(ip) if !is_sentinel_ip(ip) => Some(ip),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(ips, vec!["1.1.1.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(usable_servers(mixed), saved);
     }
 
     /// set must reject invalid IPs and tunnel addresses.

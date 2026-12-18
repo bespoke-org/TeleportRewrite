@@ -4,7 +4,7 @@ use super::{Core, Session};
 use crate::network::Uplink;
 use crate::{helper::HelperClient, logs, now_ms};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,42 +25,40 @@ const STATS_WARMUP_DEADLINE: Duration = Duration::from_secs(5);
 const TUN_ADDRESSES: [&str; 2] = ["198.18.0.1/15", "fd65:6c65:706f:7274::1/128"];
 const TUN_GATEWAY: &str = "198.18.0.1";
 const TUN_MTU: u16 = 1420;
-// DNS packets follow the TUN route to the selected node. The destination must be a real resolver.
-// TODO: Support split DNS by routing tunnel DNS queries to Xray so it can select a resolver per domain.
-const TUN_DNS_SERVER: &str = "1.1.1.1";
 const TUN_DEFAULT_ROUTES: &[&str] = &["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"];
 
 #[derive(Default)]
 struct ProxyRoutes {
-    bypass: Vec<String>,
+    bypass: BTreeSet<Ipv4Addr>,
     dns: BTreeMap<String, Vec<IpAddr>>,
+}
+
+// A physical /32 takes precedence over the tunnel, even for an idle group member.
+// Check literal addresses before switching, and the full set after resolving names.
+pub(super) fn tunnel_dns(
+    has_ipv4_gateway: bool,
+    bypass: &BTreeSet<Ipv4Addr>,
+) -> Result<IpAddr, ErrorBody> {
+    [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)]
+        .into_iter()
+        .find(|ip| !has_ipv4_gateway || !bypass.contains(ip))
+        .map(IpAddr::V4)
+        .ok_or_else(|| {
+            ErrorBody::new(
+                ErrorCode::Conflict,
+                "Both tunnel DNS addresses are used by this portal. Choose another portal.",
+            )
+        })
 }
 
 /// Resolve each distinct host once, before system DNS moves into the tunnel. Lookups run
 /// together so a group of unreachable servers costs one resolver timeout.
-async fn proxy_routes(
-    spec: &OutboundSpec,
-    endpoint: &str,
-) -> Result<(OutboundSpec, ProxyRoutes), ErrorBody> {
+async fn proxy_routes(spec: &OutboundSpec) -> Result<(OutboundSpec, ProxyRoutes), ErrorBody> {
     let mut selected = spec.clone();
     let mut routes = ProxyRoutes::default();
-    let hosts = if spec.is_group() {
-        spec.outbound["outbounds"]
-            .as_array()
-            .ok_or_else(|| bad_request("Missing balancer members"))?
-            .iter()
-            .map(tp_subs::member_host)
-            .collect::<Option<BTreeSet<_>>>()
-            .ok_or_else(|| bad_request("Missing member address"))?
-    } else {
-        let (host, _) = endpoint
-            .rsplit_once(':')
-            .ok_or_else(|| bad_request("Missing proxy port"))?;
-        BTreeSet::from([host.trim_matches(['[', ']'])])
-    };
+    let hosts = tp_subs::tunnel_hosts(&spec.outbound)?;
     let mut lookups = tokio::task::JoinSet::new();
     for host in hosts {
-        let host = host.to_owned();
         lookups.spawn(async move {
             let ips = tokio::net::lookup_host((host.as_str(), 0))
                 .await
@@ -90,7 +88,7 @@ async fn proxy_routes(
         let fallback = profile["routing"]["balancers"][0]["fallbackTag"].clone();
         let members = profile["outbounds"].as_array_mut().unwrap();
         members.retain(|member| {
-            tp_subs::member_host(member).is_some_and(|h| routes.dns.contains_key(h))
+            tp_subs::member_host(member).is_ok_and(|h| routes.dns.contains_key(&h))
         });
         if fallback.as_str().is_some_and(|tag| !tag.is_empty())
             && !members.iter().any(|m| m["tag"] == fallback)
@@ -102,12 +100,10 @@ async fn proxy_routes(
     for address in routes.dns.values().flatten() {
         if let IpAddr::V4(ip) = address {
             if !ip.is_loopback() && !ip.is_link_local() {
-                routes.bypass.push(format!("{ip}/32"));
+                routes.bypass.insert(*ip);
             }
         }
     }
-    routes.bypass.sort_unstable();
-    routes.bypass.dedup();
     routes.dns.retain(|host, _| host.parse::<IpAddr>().is_err());
     Ok((selected, routes))
 }
@@ -134,7 +130,7 @@ impl Session {
         let socks_addr = parse_loopback_addr(&settings.socks_listen, "SOCKS listen address")?;
         let api_addr = api_addr_for(socks_addr)?;
         let xray_bin = self.shared.config.resolve_xray_bin()?;
-        let (selected, endpoint, source) = {
+        let (selected, source) = {
             let catalog = self.shared.catalog.lock().await;
             let (source, node) = catalog.entries_for(&node_id).next().ok_or_else(|| {
                 ErrorBody::new(
@@ -148,7 +144,6 @@ impl Session {
                     outbound: node.outbound.clone(),
                     sniffing: node.sniffing.clone(),
                 },
-                node.endpoint.clone(),
                 PortalTarget::for_node(&node_id, source),
             )
         };
@@ -169,7 +164,7 @@ impl Session {
             }
             RunMode::Tun => {
                 let tunnel = self
-                    .prepare_tunnel(selected, &endpoint, api_addr, settings.log_level, expected)
+                    .prepare_tunnel(selected, api_addr, settings.log_level, expected)
                     .await?;
                 (api_addr, vec![], Some(tunnel))
             }
@@ -243,7 +238,6 @@ impl Session {
     async fn prepare_tunnel(
         &mut self,
         selected: OutboundSpec,
-        endpoint: &str,
         api_addr: SocketAddr,
         log_level: LogLevel,
         expected: Option<&Uplink>,
@@ -251,7 +245,7 @@ impl Session {
         let mut delays = [2, 5].into_iter();
         let ((selected, proxy), mut helper, physical) = loop {
             let discovery = async {
-                let proxy = proxy_routes(&selected, endpoint).await?;
+                let proxy = proxy_routes(&selected).await?;
                 let mut helper = HelperClient::connect_for_tun(&self.tun.socket).await?;
                 let physical = helper.discover_physical().await?;
                 if expected.is_some_and(|path| path.routers() != physical) {
@@ -284,6 +278,14 @@ impl Session {
             )
             .await;
 
+        let dns_server_addr = tunnel_dns(physical.ipv4.is_some(), &proxy.bypass)?;
+        // A pre-existing subnet route can outrank the tunnel's /1. The helper checks
+        // exact host route conflicts and rolls this route back with the others.
+        let mut default_routes = TUN_DEFAULT_ROUTES
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>();
+        default_routes.push(format!("{dns_server_addr}/32"));
         let addresses = Vec::from(TUN_ADDRESSES.map(str::to_owned));
         let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
             api_listen: api_addr,
@@ -293,7 +295,7 @@ impl Session {
             addresses: addresses.clone(),
             gateway: TUN_GATEWAY.to_string(),
             mtu: TUN_MTU,
-            dns_server_addr: TUN_DNS_SERVER.to_string(),
+            dns_server_addr,
             physical_interface: physical_interface.clone(),
         })?;
         self.shared.config.write_xray_config(&config)?;
@@ -305,9 +307,9 @@ impl Session {
                 physical,
                 addresses,
                 mtu: TUN_MTU,
-                bypass_routes: proxy.bypass,
-                default_routes: TUN_DEFAULT_ROUTES.iter().map(|s| s.to_string()).collect(),
-                dns_servers: vec![TUN_DNS_SERVER.to_string()],
+                bypass_routes: proxy.bypass.iter().map(|ip| format!("{ip}/32")).collect(),
+                default_routes,
+                dns_servers: vec![dns_server_addr.to_string()],
             })
             .await?;
         // The helper releases an unclaimed session if this connection closes.
@@ -387,15 +389,20 @@ mod tests {
             sniffing: None,
             outbound: json!({
                 "outbounds":[member("pool-0","192.0.2.1"), member("pool-1","192.0.2.1"),
-                    member("pool-2","192.0.2.2"),member("pool-3","localhost"),bad],
+                    member("pool-2","192.0.2.2"),member("pool-3","localhost"),
+                    member("pool-5","LOCALHOST"),bad],
                 "routing":{"balancers":[{"tag":"auto","selector":["pool-"],"fallbackTag":"pool-4"}]}
             }),
         };
-        let (live, routes) = proxy_routes(&spec, "5 servers").await.unwrap();
-        assert_eq!(routes.bypass, ["192.0.2.1/32", "192.0.2.2/32"]);
+        let (live, routes) = proxy_routes(&spec).await.unwrap();
+        assert_eq!(
+            routes.bypass,
+            BTreeSet::from([Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)])
+        );
         assert_eq!(routes.dns.len(), 1);
         assert!(routes.dns["localhost"].iter().all(IpAddr::is_loopback));
-        assert_eq!(live.outbound["outbounds"].as_array().unwrap().len(), 4);
+        assert_eq!(live.outbound["outbounds"].as_array().unwrap().len(), 5);
+        assert_eq!(live.outbound["outbounds"][4], member("pool-5", "LOCALHOST"));
         assert_eq!(
             live.outbound["routing"]["balancers"][0]["fallbackTag"],
             "pool-0"
@@ -404,8 +411,45 @@ mod tests {
             spec.outbound["routing"]["balancers"][0]["fallbackTag"],
             "pool-4"
         );
-        assert_eq!(spec.outbound["outbounds"].as_array().unwrap().len(), 5);
+        assert_eq!(spec.outbound["outbounds"].as_array().unwrap().len(), 6);
         spec.outbound["outbounds"] = json!([bad]);
-        assert!(proxy_routes(&spec, "1 server").await.is_err());
+        assert!(proxy_routes(&spec).await.is_err());
+    }
+
+    #[test]
+    fn dns_avoids_only_installed_bypass_routes() {
+        let mut bypass = BTreeSet::new();
+        let primary = Ipv4Addr::new(1, 1, 1, 1);
+        let alternate = Ipv4Addr::new(1, 0, 0, 1);
+        assert_eq!(tunnel_dns(true, &bypass).unwrap(), primary);
+        bypass.insert(primary);
+        assert_eq!(tunnel_dns(true, &bypass).unwrap(), alternate);
+        bypass.insert(alternate);
+        assert_eq!(
+            tunnel_dns(true, &bypass).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(tunnel_dns(false, &bypass).unwrap(), primary);
+    }
+
+    #[tokio::test]
+    async fn tunnel_requires_one_unambiguous_server_per_proxy() {
+        let profile = json!({"outbounds":[{"protocol":"vless","settings":{
+            "vnext":[{"address":"192.0.2.1","port":443}],
+            "address":"192.0.2.2","port":443
+        }}]});
+        let node = tp_subs::parse(profile.to_string()).unwrap().nodes.remove(0);
+        let mut spec = OutboundSpec {
+            node_id: node.id,
+            outbound: node.outbound,
+            sniffing: node.sniffing,
+        };
+        assert!(matches!(proxy_routes(&spec).await, Err(e) if e.code == ErrorCode::InvalidRequest));
+        spec.outbound["settings"]["address"] = json!(null);
+        assert!(proxy_routes(&spec).await.is_ok());
+        spec.outbound["streamSettings"] = json!({"network":"xhttp","xhttpSettings":{
+            "extra":{"downloadSettings":{"address":"down.test"}}
+        }});
+        assert!(matches!(proxy_routes(&spec).await, Err(e) if e.code == ErrorCode::InvalidRequest));
     }
 }

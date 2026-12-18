@@ -42,6 +42,12 @@ impl Network {
         }
     }
 
+    pub fn has_ipv4_gateway(&self) -> bool {
+        self.receiver
+            .as_ref()
+            .is_some_and(|rx| rx.borrow().as_ref().is_some_and(|path| path.ipv4.is_some()))
+    }
+
     pub async fn changed(&mut self) -> Option<bool> {
         let rx = self.receiver.as_mut()?;
         rx.changed().await.ok()?;
