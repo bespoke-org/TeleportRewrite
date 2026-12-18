@@ -1,0 +1,250 @@
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+use crate::completion::{self, CompletionCommand, Live};
+
+pub(super) const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "tp",
+    version,
+    about = "Teleport CLI for humans and agents",
+    after_help = "Examples:
+  tp portal add - < portals.txt
+  tp subscription add - < subscription-url.txt
+  tp portal search Berlin
+  tp portal show Berlin
+  tp connect Berlin
+  tp switch \"New York\"
+  tp status
+  tp disconnect
+  tp doctor
+
+Run tp <command> --help for details."
+)]
+pub struct Cli {
+    /// Daemon socket (required outside macOS).
+    #[arg(long, global = true, display_order = 100, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+
+    /// Print JSON for scripts.
+    #[arg(long, global = true, display_order = 101)]
+    pub json: bool,
+
+    /// Show IDs and technical details.
+    #[arg(short, long, global = true, display_order = 102)]
+    pub verbose: bool,
+
+    /// Timeout for connection changes, tests, doctor and quiet status.
+    #[arg(long, global = true, display_order = 103, value_name = "MS", default_value_t = DEFAULT_TIMEOUT_MS)]
+    pub timeout_ms: u64,
+
+    #[command(subcommand)]
+    pub command: CliCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CliCommand {
+    /// Show the connection and current portal.
+    ///
+    /// Use --verbose for cached latency and connection details. This never starts a test.
+    Status {
+        /// Print nothing. Exit 0 if connected, 1 otherwise, or 2 if status is unavailable.
+        #[arg(short, long)]
+        quiet: bool,
+    },
+    /// Connect to a portal or use the saved selection.
+    ///
+    /// Changes system routing. Omit the portal to use the one saved in settings.
+    #[command(
+        after_help = "Examples:\n  tp connect\n  tp connect \"New York\"\n  tp connect --id <id>"
+    )]
+    Connect {
+        /// Exact name or ID from tp portal list --verbose.
+        #[arg(conflicts_with = "id", add = Live::Portal)]
+        portal: Option<String>,
+        /// Select by ID when names repeat.
+        #[arg(long, add = Live::PortalId)]
+        id: Option<String>,
+    },
+    /// Switch the active VPN to another portal.
+    ///
+    /// This interrupts the current tunnel. A failed switch can leave you disconnected.
+    #[command(after_help = "Examples:\n  tp switch Berlin\n  tp switch --id <id>")]
+    Switch {
+        /// Exact name or ID from tp portal list --verbose.
+        #[arg(required_unless_present = "id", conflicts_with = "id", add = Live::Portal)]
+        portal: Option<String>,
+        /// Select by ID when names repeat.
+        #[arg(long, add = Live::PortalId)]
+        id: Option<String>,
+    },
+    /// Disconnect the VPN and stop automatic reconnection.
+    Disconnect,
+    /// Check local VPN components without connecting or contacting providers.
+    Doctor,
+    /// Find, inspect, add, test or delete portals.
+    #[command(subcommand)]
+    Portal(PortalCommand),
+    /// Inspect, add, refresh or delete subscriptions.
+    #[command(subcommand)]
+    Subscription(SubscriptionCommand),
+    /// Read or update settings.
+    #[command(subcommand)]
+    Settings(SettingsCommand),
+    /// Generate shell completions for tp.
+    #[command(subcommand)]
+    Completion(CompletionCommand),
+    /// Inspect the background service.
+    #[command(subcommand)]
+    Daemon(DaemonCommand),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DaemonCommand {
+    /// Show daemon version and uptime. Use --verbose for capabilities and process details.
+    Info,
+    /// Read recent daemon and Xray logs.
+    Logs {
+        /// Number of recent lines to show.
+        #[arg(default_value_t = 50)]
+        lines: u32,
+    },
+    /// Stream events until Ctrl-C. Use --json for one JSON object per line.
+    Events,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PortalCommand {
+    /// List portals and cached latency. Use --verbose for IDs and endpoints.
+    List(PortalFilters),
+    /// Find portals by part of a name or source, ignoring case.
+    #[command(
+        after_help = "Examples:\n  tp portal search berlin\n  tp portal search vpn --sort latency --limit 5"
+    )]
+    Search {
+        /// Text or emoji to find.
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        query: String,
+        #[command(flatten)]
+        filters: PortalFilters,
+    },
+    /// Show a portal, its endpoint, connection state and last cached test.
+    Show {
+        /// Exact portal name or ID.
+        #[arg(required_unless_present = "id", conflicts_with = "id", add = Live::Portal)]
+        portal: Option<String>,
+        /// Select by ID only.
+        #[arg(long, add = Live::PortalId)]
+        id: Option<String>,
+    },
+    /// Add standalone portals from links or a configuration.
+    #[command(after_help = "Example:\n  tp portal add - < portals.txt")]
+    Add {
+        /// Links or configuration text. Use - for stdin to keep secrets out of shell history.
+        payload: String,
+    },
+    /// Measure latency through one or more portals.
+    ///
+    /// Contacts each portal directly, even with the VPN active. Providers can see your
+    /// network's public IP. Use tp portal list for cached measurements.
+    #[command(
+        after_help = "Examples:\n  tp portal test Berlin \"New York\"\n  tp portal test --id <id> <id>"
+    )]
+    Test {
+        /// Exact names or IDs from tp portal list --verbose.
+        #[arg(conflicts_with = "ids", value_name = "PORTAL", add = Live::Portal)]
+        portals: Vec<String>,
+        /// Use only portal IDs.
+        #[arg(long = "id", value_name = "ID", num_args = 1.., add = Live::PortalId)]
+        ids: Vec<String>,
+    },
+    /// Delete one standalone portal by ID.
+    Delete {
+        /// Standalone portal ID from tp portal list --verbose.
+        #[arg(add = Live::StandaloneId)]
+        id: String,
+    },
+}
+
+#[derive(clap::Args, Debug, Default)]
+pub struct PortalFilters {
+    /// Match a source name exactly, ignoring case.
+    #[arg(long, add = Live::Source)]
+    pub(crate) source: Option<String>,
+    /// Match a protocol such as vless or trojan.
+    #[arg(long, add = Live::Protocol)]
+    pub(crate) protocol: Option<String>,
+    /// Sort by name or fastest cached latency first.
+    #[arg(long, value_enum)]
+    pub(crate) sort: Option<PortalSort>,
+    /// Maximum number of matching portals.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) limit: Option<u32>,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub(crate) enum PortalSort {
+    Name,
+    Latency,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct SubscriptionTarget {
+    /// Exact name or ID from tp subscription list -v.
+    #[arg(required_unless_present = "id", conflicts_with = "id", add = Live::Subscription)]
+    pub(crate) subscription: Option<String>,
+    /// Select by ID only.
+    #[arg(long, add = Live::SubscriptionId)]
+    pub(crate) id: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SubscriptionCommand {
+    /// List subscriptions and portal counts. Use -v for IDs.
+    List {
+        /// Include full URLs in JSON. These may contain credentials.
+        #[arg(long)]
+        include_urls: bool,
+    },
+    /// Show a subscription, including usage and expiration when supplied.
+    Show(SubscriptionTarget),
+    /// Fetch and save a subscription.
+    #[command(after_help = "Example:\n  tp subscription add - < subscription-url.txt")]
+    Add {
+        /// HTTP or HTTPS URL. Use - for stdin to keep secrets out of shell history.
+        url: String,
+    },
+    /// Fetch a subscription again and replace its cached portals.
+    #[command(
+        after_help = "Examples:\n  tp subscription refresh Personal\n  tp subscription refresh --id <id>"
+    )]
+    Refresh(SubscriptionTarget),
+    /// Delete one remote subscription and its cached portals.
+    Delete(SubscriptionTarget),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SettingsCommand {
+    /// Show the saved portal, listener and log level.
+    Get,
+    /// Save settings for the next connection.
+    #[command(
+        after_help = "Examples:\n  tp settings set --portal \"New York\"\n  tp settings set --log-level info"
+    )]
+    Set {
+        /// Save an exact portal name or ID for tp connect. Leaves the current tunnel alone.
+        #[arg(long, conflicts_with = "selected_node", add = Live::Portal)]
+        portal: Option<String>,
+        /// Save a portal by ID only, from tp portal list --verbose.
+        #[arg(long, value_name = "ID", add = Live::PortalId)]
+        selected_node: Option<String>,
+        /// Base address for local listeners, e.g. 127.0.0.1:1080.
+        #[arg(long, value_name = "IP:PORT")]
+        socks_listen: Option<String>,
+        /// Xray logging level (error, warn, info or debug).
+        #[arg(long, value_name = "LEVEL", add = completion::log_levels())]
+        log_level: Option<String>,
+    },
+}

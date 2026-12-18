@@ -12,7 +12,7 @@ use clap_complete::engine::{self, ArgValueCandidates, ArgValueCompleter, Complet
 use tp_contract::error::ErrorBody;
 use tp_contract::model::{Capability, LogLevel, NodeSource};
 
-use crate::{connect, output, portals, Cli};
+use crate::{ipc::connect, output, portals, subscriptions, Cli};
 
 #[derive(Subcommand, Debug)]
 pub enum CompletionCommand {
@@ -188,7 +188,7 @@ impl Live {
                 {
                     return Ok(vec![]);
                 }
-                portals::subscriptions(&client)
+                subscriptions::list(&client)
                     .await?
                     .iter()
                     .filter(|sub| !remote_only || sub.id.as_str() != "local")

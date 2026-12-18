@@ -5,7 +5,7 @@ use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::{DaemonHello, Stage};
 use tp_ipc::Client;
 
-use crate::{output, portals, print_json, status, Cli, CLIENT_VERSION};
+use crate::{ipc::status, output, portals, print_json, Options, CLIENT_VERSION};
 
 #[derive(Serialize)]
 struct Report<'a> {
@@ -69,21 +69,25 @@ impl<'a> Report<'a> {
     }
 }
 
-pub(super) async fn run(cli: &Cli) -> Result<i32, ErrorBody> {
-    let path = match &cli.socket {
+pub(super) async fn run(opts: &Options) -> Result<i32, ErrorBody> {
+    let path = match &opts.socket {
         Some(path) => path.clone(),
         #[cfg(target_os = "macos")]
         None => {
             tp_ipc::service_socket().map_err(|e| ErrorBody::new(ErrorCode::Io, e.to_string()))?
         }
         #[cfg(not(target_os = "macos"))]
-        None => return Err(crate::bad_request("--socket <path> is required")),
+        None => {
+            return Err(tp_contract::error::bad_request(
+                "--socket <path> is required",
+            ))
+        }
     };
     let check = async {
         let client = Client::connect_for_diagnostics(&path, CLIENT_VERSION)
             .await
             .map_err(|mut error| {
-                if cli.socket.is_none() && error.code == ErrorCode::Io {
+                if opts.socket.is_none() && error.code == ErrorCode::Io {
                     error
                         .message
                         .push_str(". Open Teleport to start the daemon.");
@@ -96,7 +100,7 @@ pub(super) async fn run(cli: &Cli) -> Result<i32, ErrorBody> {
             None => portals::list(&client).await?.len(),
         };
         let report = Report::new(client.hello(), count, stage);
-        if cli.json {
+        if opts.json {
             print_json(&report)?;
         } else {
             report.print();
@@ -105,7 +109,7 @@ pub(super) async fn run(cli: &Cli) -> Result<i32, ErrorBody> {
         client.close().await;
         Ok(code)
     };
-    tokio::time::timeout(Duration::from_millis(cli.timeout_ms), check)
+    tokio::time::timeout(Duration::from_millis(opts.timeout_ms), check)
         .await
         .map_err(|_| ErrorBody::new(ErrorCode::Io, "Timed out checking the local daemon"))?
 }

@@ -1,10 +1,141 @@
-use tp_contract::error::{conflict, internal, not_found, unsupported, ErrorBody};
-use tp_contract::model::{Capability, SubscriptionId, SubscriptionView};
+use std::time::SystemTime;
+
+use tp_contract::error::{bad_request, conflict, internal, not_found, unsupported, ErrorBody};
+use tp_contract::model::{timestamp_ms, Capability, SubscriptionId, SubscriptionView};
+use tp_contract::protocol::{Request, Response};
 use tp_ipc::Client;
 
-use crate::{output, portals, SubscriptionTarget};
+use crate::{
+    ipc::{request_ok, unexpected},
+    output, print_json, read_payload, Options, SubscriptionCommand, SubscriptionTarget,
+    LABEL_TIMEOUT,
+};
 
-pub(super) fn select<'a>(
+pub(super) async fn run(opts: &Options, command: SubscriptionCommand) -> Result<(), ErrorBody> {
+    let client;
+    match command {
+        SubscriptionCommand::Show(target) => {
+            client = opts.open(Some(Capability::Subscriptions), &[]).await?;
+            let subscriptions = list(&client).await?;
+            let sub = select(&subscriptions, &target)?;
+            if opts.json {
+                print_json(&json(sub, false)?)?;
+            } else {
+                print!(
+                    "{}",
+                    output::subscription_details(sub, timestamp_ms(SystemTime::now()))
+                );
+            }
+        }
+        SubscriptionCommand::List { include_urls } => {
+            if include_urls && !opts.json {
+                return Err(bad_request(
+                    "--include-urls requires --json. Full URLs may contain credentials.",
+                ));
+            }
+            client = opts.open(Some(Capability::Subscriptions), &[]).await?;
+            let subscriptions = list(&client).await?;
+            if opts.json {
+                let items = subscriptions
+                    .iter()
+                    .map(|sub| json(sub, include_urls))
+                    .collect::<Result<Vec<_>, _>>()?;
+                print_json(&items)?;
+            } else {
+                print!(
+                    "{}",
+                    output::subscription_list(
+                        &subscriptions,
+                        opts.verbose,
+                        timestamp_ms(SystemTime::now()),
+                        output::columns()
+                    )
+                );
+            }
+        }
+        SubscriptionCommand::Add { mut url } => {
+            read_payload(&mut url)?;
+            client = opts.open(Some(Capability::SubscriptionFetch), &[]).await?;
+            let reply = client.request(Request::AddSubscription { url }).await?;
+            let Response::SubscriptionAdded { id } = &reply else {
+                return Err(unexpected("subscription add"));
+            };
+            if opts.json {
+                print_json(&reply)?;
+            } else {
+                confirmation(&client, "Added", id, opts.verbose).await;
+            }
+        }
+        SubscriptionCommand::Refresh(target) => {
+            client = opts.open(Some(Capability::SubscriptionFetch), &[]).await?;
+            let id = resolve(&client, target).await?;
+            request_ok(&client, Request::RefreshSubscription { id: id.clone() }).await?;
+            if opts.json {
+                print_json(&Response::Ok)?;
+            } else {
+                confirmation(&client, "Refreshed", &id, opts.verbose).await;
+            }
+        }
+        SubscriptionCommand::Delete(target) => {
+            client = opts.open(Some(Capability::PortalDeletion), &[]).await?;
+            let label = target.subscription.clone();
+            let id = resolve(&client, target).await?;
+            request_ok(&client, Request::DeleteSubscription { id: id.clone() }).await?;
+            opts.confirm(format_args!(
+                "Deleted subscription {} and its cached portals",
+                output::clean(label.as_deref().unwrap_or(id.as_str()))
+            ))?;
+        }
+    }
+    client.close().await;
+    Ok(())
+}
+
+pub(super) async fn list(client: &Client) -> Result<Vec<SubscriptionView>, ErrorBody> {
+    match client.request(Request::ListSubscriptions).await? {
+        Response::Subscriptions { subscriptions } => Ok(subscriptions),
+        _ => Err(unexpected("subscription list")),
+    }
+}
+
+async fn confirmation(client: &Client, action: &str, id: &SubscriptionId, verbose: bool) {
+    let lookup = async {
+        if !client
+            .hello()
+            .capabilities
+            .contains(&Capability::Subscriptions)
+        {
+            return None;
+        }
+        // A legacy catalog can have multiple rows for one ID. Only the daemon knows which changed.
+        let mut matches = list(client)
+            .await
+            .ok()?
+            .into_iter()
+            .filter(|sub| sub.id == *id);
+        let sub = matches.next()?;
+        matches.next().is_none().then_some(sub)
+    };
+    if let Ok(Some(sub)) = tokio::time::timeout(LABEL_TIMEOUT, lookup).await {
+        let unit = if sub.node_count == 1 {
+            "portal"
+        } else {
+            "portals"
+        };
+        println!(
+            "{action} {} · {} {unit}",
+            output::subscription_name(&sub),
+            sub.node_count
+        );
+        if verbose {
+            println!("  ID  {}", output::clean(id.as_str()));
+        }
+    } else {
+        println!("{action} subscription {}", output::clean(id.as_str()));
+    }
+}
+
+fn select<'a>(
     items: &'a [SubscriptionView],
     target: &SubscriptionTarget,
 ) -> Result<&'a SubscriptionView, ErrorBody> {
@@ -13,7 +144,7 @@ pub(super) fn select<'a>(
         .id
         .as_ref()
         .or(target.subscription.as_ref())
-        .ok_or_else(|| crate::bad_request("Specify a subscription name or ID"))?;
+        .ok_or_else(|| bad_request("Specify a subscription name or ID"))?;
     let matches: Vec<_> = items
         .iter()
         .filter(|item| {
@@ -50,10 +181,7 @@ fn duplicate_id() -> ErrorBody {
     conflict("Multiple subscriptions share this ID. Cannot select one safely.")
 }
 
-pub(super) async fn resolve(
-    client: &Client,
-    target: SubscriptionTarget,
-) -> Result<SubscriptionId, ErrorBody> {
+async fn resolve(client: &Client, target: SubscriptionTarget) -> Result<SubscriptionId, ErrorBody> {
     if !client
         .hello()
         .capabilities
@@ -63,7 +191,7 @@ pub(super) async fn resolve(
             unsupported("Subscription names require catalog access. Specify --id instead.")
         });
     }
-    let items = portals::subscriptions(client).await?;
+    let items = list(client).await?;
     Ok(select(&items, &target)?.id.clone())
 }
 

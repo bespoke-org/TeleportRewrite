@@ -1,18 +1,109 @@
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::time::SystemTime;
 
-use tp_contract::error::{conflict, not_found, ErrorBody};
+use tp_contract::error::{bad_request, conflict, not_found, ErrorBody};
 use tp_contract::model::{
-    Capability, ConnectionView, NodeId, NodeSource, NodeView, ProbeResult, SettingsView, Stage,
-    SubscriptionView,
+    timestamp_ms, Capability, ConnectionView, NodeId, NodeSource, NodeView, ProbeResult, Stage,
+    SubscriptionView, Topic,
 };
 use tp_contract::protocol::{Request, Response};
 use tp_ipc::Client;
 
 use crate::{
+    args::PortalSort,
+    ipc::{request_ok, status, unexpected},
     output::{self, clean},
-    status, unexpected,
+    print_json, read_payload, settings, subscriptions, Options, PortalCommand, PortalFilters,
 };
+
+mod probe;
+
+pub(super) async fn run(opts: &Options, command: PortalCommand) -> Result<(), ErrorBody> {
+    let client;
+    match command {
+        PortalCommand::List(filters) => {
+            client = opts.open(None, &[]).await?;
+            display(&client, None, &filters, opts.json, opts.verbose).await?;
+        }
+        PortalCommand::Search { query, filters } => {
+            client = opts.open(None, &[]).await?;
+            display(&client, Some(&query), &filters, opts.json, opts.verbose).await?;
+        }
+        PortalCommand::Show { portal, id } => {
+            client = opts.open(None, &[]).await?;
+            let mut nodes = list(&client).await?;
+            let id = match id {
+                Some(id) => NodeId::new(id),
+                None => resolve(&nodes, portal.as_deref().unwrap_or_default(), "--id")?,
+            };
+            nodes.retain(|node| node.id == id);
+            let item = overview(&client, nodes)
+                .await
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    not_found("Portal not found. Run `tp portal list -v` to see IDs.")
+                })?;
+            if opts.json {
+                print_json(&item)?;
+            } else {
+                print!(
+                    "{}",
+                    output::portal_details(&item, timestamp_ms(SystemTime::now()))
+                );
+            }
+        }
+        PortalCommand::Add { mut payload } => {
+            read_payload(&mut payload)?;
+            client = opts.open(Some(Capability::NodeImport), &[]).await?;
+            let reply = client.request(Request::ImportNodes { payload }).await?;
+            let Response::NodesImported { ids } = &reply else {
+                return Err(unexpected("portal add"));
+            };
+            if opts.json {
+                print_json(&reply)?;
+            } else {
+                match ids.len() {
+                    0 => println!("No new portals added"),
+                    1 => println!("Added 1 portal"),
+                    n => println!("Added {n} portals"),
+                }
+                if opts.verbose {
+                    for id in ids {
+                        println!("  {}", output::clean(id.as_str()));
+                    }
+                }
+            }
+        }
+        PortalCommand::Test { portals, ids } => {
+            if portals.is_empty() && ids.is_empty() {
+                return Err(bad_request(
+                    "Specify at least one portal. Run `tp portal list` to see available portals.",
+                ));
+            }
+            client = opts.open(Some(Capability::Probe), &[Topic::Probe]).await?;
+            probe::run(&client, opts, portals, ids).await?;
+        }
+        PortalCommand::Delete { id } => {
+            client = opts.open(Some(Capability::PortalDeletion), &[]).await?;
+            let node_id = NodeId::new(id);
+            request_ok(
+                &client,
+                Request::DeleteNode {
+                    node_id: node_id.clone(),
+                },
+            )
+            .await?;
+            opts.confirm(format_args!(
+                "Deleted portal {}",
+                output::clean(node_id.as_str())
+            ))?;
+        }
+    }
+    client.close().await;
+    Ok(())
+}
 
 pub(super) async fn list(client: &Client) -> Result<Vec<NodeView>, ErrorBody> {
     list_from(client, None).await
@@ -32,20 +123,6 @@ pub(super) async fn labels_after_action(client: &Client) -> Vec<NodeView> {
     match tokio::time::timeout(crate::LABEL_TIMEOUT, list(client)).await {
         Ok(Ok(nodes)) => nodes,
         _ => Vec::new(),
-    }
-}
-
-pub(super) async fn subscriptions(client: &Client) -> Result<Vec<SubscriptionView>, ErrorBody> {
-    match client.request(Request::ListSubscriptions).await? {
-        Response::Subscriptions { subscriptions } => Ok(subscriptions),
-        _ => Err(unexpected("subscription list")),
-    }
-}
-
-pub(super) async fn settings(client: &Client) -> Result<SettingsView, ErrorBody> {
-    match client.request(Request::GetSettings).await? {
-        Response::Settings(settings) => Ok(settings),
-        _ => Err(unexpected("settings get")),
     }
 }
 
@@ -91,7 +168,7 @@ async fn sources(client: &Client, nodes: &[NodeView]) -> Vec<SubscriptionView> {
             .capabilities
             .contains(&Capability::Subscriptions)
     {
-        subscriptions(client).await.unwrap_or_default()
+        subscriptions::list(client).await.unwrap_or_default()
     } else {
         Vec::new()
     }
@@ -110,7 +187,7 @@ pub(super) async fn status_portal(
 ) -> Option<StatusPortal> {
     // A saved selection can differ from the live session or its recovery target.
     let id = if view.stage == Stage::Disconnected {
-        settings(client).await.ok()?.selected_node?
+        settings::get(client).await.ok()?.selected_node?
     } else {
         view.node_id.clone()?
     };
@@ -251,11 +328,7 @@ pub(super) async fn overview(client: &Client, nodes: Vec<NodeView>) -> Vec<Porta
     rows(nodes, &subscriptions, &samples, view.as_ref())
 }
 
-pub(super) fn filter(
-    rows: &mut Vec<PortalRow>,
-    query: Option<&str>,
-    filters: &crate::PortalFilters,
-) {
+pub(super) fn filter(rows: &mut Vec<PortalRow>, query: Option<&str>, filters: &PortalFilters) {
     let query = query.map(str::to_lowercase);
     let source = filters.source.as_deref().map(str::to_lowercase);
     rows.retain(|row| {
@@ -272,12 +345,10 @@ pub(super) fn filter(
             })
     });
     match filters.sort {
-        Some(crate::PortalSort::Latency) => {
+        Some(PortalSort::Latency) => {
             rows.sort_by_key(|row| (row.latency_ms.is_none(), row.latency_ms))
         }
-        Some(crate::PortalSort::Name) => {
-            rows.sort_by_cached_key(|row| row.node.name.to_lowercase())
-        }
+        Some(PortalSort::Name) => rows.sort_by_cached_key(|row| row.node.name.to_lowercase()),
         None => {}
     }
     if let Some(limit) = filters.limit {
@@ -285,10 +356,10 @@ pub(super) fn filter(
     }
 }
 
-pub(super) async fn display(
+async fn display(
     client: &Client,
     query: Option<&str>,
-    filters: &crate::PortalFilters,
+    filters: &PortalFilters,
     json: bool,
     verbose: bool,
 ) -> Result<(), ErrorBody> {
@@ -297,7 +368,7 @@ pub(super) async fn display(
     let empty_catalog = rows.is_empty();
     filter(&mut rows, query, filters);
     if json {
-        crate::print_json(&rows)?;
+        print_json(&rows)?;
     } else if rows.is_empty() && !empty_catalog {
         println!("No matching portals.");
     } else {
