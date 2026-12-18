@@ -132,7 +132,7 @@ fn finish_session(
         inbound["sniffing"] = sniffing.clone();
     }
     let mut root = Map::new();
-    root.insert("log".into(), log_section(log_level));
+    root.insert("log".into(), log_section(log_level, tun.is_some()));
     root.insert("api".into(), api_section());
     root.insert("stats".into(), json!({}));
     root.insert("policy".into(), policy_section());
@@ -390,7 +390,7 @@ pub fn generate_probe(
     rendered.push(json!({ "tag": DIRECT_TAG, "protocol": "freedom", "settings": {} }));
 
     // Only TTFB is needed during probes; suppress extra logging.
-    root.insert("log".into(), log_section(LogLevel::Warn));
+    root.insert("log".into(), log_section(LogLevel::Warn, false));
     root.insert("inbounds".into(), Value::Array(inbounds));
     root.insert("outbounds".into(), Value::Array(rendered));
     root.entry("routing").or_insert_with(|| json!({}))["rules"] = Value::Array(rules);
@@ -518,10 +518,22 @@ fn outbound_with_tag(spec: &OutboundSpec) -> Result<Value, ErrorBody> {
     Ok(Value::Object(object))
 }
 
-fn log_section(level: LogLevel) -> Value {
-    // Empty access and error strings direct output to stdout/stderr for the daemon to capture as line
-    // events.
-    json!({ "loglevel": xray_log_level(level), "access": "", "error": "" })
+fn log_section(level: LogLevel, tunnel: bool) -> Value {
+    // Xray logs DNS questions and answers at Info even with dnsLog disabled.
+    // Access logs are independent of loglevel and can also contain destinations.
+    let access = if tunnel && level != LogLevel::Debug {
+        "none"
+    } else {
+        ""
+    };
+    let level = match level {
+        LogLevel::Error => "error",
+        LogLevel::Warn => "warning",
+        LogLevel::Info if tunnel => "warning",
+        LogLevel::Info => "info",
+        LogLevel::Debug => "debug",
+    };
+    json!({ "loglevel": level, "access": access, "error": "" })
 }
 
 /// Enable only StatsService. No client needs Handler, Logger or Routing; enabling them would unnecessarily
@@ -543,16 +555,6 @@ fn policy_section() -> Value {
             "statsOutboundDownlink": true
         }
     })
-}
-
-/// Translate the wire log level warn to Xray's required value warning. The core rejects warn.
-fn xray_log_level(level: LogLevel) -> &'static str {
-    match level {
-        LogLevel::Error => "error",
-        LogLevel::Warn => "warning",
-        LogLevel::Info => "info",
-        LogLevel::Debug => "debug",
-    }
 }
 
 fn validate_proxy(socks: SocketAddr, api: SocketAddr) -> Result<(), ErrorBody> {
@@ -760,6 +762,22 @@ mod tests {
     fn tun_config(input: &TunConfigInputs) -> Value {
         serde_json::from_str(&generate_tun(input).expect("generate TUN configuration"))
             .expect("valid JSON")
+    }
+
+    #[test]
+    fn tunnel_query_and_access_logs_require_debug() {
+        let mut input = tun_inputs(spec("a", "vless"));
+        for (level, expected, access) in [
+            (LogLevel::Info, "warning", "none"),
+            (LogLevel::Warn, "warning", "none"),
+            (LogLevel::Error, "error", "none"),
+            (LogLevel::Debug, "debug", ""),
+        ] {
+            input.log_level = level;
+            let log = &tun_config(&input)["log"];
+            assert_eq!(log["loglevel"], expected);
+            assert_eq!(log["access"], access);
+        }
     }
 
     fn outbound<'a>(config: &'a Value, protocol: &str) -> &'a Value {

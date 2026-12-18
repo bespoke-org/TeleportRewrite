@@ -2231,7 +2231,7 @@ async fn check_tunnel_dns(protocol: &str) {
         api_listen: ([127, 0, 0, 1], listen + 1).into(),
         selected,
         proxy_dns: [("server.test.".into(), vec!["127.0.0.1".parse().unwrap()])].into(),
-        log_level: LogLevel::Warn,
+        log_level: tp_contract::model::SettingsView::default().log_level,
         addresses: vec!["198.18.0.1/15".into()],
         gateway: "198.18.0.1".into(),
         mtu: 1420,
@@ -2250,6 +2250,7 @@ async fn check_tunnel_dns(protocol: &str) {
         .unwrap()
         .insert(0, json!({"tag":"deny","protocol":"blackhole"}));
     let client = start_server(&dir, config, listen, &[listen + 1]).await;
+    let mut logs = client.logs();
     let address = SocketAddr::from(([127, 0, 0, 1], listen));
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
@@ -2364,4 +2365,19 @@ async fn check_tunnel_dns(protocol: &str) {
     client.stop().await.unwrap();
     server.stop().await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+
+    // This is the same stream the daemon forwards to TailLogs and subscribers.
+    loop {
+        let line = match logs.recv().await {
+            Ok(line) => line,
+            Err(RecvError::Closed) => break,
+            Err(RecvError::Lagged(_)) => panic!("missed Xray logs"),
+        };
+        for private in ["shop.test", "failure.test", "large.test", "192.0.2.7"] {
+            assert!(
+                !line.message.contains(private),
+                "DNS data in default Xray logs"
+            );
+        }
+    }
 }

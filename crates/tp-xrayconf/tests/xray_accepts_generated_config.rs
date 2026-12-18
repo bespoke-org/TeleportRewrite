@@ -247,7 +247,10 @@ fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
                 assert_eq!(inbounds[1]["listen"], "127.0.0.1");
                 assert_eq!(inbounds[1]["port"], 1091);
                 assert!(inbounds[1].get("sniffing").is_none());
-                assert_eq!(config["log"]["loglevel"], "info");
+                assert_eq!(
+                    config["log"]["loglevel"],
+                    if tun { "warning" } else { "info" }
+                );
                 assert_eq!(rules.len(), if tun { 3 } else { 2 });
                 assert_eq!(rules[0]["outboundTag"], "api");
             }

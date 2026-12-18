@@ -120,6 +120,8 @@ If the daemon becomes unavailable, **Check Again** in the Teleport menu reopens 
 6. [Xray](../crates/tp-xrayconf/src/lib.rs) intercepts TCP and UDP queries from the tunnel to port 53 of the chosen resolver. Its built-in resolver caches IPv4 and IPv6 address lookups. It sends these queries upstream over TCP to avoid truncated UDP replies. Apps asking for an active proxy’s hostname also receive its startup addresses from Xray’s static host table. Teleport refreshes those addresses on reconnect. Other record types, including TXT and HTTPS, pass through unchanged. They keep the app’s transport unless the selected proxy or a group member uses HTTP CONNECT or SOCKS, in which case Xray forwards them over TCP. Both paths use the selected server or group. Apps using their own encrypted DNS choose their own resolver.
 7. During disconnect the daemon stops Xray and asks the helper to undo that session's changes. It stays in Disconnecting until cleanup succeeds. If interrupted, the daemon finishes cleanup on its next launch before accepting requests. See [session cleanup](../crates/tp-daemon/src/session/cleanup.rs) and [rollback](../crates/tp-macosnet/src/imp/mod.rs).
 
+At the default Info level, Teleport keeps its own status messages and limits tunnel Xray logs to warnings and errors. This keeps routine DNS queries and answers out of log history. Debug enables detailed Xray output and access logs, which can include domain names and IP addresses.
+
 The daemon gives Xray five seconds to exit after SIGTERM and another three after SIGKILL. If it cannot confirm exit, it attempts network rollback and exits with an error. It keeps the session record if the helper cannot confirm cleanup.
 
 ## Local files
