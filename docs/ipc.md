@@ -126,9 +126,9 @@ Use `tp settings set --portal "New York"` to save a name or ID without changing 
 
 ### JSON changes for scripts
 
-- `tp subscription list --json` omits the `url` field. Scripts that need the original field must pass `--include-urls` as well. Full URLs can contain access tokens. Treat provider metadata and logs as private even when the URL field is absent.
+- `tp subscription list --json` omits the `url` field. Scripts that need the original field must pass `--include-urls` as well. Full URLs can contain access tokens. The CLI omits raw input snippets (`detail.raw` and `detail.head`) from command errors and saved subscription errors. Treat provider metadata and logs as private even when the URL field is absent.
 - `tp subscription refresh --json <id>` and `tp settings set --json …` now return `{"result":"ok"}` on success. If already disconnected, `tp disconnect --json` returns the current connection snapshot and sends no disconnect request.
-- `tp daemon events --json` writes one compact JSON object per line. `tp daemon logs` defaults to 50 lines. Use `--verbose` for epoch milliseconds in text logs.
+- `tp daemon events --json` writes one compact JSON object per line. When the daemon disconnects, the CLI drains queued events and exits with an I/O error. `tp daemon logs` defaults to 50 lines. Use `--verbose` for epoch milliseconds in text logs.
 - `tp portal test` returns success once all requested measurements have results. Check each result’s `error` or `ttfb_ms` to distinguish a failed measurement from a successful one. A timeout or lost stream still fails the command.
 
 ## Standalone mode

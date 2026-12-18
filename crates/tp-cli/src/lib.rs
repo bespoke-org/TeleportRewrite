@@ -36,6 +36,8 @@ const CONNECT_MODE: RunMode = RunMode::Tun;
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+// Once a change succeeds, a slow catalog must not delay confirmation indefinitely.
+const LABEL_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -241,13 +243,22 @@ pub async fn run(cli: Cli) -> i32 {
     let verbose = cli.verbose;
     match execute(cli).await {
         Ok(code) => code,
-        Err(error) => {
+        Err(mut error) => {
+            strip_input(error.detail.as_mut());
             report_error(&error, json, verbose);
             match error.code {
                 ErrorCode::Unsupported => 2,
                 _ => 1,
             }
         }
+    }
+}
+
+// Parser diagnostics can include the submitted link or the beginning of a provider response.
+fn strip_input(detail: Option<&mut serde_json::Value>) {
+    if let Some(serde_json::Value::Object(fields)) = detail {
+        fields.remove("raw");
+        fields.remove("head");
     }
 }
 
@@ -527,7 +538,7 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
                 print_json(&results)?;
             } else {
                 if nodes.is_empty() {
-                    nodes = portals::list(&client).await.unwrap_or_default();
+                    nodes = portals::labels_after_action(&client).await;
                 }
                 print!(
                     "{}",
@@ -639,11 +650,12 @@ fn subscription_json(
     include_urls: bool,
 ) -> Result<serde_json::Value, ErrorBody> {
     let mut list = serde_json::to_value(subscriptions).map_err(|e| internal(e.to_string()))?;
-    if !include_urls {
-        for sub in list
-            .as_array_mut()
-            .ok_or_else(|| internal("Expected a subscription list"))?
-        {
+    for sub in list
+        .as_array_mut()
+        .ok_or_else(|| internal("Expected a subscription list"))?
+    {
+        strip_input(sub.pointer_mut("/last_error/detail"));
+        if !include_urls {
             sub.as_object_mut()
                 .ok_or_else(|| internal("Expected subscription fields"))?
                 .remove("url");
@@ -653,30 +665,35 @@ fn subscription_json(
 }
 
 async fn subscription_confirmation(client: &Client, action: &str, id: &SubscriptionId) {
-    // The change already succeeded. An unavailable catalog must not turn it into a failure.
-    if client
-        .hello()
-        .capabilities
-        .contains(&Capability::Subscriptions)
-    {
-        if let Ok(subscriptions) = portals::subscriptions(client).await {
-            if let Some(sub) = subscriptions.iter().find(|sub| sub.id == *id) {
-                let unit = if sub.node_count == 1 {
-                    "portal"
-                } else {
-                    "portals"
-                };
-                println!(
-                    "{action} {} · {} {unit}",
-                    output::subscription_name(sub),
-                    sub.node_count
-                );
-                println!("  ID  {}", output::clean(id.as_str()));
-                return;
-            }
+    let lookup = async {
+        if !client
+            .hello()
+            .capabilities
+            .contains(&Capability::Subscriptions)
+        {
+            return None;
         }
+        portals::subscriptions(client)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|sub| sub.id == *id)
+    };
+    if let Ok(Some(sub)) = tokio::time::timeout(LABEL_TIMEOUT, lookup).await {
+        let unit = if sub.node_count == 1 {
+            "portal"
+        } else {
+            "portals"
+        };
+        println!(
+            "{action} {} · {} {unit}",
+            output::subscription_name(&sub),
+            sub.node_count
+        );
+        println!("  ID  {}", output::clean(id.as_str()));
+    } else {
+        println!("{action} subscription {}", output::clean(id.as_str()));
     }
-    println!("{action} subscription {}", output::clean(id.as_str()));
 }
 
 async fn status(client: &Client) -> Result<ConnectionView, ErrorBody> {
@@ -924,7 +941,7 @@ async fn print_view(
     }
     // A catalog too large for IPC closes the socket. Optional labels must wait until the action finishes.
     if nodes.is_empty() && view.node_id.is_some() {
-        nodes = portals::list(client).await.unwrap_or_default();
+        nodes = portals::labels_after_action(client).await;
     }
     print!("{}", output::confirmation(view, &nodes, verbose));
     Ok(())
@@ -1370,7 +1387,11 @@ mod tests {
             url: "https://user:secret@example.invalid/feed?token=secret".into(),
             node_count: 1,
             fetched_at_ms: None,
-            last_error: None,
+            last_error: Some(
+                bad_request("Malformed entry").with_detail(serde_json::json!({
+                    "raw": "secret link", "head": "secret header", "line": 1
+                })),
+            ),
             announcement: None,
             profile_title: None,
             usage: None,
@@ -1378,6 +1399,10 @@ mod tests {
         let subscriptions = std::slice::from_ref(&sub);
         let safe = subscription_json(subscriptions, false).unwrap();
         assert_eq!(safe[0]["id"], "remote");
+        for include_urls in [false, true] {
+            let item = &subscription_json(subscriptions, include_urls).unwrap()[0];
+            assert_eq!(item["last_error"]["detail"], serde_json::json!({"line": 1}));
+        }
         assert!(safe[0].get("url").is_none() && !safe.to_string().contains("secret"));
         assert_eq!(
             subscription_json(subscriptions, true).unwrap()[0]["url"],

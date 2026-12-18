@@ -21,6 +21,13 @@ pub(super) async fn list(client: &Client) -> Result<Vec<NodeView>, ErrorBody> {
     }
 }
 
+pub(super) async fn labels_after_action(client: &Client) -> Vec<NodeView> {
+    match tokio::time::timeout(crate::LABEL_TIMEOUT, list(client)).await {
+        Ok(Ok(nodes)) => nodes,
+        _ => Vec::new(),
+    }
+}
+
 pub(super) async fn subscriptions(client: &Client) -> Result<Vec<SubscriptionView>, ErrorBody> {
     match client.request(Request::ListSubscriptions).await? {
         Response::Subscriptions { subscriptions } => Ok(subscriptions),
