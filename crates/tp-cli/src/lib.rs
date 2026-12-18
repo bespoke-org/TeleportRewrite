@@ -8,7 +8,6 @@
 //! bounds the wait. A timeout returns an `ErrorBody` and a nonzero exit status. A lagged stream also
 //! returns an error because the missing frames may include the final state.
 
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -524,16 +523,13 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
                     timestamp_ms(SystemTime::now()),
                 ))?;
             } else {
-                let color = std::io::stdout().is_terminal()
-                    && std::env::var_os("NO_COLOR").is_none()
-                    && std::env::var("TERM").as_deref() != Ok("dumb");
                 print!(
                     "{}",
                     output::status(
                         &view,
                         portal.as_ref(),
                         cli.verbose,
-                        color,
+                        output::color_enabled(),
                         timestamp_ms(SystemTime::now())
                     )
                 );

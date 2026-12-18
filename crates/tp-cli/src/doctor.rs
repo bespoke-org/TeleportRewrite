@@ -34,37 +34,34 @@ impl<'a> Report<'a> {
     }
 
     fn print(&self) {
-        println!("✓ Daemon {} running", output::clean(self.daemon_version));
+        let ok = output::success_dot(output::color_enabled());
+        println!("{ok} Daemon {} running", output::clean(self.daemon_version));
         println!(
-            "✓ CLI and daemon compatible · IPC {}",
+            "{ok} CLI and daemon compatible · IPC {}",
             self.protocol_version
         );
-        println!(
-            "{}",
-            match self.xray_available {
-                Some(true) => "✓ Xray executable found",
-                Some(false) =>
-                    "✗ Xray executable missing or not executable. Check the daemon's Xray path.",
-                None => "○ Xray not checked. Update the daemon for component checks.",
-            }
-        );
-        println!(
-            "{}",
-            match self.helper_available {
-                Some(true) => "✓ Network helper responded",
-                Some(false) =>
-                    "✗ Network helper unavailable or incompatible. Check the helper in Teleport.",
-                None if self.xray_available.is_none() => "○ Network helper not checked",
-                None => "○ Network helper skipped for standalone daemon",
-            }
-        );
+        match self.xray_available {
+            Some(true) => println!("{ok} Xray executable found"),
+            Some(false) => println!(
+                "✗ Xray executable missing or not executable. Check the daemon's Xray path."
+            ),
+            None => println!("○ Xray not checked. Update the daemon for component checks."),
+        }
+        match self.helper_available {
+            Some(true) => println!("{ok} Network helper responded"),
+            Some(false) => println!(
+                "✗ Network helper unavailable or incompatible. Check the helper in Teleport."
+            ),
+            None if self.xray_available.is_none() => println!("○ Network helper not checked"),
+            None => println!("○ Network helper skipped for standalone daemon"),
+        }
         match self.portal_count {
             0 => println!("○ No portals configured. Run `tp portal add --help` to get started."),
-            1 => println!("✓ 1 portal configured"),
-            n => println!("✓ {n} portals configured"),
+            1 => println!("{ok} 1 portal configured"),
+            n => println!("{ok} {n} portals configured"),
         }
         let marker = if self.stage == Stage::Connected {
-            "✓"
+            ok
         } else {
             "○"
         };

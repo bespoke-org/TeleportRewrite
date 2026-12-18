@@ -1,4 +1,5 @@
 use std::fmt::Write;
+use std::io::IsTerminal;
 
 use tp_contract::model::{
     ConnectPhase, ConnectionView, NodeId, NodeView, ProbeResult, RunMode, Stage, SubscriptionView,
@@ -78,6 +79,20 @@ fn traffic(text: &mut String, view: &ConnectionView) {
     }
 }
 
+pub(super) fn color_enabled() -> bool {
+    std::io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var("TERM").as_deref() != Ok("dumb")
+}
+
+pub(super) fn success_dot(color: bool) -> &'static str {
+    if color {
+        "\x1b[32m●\x1b[0m"
+    } else {
+        "●"
+    }
+}
+
 pub(super) fn status(
     view: &ConnectionView,
     portal: Option<&crate::portals::StatusPortal>,
@@ -85,19 +100,16 @@ pub(super) fn status(
     color: bool,
     now: u64,
 ) -> String {
-    let (dot, tint, title) = match view.stage {
-        Stage::Connected => ("●", 32, "Connected"),
-        Stage::Disconnected => ("○", 90, "Disconnected"),
-        Stage::Connecting => ("◌", 33, "Connecting"),
-        Stage::Reconnecting => ("◌", 33, "Reconnecting"),
-        Stage::WaitingForNetwork => ("◌", 33, "Waiting for network"),
-        Stage::Disconnecting => ("◌", 33, "Disconnecting"),
+    let pending = if color { "\x1b[33m◌\x1b[0m" } else { "◌" };
+    let (dot, title) = match view.stage {
+        Stage::Connected => (success_dot(color), "Connected"),
+        Stage::Disconnected => (if color { "\x1b[90m○\x1b[0m" } else { "○" }, "Disconnected"),
+        Stage::Connecting => (pending, "Connecting"),
+        Stage::Reconnecting => (pending, "Reconnecting"),
+        Stage::WaitingForNetwork => (pending, "Waiting for network"),
+        Stage::Disconnecting => (pending, "Disconnecting"),
     };
-    let mut text = if color {
-        format!("\x1b[{tint}m{dot}\x1b[0m {title}")
-    } else {
-        format!("{dot} {title}")
-    };
+    let mut text = format!("{dot} {title}");
     if let Some(p) = portal {
         match view.stage {
             Stage::Disconnected => write!(text, "\n  Next connection: {} · {}", p.label, p.source),
