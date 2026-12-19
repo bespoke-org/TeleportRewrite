@@ -97,7 +97,8 @@ struct MenuBarView: View {
                     Button("Allow Direct Traffic", action: model.allowDirectTraffic)
                         .disabled(!model.canReleaseProtection)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
                 .controlSize(.small)
             }
         }
