@@ -187,6 +187,9 @@ private struct DestinationMenu: View {
     @State private var copiedID: String?
     private let rowHeight: CGFloat = 24
 
+    // With the popover inset, 14 points cuts through the next label to hint at scrolling.
+    private var maxHeight: CGFloat { 11 * rowHeight + 14 }
+
     private var canProbe: Bool { list.capabilities.contains(.probe) }
 
     private var showingSubscription: Binding<Bool> {
@@ -229,8 +232,7 @@ private struct DestinationMenu: View {
                         }
                     }
                 }
-                // An odd row count keeps both edges on whole rows when centering the selection.
-                .frame(height: CGFloat(min(11, count)) * rowHeight)
+                .frame(height: min(maxHeight, CGFloat(count) * rowHeight))
                 .onChange(of: favourites.count) {
                     if case .subscription(let id) = panel { reader.scrollTo(id) }
                 }
@@ -279,7 +281,9 @@ private struct DestinationMenu: View {
                     if let id = subscriptions.first(where: {
                         $0.nodes.contains { $0.id == selectedID }
                     })?.id ?? selectedID {
-                        reader.scrollTo(id, anchor: .center)
+                        // Keep five whole rows above the selection so the partial row stays below.
+                        let y = 5 * rowHeight / (maxHeight - rowHeight)
+                        reader.scrollTo(id, anchor: UnitPoint(x: 0.5, y: y))
                     }
                 }
             }
