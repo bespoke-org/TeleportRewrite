@@ -2405,12 +2405,14 @@ async fn check_tunnel_dns(protocol: &str) {
               "users":[{"id":UUID_1,"encryption":"none"}]}]}),
         )
     };
-    // Only the local proxy knows how to reach the test resolver.
+    // Refuse the IPv6 destination before redirecting so every query must use
+    // the IPv4 upstream, including records that bypass Xray's DNS cache.
     let server = start_server(
         &dir,
         json!({
             "inbounds":[{"listen":"127.0.0.1","port":port,"protocol":protocol,"settings":listener}],
-            "outbounds":[{"protocol":"freedom","settings":{
+            "routing":{"rules":[{"type":"field","ip":["127.0.0.1"],"port":53,"outboundTag":"resolver"}]},
+            "outbounds":[{"protocol":"blackhole"},{"tag":"resolver","protocol":"freedom","settings":{
                 "redirect":resolver,
                 "finalRules":[{"action":"allow","ip":["127.0.0.1"],"port":resolver.port()}]
             }}]
@@ -2438,7 +2440,8 @@ async fn check_tunnel_dns(protocol: &str) {
         addresses: vec!["198.18.0.1/15".into()],
         gateway: "198.18.0.1".into(),
         mtu: 1420,
-        dns_server_addr: [127, 0, 0, 1].into(),
+        dns_server_addr: std::net::Ipv6Addr::LOCALHOST.into(),
+        dns_upstream: resolver.ip(),
         physical_interface: "lo0".into(),
     })
     .unwrap();
@@ -2447,7 +2450,7 @@ async fn check_tunnel_dns(protocol: &str) {
     // to the first group member if a generated routing rule is missing.
     config["inbounds"][0] = json!({"tag":tp_xrayconf::TUN_TAG,"protocol":"dokodemo-door",
         "listen":"127.0.0.1","port":listen,
-        "settings":{"address":"127.0.0.1","port":53,"network":"tcp,udp"}});
+        "settings":{"address":"::1","port":53,"network":"tcp,udp"}});
     config["outbounds"]
         .as_array_mut()
         .unwrap()

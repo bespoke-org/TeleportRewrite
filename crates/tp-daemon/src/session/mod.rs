@@ -458,7 +458,7 @@ impl Shared {
                     .into_iter()
                     .filter_map(|host| host.parse().ok())
                     .collect();
-                connect::tunnel_dns(true, &literals)?;
+                connect::select_dns_upstream(true, &literals)?;
             }
         }
         self.save_settings_patch(&SettingsPatch {

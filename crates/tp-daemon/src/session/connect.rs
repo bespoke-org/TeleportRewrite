@@ -35,7 +35,7 @@ struct ProxyRoutes {
 
 // A physical /32 takes precedence over the tunnel, even for an idle group member.
 // Check literal addresses before switching, and the full set after resolving names.
-pub(super) fn tunnel_dns(
+pub(super) fn select_dns_upstream(
     has_ipv4_gateway: bool,
     bypass: &BTreeSet<Ipv4Addr>,
 ) -> Result<IpAddr, ErrorBody> {
@@ -278,14 +278,22 @@ impl Session {
             )
             .await;
 
-        let dns_server_addr = tunnel_dns(physical.ipv4.is_some(), &proxy.bypass)?;
+        let dns_upstream = select_dns_upstream(physical.ipv4.is_some(), &proxy.bypass)?;
+        // macOS omits IPv4 resolvers on IPv6-only services. Keep the upstream IPv4
+        // address because even an IPv6-addressed portal can have IPv4-only egress.
+        let dns_server_addr = if physical.ipv4.is_some() {
+            dns_upstream
+        } else {
+            IpAddr::from([0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111])
+        };
         // A pre-existing subnet route can outrank the tunnel's /1. The helper checks
         // exact host route conflicts and rolls this route back with the others.
         let mut default_routes = TUN_DEFAULT_ROUTES
             .iter()
             .map(|s| s.to_string())
             .collect::<Vec<_>>();
-        default_routes.push(format!("{dns_server_addr}/32"));
+        let prefix = if dns_server_addr.is_ipv4() { 32 } else { 128 };
+        default_routes.push(format!("{dns_server_addr}/{prefix}"));
         let addresses = Vec::from(TUN_ADDRESSES.map(str::to_owned));
         let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
             api_listen: api_addr,
@@ -296,6 +304,7 @@ impl Session {
             gateway: TUN_GATEWAY.to_string(),
             mtu: TUN_MTU,
             dns_server_addr,
+            dns_upstream,
             physical_interface: physical_interface.clone(),
         })?;
         self.shared.config.write_xray_config(&config)?;
@@ -421,15 +430,15 @@ mod tests {
         let mut bypass = BTreeSet::new();
         let primary = Ipv4Addr::new(1, 1, 1, 1);
         let alternate = Ipv4Addr::new(1, 0, 0, 1);
-        assert_eq!(tunnel_dns(true, &bypass).unwrap(), primary);
+        assert_eq!(select_dns_upstream(true, &bypass).unwrap(), primary);
         bypass.insert(primary);
-        assert_eq!(tunnel_dns(true, &bypass).unwrap(), alternate);
+        assert_eq!(select_dns_upstream(true, &bypass).unwrap(), alternate);
         bypass.insert(alternate);
         assert_eq!(
-            tunnel_dns(true, &bypass).unwrap_err().code,
+            select_dns_upstream(true, &bypass).unwrap_err().code,
             ErrorCode::Conflict
         );
-        assert_eq!(tunnel_dns(false, &bypass).unwrap(), primary);
+        assert_eq!(select_dns_upstream(false, &bypass).unwrap(), primary);
     }
 
     #[tokio::test]

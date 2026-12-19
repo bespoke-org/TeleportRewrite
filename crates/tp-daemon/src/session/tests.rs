@@ -225,7 +225,13 @@ sys.exit(1)
         };
         assert_eq!(args.physical, uplink.routers());
         assert_eq!(args.dns_servers.len(), 1);
-        let dns_route = format!("{}/32", args.dns_servers[0]);
+        let server = &args.dns_servers[0];
+        let (dns_route, upstream) = if uplink.ipv4.is_some() {
+            (format!("{server}/32"), format!("tcp://{server}:53"))
+        } else {
+            assert_eq!(server, "2606:4700:4700::1111");
+            (format!("{server}/128"), "tcp://1.1.1.1:53".into())
+        };
         assert!(!args.bypass_routes.contains(&dns_route));
         assert_eq!(
             args.default_routes,
@@ -242,10 +248,16 @@ sys.exit(1)
             config["inbounds"][0]["settings"]["dns"],
             serde_json::json!(args.dns_servers)
         );
-        assert_eq!(
-            config["dns"]["servers"],
-            serde_json::json!([format!("tcp://{}:53", args.dns_servers[0])])
-        );
+        assert_eq!(config["dns"]["servers"], serde_json::json!([upstream]));
+        if uplink.ipv4.is_none() {
+            let handler = config["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["protocol"] == "dns")
+                .unwrap();
+            assert_eq!(handler["settings"]["rewriteAddress"], "1.1.1.1");
+        }
         assert_eq!(
             config["inbounds"][0]["settings"]["gateway"],
             serde_json::json!(args.addresses)
@@ -1029,6 +1041,20 @@ async fn stale_or_incomplete_default_route_never_reaches_tun_up() {
         let mut incomplete = ethernet().routers();
         incomplete.ipv4 = None;
         f.reject_route(Reply::PhysicalUplink(incomplete)).await;
+        let _new = f.connect(&new).await;
+        f.disconnect(&new).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_switches_to_ipv6_dns_when_ipv4_disappears() {
+    Fixture::recovery("dns-v6", async |f, old, _tunnel| {
+        let new = session("v6");
+        let mut ipv6_only = dual_stack();
+        ipv6_only.ipv4 = None;
+        update(&f.network, Some(ipv6_only));
+        f.release(old).await;
         let _new = f.connect(&new).await;
         f.disconnect(&new).await;
     })

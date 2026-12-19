@@ -210,6 +210,7 @@ fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
                 gateway: "198.18.0.1".into(),
                 mtu: 1420,
                 dns_server_addr: [1, 1, 1, 1].into(),
+                dns_upstream: [1, 1, 1, 1].into(),
                 physical_interface: "en0".into(),
             })
             .unwrap(),
