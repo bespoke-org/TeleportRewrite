@@ -475,8 +475,9 @@ private struct NodeName: View {
                     LinearKeyframe(overflow, duration: 1)
                     LinearKeyframe(0, duration: duration)
                 }
-                // Reset immediately when the pointer leaves, even mid-cycle.
-                .id(scrolling)
+                // Hover can reveal the actions button after the animation starts.
+                // Restart with the new distance and reset on exit.
+                .id(scrolling ? overflow : 0)
                 .help(reduceMotion ? text : "")
         }
         .lineLimit(1)
