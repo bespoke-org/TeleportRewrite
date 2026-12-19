@@ -90,8 +90,10 @@ pub struct TunConfigInputs {
     /// utun gateway: the host portion of `addresses[0]`, for example 198.18.0.1.
     pub gateway: String,
     pub mtu: u16,
-    /// System DNS destination and upstream resolver.
+    /// System DNS destination intercepted by the tunnel.
     pub dns_server_addr: IpAddr,
+    /// Resolver reached through the selected portal.
+    pub dns_upstream: IpAddr,
     /// Physical interface name, for example en0. Bind outgoing sockets to it to prevent route loops.
     pub physical_interface: String,
 }
@@ -153,10 +155,14 @@ fn finish_session(
         let server = tun.dns_server_addr;
         // Xray's UDP resolver can turn a second truncated reply into an empty
         // answer. Use TCP for address lookups regardless of the app's transport.
-        let upstream = SocketAddr::new(server, 53);
+        let upstream = SocketAddr::new(tun.dns_upstream, 53);
         let mut dns = json!({"servers":[format!("tcp://{upstream}")], "tag":DNS_UPSTREAM});
         let mut dns_settings =
             json!({"rules":[{"qType":"1,28","action":"hijack"},{"action":"direct"}]});
+        // Forward non-address records to the same resolver as A and AAAA queries.
+        if server != tun.dns_upstream {
+            dns_settings["rewriteAddress"] = json!(tun.dns_upstream);
+        }
         // Other record types keep their transport unless a possible proxy
         // requires TCP or would need to resolve a separate SOCKS UDP relay.
         if outbounds.iter().any(|o| {
@@ -746,6 +752,7 @@ mod tests {
             gateway: "198.18.0.1".to_string(),
             mtu: 1500,
             dns_server_addr: [1, 1, 1, 1].into(),
+            dns_upstream: [1, 1, 1, 1].into(),
             physical_interface: "en0".to_string(),
         }
     }
