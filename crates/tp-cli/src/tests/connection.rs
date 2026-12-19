@@ -8,7 +8,10 @@ fn intent(action: &str, node_id: NodeId) -> Request {
             node_id,
             mode: RunMode::Tun,
         },
-        "switch" => Request::SwitchNode { node_id },
+        "switch" => Request::SwitchNode {
+            mode: RunMode::Tun,
+            node_id,
+        },
         _ => panic!("unexpected action {action}"),
     }
 }

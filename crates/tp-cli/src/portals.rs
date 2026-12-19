@@ -3,7 +3,7 @@ use std::fmt::Write;
 use std::time::SystemTime;
 use tokio::time::Instant;
 
-use tp_contract::error::{bad_request, conflict, not_found, ErrorBody};
+use tp_contract::error::{bad_request, conflict, not_found, unsupported, ErrorBody};
 use tp_contract::model::{
     timestamp_ms, Capability, ConnectionView, NodeId, NodeSource, NodeView, ProbeResult, Stage,
     SubscriptionId, SubscriptionView,
@@ -35,7 +35,7 @@ pub(super) async fn run(
             client = opts.open(None, &[]).await?;
             display(&client, Some(&query), &filters, opts).await?;
         }
-        PortalCommand::Show { portal, id } => {
+        PortalCommand::Show(crate::PortalTarget { portal, id }) => {
             client = opts.open(None, &[]).await?;
             let mut nodes = list(&client).await?;
             let id = match id {
@@ -44,7 +44,7 @@ pub(super) async fn run(
             };
             nodes.retain(|node| node.id == id);
             let item = overview(&client, nodes, None, &PortalFilters::default())
-                .await
+                .await?
                 .into_iter()
                 .next()
                 .ok_or_else(|| {
@@ -63,12 +63,13 @@ pub(super) async fn run(
             read_payload(&mut payload)?;
             client = opts.open(Some(Capability::NodeImport), &[]).await?;
             let reply = client.request(Request::ImportNodes { payload }).await?;
-            let Response::NodesImported { ids } = &reply else {
+            let Response::NodesImported { ids, warning } = &reply else {
                 return Err(unexpected("portal add"));
             };
             if opts.json {
                 print_json(&reply)?;
             } else {
+                output::warn(warning.as_deref());
                 match ids.len() {
                     0 => println!("No new portals added"),
                     1 => println!("Added 1 portal"),
@@ -180,15 +181,22 @@ pub(super) fn resolve(nodes: &[NodeView], value: &str, id_flag: &str) -> Result<
     }
 }
 
-async fn sources(client: &Client, nodes: &[NodeView]) -> Vec<SubscriptionView> {
+async fn sources(client: &Client, nodes: &[NodeView]) -> Result<Vec<SubscriptionView>, ErrorBody> {
     let has_subscriptions = nodes
         .iter()
         .any(|n| matches!(n.source, Some(NodeSource::Subscription { .. })));
-    if has_subscriptions && client.supports(Capability::Subscriptions) {
-        subscriptions::list(client).await.unwrap_or_default()
-    } else {
-        Vec::new()
+    if !has_subscriptions {
+        return Ok(Vec::new());
     }
+    if !client.supports(Capability::Subscriptions) {
+        return Err(unsupported("The daemon cannot provide subscription names."));
+    }
+    subscriptions::list(client, true)
+        .await
+        .map_err(|mut error| {
+            error.message = format!("Could not load subscription names: {}", error.message);
+            error
+        })
 }
 
 pub(super) struct StatusPortal {
@@ -211,7 +219,9 @@ pub(super) async fn status_portal(
     let nodes = list(client).await.ok()?;
     let label = output::label(&nodes, &id);
     let mut node = nodes.into_iter().find(|n| n.id == id)?;
-    let subscriptions = sources(client, std::slice::from_ref(&node)).await;
+    let subscriptions = sources(client, std::slice::from_ref(&node))
+        .await
+        .unwrap_or_default();
     let source = source_name(&node, &source_names(&subscriptions)).to_owned();
     if verbose && view.stage == Stage::Connected {
         node.probe = cached_probes(client, std::slice::from_ref(&node))
@@ -227,7 +237,7 @@ pub(super) async fn status_portal(
 
 pub(super) async fn source_labels(client: &Client) -> Result<Vec<String>, ErrorBody> {
     let nodes = list(client).await?;
-    let subscriptions = sources(client, &nodes).await;
+    let subscriptions = sources(client, &nodes).await?;
     let titles = source_names(&subscriptions);
     Ok(nodes
         .iter()
@@ -326,13 +336,28 @@ pub(super) async fn overview(
     mut nodes: Vec<NodeView>,
     query: Option<&str>,
     filters: &PortalFilters,
-) -> Vec<PortalRow> {
+) -> Result<Vec<PortalRow>, ErrorBody> {
     if let Some(protocol) = &filters.protocol {
         nodes.retain(|node| node.protocol.eq_ignore_ascii_case(protocol));
     }
+    let needs_names = query.is_some() || filters.source.is_some();
     let subscriptions = sources(client, &nodes).await;
+    let subscriptions = if needs_names {
+        subscriptions?
+    } else {
+        subscriptions.unwrap_or_default()
+    };
     let names = source_names(&subscriptions);
-    if query.is_some() || filters.source.is_some() {
+    if needs_names {
+        for node in &nodes {
+            if let Some(NodeSource::Subscription { id }) = &node.source {
+                if !names.contains_key(id) {
+                    return Err(conflict(
+                        "Portal sources changed during lookup. Retry the search.",
+                    ));
+                }
+            }
+        }
         let query = query.map(str::to_lowercase);
         let source = filters.source.as_deref().map(str::to_lowercase);
         nodes.retain(|node| {
@@ -344,7 +369,7 @@ pub(super) async fn overview(
         });
     }
     if nodes.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let limit = filters.limit.map_or(usize::MAX, |n| n as usize);
     if matches!(filters.sort, Some(PortalSort::Name)) {
@@ -362,7 +387,7 @@ pub(super) async fn overview(
         rows.sort_by_key(|row| (row.latency_ms.is_none(), row.latency_ms));
         rows.truncate(limit);
     }
-    rows
+    Ok(rows)
 }
 
 async fn display(
@@ -373,7 +398,7 @@ async fn display(
 ) -> Result<(), ErrorBody> {
     let nodes = list(client).await?;
     let empty_catalog = nodes.is_empty();
-    let rows = overview(client, nodes, query, filters).await;
+    let rows = overview(client, nodes, query, filters).await?;
     if opts.json {
         print_json(&rows)?;
     } else if rows.is_empty() && !empty_catalog {

@@ -28,6 +28,8 @@ fn misplaced_links_and_configs_stay_out_of_diagnostics() {
         &["portal", "add", "-", "vless://test-secret@example.invalid"],
         &["subscription", url],
         &["portal", "test", "--id", url],
+        &["portal", "test", "--id", r#" {"password":"test-secret"}"#],
+        &["portal", "test", r#"--id=[{"password":"test-secret"}]"#],
         &["subscription", "add", "--timeout-ms", url],
         &[
             "portal",

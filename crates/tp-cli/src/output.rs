@@ -7,6 +7,12 @@ use tp_contract::model::{
 use unicode_width::UnicodeWidthStr;
 use url::Url;
 
+pub(super) fn warn(message: Option<&str>) {
+    if let Some(message) = message {
+        eprintln!("Warning: {}", clean(message));
+    }
+}
+
 // Provider-supplied names must not create extra rows or terminal escape sequences.
 pub(super) fn clean(value: &str) -> String {
     value

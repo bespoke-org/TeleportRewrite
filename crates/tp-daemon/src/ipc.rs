@@ -224,9 +224,9 @@ async fn dispatch(
             session.disconnect(completion()?).await?;
             Response::Accepted
         }
-        Request::SwitchNode { node_id } => {
+        Request::SwitchNode { node_id, mode } => {
             session
-                .start(node_id, Intent::Switch, completion()?)
+                .start(node_id, Intent::Switch(mode), completion()?)
                 .await?;
             Response::Accepted
         }
@@ -252,7 +252,7 @@ async fn dispatch(
         Request::GetSettings => Response::Settings(shared.settings_view().await),
         Request::PatchSettings { patch } => {
             shared.patch_settings(&patch).await?;
-            Response::Ok
+            Response::Ok { warning: None }
         }
         Request::ShareLink { target } => {
             let link = shared.share_link(target).await?;
@@ -264,34 +264,35 @@ async fn dispatch(
             }
             Response::ShareLink { link }
         }
-        Request::ListSubscriptions => Response::Subscriptions {
+        Request::ListSubscriptions { summary } => Response::Subscriptions {
             subscriptions: shared
                 .catalog
                 .lock()
                 .await
                 .subscriptions()
                 .iter()
-                .map(subs::view)
+                .map(|record| subs::view(record, summary))
                 .collect(),
         },
         Request::DeleteNode { node_id } => {
             session.delete(PortalTarget::Portal(node_id)).await?;
-            Response::Ok
+            Response::Ok { warning: None }
         }
         Request::DeleteSubscription { id } => {
             session.delete(PortalTarget::Subscription(id)).await?;
-            Response::Ok
+            Response::Ok { warning: None }
         }
-        Request::ImportNodes { payload } => Response::NodesImported {
-            ids: shared.import_nodes(payload).await?,
-        },
-        Request::AddSubscription { url } => Response::SubscriptionAdded {
-            id: shared.add_subscription(url).await?,
-        },
-        Request::RefreshSubscription { id } => {
-            shared.refresh_subscription(id).await?;
-            Response::Ok
+        Request::ImportNodes { payload } => {
+            let (ids, warning) = shared.import_nodes(payload).await?;
+            Response::NodesImported { ids, warning }
         }
+        Request::AddSubscription { url } => {
+            let (id, warning) = shared.add_subscription(url).await?;
+            Response::SubscriptionAdded { id, warning }
+        }
+        Request::RefreshSubscription { id } => Response::Ok {
+            warning: shared.refresh_subscription(id).await?,
+        },
         Request::TailLogs { lines } => Response::Logs {
             logs: shared.tail_logs(lines).await,
         },

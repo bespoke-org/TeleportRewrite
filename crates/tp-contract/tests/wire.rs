@@ -29,19 +29,20 @@ fn round_trip(wire: &str) {
 #[test]
 fn request_shapes() {
     for wire in [
-        r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":9}}"#,
-        r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":9,"diagnostics":true}}"#,
+        r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":10}}"#,
+        r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":10,"diagnostics":true}}"#,
         r#"{"kind":"request","id":2,"request":{"op":"subscribe","topics":["state","log","probe","notice"]}}"#,
         r#"{"kind":"request","id":3,"request":{"op":"status"}}"#,
         r#"{"kind":"request","id":4,"request":{"op":"connect","node_id":"n1","mode":"proxy"}}"#,
         r#"{"kind":"request","id":5,"request":{"op":"disconnect"}}"#,
-        r#"{"kind":"request","id":6,"request":{"op":"switch_node","node_id":"n2"}}"#,
+        r#"{"kind":"request","id":6,"request":{"op":"switch_node","node_id":"n2","mode":"tun"}}"#,
         r#"{"kind":"request","id":7,"request":{"op":"list_nodes"}}"#,
         r#"{"kind":"request","id":19,"request":{"op":"cached_probes","node_ids":["n1"]}}"#,
         r#"{"kind":"request","id":8,"request":{"op":"probe_nodes","node_ids":["n1","n2"]}}"#,
         r#"{"kind":"request","id":9,"request":{"op":"get_settings"}}"#,
         r#"{"kind":"request","id":10,"request":{"op":"patch_settings","patch":{"log_level":"debug"}}}"#,
         r#"{"kind":"request","id":11,"request":{"op":"list_subscriptions"}}"#,
+        r#"{"kind":"request","id":11,"request":{"op":"list_subscriptions","summary":true}}"#,
         r#"{"kind":"request","id":12,"request":{"op":"add_subscription","url":"http://localhost:9/sub"}}"#,
         r#"{"kind":"request","id":13,"request":{"op":"refresh_subscription","id":"s1"}}"#,
         r#"{"kind":"request","id":14,"request":{"op":"tail_logs","lines":200}}"#,
@@ -95,13 +96,14 @@ fn response_shapes() {
         r#"{"kind":"response","id":2,"outcome":{"status":"ok","response":{"result":"accepted"}}}"#,
         r#"{"kind":"response","id":2,"outcome":{"status":"ok","response":{"result":"probe","sample":{"node_id":"a","at_ms":2,"ttfb_ms":10}}}}"#,
         r#"{"kind":"response","id":3,"outcome":{"status":"ok","response":{"result":"ok"}}}"#,
+        r#"{"kind":"response","id":3,"outcome":{"status":"ok","response":{"result":"ok","warning":"Skipped profile 2"}}}"#,
         r#"{"kind":"response","id":11,"outcome":{"status":"ok","response":{"result":"nodes_imported","ids":[]}}}"#,
         r#"{"kind":"response","id":11,"outcome":{"status":"ok","response":{"result":"nodes_imported","ids":["n1","n2"]}}}"#,
         r#"{"kind":"response","id":12,"outcome":{"status":"ok","response":{"result":"subscription_added","id":"sub-2"}}}"#,
         r#"{"kind":"response","id":4,"outcome":{"status":"ok","response":{"result":"status","stage":"connected","datapath":{}}}}"#,
         r#"{"kind":"response","id":5,"outcome":{"status":"ok","response":{"result":"status","stage":"connecting","phase":"starting_core","datapath":{"pid":4242}}}}"#,
-        r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":9,"capabilities":["proxy_mode","stats"],"pid":1,"started_at_ms":1}}}"#,
-        r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":9,"capabilities":["proxy_mode","stats"],"pid":1,"started_at_ms":1,"diagnostics":{"portal_count":42,"xray_available":true,"helper_available":null}}}}"#,
+        r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":10,"capabilities":["proxy_mode","stats"],"pid":1,"started_at_ms":1}}}"#,
+        r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":10,"capabilities":["proxy_mode","stats"],"pid":1,"started_at_ms":1,"diagnostics":{"portal_count":42,"xray_available":true,"helper_available":null}}}}"#,
         r#"{"kind":"response","id":7,"outcome":{"status":"ok","response":{"result":"subscribed","topics":["state"]}}}"#,
         r#"{"kind":"response","id":8,"outcome":{"status":"ok","response":{"result":"settings","socks_listen":"127.0.0.1:1080","log_level":"info"}}}"#,
         r#"{"kind":"response","id":21,"outcome":{"status":"ok","response":{"result":"share_link","link":"https://demo.example/sub"}}}"#,
@@ -196,7 +198,7 @@ fn serde_rejects_sequence_newtype_under_internal_tag() {
 #[test]
 fn protocol_version_is_declared() {
     assert_eq!(
-        PROTOCOL_VERSION, 9,
+        PROTOCOL_VERSION, 10,
         "update this test and the documentation when changing the protocol version"
     );
 }

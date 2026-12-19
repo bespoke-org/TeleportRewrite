@@ -16,7 +16,7 @@ pub(super) async fn run(opts: &Options, command: SubscriptionCommand) -> Result<
     match command {
         SubscriptionCommand::Show(target) => {
             client = opts.open(Some(Capability::Subscriptions), &[]).await?;
-            let subscriptions = list(&client).await?;
+            let subscriptions = list(&client, false).await?;
             let sub = select(&subscriptions, &target)?;
             if opts.json {
                 print_json(&json(sub, false)?)?;
@@ -34,7 +34,7 @@ pub(super) async fn run(opts: &Options, command: SubscriptionCommand) -> Result<
                 ));
             }
             client = opts.open(Some(Capability::Subscriptions), &[]).await?;
-            let subscriptions = list(&client).await?;
+            let subscriptions = list(&client, !opts.json).await?;
             if opts.json {
                 let items = subscriptions
                     .iter()
@@ -57,12 +57,13 @@ pub(super) async fn run(opts: &Options, command: SubscriptionCommand) -> Result<
             read_payload(&mut url)?;
             client = opts.open(Some(Capability::SubscriptionFetch), &[]).await?;
             let reply = client.request(Request::AddSubscription { url }).await?;
-            let Response::SubscriptionAdded { id } = &reply else {
+            let Response::SubscriptionAdded { id, warning } = &reply else {
                 return Err(unexpected("subscription add"));
             };
             if opts.json {
                 print_json(&reply)?;
             } else {
+                output::warn(warning.as_deref());
                 confirmation(&client, "Added", id, opts.verbose).await;
             }
         }
@@ -70,14 +71,21 @@ pub(super) async fn run(opts: &Options, command: SubscriptionCommand) -> Result<
             client = opts.open(Some(Capability::SubscriptionFetch), &[]).await?;
             let explicit = target.id.is_some();
             let id = resolve(&client, target).await?;
-            request_ok(&client, Request::RefreshSubscription { id: id.clone() }).await?;
-            if explicit || opts.json {
-                opts.confirm(format_args!(
-                    "Refreshed subscription {}",
-                    output::clean(id.as_str())
-                ))?;
+            let reply = client
+                .request(Request::RefreshSubscription { id: id.clone() })
+                .await?;
+            let Response::Ok { warning } = &reply else {
+                return Err(unexpected("subscription refresh"));
+            };
+            if opts.json {
+                print_json(&reply)?;
             } else {
-                confirmation(&client, "Refreshed", &id, opts.verbose).await;
+                output::warn(warning.as_deref());
+                if explicit {
+                    println!("Refreshed subscription {}", output::clean(id.as_str()));
+                } else {
+                    confirmation(&client, "Refreshed", &id, opts.verbose).await;
+                }
             }
         }
         SubscriptionCommand::Delete(target) => {
@@ -95,8 +103,14 @@ pub(super) async fn run(opts: &Options, command: SubscriptionCommand) -> Result<
     Ok(())
 }
 
-pub(super) async fn list(client: &Client) -> Result<Vec<SubscriptionView>, ErrorBody> {
-    match client.request(Request::ListSubscriptions).await? {
+pub(super) async fn list(
+    client: &Client,
+    summary: bool,
+) -> Result<Vec<SubscriptionView>, ErrorBody> {
+    match client
+        .request(Request::ListSubscriptions { summary })
+        .await?
+    {
         Response::Subscriptions { subscriptions } => Ok(subscriptions),
         _ => Err(unexpected("subscription list")),
     }
@@ -108,7 +122,7 @@ async fn confirmation(client: &Client, action: &str, id: &SubscriptionId, verbos
             return None;
         }
         // A legacy catalog can have multiple rows for one ID. Only the daemon knows which changed.
-        let mut matches = list(client)
+        let mut matches = list(client, true)
             .await
             .ok()?
             .into_iter()
@@ -191,7 +205,7 @@ async fn resolve(client: &Client, target: SubscriptionTarget) -> Result<Subscrip
             "Subscription names require catalog access. Specify --id instead.",
         ));
     }
-    let items = list(client).await?;
+    let items = list(client, true).await?;
     Ok(select(&items, &target)?.id.clone())
 }
 

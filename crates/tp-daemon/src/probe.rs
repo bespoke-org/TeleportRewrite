@@ -94,7 +94,10 @@ impl Shared {
             tokio::join!(measure, forward);
         }
         let _ = replies
-            .send(Frame::response(id, Outcome::ok(Response::Ok)))
+            .send(Frame::response(
+                id,
+                Outcome::ok(Response::Ok { warning: None }),
+            ))
             .await;
     }
 
@@ -113,8 +116,10 @@ impl Shared {
                 Ok(spec) if spec.is_group() => self.run_probes(&[spec], replies).await,
                 Ok(spec) => specs.push(spec),
                 Err(error) => {
-                    let result = ProbeResult::failed(id.clone(), error, now_ms());
-                    self.publish_probe(result, replies);
+                    // Unknown IDs are untrusted input. Only the requester may see them.
+                    if let Some(tx) = replies {
+                        let _ = tx.try_send(ProbeResult::failed(id.clone(), error, now_ms()));
+                    }
                 }
             }
         }

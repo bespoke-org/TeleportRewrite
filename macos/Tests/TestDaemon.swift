@@ -69,7 +69,7 @@ final class TestDaemon {
                     if await self?.shouldDropHello() == true { return }
                     let capabilities = await self?.capabilities ?? ""
                     payload =
-                        #"{"result":"hello","protocol_version":9,"capabilities":[\#(capabilities)]}"#
+                        #"{"result":"hello","protocol_version":10,"capabilities":[\#(capabilities)]}"#
                 case "cached_probes":
                     payload = #"{"result":"probes","results":\#(await self?.cachedProbes ?? "[]")}"#
                 case "probe_nodes":

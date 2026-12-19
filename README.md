@@ -47,9 +47,11 @@ tp disconnect
 
 `portal add` saves standalone portals from links or configuration text. `subscription add` fetches a remote subscription from a single URL.
 
+If an import or refresh skips invalid Xray profiles, Teleport saves the usable ones and reports the skipped positions. Check `warning` in the JSON result when scripting these commands.
+
 Search matches part of a portal name or source, ignoring case. Use `--source Personal`, `--protocol vless`, `--sort name|latency` and `--limit 5` with either `portal list` or `portal search`. Use `tp portal show Berlin` to see the full endpoint, connection state and age of the last test.
 
-Use the exact name shown by the CLI for commands that select a portal. Mac app nicknames are local to the app. If names repeat, use `tp portal list --verbose` to find the ID, then `tp connect --id <id>`. Run `tp connect` alone to use the saved selection from `tp settings get`. Use `tp settings set --portal Berlin` to save a destination without switching the current tunnel. A failed `tp switch` can leave you disconnected.
+Use the exact name shown by the CLI for commands that select a portal. Mac app nicknames are local to the app. If names repeat, use `tp portal list --verbose` to find the ID, then `tp connect --id <id>`. Run `tp connect` alone to use the saved selection from `tp settings get`. Use `tp settings set --portal Berlin` to save a destination without switching the current tunnel. A failed `tp switch` can leave you disconnected. If a local proxy is running, `tp switch` leaves it and the saved selection unchanged.
 
 When [updating scripts](docs/ipc.md#cli-command-changes), use `tp connect --id "$id"` and `tp switch --id "$id"`. A positional argument also matches names, so an outdated ID could select a different portal.
 

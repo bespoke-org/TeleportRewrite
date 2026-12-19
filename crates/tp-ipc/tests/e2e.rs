@@ -273,9 +273,12 @@ async fn event_receivers_drain_then_close_after_daemon_exit() {
         serve_handshake(&mut conn, PROTOCOL_VERSION).await;
         let (id, _) = expect_request(&mut conn).await;
         conn.send(Frame::event(1, log_event("last"))).await.unwrap();
-        conn.send(Frame::response(id, Outcome::ok(Response::Ok)))
-            .await
-            .unwrap();
+        conn.send(Frame::response(
+            id,
+            Outcome::ok(Response::Ok { warning: None }),
+        ))
+        .await
+        .unwrap();
     });
     let client = Client::connect(&dir.socket(), "cli").await.unwrap();
     let mut events = client.events();
@@ -309,9 +312,12 @@ async fn response_id_mismatch_is_internal() {
         serve_handshake(&mut conn, PROTOCOL_VERSION).await;
         let (id, _) = expect_request(&mut conn).await;
         // Send an incorrect response ID: the client must detect an internal protocol error.
-        conn.send(Frame::response(id + 1000, Outcome::ok(Response::Ok)))
-            .await
-            .unwrap();
+        conn.send(Frame::response(
+            id + 1000,
+            Outcome::ok(Response::Ok { warning: None }),
+        ))
+        .await
+        .unwrap();
         while conn.next_frame().await.is_ok() {}
     });
 

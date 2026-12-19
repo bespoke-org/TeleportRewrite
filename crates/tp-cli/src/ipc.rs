@@ -68,7 +68,7 @@ impl Handshake<'_> {
 /// Accept only synchronous `Ok`. An `Accepted` response requires a terminal reply.
 pub(super) async fn request_ok(client: &Client, request: Request) -> Result<(), ErrorBody> {
     match client.request(request).await? {
-        Response::Ok => Ok(()),
+        Response::Ok { warning: None } => Ok(()),
         _ => Err(unexpected("ok")),
     }
 }
@@ -77,19 +77,9 @@ pub(super) fn unexpected(what: &str) -> ErrorBody {
     internal(format!("Unexpected response for {what}"))
 }
 
-/// Map each capability explicitly to its wire name. New variants require a decision at compile time.
-/// Lowercasing Debug would turn SubscriptionFetch into subscriptionfetch instead of subscription_fetch.
-pub(super) fn capability_str(capability: Capability) -> &'static str {
-    match capability {
-        Capability::ProxyMode => "proxy_mode",
-        Capability::TunMode => "tun_mode",
-        Capability::Stats => "stats",
-        Capability::Probe => "probe",
-        Capability::ProbeCache => "probe_cache",
-        Capability::Subscriptions => "subscriptions",
-        Capability::SubscriptionFetch => "subscription_fetch",
-        Capability::NodeImport => "node_import",
-        Capability::PortalDeletion => "portal_deletion",
-        Capability::PortalSharing => "portal_sharing",
-    }
+pub(super) fn capability_str(capability: Capability) -> String {
+    let serde_json::Value::String(name) = serde_json::json!(capability) else {
+        unreachable!("capabilities serialize as wire names")
+    };
+    name
 }

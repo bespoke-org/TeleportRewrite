@@ -1,7 +1,7 @@
 use std::time::SystemTime;
 use tokio::time::Instant;
 
-use tp_contract::error::{conflict, internal, ErrorBody, ErrorCode};
+use tp_contract::error::{conflict, ErrorBody, ErrorCode};
 use tp_contract::model::{
     timestamp_ms, Capability, ConnectionView, NodeId, NodeView, RunMode, Stage,
 };
@@ -83,12 +83,29 @@ pub(super) async fn start(
 
     let request = match action {
         Action::Connect => Request::Connect {
-            node_id,
+            node_id: node_id.clone(),
             mode: CONNECT_MODE,
         },
-        Action::Switch => Request::SwitchNode { node_id },
+        Action::Switch => Request::SwitchNode {
+            node_id: node_id.clone(),
+            mode: CONNECT_MODE,
+        },
     };
     let view = change_connection(&client, request, deadline).await?;
+    if view.node_id.as_ref() != Some(&node_id) {
+        return Err(unexpected("connection target"));
+    }
+    match view.stage {
+        Stage::Connected if view.mode == Some(CONNECT_MODE) => {}
+        Stage::Connected => return Err(conflict("The destination is connected without a VPN")),
+        Stage::WaitingForNetwork | Stage::Reconnecting => {
+            return Err(conflict(
+                "Recovery target saved. The VPN is not connected yet. Check `tp status`.",
+            )
+            .with_detail(serde_json::json!({"stage":view.stage, "node_id":view.node_id})))
+        }
+        _ => return Err(unexpected("connection change")),
+    }
     print_view(&client, &view, nodes, opts, deadline).await?;
 
     client.close().await;
@@ -107,6 +124,9 @@ pub(super) async fn disconnect(opts: &Options, deadline: Instant) -> Result<(), 
         }
     } else {
         let view = change_connection(&client, Request::Disconnect, deadline).await?;
+        if view.stage != Stage::Disconnected {
+            return Err(unexpected("disconnect"));
+        }
         print_view(&client, &view, Vec::new(), opts, deadline).await?;
     }
 
@@ -119,36 +139,16 @@ async fn change_connection(
     request: Request,
     deadline: Instant,
 ) -> Result<ConnectionView, ErrorBody> {
-    let (what, target) = match &request {
-        Request::Connect { node_id, .. } => ("connect", Some(node_id.clone())),
-        Request::SwitchNode { node_id } => ("switch", Some(node_id.clone())),
-        Request::Disconnect => ("disconnect", None),
-        _ => return Err(internal("Expected a connection command")),
-    };
     if Instant::now() >= deadline {
         return Err(ErrorBody::new(
             ErrorCode::Io,
-            format!("Timed out before sending {what}."),
+            "Timed out before sending connection change.",
         ));
     }
     let mut replies = client.submit(request).await?;
-    let response = replies.next_reply().await?;
-    let Response::Status(view) = response else {
-        return Err(unexpected(what));
-    };
-    match (&target, view.stage) {
-        (None, Stage::Disconnected) => Ok(view),
-        (Some(_), Stage::Connected) if view.node_id == target => {
-            if view.mode != Some(CONNECT_MODE) {
-                return Err(conflict("The destination is connected without a VPN"));
-            }
-            Ok(view)
-        }
-        (Some(_), Stage::WaitingForNetwork | Stage::Reconnecting) if view.node_id == target => Err(
-            conflict("Recovery target saved. The VPN is not connected yet. Check `tp status`.")
-                .with_detail(serde_json::json!({"stage":view.stage, "node_id":view.node_id})),
-        ),
-        _ => Err(unexpected(what)),
+    match replies.next_reply().await? {
+        Response::Status(view) => Ok(view),
+        _ => Err(unexpected("connection change")),
     }
 }
 

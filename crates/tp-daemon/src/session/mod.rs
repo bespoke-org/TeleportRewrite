@@ -23,7 +23,7 @@ use crate::{helper::TunCleanup, ipc::Completion, network::Network, now_ms, Share
 #[derive(Clone, Copy)]
 pub(super) enum Intent {
     Connect(RunMode),
-    Switch,
+    Switch(RunMode),
 }
 
 enum Command {
@@ -399,11 +399,16 @@ impl Session {
     ) -> Result<State, ErrorBody> {
         let next = match intent {
             Intent::Connect(mode) => begin_connect(&self.state, mode, node.clone()),
-            Intent::Switch => begin_switch(&self.state, node.clone()),
+            Intent::Switch(_) => begin_switch(&self.state, node.clone()),
         }?;
         let State::Connecting { mode, .. } = next else {
             return Err(internal("Expected a connecting session"));
         };
+        if matches!(intent, Intent::Switch(expected) if expected != mode) {
+            return Err(conflict(
+                "The active session uses a different mode. Check `tp status` before switching.",
+            ));
+        }
         self.shared.select_node(node, mode, network).await?;
         Ok(next)
     }
@@ -574,7 +579,7 @@ impl Commands {
             }
             (
                 Command::Start {
-                    intent: Intent::Switch,
+                    intent: Intent::Switch(RunMode::Tun),
                     node,
                     accepted,
                     completion,

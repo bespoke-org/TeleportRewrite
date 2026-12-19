@@ -36,9 +36,13 @@ impl Cli {
         Self::try_parse().unwrap_or_else(|error| {
             // Clap can echo a misplaced link or configuration in both errors and suggestions.
             if error.use_stderr()
-                && std::env::args_os()
-                    .skip(1)
-                    .any(|arg| is_sensitive(&arg.to_string_lossy()))
+                && std::env::args_os().skip(1).any(|arg| {
+                    let value = arg.to_string_lossy();
+                    is_sensitive(&value)
+                        || value
+                            .split_once('=')
+                            .is_some_and(|(_, arg)| is_sensitive(arg))
+                })
             {
                 eprintln!("Invalid arguments. See 'tp --help'.");
                 eprintln!("Use 'tp portal add -' or 'tp subscription add -' to read from stdin.");
@@ -50,10 +54,10 @@ impl Cli {
 }
 
 pub(super) fn is_sensitive(text: &str) -> bool {
-    text.contains("://") || text.contains(['\n', '\r'])
+    text.contains("://") || text.contains(['\n', '\r']) || text.trim_start().starts_with(['{', '['])
 }
 
-// IDs are sent directly to the daemon and can appear in probe events.
+// Reject misplaced configuration text before sending it to the daemon.
 fn parse_id(text: &str) -> Result<String, &'static str> {
     if is_sensitive(text) {
         return Err("Expected an ID");
@@ -108,14 +112,7 @@ pub enum CliCommand {
     ///
     /// This interrupts the current tunnel. A failed switch can leave you disconnected.
     #[command(after_help = "Examples:\n  tp switch Berlin\n  tp switch --id <id>")]
-    Switch {
-        /// Exact name or ID from tp portal list --verbose.
-        #[arg(required_unless_present = "id", conflicts_with = "id", add = Live::Portal)]
-        portal: Option<String>,
-        /// Match only IDs. Use this in scripts or when names repeat.
-        #[arg(long, value_parser = parse_id, add = Live::PortalId)]
-        id: Option<String>,
-    },
+    Switch(PortalTarget),
     /// Disconnect the VPN and stop automatic reconnection.
     Disconnect,
     /// Check local VPN components without connecting or contacting providers.
@@ -151,6 +148,16 @@ pub enum DaemonCommand {
     Events,
 }
 
+#[derive(clap::Args, Debug)]
+pub struct PortalTarget {
+    /// Exact name or ID from tp portal list --verbose.
+    #[arg(required_unless_present = "id", conflicts_with = "id", add = Live::Portal)]
+    pub(crate) portal: Option<String>,
+    /// Match only IDs. Use this in scripts or when names repeat.
+    #[arg(long, value_parser = parse_id, add = Live::PortalId)]
+    pub(crate) id: Option<String>,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum PortalCommand {
     /// List portals and cached latency. Use --verbose for IDs and endpoints.
@@ -167,14 +174,7 @@ pub enum PortalCommand {
         filters: PortalFilters,
     },
     /// Show a portal, its endpoint, connection state and last cached test.
-    Show {
-        /// Exact portal name or ID.
-        #[arg(required_unless_present = "id", conflicts_with = "id", add = Live::Portal)]
-        portal: Option<String>,
-        /// Select by ID only.
-        #[arg(long, value_parser = parse_id, add = Live::PortalId)]
-        id: Option<String>,
-    },
+    Show(PortalTarget),
     /// Add standalone portals from links or a configuration.
     #[command(after_help = "Example:\n  tp portal add - < portals.txt")]
     Add {

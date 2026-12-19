@@ -37,7 +37,7 @@ pub(crate) async fn measure(
     loop {
         match replies.next_reply().await? {
             Response::Probe { sample } if pending.remove(&sample.node_id) => results.push(sample),
-            Response::Ok if pending.is_empty() => break,
+            Response::Ok { warning: None } if pending.is_empty() => break,
             _ => return Err(unexpected("portal test")),
         }
     }

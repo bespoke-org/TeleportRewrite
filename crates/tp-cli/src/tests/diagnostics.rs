@@ -1,5 +1,4 @@
 use super::*;
-use crate::ipc::capability_str;
 #[cfg(target_os = "macos")]
 use crate::ipc::Handshake;
 use tp_contract::model::ConnectionView;
@@ -78,7 +77,7 @@ async fn unsupported_commands_stop_after_handshake_and_exit_with_two() {
         &["subscription", "list"],
         &["subscription", "add", "https://example.com/sub"],
         &["subscription", "refresh", "Personal"],
-        &["portal", "add", "vless://a@b:443"],
+        &["portal", "add", "vless://a@example.invalid:443"],
         &["portal", "delete", "a"],
         &["subscription", "delete", "--id", "sub-1"],
     ];
@@ -101,28 +100,6 @@ async fn unsupported_commands_stop_after_handshake_and_exit_with_two() {
 #[tokio::test]
 async fn missing_socket_is_a_usage_error() {
     assert_eq!(run(parse(&["tp", "status"])).await, 2);
-}
-
-#[test]
-fn capability_names_match_the_wire_spelling() {
-    use Capability::*;
-    for capability in [
-        ProxyMode,
-        TunMode,
-        Stats,
-        Probe,
-        ProbeCache,
-        Subscriptions,
-        SubscriptionFetch,
-        NodeImport,
-        PortalDeletion,
-        PortalSharing,
-    ] {
-        assert_eq!(
-            serde_json::to_value(capability).unwrap(),
-            capability_str(capability)
-        );
-    }
 }
 
 #[tokio::test]

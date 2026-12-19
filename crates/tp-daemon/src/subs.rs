@@ -76,13 +76,17 @@ const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 const USER_AGENT: &str = concat!("Teleport/", env!("CARGO_PKG_VERSION"));
 
 /// Build the UI view and derive the count from the stored nodes.
-pub(crate) fn view(record: &SubscriptionRecord) -> SubscriptionView {
+pub(crate) fn view(record: &SubscriptionRecord, summary: bool) -> SubscriptionView {
     SubscriptionView {
         id: SubscriptionId::new(record.id.clone()),
         url: record.url.clone(),
-        announcement: record.announcement.clone(),
+        announcement: if summary {
+            None
+        } else {
+            record.announcement.clone()
+        },
         profile_title: record.profile_title.clone(),
-        usage: record.usage.clone(),
+        usage: if summary { None } else { record.usage.clone() },
         node_count: record.nodes.len() as u32,
         fetched_at_ms: record.fetched_at_ms,
     }
@@ -362,7 +366,11 @@ mod tests {
     fn view_reports_the_real_node_count() {
         let mut one = record("sub-1", "https://a.com");
         one.nodes = tp_subs::parse_links("trojan://test@a.example.com:443#n1").unwrap();
-        let view = view(&one);
+        one.announcement = Some("news".into());
+        let summary = view(&one, true);
+        assert!(summary.announcement.is_none());
+        let view = view(&one, false);
+        assert_eq!(view.announcement, one.announcement);
         assert_eq!(view.node_count, 1);
         assert_eq!(view.id.as_str(), "sub-1");
     }

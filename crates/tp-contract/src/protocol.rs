@@ -61,6 +61,8 @@ pub enum Request {
     /// A switch is a new intent. Report a failed switch without silently choosing another node.
     SwitchNode {
         node_id: NodeId,
+        /// Reject a stale switch before changing the selected node or stopping the session.
+        mode: RunMode,
     },
     /// Filter by source before deduplicating node IDs. Omit the source for the full catalog.
     ListNodes {
@@ -79,7 +81,11 @@ pub enum Request {
     PatchSettings {
         patch: SettingsPatch,
     },
-    ListSubscriptions,
+    ListSubscriptions {
+        /// Omit announcements and usage when only source names and IDs are needed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        summary: bool,
+    },
     ShareLink {
         target: PortalTarget,
     },
@@ -144,9 +150,13 @@ pub enum Response {
     /// Newly imported standalone nodes in input order, excluding duplicates.
     NodesImported {
         ids: Vec<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
     SubscriptionAdded {
         id: SubscriptionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
     /// One manual measurement. Background measurements are events only.
     Probe {
@@ -154,8 +164,11 @@ pub enum Response {
     },
     /// The request remains open for further replies under this ID.
     Accepted,
-    /// Terminal success without a return value.
-    Ok,
+    /// Terminal success. A partial subscription refresh reports skipped profiles here.
+    Ok {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+    },
 }
 
 /// Tagged outcomes allow TypeScript clients to narrow the result type directly.

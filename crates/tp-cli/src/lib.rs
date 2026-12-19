@@ -27,8 +27,8 @@ mod subscriptions;
 mod tests;
 
 pub use args::{
-    Cli, CliCommand, DaemonCommand, Options, PortalCommand, PortalFilters, SettingsCommand,
-    SubscriptionCommand, SubscriptionTarget,
+    Cli, CliCommand, DaemonCommand, Options, PortalCommand, PortalFilters, PortalTarget,
+    SettingsCommand, SubscriptionCommand, SubscriptionTarget,
 };
 
 /// Version sent to the daemon, taken from the Cargo package.
@@ -57,7 +57,7 @@ impl Options {
 
     fn confirm(&self, message: impl std::fmt::Display) -> Result<(), ErrorBody> {
         if self.json {
-            print_json(&Response::Ok)
+            print_json(&Response::Ok { warning: None })
         } else {
             println!("{message}");
             Ok(())
@@ -132,7 +132,7 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
     let ms = cli.options.timeout_ms;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
     let message = match &cli.command {
-        CliCommand::Connect { .. } | CliCommand::Switch { .. } | CliCommand::Disconnect => {
+        CliCommand::Connect { .. } | CliCommand::Switch(_) | CliCommand::Disconnect => {
             "Timed out waiting for the connection change. Check `tp status` before retrying."
         }
         CliCommand::Portal(PortalCommand::Test { .. }) => "Timed out testing portals.",
@@ -153,7 +153,7 @@ async fn dispatch(cli: Cli, deadline: tokio::time::Instant) -> Result<i32, Error
         CliCommand::Connect { portal, id } => {
             connection::start(&opts, connection::Action::Connect, portal, id, deadline).await?
         }
-        CliCommand::Switch { portal, id } => {
+        CliCommand::Switch(PortalTarget { portal, id }) => {
             connection::start(&opts, connection::Action::Switch, portal, id, deadline).await?
         }
         CliCommand::Disconnect => connection::disconnect(&opts, deadline).await?,

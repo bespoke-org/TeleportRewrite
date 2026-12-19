@@ -81,7 +81,8 @@ struct DaemonRequest: Encodable, Sendable {
         switch change {
         case .save(let id):
             Self(id: 6, request: Body(op: "patch_settings", patch: ["selected_node": id]))
-        case .switchTo(let id): Self(id: 7, request: Body(op: "switch_node", nodeID: id))
+        case .switchTo(let id):
+            Self(id: 7, request: Body(op: "switch_node", nodeID: id, mode: .tun))
         case .connect(let id): Self(id: 8, request: Body(op: "connect", nodeID: id, mode: .tun))
         case .disconnect: Self(id: 9, request: Body(op: "disconnect"))
         }
@@ -98,7 +99,7 @@ struct DaemonRequest: Encodable, Sendable {
 }
 
 enum DaemonProtocol {
-    static let version: UInt32 = 9
+    static let version: UInt32 = 10
     static let maximumLength = 1_024 * 1_024
 
     static func payloadLength(_ prefix: Data) throws -> Int {

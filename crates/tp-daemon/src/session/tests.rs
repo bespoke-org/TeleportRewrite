@@ -177,6 +177,7 @@ sys.exit(1)
 
     async fn switch(&self, node: &NodeId) -> tp_ipc::Replies {
         let switch = Request::SwitchNode {
+            mode: RunMode::Tun,
             node_id: node.clone(),
         };
         self.client.submit(switch).await.unwrap()
@@ -540,17 +541,20 @@ async fn incompatible_tunnel_target_preserves_active_and_recovering_sessions() {
         assert_rejected(
             f,
             Request::SwitchNode {
+                mode: RunMode::Tun,
                 node_id: ids[2].clone(),
             },
             ErrorCode::InvalidRequest,
         )
         .await;
         let collision = Request::SwitchNode {
+            mode: RunMode::Tun,
             node_id: ids[0].clone(),
         };
         assert_rejected(f, collision, ErrorCode::Conflict).await;
         let node_id = ids[1].clone();
         let switch = Request::SwitchNode {
+            mode: RunMode::Tun,
             node_id: node_id.clone(),
         };
         assert_rejected(f, switch.clone(), ErrorCode::InvalidRequest).await;
@@ -780,7 +784,10 @@ async fn cannot_delete_a_switch_target_or_active_portal() {
             node_id: node_id.clone(),
         };
         f.client
-            .request(Request::SwitchNode { node_id })
+            .request(Request::SwitchNode {
+                mode: RunMode::Tun,
+                node_id,
+            })
             .await
             .unwrap();
         let mut down = f.down(&first, false).await;
@@ -798,7 +805,10 @@ async fn cannot_delete_a_switch_target_or_active_portal() {
         f.client.request(Request::Disconnect).await.unwrap();
         write_response_frame(&mut f.down(&second, false).await, &Reply::Ok).await;
         f.wait_for(Stage::Disconnected).await;
-        assert_eq!(f.client.request(delete).await.unwrap(), Response::Ok);
+        assert_eq!(
+            f.client.request(delete).await.unwrap(),
+            Response::Ok { warning: None }
+        );
         f.finish().await;
     })
     .await

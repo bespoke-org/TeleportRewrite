@@ -179,7 +179,7 @@ impl Live {
                 if !client.supports(Capability::Subscriptions) {
                     return Ok(vec![]);
                 }
-                subscriptions::list(&client)
+                subscriptions::list(&client, true)
                     .await?
                     .iter()
                     .filter(|sub| !remote_only || sub.id.as_str() != "local")

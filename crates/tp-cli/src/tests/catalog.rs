@@ -77,14 +77,20 @@ async fn search_only_requests_samples_needed_for_the_result() {
         for expected in [&["a", "b"][..], &["b"], &["a"], &[]] {
             reply(
                 &mut conn,
-                Request::ListSubscriptions,
+                Request::ListSubscriptions { summary: true },
                 Response::Subscriptions {
                     subscriptions: vec![sub.clone()],
                 },
             )
             .await;
             if expected.is_empty() {
-                assert!(conn.next_frame().await.is_err());
+                assert!(matches!(
+                    conn.next_frame().await.unwrap(),
+                    tp_contract::protocol::Frame::Request {
+                        request: Request::ListSubscriptions { summary: true },
+                        ..
+                    }
+                ));
                 break;
             }
             let node_ids = expected.iter().map(|id| NodeId::new(*id)).collect();
@@ -118,7 +124,9 @@ async fn search_only_requests_samples_needed_for_the_result() {
             sort: Some(crate::args::PortalSort::Latency),
             limit: Some(1),
         };
-        let rows = portals::overview(&client, nodes.clone(), Some("бЕР"), &filters).await;
+        let rows = portals::overview(&client, nodes.clone(), Some("бЕР"), &filters)
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 1);
         let row = serde_json::to_value(&rows[0]).unwrap();
         assert_eq!(row["name"], "Берлин 2");
@@ -126,12 +134,22 @@ async fn search_only_requests_samples_needed_for_the_result() {
         assert_eq!(row["latency_ms"], 22);
         assert!(!row.to_string().contains("private"));
         filters.sort = Some(crate::args::PortalSort::Name);
-        portals::overview(&client, nodes.clone(), Some("бЕР"), &filters).await;
-        filters.sort = None;
-        portals::overview(&client, nodes.clone(), Some("SONAL"), &filters).await;
-        assert!(portals::overview(&client, nodes, Some("absent"), &filters)
+        portals::overview(&client, nodes.clone(), Some("бЕР"), &filters)
             .await
-            .is_empty());
+            .unwrap();
+        filters.sort = None;
+        portals::overview(&client, nodes.clone(), Some("SONAL"), &filters)
+            .await
+            .unwrap();
+        assert!(
+            portals::overview(&client, nodes.clone(), Some("absent"), &filters)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(portals::overview(&client, nodes, Some("SONAL"), &filters)
+            .await
+            .is_err());
     };
     tokio::join!(render, daemon);
 }
@@ -224,7 +242,9 @@ async fn listing_uses_only_cached_batches_and_never_marks_a_reconnect_target_act
             .connect(Some(fixture.server.path()))
             .await
             .unwrap();
-        let rows = portals::overview(&client, nodes.clone(), None, &PortalFilters::default()).await;
+        let rows = portals::overview(&client, nodes.clone(), None, &PortalFilters::default())
+            .await
+            .unwrap();
         output::portal_list(&rows, true, 120)
     };
     let (text, ()) = tokio::join!(render, daemon);
@@ -251,7 +271,12 @@ async fn saving_a_portal_resolves_before_patching_and_never_switches() {
                     selected_node: Some(NodeId::new("c")),
                     ..Default::default()
                 };
-                reply(&mut conn, Request::PatchSettings { patch }, Response::Ok).await;
+                reply(
+                    &mut conn,
+                    Request::PatchSettings { patch },
+                    Response::Ok { warning: None },
+                )
+                .await;
             }
             assert!(conn.next_frame().await.is_err());
         };
@@ -300,7 +325,11 @@ async fn probe_uses_the_private_result_even_when_the_same_portal_is_being_checke
         conn.send(Frame::event(1, Event::Probe { result }))
             .await
             .unwrap();
-        for response in [Response::Accepted, Response::Probe { sample }, Response::Ok] {
+        for response in [
+            Response::Accepted,
+            Response::Probe { sample },
+            Response::Ok { warning: None },
+        ] {
             conn.send(Frame::response(id, Outcome::ok(response)))
                 .await
                 .unwrap();
@@ -371,7 +400,7 @@ async fn explicit_subscription_changes_need_no_catalog() {
             let mut conn = fixture
                 .handshake(vec![capability, Capability::Subscriptions])
                 .await;
-            reply(&mut conn, request, Response::Ok).await;
+            reply(&mut conn, request, Response::Ok { warning: None }).await;
             assert!(conn.next_frame().await.is_err());
         };
         let (result, ()) = tokio::join!(execute(cli), daemon);

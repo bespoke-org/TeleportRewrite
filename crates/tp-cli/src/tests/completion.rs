@@ -45,7 +45,7 @@ async fn tab_reads_only_the_requested_catalog_and_never_uses_saved_links() {
         },
     );
     let subscriptions = (
-        Request::ListSubscriptions,
+        Request::ListSubscriptions { summary: true },
         Response::Subscriptions {
             subscriptions: vec![sub, local],
         },

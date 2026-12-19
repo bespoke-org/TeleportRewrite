@@ -35,7 +35,7 @@ async fn load_at_startup<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> 
 }
 
 impl Shared {
-    async fn report_skipped_profiles(&self, warning: Option<String>) {
+    async fn report_skipped_profiles(&self, warning: Option<&str>) {
         if let Some(message) = warning {
             self.emit_notice(NoticeSeverity::Warning, ErrorCode::Unsupported, message)
                 .await;
@@ -73,7 +73,10 @@ impl Shared {
     /// entries.
     /// Manual import runs offline. Remote fetching uses add_subscription. Surface parse and I/O
     /// errors rather than treating failures as empty imports.
-    pub(super) async fn import_nodes(&self, payload: String) -> Result<Vec<NodeId>, ErrorBody> {
+    pub(super) async fn import_nodes(
+        &self,
+        payload: String,
+    ) -> Result<(Vec<NodeId>, Option<String>), ErrorBody> {
         let parsed = tp_subs::parse(&payload)?;
         let mut catalog = self.catalog.lock().await;
         let existing = match catalog.manual() {
@@ -84,7 +87,8 @@ impl Shared {
         // Base64url IDs need two quotes and a comma each. Reserve 128 bytes for the
         // response envelope so an oversized reply cannot fail after the file is saved.
         let id_bytes: usize = ids.iter().map(|id| id.as_str().len() + 3).sum();
-        if id_bytes + 128 > tp_contract::MAX_FRAME_BYTES as usize {
+        let warning_bytes = parsed.warning.as_ref().map_or(0, |w| w.len() + 16);
+        if id_bytes + warning_bytes + 128 > tp_contract::MAX_FRAME_BYTES as usize {
             return Err(bad_request(
                 "Import too large. Paste fewer links at a time.",
             ));
@@ -92,7 +96,8 @@ impl Shared {
         let total = merged.len();
         self.save_manual_nodes(&mut catalog, merged)?;
         drop(catalog);
-        self.report_skipped_profiles(parsed.warning).await;
+        self.report_skipped_profiles(parsed.warning.as_deref())
+            .await;
         self.log_daemon(
             LogLevel::Info,
             format!(
@@ -101,7 +106,7 @@ impl Shared {
             ),
         )
         .await;
-        Ok(ids)
+        Ok((ids, parsed.warning))
     }
 
     fn save_manual_nodes(
@@ -172,7 +177,7 @@ impl Shared {
     pub(super) async fn add_subscription(
         &self,
         raw_url: String,
-    ) -> Result<SubscriptionId, ErrorBody> {
+    ) -> Result<(SubscriptionId, Option<String>), ErrorBody> {
         let url = subs::validate_url(&raw_url)?;
         let mut parsed = subs::fetch(&url).await?;
         let node_count = parsed.nodes.len();
@@ -195,7 +200,7 @@ impl Shared {
                 catalog.add_subscription(record);
             }
         }
-        self.report_skipped_profiles(warning).await;
+        self.report_skipped_profiles(warning.as_deref()).await;
         self.log_daemon(
             LogLevel::Info,
             // Log only the host because subscription URLs can contain access tokens.
@@ -205,11 +210,14 @@ impl Shared {
             ),
         )
         .await;
-        Ok(id)
+        Ok((id, warning))
     }
 
     /// Fetch a subscription again and replace its nodes.
-    pub(super) async fn refresh_subscription(&self, id: SubscriptionId) -> Result<(), ErrorBody> {
+    pub(super) async fn refresh_subscription(
+        &self,
+        id: SubscriptionId,
+    ) -> Result<Option<String>, ErrorBody> {
         if id.as_str() == "local" {
             return Err(bad_request(
                 "Local file subscriptions reload from --subscription-file at startup and cannot be refreshed remotely",
@@ -230,7 +238,7 @@ impl Shared {
             parsed,
             &self.config.subscriptions_path(),
         )?;
-        self.report_skipped_profiles(warning).await;
+        self.report_skipped_profiles(warning.as_deref()).await;
         self.log_daemon(
             LogLevel::Info,
             format!(
@@ -239,7 +247,7 @@ impl Shared {
             ),
         )
         .await;
-        Ok(())
+        Ok(warning)
     }
 }
 
