@@ -130,6 +130,14 @@ The initial portal hostname lookup precedes protection. A protected switch resol
 
 On an authorized test Mac, use synthetic portals and controlled IPv4, IPv6 and DNS destinations. Establish direct controls before and after each run. Capture the physical interface separately from tunnel traffic. Exercise both existing and new flows while switching portals, losing Wi-Fi, waking from sleep, terminating Xray and restarting the helper. Force a failed reconnect and a successful retry. Check the warning after reopening the menu and verify that only the documented exceptions reach the physical interface. Confirm that intentional disconnect restores both automatic and manual DNS, that unrelated PF rules and enable references survive, and that the preference remains enabled.
 
+## Guest Wi-Fi
+
+When the network drops or macOS checks the new Wi-Fi for a login page, Teleport stops the old tunnel and restores the network service’s previous DNS settings. With automatic DNS, this lets macOS use the guest network’s resolver. Teleport preserves any manually configured DNS servers, which some guest networks may block.
+
+With the kill switch off, sign in through macOS while Teleport shows **Waiting for network**. Apps can use the network directly during this time. Teleport watches the primary interface’s `CaptiveNetwork` status in SystemConfiguration. When sign-in finishes, it can reconnect even if the IP address and router stay the same. If macOS provides no recognized sign-in status, the usual [network recovery](ipc.md#tunnel-recovery) rules apply. Disconnect to cancel recovery.
+
+With the [kill switch](#kill-switch) active, Teleport keeps direct traffic blocked. Choose **Allow Direct Traffic**, sign in and reconnect.
+
 ## Tunnel setup and recovery
 
 1. The helper restores outstanding network changes before serving requests. Once it binds `/var/run/teleport-helper.sock` and sets permissions, it posts a [Darwin notification](../crates/tp-helperproto/src/ready.rs). When opening a new tunnel the daemon can wait up to ten seconds for this signal. It repeats only the socket open. The helper still [verifies the peer](../crates/tp-helperd/src/trust.rs) using its audit token and the embedded signing requirement.

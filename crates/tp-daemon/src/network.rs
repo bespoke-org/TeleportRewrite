@@ -63,8 +63,6 @@ impl Network {
         }
         if std::mem::take(&mut self.initial) {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rx.changed()).await;
-        } else {
-            rx.mark_unchanged();
         }
         None
     }
