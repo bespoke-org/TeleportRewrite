@@ -551,14 +551,19 @@ impl Shared {
         // A rejected switch must leave both the old core and saved selection alone.
         let catalog = self.catalog.lock().await;
         let selected = catalog
-            .outbound_spec(node)
-            .map_err(|_| tp_contract::error::not_found("Portal not found"))?;
+            .get_parsed(node)
+            .ok_or_else(|| tp_contract::error::not_found("Portal not found"))?;
+        selected.validate_dns()?;
         if mode == RunMode::Tun {
             let bypass = if let Some(pins) = pins {
                 // A recovery switch can replace an in-flight attempt. Validate the
                 // current catalog entry using only known addresses before accepting it.
-                let (_, routes) =
-                    connect::proxy_routes(&selected, KillSwitch::Armed, Some(pins)).await?;
+                let (_, routes) = connect::proxy_routes(
+                    &crate::catalog::Catalog::outbound(selected),
+                    KillSwitch::Armed,
+                    Some(pins),
+                )
+                .await?;
                 routes.bypass
             } else {
                 tp_subs::tunnel_hosts(&selected.outbound)?
@@ -567,7 +572,7 @@ impl Shared {
                     .collect()
             };
             connect::select_dns_upstream(network.has_ipv4_gateway(), &bypass)?;
-        } else if catalog.get_parsed(node).is_some_and(|p| p.dns.is_some()) {
+        } else if selected.dns.is_some() {
             // Profile DoH uses the same pinned bootstrap in proxy mode.
             tp_subs::tunnel_hosts(&selected.outbound)?;
         }

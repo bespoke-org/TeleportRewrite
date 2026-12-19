@@ -118,6 +118,8 @@ struct Shared {
     probe_interface: Mutex<Option<String>>,
     started_at_ms: u64,
     diagnostic_helper: Option<PathBuf>,
+    #[cfg(test)]
+    doh_test_root: Option<reqwest::Certificate>,
 }
 
 impl Shared {
@@ -200,6 +202,8 @@ impl Daemon {
         let shared = Arc::new(Shared {
             _state_dir_lock: directory,
             diagnostic_helper,
+            #[cfg(test)]
+            doh_test_root: None,
             config,
             bus: Bus::new(tp_ipc::EVENT_BACKLOG),
             catalog: Mutex::new(catalog),

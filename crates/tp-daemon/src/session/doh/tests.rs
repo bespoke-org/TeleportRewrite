@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_rustls::{rustls, TlsAcceptor};
@@ -28,7 +28,12 @@ async fn headers(stream: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> Vec<Str
 }
 
 // Stand in for a portal and the two DoH origins. No system lookup or Internet socket.
-async fn respond(stream: TcpStream, tls: TlsAcceptor, seen: mpsc::UnboundedSender<String>) {
+async fn respond(
+    stream: TcpStream,
+    tls: TlsAcceptor,
+    seen: mpsc::UnboundedSender<String>,
+    attempts: Arc<AtomicUsize>,
+) {
     let mut stream = BufReader::new(stream);
     let connect = headers(&mut stream).await;
     let host = connect[0].split_whitespace().nth(1).unwrap();
@@ -43,7 +48,14 @@ async fn respond(stream: TcpStream, tls: TlsAcceptor, seen: mpsc::UnboundedSende
     };
     let mut stream = BufReader::new(stream);
     let lines = headers(&mut stream).await;
-    assert_eq!(lines[0], "post /dns-query?token=private http/1.1");
+    assert_eq!(
+        lines[0],
+        if first {
+            "post /dns-query?token=private http/1.1"
+        } else {
+            "post /other?token=second http/1.1"
+        }
+    );
     assert!(lines.contains(&format!("content-type: {MEDIA}")));
     let n: usize = lines
         .iter()
@@ -70,6 +82,7 @@ async fn respond(stream: TcpStream, tls: TlsAcceptor, seen: mpsc::UnboundedSende
     };
     let code = match name.split('.').next().unwrap() {
         "fail" => 2,
+        "recover" if attempts.fetch_add(1, Ordering::Relaxed) < 2 => 2,
         "retry" if first => 2,
         "absent" => 3,
         _ => 0,
@@ -122,23 +135,38 @@ async fn routed_profile_dns() {
     timeout(Duration::from_secs(25), loopback()).await.unwrap();
 }
 
-async fn loopback() {
+fn xray_bin() -> std::path::PathBuf {
+    std::env::var_os("TP_XRAY_BIN")
+        .or_else(|| std::env::var_os("XRAY_BIN"))
+        .unwrap_or_else(|| "xray".into())
+        .into()
+}
+
+async fn test_portal(
+    tasks: &mut JoinSet<()>,
+) -> (u16, reqwest::Certificate, mpsc::UnboundedReceiver<String>) {
     let keys =
         rcgen::generate_simple_self_signed(vec!["one.test".into(), "two.test".into()]).unwrap();
     let root = reqwest::Certificate::from_der(keys.cert.der()).unwrap();
     let tls = test_server(keys);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let (seen, mut calls) = mpsc::unbounded_channel();
-    let mut tasks = JoinSet::new();
+    let (seen, calls) = mpsc::unbounded_channel();
     tasks.spawn(async move {
+        let attempts = Arc::new(AtomicUsize::new(0));
         let mut requests = JoinSet::new();
         while let Ok((stream, _)) = listener.accept().await {
-            requests.spawn(respond(stream, tls.clone(), seen.clone()));
+            requests.spawn(respond(stream, tls.clone(), seen.clone(), attempts.clone()));
         }
     });
+    (port, root, calls)
+}
+
+async fn loopback() {
+    let mut tasks = JoinSet::new();
+    let (port, root, mut calls) = test_portal(&mut tasks).await;
     let policy = serde_json::from_value(json!({
-        "servers": ["https://one.test/dns-query?token=private", "https://two.test:8443/dns-query?token=private"],
+        "servers": ["https://one.test/dns-query?token=private", "https://two.test:8443/other?token=second"],
         "queryStrategy": "UseIP"
     })).unwrap();
     let dns = Forwarder::bind(policy, RunMode::Tun, &[], || {
@@ -162,8 +190,10 @@ async fn loopback() {
                 "routing":{"balancers":[{"tag":"auto","selector":["member"]}]}
             }),
         },
-        profile_dns: Some(dns.config.clone()),
-        proxy_dns: [("portal.test".into(), vec!["127.0.0.1".parse().unwrap()])].into(),
+        dns: tp_xrayconf::SessionDns {
+            profile: Some(dns.config.clone()),
+            pins: [("portal.test".into(), vec!["127.0.0.1".parse().unwrap()])].into(),
+        },
         log_level: LogLevel::Info,
         addresses: vec!["198.18.0.1/15".into()],
         gateway: "198.18.0.1".into(),
@@ -175,6 +205,14 @@ async fn loopback() {
     .unwrap();
     assert!(!config.contains("private"));
     let mut config: Value = serde_json::from_str(&config).unwrap();
+    let handler = config["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["protocol"] == "dns")
+        .unwrap();
+    assert_eq!(handler["sendThrough"], "127.0.0.1");
+    assert_eq!(handler["settings"]["rewriteAddress"], "127.0.0.1");
     // Replace the TUN packet source. Deny unmatched traffic, including any
     // missing DoH route that would otherwise use the first group member.
     config["inbounds"][0] = json!({"tag":tp_xrayconf::TUN_TAG,"protocol":"dokodemo-door",
@@ -199,10 +237,7 @@ async fn loopback() {
     let path = dir.path().join("xray.json");
     std::fs::write(&path, config.to_string()).unwrap();
     let mut process = tp_xray::start(&tp_xray::DatapathSpec {
-        xray_bin: std::env::var_os("TP_XRAY_BIN")
-            .or_else(|| std::env::var_os("XRAY_BIN"))
-            .unwrap_or_else(|| "xray".into())
-            .into(),
+        xray_bin: xray_bin(),
         config_path: path,
         socks_addr: listen,
         required_addrs: vec![api],
@@ -222,6 +257,8 @@ async fn loopback() {
         ("https", 65, 0, 1, false),
         ("retry", 1, 0, 1, true),
         ("fail", 16, 2, 0, true),
+        ("recover", 1, 2, 0, true),
+        ("recover", 1, 0, 1, false),
         ("absent", 16, 3, 0, false),
         ("empty", 65, 0, 0, false),
         ("mismatch", 16, 0, 1, true),
@@ -276,9 +313,48 @@ async fn loopback() {
             format!("one.test:443 {name}.test")
         );
     }
+    // Each new UDP source port creates a distinct long-lived flow in Xray.
+    // Previously flow 65 stalled until one of the first 64 expired.
+    let mut flows = Vec::new();
+    for i in 0..=QUERY_LIMIT {
+        let flow = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        flow.connect(listen).await.unwrap();
+        let name = format!("flow{i}");
+        let query = question(&name, 65);
+        flow.send(&query).await.unwrap();
+        let mut buf = [0; 512];
+        let n = timeout(Duration::from_secs(3), flow.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Message::from_slice(&buf[..n])
+            .unwrap()
+            .is_answer(Message::from_slice(&query).unwrap()));
+        assert_eq!(
+            calls.try_recv().unwrap(),
+            format!("one.test:443 {name}.test")
+        );
+        flows.push(flow);
+    }
+    drop(flows);
+    // Idle clients on the other listener must not starve Xray's own lookups.
+    let mut idle = Vec::new();
+    for _ in 0..QUERY_LIMIT {
+        idle.push(
+            TcpStream::connect(("127.0.0.1", dns.config.port))
+                .await
+                .unwrap(),
+        );
+    }
     let mut routed = TcpStream::connect(route).await.unwrap();
     routed.write_all(b"test").await.unwrap();
-    assert_eq!(calls.recv().await.unwrap(), "one.test:443 route.test");
+    assert_eq!(
+        timeout(Duration::from_secs(4), calls.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        "one.test:443 route.test"
+    );
     process.stop().await.unwrap();
 }
 
@@ -303,7 +379,9 @@ fn test_server(keys: rcgen::CertifiedKey<rcgen::KeyPair>) -> TlsAcceptor {
 async fn untrusted_resolver_cannot_supply_an_answer() {
     let tls = test_server(rcgen::generate_simple_self_signed(vec!["one.test".into()]).unwrap());
     let policy = serde_json::from_value(json!({"servers":["https://one.test/dns-query"]})).unwrap();
-    let dns = Forwarder::start(policy, RunMode::Proxy, &[]).await.unwrap();
+    let dns = Forwarder::bind(policy, RunMode::Proxy, &[], Client::builder)
+        .await
+        .unwrap();
     let listener = tokio::net::UnixListener::bind(&dns.config.destinations[0].socket).unwrap();
     let reject = async {
         let (stream, _) = listener.accept().await.unwrap();
@@ -339,46 +417,149 @@ async fn tcp_query(stream: &mut TcpStream, name: &str, kind: u8) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn non_address_relay_survives_a_gap_between_queries() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut stream = TcpStream::connect(listener.local_addr().unwrap())
+#[ignore = "requires bundled Xray"]
+async fn switching_profiles_replaces_dns_and_disconnect_releases_it() {
+    timeout(Duration::from_secs(30), switch_profiles())
         .await
         .unwrap();
-    let (peer, _) = listener.accept().await.unwrap();
-    let handler = tokio::spawn(handle(peer, Arc::new(vec![])));
-    tcp_query(&mut stream, "first", 16).await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(60)).await;
-    tokio::task::yield_now().await;
-    tokio::time::resume();
-    tcp_query(&mut stream, "second", 65).await;
-    drop(stream);
-    handler.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn idle_tunnel_relays_leave_capacity_for_address_queries() {
-    // No Xray is running. Each lookup must still receive a prompt SERVFAIL.
-    let policy = serde_json::from_value(json!({"servers":["https://one.test/dns-query"]})).unwrap();
-    let dns = Forwarder::start(policy, RunMode::Tun, &[]).await.unwrap();
-    let mut idle = Vec::new();
-    timeout(Duration::from_secs(8), async {
-        for _ in 0..CONNECTION_LIMIT {
-            let mut s = TcpStream::connect(("127.0.0.1", dns.config.relay_port.unwrap()))
-                .await
-                .unwrap();
-            tcp_query(&mut s, "text", 16).await;
-            idle.push(s);
-        }
-        let mut s = TcpStream::connect(("127.0.0.1", dns.config.port))
+async fn switch_profiles() {
+    use tp_contract::model::Stage;
+    use tp_contract::protocol::{Request, Response};
+    let mut tasks = JoinSet::new();
+    let (port, root, mut calls) = test_portal(&mut tasks).await;
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let config = crate::DaemonConfig {
+        socket_path: dir.path().join("daemon.sock"),
+        state_dir: dir.path().into(),
+        subscription_file: dir.path().join("subscription.txt"),
+        xray_bin: xray_bin(),
+        log_level: LogLevel::Info,
+        probe_url: "http://127.0.0.1:1/".into(),
+    };
+    let profile = |name: &str, server: &str, strategy: &str| {
+        json!({
+            "remarks":name,
+            "outbounds":[{"protocol":"http","targetStrategy":strategy,"settings":{
+                "servers":[{"address":"127.0.0.1","port":port}]
+            }}],
+            "dns":{"servers":[server]}
+        })
+    };
+    let profiles = json!([
+        profile("First", "https://one.test/dns-query?token=private", "AsIs"),
+        profile(
+            "Recursive",
+            "https://one.test/dns-query?token=private",
+            "ForceIP"
+        ),
+        profile("Second", "https://two.test:8443/other?token=second", "AsIs")
+    ]);
+    std::fs::write(&config.subscription_file, profiles.to_string()).unwrap();
+    tp_settings::save(
+        &config.settings_path(),
+        &tp_settings::Settings {
+            socks_listen: crate::session::tests::socks_listen(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut daemon =
+        crate::Daemon::bootstrap_with_helper(config.clone(), &dir.path().join("helper"))
             .await
             .unwrap();
-        let reply = tcp_query(&mut s, "address", 1).await;
+    Arc::get_mut(&mut daemon.shared).unwrap().doh_test_root = Some(root);
+    let ids = daemon
+        .shared
+        .catalog
+        .lock()
+        .await
+        .unique_nodes()
+        .map(|n| n.id.clone())
+        .collect::<Vec<_>>();
+    let bound = daemon.bind().await.unwrap();
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(bound.serve(shutdown));
+    let client = tp_ipc::Client::connect(&config.socket_path, "test")
+        .await
+        .unwrap();
+    let mode = RunMode::Proxy;
+    let complete = async |request: Request| {
+        let reply = client
+            .submit(request)
+            .await
+            .unwrap()
+            .next_reply()
+            .await
+            .unwrap();
+        let Response::Status(status) = reply else {
+            panic!("expected status")
+        };
+        status
+    };
+    let mut check_resolver = async |host: &str, name: &str| {
+        let data: Value =
+            serde_json::from_slice(&std::fs::read(config.active_config_path()).unwrap()).unwrap();
+        let socket = std::path::PathBuf::from(data["inbounds"][2]["listen"].as_str().unwrap());
+        assert!(socket.exists());
+        let addr: std::net::SocketAddr = data["dns"]["servers"][0]
+            .as_str()
+            .unwrap()
+            .strip_prefix("tcp+local://")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let reply = tcp_query(&mut stream, name, 1).await;
         assert_eq!(
-            Message::from_slice(&reply).unwrap().header().rcode(),
-            Rcode::SERVFAIL
+            Message::from_slice(&reply)
+                .unwrap()
+                .header_counts()
+                .ancount(),
+            1
         );
+        assert_eq!(calls.try_recv().unwrap(), format!("{host} {name}.test"));
+        (socket, addr)
+    };
+    let first = complete(Request::Connect {
+        node_id: ids[0].clone(),
+        mode,
     })
-    .await
-    .unwrap();
+    .await;
+    assert_eq!(first.stage, Stage::Connected);
+    assert_eq!(first.node_id.as_ref(), Some(&ids[0]));
+    let (old, old_addr) = check_resolver("one.test:443", "before").await;
+
+    // A rejected switch must leave the working resolver and selection intact.
+    let switch = |i: usize| Request::SwitchNode {
+        node_id: ids[i].clone(),
+        mode,
+    };
+    let error = client.request(switch(1)).await.unwrap_err();
+    assert!(error.message.contains("targetStrategy"));
+    let saved = tp_settings::load(&config.settings_path()).unwrap();
+    assert_eq!(saved.selected_node.as_ref(), Some(&ids[0]));
+    assert_eq!(
+        check_resolver("one.test:443", "preserved").await.1,
+        old_addr
+    );
+
+    let second = complete(switch(2)).await;
+    assert_eq!(second.stage, Stage::Connected);
+    assert_eq!(second.node_id.as_ref(), Some(&ids[2]));
+    let (socket, addr) = check_resolver("two.test:8443", "after").await;
+    assert!(!old.exists());
+    if addr != old_addr {
+        assert!(TcpStream::connect(old_addr).await.is_err());
+    }
+    assert_eq!(
+        complete(Request::Disconnect).await.stage,
+        Stage::Disconnected
+    );
+    assert!(!socket.exists());
+    assert!(TcpStream::connect(addr).await.is_err());
+    drop(client);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }

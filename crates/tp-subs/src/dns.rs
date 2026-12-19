@@ -6,9 +6,19 @@ use url::Url;
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct DnsPolicy {
     #[serde(deserialize_with = "servers")]
-    pub servers: Vec<Url>,
+    servers: Vec<Url>,
     #[serde(default)]
-    pub query_strategy: QueryStrategy,
+    query_strategy: QueryStrategy,
+}
+
+impl DnsPolicy {
+    pub fn into_servers(self) -> Vec<Url> {
+        self.servers
+    }
+
+    pub(crate) fn needs_hostname(&self) -> bool {
+        self.servers.iter().any(|url| url.domain().is_some())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]

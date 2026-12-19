@@ -167,9 +167,13 @@ Teleport accepts one or two ordered HTTPS resolvers and the `UseIP` query strate
 
 The [daemon](../crates/tp-daemon/src/session/doh.rs) starts a DNS forwarder for the active profile in proxy and tunnel modes. Proxy mode leaves system DNS alone. Xray uses the forwarder for internal lookups, including routing decisions. In tunnel mode the same forwarder also handles system queries, including TXT and HTTPS records. The address shown in Wi-Fi settings is the destination Xray intercepts. The profile chooses the upstream resolvers.
 
+When a DoH URL uses a hostname, every proxy in the profile must omit `targetStrategy` or set it to `AsIs`. Other strategies can make Xray ask the DoH server to resolve its own hostname before it can connect. Teleport checks this before accepting a switch and again at startup. Profiles that use only IP addresses for DoH can keep their existing target strategy.
+
+Xray uses one local TCP connection per internal lookup. For other record types it sends each query over loopback UDP so that idle tunnel flows do not reserve connection slots. Both paths use the same HTTPS clients.
+
 Each resolver has a private Unix socket to an Xray inbound that can only reach that resolver through the selected portal or group. The daemon verifies the HTTPS certificate against the URL host. Xray needs only the destination host and port. Bootstrapping the portal itself still uses the endpoint lookup and pinning described above.
 
-The forwarder tries the next configured resolver on timeout, transport failure, HTTP error, invalid response or SERVFAIL. It accepts NXDOMAIN and empty successful answers. If both attempts fail, it returns SERVFAIL. It never follows redirects or adds the system resolver to the list. Switching portals or disconnecting stops the old forwarder and removes its sockets.
+The forwarder tries the next configured resolver on timeout, transport failure, HTTP error, invalid response or SERVFAIL. It accepts NXDOMAIN and empty successful answers. If both attempts fail, it returns SERVFAIL. Teleport disables Xray’s internal DNS cache for these profiles so a temporary failure does not block the next lookup for five minutes. Applications and macOS can still cache answers. It never follows redirects or adds the system resolver to the list. Switching portals or disconnecting stops the old forwarder and removes its sockets.
 
 ## Local files
 

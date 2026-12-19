@@ -11,16 +11,16 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::RunMode;
 use tp_subs::DnsPolicy;
 use tp_xrayconf::{DohDestination, ProfileDns};
 
-const CONNECTION_LIMIT: usize = 64;
+const QUERY_LIMIT: usize = 64;
 const MEDIA: &str = "application/dns-message";
-// Xray's DNS TCP reader accepts at most one core buffer per message.
+// Xray's DNS reader accepts at most one core buffer per message.
 const MAX_PACKET: usize = 8192;
 // Leave headroom for both attempts inside Xray’s four-second lookup deadline.
 const ATTEMPT: Duration = Duration::from_millis(1800);
@@ -31,22 +31,31 @@ pub(super) struct Forwarder {
     _dir: tempfile::TempDir,
 }
 
-impl Forwarder {
-    pub async fn start(
+impl crate::Shared {
+    pub(super) async fn start_profile_dns(
+        &self,
         policy: DnsPolicy,
         mode: RunMode,
         reserved: &[u16],
-    ) -> Result<Self, ErrorBody> {
-        Self::bind(policy, mode, reserved, Client::builder)
-            .await
-            .map_err(|_| {
-                ErrorBody::new(
-                    ErrorCode::DatapathUnavailable,
-                    "Could not start profile DNS",
-                )
-            })
+    ) -> Result<Forwarder, ErrorBody> {
+        Forwarder::bind(policy, mode, reserved, || {
+            #[cfg(test)]
+            if let Some(cert) = &self.doh_test_root {
+                return Client::builder().add_root_certificate(cert.clone());
+            }
+            Client::builder()
+        })
+        .await
+        .map_err(|_| {
+            ErrorBody::new(
+                ErrorCode::DatapathUnavailable,
+                "Could not start profile DNS",
+            )
+        })
     }
+}
 
+impl Forwarder {
     async fn bind(
         policy: DnsPolicy,
         mode: RunMode,
@@ -59,7 +68,7 @@ impl Forwarder {
             .tempdir_in("/tmp")?;
         let mut destinations = Vec::new();
         let mut servers = Vec::new();
-        for (index, url) in policy.servers.into_iter().enumerate() {
+        for (index, url) in policy.into_servers().into_iter().enumerate() {
             let socket = dir.path().join(index.to_string());
             let client = builder()
                 .unix_socket(socket.clone())
@@ -72,22 +81,26 @@ impl Forwarder {
             destinations.push(DohDestination {
                 socket,
                 host: url
-                    .host()
-                    .unwrap()
-                    .to_string()
+                    .host_str()
+                    .ok_or(io::ErrorKind::InvalidInput)?
                     .trim_matches(['[', ']'])
                     .to_owned(),
-                port: url.port_or_known_default().unwrap(),
+                port: url
+                    .port_or_known_default()
+                    .ok_or(io::ErrorKind::InvalidInput)?,
             });
             servers.push((url, client));
         }
         let mut task = JoinSet::new();
         let servers = Arc::new(servers);
         let port = listen(&mut task, &servers, reserved).await?;
-        // Xray holds the non-address TCP relay open per flow. Give short-lived
-        // internal A/AAAA lookups independent capacity even when all relays are idle.
+        // Xray retains a relay per source port. A single loopback UDP socket
+        // bounds work by outstanding questions, independent of idle tunnel flows.
         let relay_port = if mode == RunMode::Tun {
-            Some(listen(&mut task, &servers, reserved).await?)
+            let socket = UdpSocket::bind(("127.0.0.1", 0)).await?;
+            let port = socket.local_addr()?.port();
+            task.spawn(relay(Arc::new(socket), servers));
+            Some(port)
         } else {
             None
         };
@@ -137,7 +150,7 @@ async fn serve(listener: TcpListener, servers: Arc<Servers>) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            result = listener.accept(), if connections.len() < CONNECTION_LIMIT => {
+            result = listener.accept(), if connections.len() < QUERY_LIMIT => {
                 match result {
                     Ok((stream, _)) => { connections.spawn(handle(stream, servers.clone())); }
                     Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionAborted
@@ -150,38 +163,59 @@ async fn serve(listener: TcpListener, servers: Arc<Servers>) {
     }
 }
 
+// Xray opens one tcp+local connection per internal lookup.
 async fn handle(mut stream: TcpStream, servers: Arc<Servers>) -> Option<()> {
+    let packet = tokio::time::timeout(Duration::from_secs(1), async {
+        let len = stream.read_u16().await.ok()? as usize;
+        if len > MAX_PACKET {
+            return None;
+        }
+        let mut packet = vec![0; len];
+        stream.read_exact(&mut packet).await.ok()?;
+        Some(packet)
+    })
+    .await
+    .ok()??;
+    let answer = resolve(&packet, &servers).await?;
+    stream.write_u16(answer.len() as u16).await.ok()?;
+    stream.write_all(&answer).await.ok()
+}
+
+async fn relay(socket: Arc<UdpSocket>, servers: Arc<Servers>) {
+    let mut tasks = JoinSet::new();
+    let mut buf = [0; MAX_PACKET + 1];
     loop {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let len = stream.read_u16().await.ok()? as usize;
-            if len > MAX_PACKET {
-                return None;
+        tokio::select! {
+            result = socket.recv_from(&mut buf), if tasks.len() < QUERY_LIMIT => {
+                let (n, peer) = match result {
+                    Ok((n, peer)) if n <= MAX_PACKET && peer.ip().is_loopback() => (n, peer),
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return,
+                };
+                let packet = buf[..n].to_vec();
+                let socket = socket.clone();
+                let servers = servers.clone();
+                tasks.spawn(async move {
+                    if let Some(answer) = resolve(&packet, &servers).await {
+                        let _ = socket.send_to(&answer, peer).await;
+                    }
+                });
             }
-            let mut packet = vec![0; len];
-            stream.read_exact(&mut packet).await.ok()?;
-            let query = Message::from_slice(&packet).ok()?;
-            if query.header().qr()
-                || query.header().opcode() != Opcode::QUERY
-                || query.sole_question().is_err()
-                || query.iter().any(|r| r.is_err())
-            {
-                return None;
-            }
-            let answer = resolve(query, &servers).await?;
-            stream.write_u16(answer.len() as u16).await.ok()?;
-            stream.write_all(&answer).await.ok()
-        })
-        .await
-        .ok()??;
-        // Xray reuses this TCP connection for the entire inbound flow. A/AAAA
-        // traffic can keep that flow alive without sending another frame here.
-        if stream.peek(&mut [0]).await.ok()? == 0 {
-            return Some(());
+            _ = tasks.join_next(), if !tasks.is_empty() => {}
         }
     }
 }
 
-async fn resolve(query: &Message<[u8]>, servers: &Servers) -> Option<Vec<u8>> {
+async fn resolve(packet: &[u8], servers: &Servers) -> Option<Vec<u8>> {
+    let query = Message::from_slice(packet).ok()?;
+    if query.header().qr()
+        || query.header().opcode() != Opcode::QUERY
+        || query.sole_question().is_err()
+        || query.iter().any(|r| r.is_err())
+    {
+        return None;
+    }
     for (url, client) in servers {
         if let Some(answer) = request(query, url, client).await {
             return Some(answer);

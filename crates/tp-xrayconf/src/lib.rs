@@ -63,6 +63,13 @@ impl OutboundSpec {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionDns {
+    /// Proxy hostnames resolved before changing routes.
+    pub pins: BTreeMap<String, Vec<IpAddr>>,
+    pub profile: Option<ProfileDns>,
+}
+
 /// Session-local sockets. Only the daemon needs the private DoH paths and query strings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileDns {
@@ -82,8 +89,7 @@ pub struct DohDestination {
 /// accidentally configure inconsistent ports.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConfigInputs {
-    pub profile_dns: Option<ProfileDns>,
-    pub proxy_dns: BTreeMap<String, Vec<IpAddr>>,
+    pub dns: SessionDns,
     pub listen_socks: SocketAddr,
     pub api_listen: SocketAddr,
     pub selected: OutboundSpec,
@@ -96,12 +102,10 @@ pub struct ConfigInputs {
 /// belongs in a portable configuration file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TunConfigInputs {
-    pub profile_dns: Option<ProfileDns>,
+    pub dns: SessionDns,
     /// Loopback address for the API inbound used by StatsService.
     pub api_listen: SocketAddr,
     pub selected: OutboundSpec,
-    /// Session-local DNS answers for proxy hostnames, resolved before changing routes.
-    pub proxy_dns: BTreeMap<String, Vec<IpAddr>>,
     pub log_level: LogLevel,
     /// TUN addresses such as ["198.18.0.1/15"], written to Xray's gateway field.
     pub addresses: Vec<String>,
@@ -131,8 +135,7 @@ pub fn generate(input: &ConfigInputs) -> Result<String, ErrorBody> {
         api,
         &input.selected,
         input.log_level,
-        &input.proxy_dns,
-        input.profile_dns.as_ref(),
+        &input.dns,
         None,
     )
 }
@@ -142,8 +145,7 @@ fn finish_session(
     api: SocketAddr,
     selected: &OutboundSpec,
     log_level: LogLevel,
-    pins: &BTreeMap<String, Vec<IpAddr>>,
-    profile: Option<&ProfileDns>,
+    session_dns: &SessionDns,
     tun: Option<&TunConfigInputs>,
 ) -> Result<String, ErrorBody> {
     if !api.ip().is_loopback() {
@@ -152,16 +154,16 @@ fn finish_session(
                 .with_detail(json!({ "api_listen": api })),
         );
     }
+    let pins = &session_dns.pins;
+    let profile = session_dns.profile.as_ref();
+    let uses_xray_dns = tun.is_some() || profile.is_some();
     let tag = if tun.is_some() { TUN_TAG } else { SOCKS_TAG };
     inbound["tag"] = json!(tag);
     if let Some(sniffing) = &selected.sniffing {
         inbound["sniffing"] = sniffing.clone();
     }
     let mut root = Map::new();
-    root.insert(
-        "log".into(),
-        log_section(log_level, tun.is_some() || profile.is_some()),
-    );
+    root.insert("log".into(), log_section(log_level, uses_xray_dns));
     root.insert("api".into(), api_section());
     root.insert("stats".into(), json!({}));
     root.insert("policy".into(), policy_section());
@@ -183,7 +185,9 @@ fn finish_session(
         }
         // tcp+local can only reach the daemon. Each HTTPS client uses its own
         // fixed-destination Unix socket so even a hostname needs no local lookup.
-        dns = json!({"servers":[format!("tcp+local://127.0.0.1:{}",profile.port)], "queryStrategy":"UseIP"});
+        // Xray otherwise caches a transient SERVFAIL for five minutes.
+        dns = json!({"servers":[format!("tcp+local://127.0.0.1:{}",profile.port)],
+            "queryStrategy":"UseIP", "disableCache":true});
         let inbounds = root["inbounds"].as_array_mut().unwrap();
         for (i, dest) in profile.destinations.iter().enumerate() {
             let tag = match i {
@@ -203,7 +207,7 @@ fn finish_session(
         dns = json!({"servers":[format!("tcp://{upstream}")], "tag":DNS_UPSTREAM});
     }
     let route = add_portal(&mut root, &mut outbounds, selected, &sources)?;
-    if tun.is_some() || profile.is_some() {
+    if uses_xray_dns {
         if !pins.is_empty() {
             dns["hosts"] = pinned_hosts(pins)?;
         }
@@ -242,7 +246,9 @@ fn finish_session(
                 .filter(|p| *p != 0)
                 .ok_or_else(|| bad_request("Missing profile DNS relay"))?;
             settings["rewritePort"] = json!(port);
-            settings["rewriteNetwork"] = json!("tcp");
+            settings["rewriteNetwork"] = json!("udp");
+            // Xray otherwise listens for relay replies on all interfaces.
+            outbound["sendThrough"] = json!("127.0.0.1");
             outbounds.push(outbound);
         } else {
             if server != tun.dns_upstream {
@@ -478,8 +484,7 @@ pub fn generate_tun(input: &TunConfigInputs) -> Result<String, ErrorBody> {
         input.api_listen,
         &input.selected,
         input.log_level,
-        &input.proxy_dns,
-        input.profile_dns.as_ref(),
+        &input.dns,
         Some(input),
     )
 }
@@ -579,10 +584,10 @@ fn outbound_with_tag(spec: &OutboundSpec) -> Result<Value, ErrorBody> {
     Ok(Value::Object(object))
 }
 
-fn log_section(level: LogLevel, tunnel: bool) -> Value {
+fn log_section(level: LogLevel, uses_xray_dns: bool) -> Value {
     // Xray logs DNS questions and answers at Info even with dnsLog disabled.
     // Access logs are independent of loglevel and can also contain destinations.
-    let (level, access) = match (tunnel, level) {
+    let (level, access) = match (uses_xray_dns, level) {
         (_, LogLevel::Debug) => ("debug", ""),
         (true, LogLevel::Error) => ("error", "none"),
         (true, LogLevel::Info | LogLevel::Warn) => ("warning", "none"),
@@ -667,8 +672,7 @@ mod tests {
 
     fn inputs(selected: OutboundSpec) -> ConfigInputs {
         ConfigInputs {
-            profile_dns: None,
-            proxy_dns: Default::default(),
+            dns: SessionDns::default(),
             listen_socks: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080),
             api_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1081),
             selected,
@@ -806,10 +810,9 @@ mod tests {
 
     fn tun_inputs(selected: OutboundSpec) -> TunConfigInputs {
         TunConfigInputs {
-            profile_dns: None,
+            dns: SessionDns::default(),
             api_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1081),
             selected,
-            proxy_dns: BTreeMap::new(),
             log_level: LogLevel::Info,
             addresses: vec!["198.18.0.1/15".to_string()],
             gateway: "198.18.0.1".to_string(),
@@ -902,7 +905,7 @@ mod tests {
             "realitySettings": {"serverName": "cover.example.com"},
             "sockopt": {"tcpFastOpen": false}
         });
-        input.proxy_dns.insert(
+        input.dns.pins.insert(
             "A.Example.COM.".into(),
             vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()],
         );

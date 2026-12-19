@@ -229,11 +229,15 @@ impl Catalog {
             ))
             .with_detail(serde_json::json!({ "node_id": id.as_str() }))
         })?;
-        Ok(OutboundSpec {
+        Ok(Self::outbound(node))
+    }
+
+    pub(crate) fn outbound(node: &ParsedNode) -> OutboundSpec {
+        OutboundSpec {
             node_id: node.id.clone(),
             outbound: node.outbound.clone(),
             sniffing: node.sniffing.clone(),
-        })
+        }
     }
 }
 

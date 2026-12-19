@@ -180,12 +180,9 @@ impl Session {
                     "The selected destination is no longer in the catalog",
                 )
             })?;
+            node.validate_dns()?;
             (
-                OutboundSpec {
-                    node_id: node.id.clone(),
-                    outbound: node.outbound.clone(),
-                    sniffing: node.sniffing.clone(),
-                },
+                crate::catalog::Catalog::outbound(node),
                 PortalTarget::for_node(&node_id, source),
                 node.dns.clone(),
             )
@@ -193,7 +190,8 @@ impl Session {
 
         let dns = match policy {
             Some(policy) => Some(
-                super::doh::Forwarder::start(policy, mode, &[socks_addr.port(), api_addr.port()])
+                self.shared
+                    .start_profile_dns(policy, mode, &[socks_addr.port(), api_addr.port()])
                     .await?,
             ),
             None => None,
@@ -209,8 +207,10 @@ impl Session {
                     (selected, Default::default())
                 };
                 let json = tp_xrayconf::generate(&tp_xrayconf::ConfigInputs {
-                    profile_dns,
-                    proxy_dns,
+                    dns: tp_xrayconf::SessionDns {
+                        profile: profile_dns,
+                        pins: proxy_dns,
+                    },
                     listen_socks: socks_addr,
                     api_listen: api_addr,
                     selected,
@@ -375,10 +375,12 @@ impl Session {
         };
         let protection = proxy.peers.map(|peers| (peers, pins.clone()));
         let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
-            profile_dns,
+            dns: tp_xrayconf::SessionDns {
+                profile: profile_dns,
+                pins: proxy.dns,
+            },
             api_listen: api_addr,
             selected,
-            proxy_dns: proxy.dns,
             log_level,
             addresses: addresses.clone(),
             gateway: TUN_GATEWAY.to_string(),

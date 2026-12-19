@@ -379,7 +379,7 @@ fn dial_endpoint<'a>(
 ) -> Result<(&'a str, u16), &'static str> {
     let settings = &member["settings"];
     let [server] = servers(member, protocol).map_err(|_| "Invalid proxy server settings")? else {
-        return Err("Tunnel mode requires one server per proxy");
+        return Err("Endpoint pinning requires one server per proxy");
     };
     if !canonical_keys(member, &["tag", "protocol", "settings"])
         || !canonical_keys(settings, &["address", "port", "vnext", "servers"])
@@ -391,7 +391,7 @@ fn dial_endpoint<'a>(
     if !field(member, "proxySettings")?.is_null()
         || !text_field(field(stream, "sockopt")?, "dialerProxy")?.is_empty()
     {
-        return Err("Tunnel mode cannot use chained proxies");
+        return Err("Endpoint pinning does not support chained proxies");
     }
     let network = transport(stream)?;
     if network.eq_ignore_ascii_case("xhttp") || network.eq_ignore_ascii_case("splithttp") {
@@ -399,7 +399,9 @@ fn dial_endpoint<'a>(
             let options = field(stream, key)?;
             for source in [options, field(options, "extra")?] {
                 if !field(source, "downloadSettings")?.is_null() {
-                    return Err("Tunnel mode cannot use a separate XHTTP download connection");
+                    return Err(
+                        "Endpoint pinning does not support a separate XHTTP download connection",
+                    );
                 }
             }
         }
@@ -431,18 +433,44 @@ pub fn tunnel_hosts(outbound: &Value) -> Result<BTreeSet<String>, ErrorBody> {
         .collect())
 }
 
-/// Return each member's dial target in profile order, including shared hosts.
-pub fn tunnel_endpoints(outbound: &Value) -> Result<Vec<(String, u16, PeerTransport)>, ErrorBody> {
-    let members = if outbound.get("protocol").is_some() {
-        std::slice::from_ref(outbound)
+fn proxy_members(outbound: &Value) -> Result<&[Value], ErrorBody> {
+    if outbound.get("protocol").is_some() {
+        Ok(std::slice::from_ref(outbound))
     } else {
         outbound["outbounds"]
             .as_array()
             .filter(|members| !members.is_empty())
-            .ok_or_else(|| bad_request("Missing balancer members"))?
-            .as_slice()
-    };
-    members
+            .map(Vec::as_slice)
+            .ok_or_else(|| bad_request("Missing balancer members"))
+    }
+}
+
+impl ParsedNode {
+    /// Check before accepting a switch and again at startup after any catalog refresh.
+    pub fn validate_dns(&self) -> Result<(), ErrorBody> {
+        if self
+            .dns
+            .as_ref()
+            .is_some_and(crate::DnsPolicy::needs_hostname)
+        {
+            // Xray applies targetStrategy to the DoH destination too. Resolving
+            // that name through the same DoH server would need the answer first.
+            for member in proxy_members(&self.outbound)? {
+                let strategy = text_field(member, "targetStrategy").map_err(bad_request)?;
+                if !strategy.is_empty() && !strategy.eq_ignore_ascii_case("AsIs") {
+                    return Err(bad_request(
+                        "DoH hostnames require targetStrategy AsIs on every proxy",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Return each member's dial target in profile order, including shared hosts.
+pub fn tunnel_endpoints(outbound: &Value) -> Result<Vec<(String, u16, PeerTransport)>, ErrorBody> {
+    proxy_members(outbound)?
         .iter()
         .map(member_endpoint)
         .collect::<Result<_, _>>()
@@ -474,14 +502,14 @@ fn member_endpoint(member: &Value) -> Result<(String, u16, PeerTransport), &'sta
     // XDrive dials storage service endpoints instead of the advertised server.
     let network = transport(stream)?.to_ascii_lowercase();
     if network == "xdrive" {
-        return Err("Tunnel mode cannot pin XDrive storage endpoints");
+        return Err("Cannot pin XDrive storage endpoints");
     }
     // These UDP masks contact their own resolvers or coordination servers.
     if let Some(masks) = field(field(stream, "finalmask")?, "udp")?.as_array() {
         for mask in masks {
             let kind = text_field(mask, "type")?;
             if kind.eq_ignore_ascii_case("xdns") || kind.eq_ignore_ascii_case("realm") {
-                return Err("Tunnel mode cannot pin the extra servers used by XDNS or Realm");
+                return Err("Cannot pin the extra servers used by XDNS or Realm");
             }
         }
     }
@@ -490,12 +518,12 @@ fn member_endpoint(member: &Value) -> Result<(String, u16, PeerTransport), &'sta
         && !strategy.eq_ignore_ascii_case("none")
         && host.parse::<std::net::IpAddr>().is_err()
     {
-        return Err("Tunnel mode cannot use TXT or SRV overrides for a proxy hostname");
+        return Err("Endpoint pinning does not support TXT or SRV overrides for a proxy hostname");
     }
     if text_field(stream, "security")?.eq_ignore_ascii_case("tls")
         && text_field(field(stream, "tlsSettings")?, "echConfigList")?.contains("://")
     {
-        return Err("Tunnel mode requires static ECH settings");
+        return Err("Endpoint pinning requires static ECH settings");
     }
     // Fold case only for lookup. Keep the final dot for the system resolver
     // and leave the original outbound spelling intact for TLS.
@@ -793,6 +821,40 @@ mod tests {
         let legacy = serde_json::to_value(&plain).unwrap();
         assert!(legacy.get("dns").is_none());
         assert_eq!(serde_json::from_value::<ParsedNode>(legacy).unwrap(), plain);
+    }
+
+    #[test]
+    fn hostname_doh_requires_remote_resolution_on_every_member() {
+        let proxy = json!({"protocol":"trojan","settings":{"servers":[{"address":"portal.test","port":443}]}});
+        let mut node = crate::parse(
+            json!({"outbounds":[proxy], "dns":{"servers":[
+                "https://192.0.2.1/dns-query","https://two.test/dns-query"
+            ]}})
+            .to_string(),
+        )
+        .unwrap()
+        .nodes
+        .remove(0);
+        node.outbound["TargetStrategy"] = json!("ForceIP");
+        assert!(node.validate_dns().is_err());
+        node.outbound = json!({"outbounds":[proxy, node.outbound]});
+        assert!(node.validate_dns().is_err());
+        let target = &mut node.outbound["outbounds"][1];
+        target["TargetStrategy"] = json!("AsIs");
+        assert!(node.validate_dns().is_ok());
+        node.outbound["outbounds"][1]["targetStrategy"] = json!("UseIP");
+        assert!(node.validate_dns().is_err());
+        node.outbound["outbounds"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("TargetStrategy");
+        assert!(node.validate_dns().is_err());
+        node.dns = Some(
+            serde_json::from_value(json!({"servers":["https://[2001:db8::1]/dns-query"]})).unwrap(),
+        );
+        assert!(node.validate_dns().is_ok());
+        node.dns = None;
+        assert!(node.validate_dns().is_ok());
     }
 
     #[test]

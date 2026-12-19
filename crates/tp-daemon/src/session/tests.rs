@@ -22,6 +22,25 @@ use crate::helper::tests::{
 use crate::network::{update, Network, Path, Uplink};
 use crate::{Daemon, DaemonConfig};
 
+// A switch reopens both listeners. Keep their ports outside the default
+// ephemeral range so other loopback connections cannot take them mid-switch.
+pub(super) fn socks_listen() -> String {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    for _ in 0..100 {
+        let pair = (std::process::id() + u32::from(NEXT.fetch_add(1, Ordering::Relaxed))) % 5000;
+        let port = 20000 + 2 * pair as u16;
+        let addr = ("127.0.0.1", port);
+        if std::net::TcpListener::bind(addr).is_ok()
+            && std::net::UdpSocket::bind(addr).is_ok()
+            && std::net::TcpListener::bind((addr.0, port + 1)).is_ok()
+        {
+            return format!("127.0.0.1:{port}");
+        }
+    }
+    panic!("No free SOCKS and API port pair");
+}
+
 fn wifi() -> Uplink {
     Uplink {
         interface: "en0".into(),
@@ -101,16 +120,11 @@ sys.exit(1)
         )
         .unwrap();
         std::fs::set_permissions(&config.xray_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         tp_settings::save(
             &config.settings_path(),
             &tp_settings::Settings {
                 kill_switch,
-                socks_listen: format!("127.0.0.1:{}", port - 1),
+                socks_listen: socks_listen(),
                 ..Default::default()
             },
         )

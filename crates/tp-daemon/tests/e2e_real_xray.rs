@@ -788,75 +788,6 @@ async fn start_proxy(dir: &Path, origin: SocketAddr) -> (ControlHarness, SocketA
     (harness, socks)
 }
 
-#[tokio::test]
-#[ignore = "requires Xray, run just test-xray"]
-async fn switching_profiles_replaces_dns_and_disconnect_releases_it() {
-    let dir = temp_dir("dns-switch");
-    let mut first = profile("First", UUID_1, 12345);
-    let mut second = profile("Second", UUID_2, 12346);
-    first["dns"] = json!({"servers":["https://first.test/dns-query"],"queryStrategy":"UseIP"});
-    second["dns"] = json!({"servers":["https://second.test/dns-query"],"queryStrategy":"UseIP"});
-    std::fs::write(
-        dir.join("subscription.txt"),
-        json!([first, second]).to_string(),
-    )
-    .unwrap();
-    let (harness, _) = start_proxy(&dir, "127.0.0.1:1".parse().unwrap()).await;
-    let client = &harness.client;
-    let mut events = client.events();
-    let nodes = list_nodes(client).await;
-    let mode = RunMode::Proxy;
-    let sockets = |expected: &str| {
-        let config: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.join("xray.json")).unwrap()).unwrap();
-        assert_eq!(config["inbounds"][2]["settings"]["address"], expected);
-        let socket = PathBuf::from(config["inbounds"][2]["listen"].as_str().unwrap());
-        assert!(socket.exists());
-        let addr: SocketAddr = config["dns"]["servers"][0]
-            .as_str()
-            .unwrap()
-            .strip_prefix("tcp+local://")
-            .unwrap()
-            .parse()
-            .unwrap();
-        (socket, addr)
-    };
-    client
-        .request(Request::Connect {
-            node_id: nodes[0].id.clone(),
-            mode,
-        })
-        .await
-        .unwrap();
-    wait_for_stage(&mut events, Stage::Connected, CONNECT_DEADLINE).await;
-    let old = sockets("first.test");
-    TcpStream::connect(old.1).await.unwrap();
-    client
-        .request(Request::SwitchNode {
-            node_id: nodes[1].id.clone(),
-            mode,
-        })
-        .await
-        .unwrap();
-    wait_for_state(
-        &mut events,
-        "new profile",
-        |view| view.stage == Stage::Connected && view.node_id.as_ref() == Some(&nodes[1].id),
-        CONNECT_DEADLINE,
-    )
-    .await;
-    let new = sockets("second.test");
-    assert!(!old.0.exists());
-    if old.1 != new.1 {
-        assert!(TcpStream::connect(old.1).await.is_err());
-    }
-    client.request(Request::Disconnect).await.unwrap();
-    wait_for_stage(&mut events, Stage::Disconnected, STOP_DEADLINE).await;
-    assert!(!new.0.exists());
-    assert!(TcpStream::connect(new.1).await.is_err());
-    harness.shutdown().await;
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Xray, run just test-xray"]
 async fn real_xray_end_to_end() {
@@ -2525,10 +2456,12 @@ async fn check_tunnel_dns(protocol: &str) {
         }),
     };
     let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
-        profile_dns: None,
+        dns: tp_xrayconf::SessionDns {
+            profile: None,
+            pins: [("server.test.".into(), vec!["127.0.0.1".parse().unwrap()])].into(),
+        },
         api_listen: ([127, 0, 0, 1], listen + 1).into(),
         selected,
-        proxy_dns: [("server.test.".into(), vec!["127.0.0.1".parse().unwrap()])].into(),
         log_level: tp_contract::model::SettingsView::default().log_level,
         addresses: vec!["198.18.0.1/15".into()],
         gateway: "198.18.0.1".into(),
