@@ -122,13 +122,9 @@ struct MenuBarView: View {
                 }
             }
             Spacer(minLength: 0)
-            if model.protectionWarning {
-                Image(nsImage: MenuBarIcon.blocked).accessibilityHidden(true)
-            } else {
-                powerButton
-                    .accessibilityIdentifier("connectionPower")
-                    .disabled(model.powerAction == nil)
-            }
+            powerButton
+                .accessibilityIdentifier("connectionPower")
+                .disabled(model.powerAction == nil)
         }
         .padding(.horizontal, 12)
         .padding(.top, 2)
