@@ -178,8 +178,15 @@ struct MenuBarView: View {
         let cancelling = model.canCancelConnection
         switch model.powerAction {
         case .disconnect:
-            label = cancelling ? "Cancel Connection" : "Disconnect"
-            help = cancelling ? "Cancel the connection attempt" : "Disconnect from this destination"
+            if model.protectionWarning {
+                label = "Allow Direct Traffic"
+                help = "Cancel the connection attempt and allow direct traffic"
+            } else {
+                label = cancelling ? "Cancel Connection" : "Disconnect"
+                help =
+                    cancelling
+                    ? "Cancel the connection attempt" : "Disconnect from this destination"
+            }
         case .connect:
             label = "Connect"
             help = "Connect to the selected destination"

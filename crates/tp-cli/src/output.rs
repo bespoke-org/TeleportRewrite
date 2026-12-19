@@ -216,7 +216,7 @@ pub(super) fn status(
             Some("Run `tp daemon logs 20` for details.")
         }
         Stage::Disconnected if portal.is_none() => Some("Run `tp portal list` to choose a portal."),
-        Stage::Reconnecting if !view.kill_switch.protected() => {
+        Stage::Reconnecting if !view.kill_switch.requires_release() => {
             Some("Traffic may bypass the VPN while reconnecting.")
         }
         Stage::WaitingForNetwork => Some("Teleport will reconnect automatically."),

@@ -36,6 +36,24 @@ pub struct TunnelPeer {
     pub transport: PeerTransport,
 }
 
+impl TunnelPeer {
+    /// Check before replacing a working tunnel and again at the helper boundary.
+    pub fn validate(peers: &[Self]) -> Result<(), crate::error::ErrorBody> {
+        if peers.is_empty()
+            || peers.len() > 256
+            || peers.iter().any(|peer| {
+                let ip = peer.address.ip();
+                ip.is_unspecified() || ip.is_multicast() || matches!(peer.address.port(), 0 | 53)
+            })
+        {
+            return Err(crate::error::conflict(
+                "Unsupported kill switch endpoint list",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Settings for the first phase of TUN setup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunUpArgs {
@@ -195,7 +213,7 @@ pub enum KillSwitch {
 }
 
 impl KillSwitch {
-    pub fn protected(self) -> bool {
+    pub fn requires_release(self) -> bool {
         matches!(self, Self::Armed | Self::Unknown)
     }
     fn off(&self) -> bool {

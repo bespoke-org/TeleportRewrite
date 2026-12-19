@@ -49,7 +49,7 @@ impl Protection {
                     .map_err(|_| internal("Invalid kill switch record"))?;
                 self.state = KillSwitch::Unknown;
                 self.reconcile(socket).await;
-                if !self.state.protected() {
+                if !self.state.requires_release() {
                     self.set_enabled(enabled);
                 }
             }
@@ -60,15 +60,23 @@ impl Protection {
     }
 
     pub fn owner(&self) -> Option<String> {
-        self.state.protected().then(|| self.record.owner.clone())
+        self.state
+            .requires_release()
+            .then(|| self.record.owner.clone())
     }
 
     pub fn pins(&self) -> Option<&Pins> {
-        self.state.protected().then_some(&self.record.pins)
+        self.state.requires_release().then_some(&self.record.pins)
     }
 
-    pub fn remember_switch(&mut self, pins: Pins) {
+    // A restart after saving the selection must be able to retry either portal
+    // without direct DNS. arm() replaces these pins with the new portal alone.
+    pub fn remember_switch(&mut self, pins: Pins) -> Result<(), ErrorBody> {
+        if pins.is_empty() {
+            return Ok(());
+        }
         self.record.pins.extend(pins);
+        storage::write_json(&self.file, &self.record)
     }
 
     pub async fn arm(
@@ -169,6 +177,10 @@ mod tests {
         assert_eq!(guard.state, KillSwitch::Unknown);
         assert!(file.exists());
         let listener = UnixListener::bind(&socket).unwrap();
+        let next = Pins::from([("next.test".into(), vec!["192.0.2.2".parse().unwrap()])]);
+        guard.remember_switch(next.clone()).unwrap();
+        record.pins.extend(next);
+        let mut guard = Protection::default();
         for active in [true, false] {
             let helper = async {
                 let mut stream = accept_status(&listener, None).await;

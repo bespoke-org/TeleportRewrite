@@ -12,36 +12,49 @@ use tp_contract::model::TunnelPeer;
 pub use macos::*;
 
 #[cfg(not(target_os = "macos"))]
-pub fn protect(_: &str, _: &str, _: &[TunnelPeer]) -> Result<(), ErrorBody> {
-    Err(tp_contract::error::unsupported(
-        "Kill switch requires macOS",
-    ))
+mod stub {
+    use super::*;
+    fn unsupported() -> ErrorBody {
+        tp_contract::error::unsupported("Kill switch requires macOS")
+    }
+
+    pub fn protect(_: &str, _: &str, _: &[TunnelPeer]) -> Result<String, ErrorBody> {
+        Err(unsupported())
+    }
+    pub fn verify(_: &str) -> Result<(), ErrorBody> {
+        Err(unsupported())
+    }
+    pub fn check(_: &str) -> Result<bool, ErrorBody> {
+        Err(unsupported())
+    }
+    pub fn release(_: &str) -> Result<(), ErrorBody> {
+        Err(unsupported())
+    }
 }
 #[cfg(not(target_os = "macos"))]
-pub fn check(_: &str, _: bool) -> Result<bool, ErrorBody> {
-    Err(tp_contract::error::unsupported(
-        "Kill switch requires macOS",
-    ))
-}
+pub use stub::*;
 
 #[cfg(any(test, target_os = "macos"))]
 fn rules(tunnel: Option<(&str, &[TunnelPeer])>) -> Result<String, ErrorBody> {
     use std::fmt::Write;
     let mut policy = String::from(
-        "pass out quick on lo0 all no state\n\
-         pass out quick inet proto udp from any port 68 to any port 67 no state\n\
-         pass out quick inet6 proto udp from any port 546 to any port 547 no state\n\
-         pass out quick inet6 proto ipv6-icmp icmp6-type { routersol, neighbrsol, neighbradv } no state\n",
+        "pass out quick on lo0 all no state label \"teleport-pass\"\n\
+         pass out quick inet proto udp from any port 68 to any port 67 no state label \"teleport-pass\"\n\
+         pass out quick inet6 proto udp from any port 546 to any port 547 no state label \"teleport-pass\"\n\
+         pass out quick inet6 proto ipv6-icmp icmp6-type { routersol, neighbrsol, neighbradv } no state label \"teleport-pass\"\n",
     );
     if let Some((interface, peers)) = tunnel {
         if !interface.strip_prefix("utun").is_some_and(|n| {
             !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit())
-        }) || peers.is_empty()
-            || peers.len() > 256
-        {
-            return Err(conflict("Invalid kill switch tunnel or peer list"));
+        }) {
+            return Err(conflict("Invalid kill switch tunnel"));
         }
-        writeln!(policy, "pass out quick on {interface} all no state").unwrap();
+        TunnelPeer::validate(peers)?;
+        writeln!(
+            policy,
+            "pass out quick on {interface} all no state label \"teleport-pass\""
+        )
+        .unwrap();
         for peer in peers {
             let ip = peer.address.ip();
             let protocol = match peer.transport {
@@ -49,16 +62,9 @@ fn rules(tunnel: Option<(&str, &[TunnelPeer])>) -> Result<String, ErrorBody> {
                 PeerTransport::Udp => "udp",
                 PeerTransport::Both => "{ tcp, udp }",
             };
-            if ip.is_unspecified()
-                || ip.is_multicast()
-                || peer.address.port() == 0
-                || peer.address.port() == 53
-            {
-                return Err(conflict("Unsupported kill switch endpoint"));
-            }
             writeln!(
                 policy,
-                "pass out quick proto {protocol} from any to {ip} port {} no state",
+                "pass out quick proto {protocol} from any to {ip} port {} no state label \"teleport-pass\"",
                 peer.address.port()
             )
             .unwrap();
@@ -76,6 +82,16 @@ fn default_filter(root: &str) -> bool {
         first = lines.next();
     }
     first == Some(r#"anchor "com.apple/*" all"#) && lines.next().is_none()
+}
+
+// A saved owner alone does not establish that the current rules are ours.
+#[cfg(any(test, target_os = "macos"))]
+fn owned_rules(installed: &str) -> bool {
+    let mut lines = installed.trim().lines();
+    lines.next_back() == Some(r#"block drop out quick all label "teleport-block""#)
+        && lines.all(|line| {
+            line.starts_with("pass out quick ") && line.ends_with(r#"label "teleport-pass""#)
+        })
 }
 
 #[cfg(target_os = "macos")]
@@ -129,11 +145,16 @@ mod macos {
         }
     }
 
-    pub fn check_owner(owner: Option<&str>) -> Result<(), ErrorBody> {
-        if record()?.is_some_and(|(current, _)| Some(current.as_str()) != owner) {
-            return Err(conflict("Another session owns the kill switch"));
+    fn token_for(owner: Option<&str>) -> Result<Option<u64>, ErrorBody> {
+        match record()? {
+            Some((current, token)) if Some(current.as_str()) == owner => Ok(Some(token)),
+            Some(_) => Err(conflict("Another session owns the kill switch")),
+            None => Ok(None),
         }
-        Ok(())
+    }
+
+    pub fn check_owner(owner: Option<&str>) -> Result<(), ErrorBody> {
+        token_for(owner).map(|_| ())
     }
 
     fn anchors() -> Result<Vec<String>, ErrorBody> {
@@ -144,8 +165,17 @@ mod macos {
     }
 
     fn occupied() -> Result<bool, ErrorBody> {
-        Ok(anchors()?.iter().any(|a| a == "000.Teleport")
-            && !pf(&["-a", ANCHOR, "-sr"], None)?.trim().is_empty())
+        if !anchors()?.iter().any(|a| a == "000.Teleport") {
+            return Ok(false);
+        }
+        let installed = pf(&["-a", ANCHOR, "-sr"], None)?;
+        if installed.trim().is_empty() {
+            return Ok(false);
+        }
+        if !owned_rules(&installed) {
+            return Err(failure());
+        }
+        Ok(true)
     }
 
     fn preflight() -> Result<(), ErrorBody> {
@@ -160,84 +190,90 @@ mod macos {
         Ok(())
     }
 
-    fn verify(blocked: bool) -> Result<(), ErrorBody> {
-        let installed = pf(&["-a", ANCHOR, "-sr"], None)?;
+    pub fn verify(expected: &str) -> Result<(), ErrorBody> {
         preflight()?;
         if anchors()?.first().map(String::as_str) != Some("000.Teleport")
             || !pf(&["-si"], None)?.contains("Status: Enabled")
-            || !installed.contains("block drop out quick all label \"teleport-block\"")
-            || blocked && installed.contains("on utun")
+            || !owned_rules(expected)
+            || pf(&["-a", ANCHOR, "-sr"], None)?.trim() != expected.trim()
         {
             return Err(failure());
         }
         Ok(())
     }
 
-    fn load(policy: &str) -> Result<(), ErrorBody> {
-        pf(&["-a", ANCHOR, "-f", "-"], Some(policy))?;
-        Ok(())
+    // pfctl expands lists and adds address families. Compare its canonical
+    // output with the full installed ruleset, including the order of exceptions.
+    fn load(policy: &str) -> Result<String, ErrorBody> {
+        pf(&["-a", ANCHOR, "-o", "none", "-v", "-f", "-"], Some(policy))
     }
 
-    pub fn protect(owner: &str, interface: &str, peers: &[TunnelPeer]) -> Result<(), ErrorBody> {
+    pub fn protect(
+        owner: &str,
+        interface: &str,
+        peers: &[TunnelPeer],
+    ) -> Result<String, ErrorBody> {
         let policy = rules(Some((interface, peers)))?;
         if owner.len() != 36 || !owner.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
             return Err(failure());
         }
         preflight()?;
-        match record()? {
-            Some((current, _)) if current != owner => {
-                return Err(conflict("Another session owns the kill switch"))
+        let installed = occupied()?;
+        if token_for(Some(owner))?.is_none() {
+            if installed {
+                return Err(failure());
             }
-            Some(_) => (),
-            None => {
-                if occupied()? {
-                    return Err(failure());
-                }
-                let output = pf(&["-E"], None)?;
-                let token = output
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Token : ")?.trim().parse::<u64>().ok())
-                    .ok_or_else(failure)?;
-                let tmp = format!("{RECORD}.tmp");
-                let save = || -> std::io::Result<()> {
-                    let mut file = fs::OpenOptions::new()
-                        .create(true)
-                        .truncate(true)
-                        .write(true)
-                        .mode(0o600)
-                        .open(&tmp)?;
-                    serde_json::to_writer(&mut file, &(owner, token))?;
-                    fs::rename(&tmp, RECORD)
-                };
-                if save().is_err() {
-                    pf(&["-X", &token.to_string()], None)?;
-                    return Err(failure());
-                }
+            let output = pf(&["-E"], None)?;
+            let token = output
+                .lines()
+                .find_map(|line| line.strip_prefix("Token : ")?.trim().parse::<u64>().ok())
+                .ok_or_else(failure)?;
+            let tmp = format!("{RECORD}.tmp");
+            let save = || -> std::io::Result<()> {
+                let mut file = fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                serde_json::to_writer(&mut file, &(owner, token))?;
+                fs::rename(&tmp, RECORD)
+            };
+            if save().is_err() {
+                pf(&["-X", &token.to_string()], None)?;
+                return Err(failure());
             }
         }
-        load(&policy)?;
-        verify(false)
+        let expected = load(&policy)?;
+        verify(&expected)?;
+        Ok(expected)
     }
 
     // Drop the old utun and endpoint exceptions before a device name can be reused.
     pub fn block_if_owned() -> Result<(), ErrorBody> {
         if record()?.is_some() {
+            occupied()?;
             load(&rules(None)?)?;
         }
         Ok(())
     }
 
-    pub fn check(owner: &str, release: bool) -> Result<bool, ErrorBody> {
-        let Some((current, token)) = record()? else {
+    pub fn check(owner: &str) -> Result<bool, ErrorBody> {
+        if token_for(Some(owner))?.is_none() {
             return Ok(false);
+        }
+        let expected = pf(
+            &["-a", ANCHOR, "-o", "none", "-nv", "-f", "-"],
+            Some(&rules(None)?),
+        )?;
+        verify(&expected)?;
+        Ok(true)
+    }
+
+    pub fn release(owner: &str) -> Result<(), ErrorBody> {
+        let Some(token) = token_for(Some(owner))? else {
+            return Ok(());
         };
-        if current != owner {
-            return Err(conflict("Another session owns the kill switch"));
-        }
-        if !release {
-            verify(true)?;
-            return Ok(true);
-        }
         if occupied()? {
             pf(&["-a", ANCHOR, "-F", "rules"], None)?;
         }
@@ -251,8 +287,7 @@ mod macos {
         {
             pf(&["-X", &token], None)?;
         }
-        fs::remove_file(RECORD).map_err(|_| failure())?;
-        Ok(false)
+        fs::remove_file(RECORD).map_err(|_| failure())
     }
 }
 
@@ -268,6 +303,16 @@ mod tests {
         )));
         assert!(!default_filter(&format!("pass quick all\n{root}")));
         assert!(!default_filter(&format!("{root}\nblock all")));
+    }
+
+    #[test]
+    fn foreign_rules_prevent_replacing_or_flushing_the_anchor() {
+        let block = rules(None).unwrap();
+        assert!(owned_rules(&block));
+        assert!(!owned_rules(&format!("pass out quick all\n{block}")));
+        assert!(!owned_rules(&format!("{block}pass out all\n")));
+        assert!(!owned_rules("unexpected pfctl output"));
+        assert!(!owned_rules(""));
     }
 
     #[test]
@@ -295,7 +340,16 @@ mod tests {
             {
                 use std::io::Write;
                 let mut parser = std::process::Command::new("/sbin/pfctl")
-                    .args(["-n", "-q", "-f", "-"])
+                    .args([
+                        "-a",
+                        "com.apple/000.Teleport",
+                        "-o",
+                        "none",
+                        "-nv",
+                        "-f",
+                        "-",
+                    ])
+                    .stdout(std::process::Stdio::piped())
                     .stdin(std::process::Stdio::piped())
                     .spawn()
                     .unwrap();
@@ -305,7 +359,9 @@ mod tests {
                     .unwrap()
                     .write_all(policy.as_bytes())
                     .unwrap();
-                assert!(parser.wait().unwrap().success());
+                let parsed = parser.wait_with_output().unwrap();
+                assert!(parsed.status.success());
+                assert!(owned_rules(std::str::from_utf8(&parsed.stdout).unwrap()));
             }
         }
         assert!(rules(Some(("utun0\npass all", &peers))).is_err());

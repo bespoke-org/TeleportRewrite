@@ -9,7 +9,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use std::time::Duration;
 use tp_contract::error::{bad_request, internal, ErrorBody, ErrorCode};
-use tp_contract::model::{LogLevel, NoticeSeverity, RunMode};
+use tp_contract::model::{LogLevel, NoticeSeverity, RunMode, TunnelPeer};
 use tp_contract::protocol::PortalTarget;
 use tp_helperproto::{SessionRef, TunUpArgs};
 use tp_state::{Signal, State};
@@ -29,8 +29,34 @@ const TUN_DEFAULT_ROUTES: &[&str] = &["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000:
 
 #[derive(Default)]
 pub(super) struct ProxyRoutes {
-    bypass: BTreeSet<Ipv4Addr>,
+    pub(super) bypass: BTreeSet<Ipv4Addr>,
     pub(super) dns: BTreeMap<String, Vec<IpAddr>>,
+}
+
+impl ProxyRoutes {
+    pub(super) fn peers(&self, spec: &OutboundSpec) -> Result<Vec<TunnelPeer>, ErrorBody> {
+        let mut peers = BTreeSet::new();
+        let members = if spec.is_group() {
+            spec.outbound["outbounds"].as_array().unwrap().as_slice()
+        } else {
+            std::slice::from_ref(&spec.outbound)
+        };
+        for member in members {
+            let (host, port, transport) = tp_subs::member_endpoint(member).map_err(bad_request)?;
+            let peer = |ip| TunnelPeer {
+                address: SocketAddr::new(ip, port),
+                transport,
+            };
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                peers.insert(peer(ip));
+            } else if let Some(ips) = self.dns.get(&host) {
+                peers.extend(ips.iter().copied().map(peer));
+            }
+        }
+        let peers = peers.into_iter().collect::<Vec<_>>();
+        TunnelPeer::validate(&peers)?;
+        Ok(peers)
+    }
 }
 
 // A physical /32 takes precedence over the tunnel, even for an idle group member.
@@ -222,7 +248,7 @@ impl Session {
                         "Timed out committing TUN routes",
                     )
                 })??;
-            if self.tun.protection.state.protected() {
+            if self.tun.protection.state.requires_release() {
                 self.core_mut()?.helper = Some(tunnel.helper);
             }
             self.advance(Signal::RoutesCommitted)?;
@@ -311,29 +337,7 @@ impl Session {
         default_routes.push(format!("{dns_server_addr}/{prefix}"));
         let addresses = Vec::from(TUN_ADDRESSES.map(str::to_owned));
         let protection = if self.tun.protection.state != tp_contract::model::KillSwitch::Off {
-            let mut peers = BTreeSet::new();
-            let members = if selected.is_group() {
-                selected.outbound["outbounds"]
-                    .as_array()
-                    .unwrap()
-                    .as_slice()
-            } else {
-                std::slice::from_ref(&selected.outbound)
-            };
-            for member in members {
-                let (host, port, transport) =
-                    tp_subs::member_endpoint(member).map_err(bad_request)?;
-                let peer = |ip| tp_contract::model::TunnelPeer {
-                    address: SocketAddr::new(ip, port),
-                    transport,
-                };
-                if let Ok(ip) = host.parse::<IpAddr>() {
-                    peers.insert(peer(ip));
-                } else if let Some(ips) = proxy.dns.get(&host) {
-                    peers.extend(ips.iter().copied().map(peer));
-                }
-            }
-            Some((peers.into_iter().collect(), proxy.dns.clone()))
+            Some((proxy.peers(&selected)?, proxy.dns.clone()))
         } else {
             None
         };
@@ -509,7 +513,7 @@ mod tests {
             sniffing: node.sniffing,
         };
         assert!(
-            matches!(proxy_routes(&spec,None).await, Err(e) if e.code == ErrorCode::InvalidRequest)
+            matches!(proxy_routes(&spec, None).await, Err(e) if e.code == ErrorCode::InvalidRequest)
         );
         spec.outbound["settings"]["address"] = json!(null);
         assert!(proxy_routes(&spec, None).await.is_ok());
@@ -517,7 +521,7 @@ mod tests {
             "extra":{"downloadSettings":{"address":"down.test"}}
         }});
         assert!(
-            matches!(proxy_routes(&spec,None).await, Err(e) if e.code == ErrorCode::InvalidRequest)
+            matches!(proxy_routes(&spec, None).await, Err(e) if e.code == ErrorCode::InvalidRequest)
         );
     }
 }

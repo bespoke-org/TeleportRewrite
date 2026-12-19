@@ -1195,6 +1195,56 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn rejected_protected_switch_preserves_the_tunnel_and_selection() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start_with("bad-peer", "localhost", true).await;
+        let old = session("original");
+        let (_helper, _child) = f.protected_connection(&old).await;
+        let Response::NodesImported { ids, .. } = f
+            .client
+            .request(Request::ImportNodes {
+                payload: "trojan://test@127.0.0.1:53#unsupported".into(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("missing imported portal")
+        };
+        let before = f.status().await;
+        let error = f
+            .client
+            .request(Request::SwitchNode {
+                mode: RunMode::Tun,
+                node_id: ids[0].clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(f.status().await, before);
+        assert_eq!(
+            tp_settings::load(&f.config.settings_path())
+                .unwrap()
+                .selected_node
+                .as_ref(),
+            Some(&f.nodes[0])
+        );
+        let mut release = f.client.submit(Request::Disconnect).await.unwrap();
+        write_response_frame(&mut f.down(&old, false).await, &failed_dns()).await;
+        let mut retry = f.down(&old, false).await;
+        let pending = f.status().await;
+        assert_eq!(pending.stage, Stage::Disconnecting);
+        assert_eq!(pending.kill_switch, tp_contract::model::KillSwitch::Armed);
+        write_response_frame(&mut retry, &Reply::Ok).await;
+        f.confirm_block().await;
+        f.allow_direct(Reply::Ok).await;
+        release.next_reply().await.unwrap();
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn protected_switch_crash_retry_and_explicit_release() {
     use tp_contract::model::KillSwitch;
     timeout(DEADLINE, async {

@@ -184,7 +184,8 @@ impl Session {
             if recovery.is_none() && self.state.stage() == Stage::Disconnected {
                 network = Network::default();
                 let mut result = Ok(());
-                if !commands.disconnects.is_empty() && self.tun.protection.state.protected() {
+                if !commands.disconnects.is_empty() && self.tun.protection.state.requires_release()
+                {
                     result = self.tun.protection.release(&self.tun.socket).await;
                     if result.is_ok() {
                         self.state = State::disconnected();
@@ -249,12 +250,14 @@ impl Session {
                 }
                 Some(Command::Configure(patch, reply)) => {
                     let result = if self.state.stage() != Stage::Disconnected
-                        || self.tun.protection.state.protected()
+                        || self.tun.protection.state.requires_release()
                     {
                         Err(conflict("Disconnect before changing the kill switch"))
                     } else {
                         self.shared.patch_settings(&patch).await.map(|()| {
-                            self.tun.protection.set_enabled(patch.kill_switch.unwrap());
+                            if let Some(enabled) = patch.kill_switch {
+                                self.tun.protection.set_enabled(enabled);
+                            }
                             self.publish();
                         })
                     };
@@ -445,22 +448,24 @@ impl Session {
                 "The active session uses a different mode. Check `tp status` before switching.",
             ));
         }
-        if mode == RunMode::Proxy && self.tun.protection.state.protected() {
+        if mode == RunMode::Proxy && self.tun.protection.state.requires_release() {
             return Err(conflict(
                 "Release the kill switch before starting a local proxy",
             ));
         }
-        if matches!(intent, Intent::Switch(_)) && self.tun.protection.state.protected() {
+        if matches!(intent, Intent::Switch(_)) && self.tun.protection.state.requires_release() {
             // Resolve a new target over the old VPN before any teardown. Never open
             // general outbound DNS while a protected session is between tunnels.
             let spec = self.shared.outbound_spec(node).await?;
-            let (_, routes) =
+            let (selected, routes) =
                 tokio::time::timeout(Duration::from_secs(5), connect::proxy_routes(&spec, None))
                     .await
                     .map_err(|_| {
                         conflict("Could not resolve the new destination through the VPN")
                     })??;
-            self.tun.protection.remember_switch(routes.dns);
+            routes.peers(&selected)?;
+            connect::select_dns_upstream(network.has_ipv4_gateway(), &routes.bypass)?;
+            self.tun.protection.remember_switch(routes.dns)?;
         }
         self.shared
             .select_node(node, mode, network, self.tun.protection.pins())

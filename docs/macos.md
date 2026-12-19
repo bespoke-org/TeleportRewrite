@@ -116,7 +116,7 @@ The kill switch is off by default. Disconnect before changing **Settings → Gen
 
 A crossed-out portal in the menu bar means the kill switch needs attention. **Internet blocked** means Teleport is blocking direct traffic during a switch, outage or failed startup after protection was armed. Network recovery still runs automatically. After a failure choose **Retry Connection** or run `tp connect`. **Kill switch unconfirmed** means Teleport cannot verify enforcement. Do not rely on protection in this state.
 
-Choose **Allow Direct Traffic** or run `tp disconnect` to stop recovery and release the block. Deliberately disconnecting a working VPN also releases it. The preference stays on for the next connection. To sign in to guest Wi-Fi, allow direct traffic, sign in, then reconnect. All apps can use the regular network during this time. If services cannot recover, restarting the Mac clears this session’s filter. The kill switch does not provide boot-time protection.
+Choose **Allow Direct Traffic** or run `tp disconnect` to stop recovery and release the block. Deliberately disconnecting a working VPN also releases it. The preference stays on for the next connection. To sign in to guest Wi-Fi, allow direct traffic, sign in, then reconnect. All apps can use the regular network during this time. Release waits for the helper to finish restoring routes and DNS. If cleanup keeps failing, restarting the Mac clears this session’s filter. The kill switch does not provide boot-time protection.
 
 ### Enforcement and limitations
 
@@ -124,7 +124,7 @@ The root helper uses its own PF anchor under the default macOS wildcard and hold
 
 The helper permits loopback, DHCP, IPv6 neighbor discovery, the current tunnel and the portal addresses, ports and transports needed by Xray. PF matches these endpoints system-wide. Other apps can reach the same endpoint, including a shared host on port 443. Local network access and unrelated direct latency checks can fail. A peer on port 53 is unsupported.
 
-The initial portal hostname lookup precedes protection. A protected switch resolves the next portal through the old VPN before teardown. Recovery reuses pinned addresses from the private `kill-switch.json` record. When no known address works, retry with a known address or explicitly release protection before resolving again. The helper keeps its owner and PF token in `/var/run/teleport-kill-switch`. It removes peer and tunnel exceptions during teardown and checks ownership before release. Never delete recovery records to bypass an installation check.
+The initial portal hostname lookup precedes protection. A protected switch resolves the next portal through the old VPN before teardown. Recovery reuses pinned addresses from the private `kill-switch.json` record. When no known address works, retry with a known address or explicitly release protection before resolving again. The helper keeps its owner and PF token in `/var/run/teleport-kill-switch`. It checks the full rule list when arming, after route commit and after teardown. It removes peer and tunnel exceptions during teardown and checks ownership before release. Never delete recovery records to bypass an installation check.
 
 ### Live verification checklist
 

@@ -116,7 +116,7 @@ pub(super) async fn disconnect(opts: &Options, deadline: Instant) -> Result<(), 
     let client = opts.open(None, &[]).await?;
     // Read the current state first to avoid issuing a disconnect when already disconnected.
     let current = status(&client).await?;
-    if current.stage == Stage::Disconnected && !current.kill_switch.protected() {
+    if current.stage == Stage::Disconnected && !current.kill_switch.requires_release() {
         if opts.json {
             print_json(&current)?;
         } else {
@@ -124,7 +124,7 @@ pub(super) async fn disconnect(opts: &Options, deadline: Instant) -> Result<(), 
         }
     } else {
         let view = change_connection(&client, Request::Disconnect, deadline).await?;
-        if view.stage != Stage::Disconnected || view.kill_switch.protected() {
+        if view.stage != Stage::Disconnected || view.kill_switch.requires_release() {
             return Err(unexpected("disconnect"));
         }
         print_view(&client, &view, Vec::new(), opts, deadline).await?;

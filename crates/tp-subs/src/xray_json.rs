@@ -451,7 +451,8 @@ pub fn member_endpoint(
     }
 
     // XDrive dials storage service endpoints instead of the advertised server.
-    if transport(stream)?.eq_ignore_ascii_case("xdrive") {
+    let network = transport(stream)?.to_ascii_lowercase();
+    if network == "xdrive" {
         return Err("Tunnel mode cannot pin XDrive storage endpoints");
     }
     // These UDP masks contact their own resolvers or coordination servers.
@@ -478,7 +479,6 @@ pub fn member_endpoint(
     // Fold case only for lookup. Keep the final dot for the system resolver
     // and leave the original outbound spelling intact for TLS.
     use tp_contract::model::PeerTransport;
-    let network = transport(stream)?.to_ascii_lowercase();
     let transport = match (protocol.as_str(), network.as_str()) {
         ("hysteria", _) | (_, "hysteria" | "quic" | "kcp" | "mkcp") => PeerTransport::Udp,
         ("ss" | "shadowsocks" | "socks", _) | (_, "xhttp" | "splithttp") => PeerTransport::Both,

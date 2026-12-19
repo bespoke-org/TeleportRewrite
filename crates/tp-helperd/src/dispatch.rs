@@ -15,6 +15,7 @@ struct ActiveSession {
     session: SessionRef,
     fd: Arc<OwnedFd>,
     claimed: bool,
+    policy: Option<String>,
 }
 
 /// In-process state for the single active TUN session.
@@ -121,6 +122,7 @@ fn dispatch_with(
                 session: session.clone(),
                 fd: Arc::new(fd),
                 claimed: false,
+                policy: None,
             });
             tracing::info!(id = %session.id, interface = %session.interface, "TUN session created");
             Ok(Outcome::reply(Response::TunUp { session }))
@@ -146,24 +148,22 @@ fn dispatch_with(
             owner,
             peers,
         } => {
-            if !state
-                .lock()?
-                .as_ref()
-                .is_some_and(|s| s.session == session && s.claimed)
-            {
-                return Err(conflict("Kill switch requires a claimed tunnel"));
-            }
-            network::guard::protect(&owner, &session.interface, &peers)?;
+            let mut active = state.lock()?;
+            let current = active
+                .as_mut()
+                .filter(|s| s.session == session && s.claimed)
+                .ok_or_else(|| conflict("Kill switch requires a claimed tunnel"))?;
+            current.policy = Some(network::guard::protect(&owner, &session.interface, &peers)?);
             Ok(Outcome::reply(Response::Ok))
         }
         Request::CheckProtection { owner } => Ok(Outcome::reply(Response::Protection {
-            active: network::guard::check(&owner, false)?,
+            active: network::guard::check(&owner)?,
         })),
         Request::AllowDirect { owner } => {
             if state.lock()?.is_some() {
                 return Err(conflict("Disconnect before releasing the kill switch"));
             }
-            network::guard::check(&owner, true)?;
+            network::guard::release(&owner)?;
             Ok(Outcome::reply(Response::Ok))
         }
         Request::CommitRoutes { session } => {
@@ -179,6 +179,9 @@ fn dispatch_with(
                 ));
             }
             commit(&session)?;
+            if let Some(policy) = state.lock()?.as_ref().and_then(|s| s.policy.as_ref()) {
+                network::guard::verify(policy)?;
+            }
             tracing::info!(id = %session.id, "Committed default routes and DNS");
             Ok(Outcome::reply(Response::Ok))
         }
@@ -222,6 +225,7 @@ mod tests {
             session: session.clone(),
             fd: Arc::new(fd),
             claimed: false,
+            policy: None,
         });
         (state, session)
     }
