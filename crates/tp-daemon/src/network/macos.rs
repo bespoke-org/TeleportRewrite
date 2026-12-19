@@ -92,8 +92,10 @@ fn path<A: FromStr + Copy + Ord + Into<IpAddr>>(
 pub(crate) fn observe() -> Network {
     let (tx, rx) = watch::channel(None);
     tokio::task::spawn_blocking(move || {
+        // Global/IPv6 may still be absent when the store observer re-registers.
+        let mut ipv6_service = None;
         while !tx.is_closed() {
-            if let Err(reason) = run(&tx, wake_time()) {
+            if let Err(reason) = run(&tx, wake_time(), &mut ipv6_service) {
                 tracing::warn!(reason, "Retrying network observation");
                 std::thread::sleep(Duration::from_secs(2));
             }
@@ -124,6 +126,7 @@ fn wake_time() -> Option<(i64, i32)> {
 fn run(
     tx: &watch::Sender<Option<Uplink>>,
     mut wake: Option<(i64, i32)>,
+    ipv6_service: &mut Option<String>,
 ) -> Result<(), &'static str> {
     if wake.is_none() {
         tracing::warn!("Could not read the last wake time for tunnel recovery");
@@ -150,8 +153,7 @@ fn run(
     let run_loop = CFRunLoop::get_current();
     let mode = unsafe { kCFRunLoopDefaultMode };
     run_loop.add_source(&network, mode);
-    let mut service = None;
-    let mut current_path = || sample(|key| store.get(key), &mut service);
+    let mut current_path = || sample(|key| store.get(key), ipv6_service);
     // Send a fresh snapshot after re-registration, even if the same path returned.
     tx.send_replace(current_path());
     while !tx.is_closed() {
@@ -180,7 +182,7 @@ fn run(
 #[tokio::test]
 async fn native_observer_reports_a_new_wake_time_and_stops() {
     let (tx, mut rx) = watch::channel(None);
-    let task = tokio::task::spawn_blocking(move || run(&tx, Some((-1, 0))));
+    let task = tokio::task::spawn_blocking(move || run(&tx, Some((-1, 0)), &mut None));
     tokio::time::timeout(Duration::from_secs(5), async {
         rx.changed().await.unwrap();
         rx.changed().await.unwrap();
