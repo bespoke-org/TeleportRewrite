@@ -118,7 +118,10 @@ final class TestDaemon {
                         return
                     }
                     payload = #"{"result":"ok"}"#
-                case "patch_settings": payload = #"{"result":"ok"}"#
+                case "patch_settings":
+                    await self?.record(op)
+                    guard await waitForAcknowledgement() else { return }
+                    payload = #"{"result":"ok"}"#
                 case "disconnect", "connect", "switch_node":
                     guard let outcomes = await self?.beginChange(op) else { return }
                     if reject {

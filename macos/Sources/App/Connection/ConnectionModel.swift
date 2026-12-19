@@ -126,11 +126,13 @@ final class ConnectionModel {
         case .reported(let snapshot):
             // An existing session takes precedence, even if it ends before the catalog arrives.
             if snapshot.stage != .disconnected { cancelLaunchConnection() }
-            // A refresh can repeat the previous attempt's failure. Only changes are new
-            // events, but even an unchanged snapshot can answer a pending status check.
-            if update != previous
-                || (snapshot.lastError?.isConnectionInterrupted == true && pendingChange != nil)
+            if update != previous {
+                handleStateChange(snapshot, previousStage: previous.stage)
+            } else if case .checkingSuccess = command,
+                snapshot.lastError?.isConnectionInterrupted == true
             {
+                // A tunnel can exit before the command reply. A matching recheck
+                // confirms the interruption even though the observer saw it first.
                 handleStateChange(snapshot, previousStage: previous.stage)
             }
             reconcile(from: previous.stage)
@@ -275,7 +277,7 @@ final class ConnectionModel {
                 } else if let result, change.isConfirmed(by: .reported(result)) {
                     // An observer can already have a newer state. Never overwrite it with
                     // a command snapshot, even when the snapshot confirms this change.
-                    if !change.isConfirmed(by: status) { return recheck(.checking(change)) }
+                    if !change.isConfirmed(by: status) { return recheck(.checkingSuccess(change)) }
                 } else if let result, result.stage == .connected, !result.isVPNConnected {
                     return finishChange(
                         error: .text("Disconnect this session and reconnect to start the VPN."))

@@ -9,6 +9,7 @@ enum ConnectionCommand {
     // These phases wait for a fresh snapshot before deciding what happened.
     case timedOut(ConnectionChange)
     case checking(ConnectionChange)
+    case checkingSuccess(ConnectionChange)
     case failedCancel(ConnectionChange)
 
     var change: ConnectionChange? {
@@ -16,7 +17,7 @@ enum ConnectionCommand {
         case .idle: nil
         case .preparingHelper(let target): .connect(target)
         case .submitting(let change), .confirming(let change), .timedOut(let change),
-            .checking(let change):
+            .checking(let change), .checkingSuccess(let change):
             change
         case .failedCancel: .disconnect
         }

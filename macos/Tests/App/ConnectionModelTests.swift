@@ -426,6 +426,38 @@ struct ConnectionModelTests {
         #expect(daemon.commands == ["connect"])
     }
 
+    @Test(arguments: [true, false])
+    func repeatedInterruptionBelongsToThePreviousSession(saving: Bool) async throws {
+        let daemon = TestDaemon()
+        let model = try await openPanel(
+            daemon,
+            snapshot:
+                #""stage":"disconnected","last_error":{"code":"core_exited_early","message":"exited","detail":{"reason":"connection_interrupted"}}"#,
+            holdAcknowledgement: true)
+        if !saving {
+            daemon.dropNextHello = true
+            model.toggleConnection()
+            try await waitUntil { model.pendingChange == nil }
+            #expect(daemon.commands.isEmpty)
+            #expect(model.connectionMessage == .unconfirmed(.connect("oslo")))
+            return
+        }
+        model.chooseDestination("warsaw")
+        try await waitUntil { daemon.commands == ["patch_settings"] }
+        let count = daemon.statusReads
+        model.panelClosed()
+        model.panelOpened()
+        try await waitUntil { daemon.statusReads > count }
+        // The next event is delivered after the repeated snapshot on the new socket.
+        daemon.emit(#"{"event":"state","view":{"stage":"disconnected"}}"#)
+        try await waitUntil { model.status.snapshot?.lastError == nil }
+        #expect(model.pendingChange == .save("warsaw"))
+        daemon.acknowledge()
+        try await waitUntil { model.pendingChange == nil }
+        #expect(model.catalog.list?.savedNodeID == "warsaw")
+        #expect(model.connectionMessage == nil)
+    }
+
     private func openPanel(
         _ daemon: TestDaemon, snapshot: String = #""stage":"disconnected""#,
         helper: TestService? = nil, timeout: Duration = .seconds(30),
