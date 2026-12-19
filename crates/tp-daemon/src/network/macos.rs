@@ -27,9 +27,29 @@ fn string(value: CFType) -> Option<String> {
     Some(value.downcast_into::<CFString>()?.to_string())
 }
 
-fn sample(read: impl Fn(&str) -> Option<CFPropertyList>) -> Option<Uplink> {
-    let (v4_interface, ipv4) = path(&read, IPV4).unzip();
-    let (v6_interface, ipv6) = path(&read, IPV6).unzip();
+fn sample(
+    read: impl Fn(&str) -> Option<CFPropertyList>,
+    ipv6_service: &mut Option<String>,
+) -> Option<Uplink> {
+    let config = |key: &str| read(key)?.downcast_into::<CFDictionary>();
+    let (v4_interface, ipv4) = config(IPV4)
+        .and_then(|v| path(&read, v, "PrimaryInterface", "IPv4"))
+        .unzip();
+    let v6 = if let Some(dict) = config(IPV6) {
+        *ipv6_service = value(&dict, "PrimaryService")
+            .and_then(string)
+            .map(|id| format!("State:/Network/Service/{id}/IPv6"));
+        path(&read, dict, "PrimaryInterface", "IPv6")
+    } else if ipv4.is_none() {
+        // On IPv6-only Wi-Fi, committing the tunnel can remove Global/IPv6.
+        // Re-read the last primary service, never reuse a cached router or address.
+        let service = config(ipv6_service.as_deref()?)?;
+        path(&read, service, "InterfaceName", "IPv6")
+    } else {
+        *ipv6_service = None;
+        None
+    };
+    let (v6_interface, ipv6) = v6.unzip();
     // Xray binds both families to one interface. Follow the helper's IPv4-first choice.
     let ipv6 = ipv6.filter(|_| v4_interface.is_none() || v4_interface == v6_interface);
     Some(Uplink {
@@ -41,11 +61,11 @@ fn sample(read: impl Fn(&str) -> Option<CFPropertyList>) -> Option<Uplink> {
 
 fn path<A: FromStr + Copy + Ord + Into<IpAddr>>(
     read: &impl Fn(&str) -> Option<CFPropertyList>,
-    key: &str,
+    config: CFDictionary,
+    interface_key: &str,
+    family: &str,
 ) -> Option<(String, Path<A>)> {
-    let global = read(key)?.downcast_into::<CFDictionary>()?;
-    let family = key.rsplit('/').next()?;
-    let interface = string(value(&global, "PrimaryInterface")?)?;
+    let interface = string(value(&config, interface_key)?)?;
     if interface.starts_with("utun") || interface == "lo0" {
         return None;
     }
@@ -65,15 +85,17 @@ fn path<A: FromStr + Copy + Ord + Into<IpAddr>>(
             (!matches!(ip.into(), IpAddr::V6(v6) if v6.is_unicast_link_local())).then_some(ip)
         })
         .collect();
-    let router = parse(value(&global, "Router")?)?;
+    let router = parse(value(&config, "Router")?)?;
     (!addresses.is_empty()).then_some((interface, Path { router, addresses }))
 }
 
 pub(crate) fn observe() -> Network {
     let (tx, rx) = watch::channel(None);
     tokio::task::spawn_blocking(move || {
+        // Global/IPv6 may still be absent when the store observer re-registers.
+        let mut ipv6_service = None;
         while !tx.is_closed() {
-            if let Err(reason) = run(&tx, wake_time()) {
+            if let Err(reason) = run(&tx, wake_time(), &mut ipv6_service) {
                 tracing::warn!(reason, "Retrying network observation");
                 std::thread::sleep(Duration::from_secs(2));
             }
@@ -104,6 +126,7 @@ fn wake_time() -> Option<(i64, i32)> {
 fn run(
     tx: &watch::Sender<Option<Uplink>>,
     mut wake: Option<(i64, i32)>,
+    ipv6_service: &mut Option<String>,
 ) -> Result<(), &'static str> {
     if wake.is_none() {
         tracing::warn!("Could not read the last wake time for tunnel recovery");
@@ -117,7 +140,10 @@ fn run(
         .ok_or("could not open the SystemConfiguration store")?;
     if !store.set_notification_keys(
         &CFArray::from_CFTypes(&[CFString::new(IPV4), CFString::new(IPV6)]),
-        &CFArray::from_CFTypes(&[CFString::new("State:/Network/Interface/[^/]+/IPv[46]")]),
+        &CFArray::from_CFTypes(&[
+            CFString::new("State:/Network/Interface/[^/]+/IPv[46]"),
+            CFString::new("State:/Network/Service/[^/]+/IPv6"),
+        ]),
     ) {
         return Err("could not subscribe to network changes");
     }
@@ -127,8 +153,9 @@ fn run(
     let run_loop = CFRunLoop::get_current();
     let mode = unsafe { kCFRunLoopDefaultMode };
     run_loop.add_source(&network, mode);
+    let mut current_path = || sample(|key| store.get(key), ipv6_service);
     // Send a fresh snapshot after re-registration, even if the same path returned.
-    tx.send_replace(sample(|key| store.get(key)));
+    tx.send_replace(current_path());
     while !tx.is_closed() {
         // Network changes wake us immediately. Check for same-network wake even when
         // SystemConfiguration has nothing to report.
@@ -143,9 +170,9 @@ fn run(
         let current = wake_time().or(wake);
         if current != wake {
             wake = current;
-            tx.send_replace(sample(|key| store.get(key)));
+            tx.send_replace(current_path());
         } else if result == CFRunLoopRunResult::HandledSource {
-            update(tx, sample(|key| store.get(key)));
+            update(tx, current_path());
         }
     }
     run_loop.remove_source(&network, mode);
@@ -155,7 +182,7 @@ fn run(
 #[tokio::test]
 async fn native_observer_reports_a_new_wake_time_and_stops() {
     let (tx, mut rx) = watch::channel(None);
-    let task = tokio::task::spawn_blocking(move || run(&tx, Some((-1, 0))));
+    let task = tokio::task::spawn_blocking(move || run(&tx, Some((-1, 0)), &mut None));
     tokio::time::timeout(Duration::from_secs(5), async {
         rx.changed().await.unwrap();
         rx.changed().await.unwrap();
@@ -195,15 +222,18 @@ fn observes_single_and_dual_stack_paths() {
             CFArray::from_CFTypes(&ips.iter().map(|s| CFString::new(s)).collect::<Vec<_>>()),
         )])
         .into_untyped();
-        sample(|key| match key {
-            IPV6 => Some(router.to_CFPropertyList()),
-            "State:/Network/Interface/en7/IPv6" => Some(addresses.to_CFPropertyList()),
-            _ if include_v4 => v4(key),
-            _ => None,
-        })
+        sample(
+            |key| match key {
+                IPV6 => Some(router.to_CFPropertyList()),
+                "State:/Network/Interface/en7/IPv6" => Some(addresses.to_CFPropertyList()),
+                _ if include_v4 => v4(key),
+                _ => None,
+            },
+            &mut None,
+        )
         .unwrap()
     };
-    let v4_only = sample(v4).unwrap();
+    let v4_only = sample(v4, &mut None).unwrap();
     let v6_only = with_v6(&["2001:db8::3"], false);
     assert!(v6_only.ipv4.is_none() && v6_only.ipv6.is_some());
     let dual = |ips: &[&str]| with_v6(ips, true);
@@ -215,5 +245,52 @@ fn observes_single_and_dual_stack_paths() {
     assert!(dual(&["fe80::2%en7"]) == v4_only);
     assert!(dual(&["2001:db8:1::3", "fd00::2"]) == both);
     assert!(dual(&["fd00::2", "2001:db8:2::3"]) != both);
-    assert!(sample(|_| None).is_none());
+    assert!(sample(|_| None, &mut None).is_none());
+}
+
+#[test]
+fn ipv6_only_uplink_survives_loss_of_global_route_but_not_loss_of_service() {
+    use core_foundation::propertylist::CFPropertyListSubClass;
+    let global = CFDictionary::from_CFType_pairs(&[
+        (CFString::new("PrimaryService"), CFString::new("wifi")),
+        (CFString::new("PrimaryInterface"), CFString::new("en7")),
+        (CFString::new("Router"), CFString::new("fe80::1%en7")),
+    ])
+    .into_untyped();
+    let mut service = None;
+    let mut observe = |primary: bool, router: Option<&str>, address: Option<&str>| {
+        sample(
+            |key| match key {
+                IPV6 if primary => Some(global.to_CFPropertyList()),
+                "State:/Network/Service/wifi/IPv6" => Some(
+                    CFDictionary::from_CFType_pairs(&[
+                        (CFString::new("InterfaceName"), CFString::new("en7")),
+                        (CFString::new("Router"), CFString::new(router?)),
+                    ])
+                    .into_untyped()
+                    .to_CFPropertyList(),
+                ),
+                "State:/Network/Interface/en7/IPv6" => Some(
+                    CFDictionary::from_CFType_pairs(&[(
+                        CFString::new("Addresses"),
+                        CFArray::from_CFTypes(&[CFString::new(address?)]),
+                    )])
+                    .into_untyped()
+                    .to_CFPropertyList(),
+                ),
+                _ => None,
+            },
+            &mut service,
+        )
+    };
+    let ip = Some("2001:db8::3");
+    let router = Some("fe80::1");
+    assert!(observe(false, router, ip).is_none());
+    let original = observe(true, router, ip).unwrap();
+    assert!(observe(false, router, ip).as_ref() == Some(&original));
+    assert!(observe(false, Some("fe80::2"), ip).unwrap() != original);
+    assert!(observe(false, router, Some("2001:db8::4")).unwrap() != original);
+    assert!(observe(false, router, Some("fe80::3")).is_none());
+    assert!(observe(false, router, None).is_none());
+    assert!(observe(false, None, ip).is_none());
 }
