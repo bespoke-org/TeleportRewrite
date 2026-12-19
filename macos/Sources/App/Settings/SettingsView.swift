@@ -223,6 +223,29 @@ private struct GeneralSettings: View {
                     .onChange(of: connectOnLaunch) {
                         if !connectOnLaunch { model.cancelLaunchConnection() }
                     }
+                @Bindable var connection = model
+                Toggle(
+                    isOn: Binding(
+                        get: { model.killSwitch != nil }, set: { model.setKillSwitch($0) })
+                ) {
+                    Text("Kill Switch (Experimental)")
+                    Text(
+                        model.protectionWarning
+                            ? "Choose Allow Direct Traffic in the menu before changing this setting."
+                            : model.status.stage != .disconnected
+                                ? "Disconnect to change this setting."
+                                : "Block direct internet access if the VPN drops or switches portals."
+                    )
+                }
+                .disabled(!model.canChangeProtection)
+                .alert(
+                    "Couldn’t confirm the kill switch setting",
+                    isPresented: $connection.protectionError
+                ) {
+                    Button("OK") {}
+                } message: {
+                    Text("Check the connection and try again.")
+                }
             }
 
             Section("App Icon") {
@@ -258,7 +281,7 @@ private struct GeneralSettings: View {
         .formStyle(.grouped)
         .toggleStyle(.switch)
         .scrollContentBackground(.hidden)
-        .frame(maxHeight: 440)
+        .frame(maxHeight: 510)
         .scrollBounceBehavior(.basedOnSize)
         .alert("Couldn’t change “Launch at login”", isPresented: $services.loginItemChangeFailed) {
             Button("Open Login Items", action: SMAppService.openSystemSettingsLoginItems)

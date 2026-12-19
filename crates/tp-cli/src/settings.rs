@@ -30,6 +30,10 @@ pub(super) async fn run(opts: &Options, command: SettingsCommand) -> Result<(), 
                 } else {
                     println!("Next connection  None");
                 }
+                println!(
+                    "Kill switch      {}",
+                    if settings.kill_switch { "On" } else { "Off" }
+                );
                 println!("Listener base    {}", output::clean(&settings.socks_listen));
                 println!("Log level        {}", settings.log_level.as_str());
             }
@@ -60,6 +64,7 @@ pub(super) async fn run(opts: &Options, command: SettingsCommand) -> Result<(), 
                 None => selected_node.map(NodeId::new),
             };
             let patch = SettingsPatch {
+                kill_switch: None,
                 socks_listen,
                 selected_node,
                 log_level,

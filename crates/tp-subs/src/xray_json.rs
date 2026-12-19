@@ -428,12 +428,19 @@ pub fn tunnel_hosts(outbound: &Value) -> Result<BTreeSet<String>, ErrorBody> {
 
 /// Return the unique host that a tunnel can pin before switching DNS.
 pub fn member_host(member: &Value) -> Result<String, &'static str> {
+    member_endpoint(member).map(|(host, ..)| host)
+}
+
+/// Use exactly the dial endpoint validated for TUN configuration.
+pub fn member_endpoint(
+    member: &Value,
+) -> Result<(String, u16, tp_contract::model::PeerTransport), &'static str> {
     let protocol = member["protocol"]
         .as_str()
         .ok_or("Missing proxy protocol")?
         .to_ascii_lowercase();
     let stream = field(member, "streamSettings")?;
-    let (host, _) = dial_endpoint(member, &protocol, stream)?;
+    let (host, port) = dial_endpoint(member, &protocol, stream)?;
     // Xray strips only one matching pair. Never pin a different spelling.
     let host = host
         .strip_prefix('[')
@@ -470,7 +477,14 @@ pub fn member_host(member: &Value) -> Result<String, &'static str> {
     }
     // Fold case only for lookup. Keep the final dot for the system resolver
     // and leave the original outbound spelling intact for TLS.
-    Ok(host.to_ascii_lowercase())
+    use tp_contract::model::PeerTransport;
+    let network = transport(stream)?.to_ascii_lowercase();
+    let transport = match (protocol.as_str(), network.as_str()) {
+        ("hysteria", _) | (_, "hysteria" | "quic" | "kcp" | "mkcp") => PeerTransport::Udp,
+        ("ss" | "shadowsocks" | "socks", _) | (_, "xhttp" | "splithttp") => PeerTransport::Both,
+        _ => PeerTransport::Tcp,
+    };
+    Ok((host.to_ascii_lowercase(), port, transport))
 }
 
 fn display_name(value: Option<&Value>) -> Option<&str> {

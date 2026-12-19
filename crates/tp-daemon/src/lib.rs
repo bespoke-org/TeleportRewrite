@@ -26,6 +26,7 @@ mod ipc;
 mod logs;
 mod network;
 mod probe;
+mod protection;
 mod session;
 mod storage;
 mod subs;
@@ -173,7 +174,7 @@ impl Daemon {
         helper_socket: &Path,
     ) -> Result<Self, ErrorBody> {
         let directory = storage::lock_directory(&config.state_dir)?;
-        let tun = helper::TunCleanup::new(&config.state_dir, helper_socket);
+        let mut tun = helper::TunCleanup::new(&config.state_dir, helper_socket);
         tun.release().await?;
 
         let settings_path = config.settings_path();
@@ -184,6 +185,9 @@ impl Daemon {
             settings.log_level = config.log_level;
         }
 
+        tun.protection
+            .restore(&config.state_dir, helper_socket, settings.kill_switch)
+            .await?;
         let (catalog, warning) = catalog::load(&config).await;
         let node_count = catalog.unique_nodes().count();
         #[cfg(target_os = "macos")]
@@ -206,6 +210,14 @@ impl Daemon {
             started_at_ms: now_ms(),
         });
 
+        if tun.protection.state != tp_contract::model::KillSwitch::Off {
+            shared.bus.publish(tp_contract::protocol::Event::State {
+                view: tp_contract::model::ConnectionView {
+                    kill_switch: tun.protection.state,
+                    ..Default::default()
+                },
+            });
+        }
         shared
             .log_daemon(
                 LogLevel::Info,

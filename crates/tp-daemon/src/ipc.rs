@@ -30,6 +30,8 @@ impl Shared {
                 // operations to TUN.
                 Capability::ProxyMode,
                 Capability::TunMode,
+                #[cfg(target_os = "macos")]
+                Capability::KillSwitch,
                 Capability::Stats,
                 Capability::Probe,
                 Capability::ProbeCache,
@@ -251,7 +253,16 @@ async fn dispatch(
         }
         Request::GetSettings => Response::Settings(shared.settings_view().await),
         Request::PatchSettings { patch } => {
-            shared.patch_settings(&patch).await?;
+            if patch.kill_switch.is_some() {
+                if !cfg!(target_os = "macos") {
+                    return Err(tp_contract::error::unsupported(
+                        "Kill switch requires macOS",
+                    ));
+                }
+                session.configure(patch).await?;
+            } else {
+                shared.patch_settings(&patch).await?;
+            }
             Response::Ok { warning: None }
         }
         Request::ShareLink { target } => {

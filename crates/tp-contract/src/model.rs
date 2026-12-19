@@ -21,6 +21,21 @@ pub struct PhysicalUplink {
     pub ipv6: Option<std::net::Ipv6Addr>,
 }
 
+/// Physical connections required by a pinned Xray peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerTransport {
+    Tcp,
+    Udp,
+    Both,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TunnelPeer {
+    pub address: std::net::SocketAddr,
+    pub transport: PeerTransport,
+}
+
 /// Settings for the first phase of TUN setup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunUpArgs {
@@ -168,9 +183,31 @@ pub struct StatsView {
     pub sampled_at_ms: u64,
 }
 
+/// Armed while connected, blocking direct traffic in every other stage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KillSwitch {
+    #[default]
+    Off,
+    Enabled,
+    Armed,
+    Unknown,
+}
+
+impl KillSwitch {
+    pub fn protected(self) -> bool {
+        matches!(self, Self::Armed | Self::Unknown)
+    }
+    fn off(&self) -> bool {
+        *self == Self::Off
+    }
+}
+
 /// Connection snapshot carried by `Event::State`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionView {
+    #[serde(default, skip_serializing_if = "KillSwitch::off")]
+    pub kill_switch: KillSwitch,
     pub stage: Stage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<ConnectPhase>,
@@ -193,6 +230,7 @@ impl Default for ConnectionView {
     fn default() -> Self {
         Self {
             stage: Stage::Disconnected,
+            kill_switch: KillSwitch::Off,
             phase: None,
             mode: None,
             node_id: None,
@@ -337,6 +375,8 @@ pub struct SubscriptionView {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsView {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kill_switch: bool,
     /// Loopback listen address. The historical field name originally described the SOCKS inbound. Since the
     /// 2026-10-16 TUN-only decision it supplies the base address for Xray's local stats and control API.
     /// Label it “Local API” in the UI (see the upstream Settings.tsx).
@@ -349,6 +389,7 @@ pub struct SettingsView {
 impl Default for SettingsView {
     fn default() -> Self {
         Self {
+            kill_switch: false,
             socks_listen: "127.0.0.1:1080".to_string(),
             selected_node: None,
             log_level: LogLevel::Info,
@@ -359,6 +400,8 @@ impl Default for SettingsView {
 /// Patch only fields that are Some, so older clients do not overwrite newer settings they have never read.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_switch: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socks_listen: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -420,6 +463,7 @@ pub enum Capability {
     PortalDeletion,
     /// Export a single standalone portal or a whole remote subscription on request.
     PortalSharing,
+    KillSwitch,
 }
 
 /// Subscription topics. Sending only requested event types reduces unnecessary work and power consumption.

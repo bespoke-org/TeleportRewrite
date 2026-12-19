@@ -2,7 +2,7 @@
 //!
 //! Storage rules:
 //!
-//! 1. Three settings fit in an editable JSON file without a database or schema migrations.
+//! 1. Settings fit in an editable JSON file without a database or schema migrations.
 //! 2. Write to a temporary file in the same directory and rename it, so concurrent readers never see
 //!    partial JSON.
 //! 3. Default settings apply only to a missing file. For permission errors, invalid UTF-8, malformed
@@ -22,6 +22,8 @@ use tp_contract::model::{LogLevel, NodeId, SettingsPatch, SettingsView};
 /// independently of the wire type and future UI-specific fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub kill_switch: bool,
     pub socks_listen: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_node: Option<NodeId>,
@@ -32,6 +34,7 @@ impl Default for Settings {
     fn default() -> Self {
         let view = SettingsView::default();
         Self {
+            kill_switch: view.kill_switch,
             socks_listen: view.socks_listen,
             selected_node: view.selected_node,
             log_level: view.log_level,
@@ -43,6 +46,7 @@ impl Settings {
     /// Build an IPC response directly from the stored values.
     pub fn view(&self) -> SettingsView {
         SettingsView {
+            kill_switch: self.kill_switch,
             socks_listen: self.socks_listen.clone(),
             selected_node: self.selected_node.clone(),
             log_level: self.log_level,
@@ -51,6 +55,9 @@ impl Settings {
 
     /// Patch settings as specified by SettingsPatch: None leaves a field untouched.
     pub fn apply_patch(&mut self, patch: &SettingsPatch) {
+        if let Some(v) = patch.kill_switch {
+            self.kill_switch = v;
+        }
         if let Some(v) = &patch.socks_listen {
             self.socks_listen = v.clone();
         }
@@ -204,6 +211,7 @@ mod tests {
         let dir = tmp_dir("roundtrip");
         let path = dir.join("settings.json");
         let settings = Settings {
+            kill_switch: true,
             socks_listen: "127.0.0.1:2080".into(),
             selected_node: Some(NodeId::new("aGVsbG8")),
             log_level: LogLevel::Debug,
@@ -235,6 +243,7 @@ mod tests {
         let dir = tmp_dir("badaddr");
         let path = dir.join("settings.json");
         let settings = Settings {
+            kill_switch: true,
             socks_listen: "not-an-address".into(),
             ..Default::default()
         };

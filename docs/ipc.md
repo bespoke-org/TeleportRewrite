@@ -11,7 +11,7 @@ For a standalone daemon, pass `--socket` before or after the command. The CLI on
 Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-endian payload length. The maximum payload is 1 MiB. The first request on every connection must be a hello.
 
 ```json
-{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":10}}
+{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":11}}
 ```
 
 1. Match each response to its request ID on the same socket. Keep each ID unique until its terminal reply. A protocol version mismatch ends the connection. The hello response advertises capabilities. Clients should offer only supported operations.
@@ -45,6 +45,14 @@ The daemon keeps results in memory. Restarting it clears all measurements. Chang
 Automatic probes pause during connection changes. While connected, Teleport binds the temporary Xray process’s portal connections to the physical interface selected during tunnel setup. This measures the direct path and exposes the uplink’s public IP to each portal provider, including providers you haven’t selected. Hostname resolution still uses the current resolver. During tunnel setup the helper requests default routes scoped to that physical interface. Other apps explicitly binding to that interface can also use it. Ordinary IPv4 and IPv6 traffic continues through the tunnel. If the bound route is unavailable, the daemon returns a local error without caching a portal failure, and the picker keeps the previous measurement.
 
 Checks send an HTTP request through each portal to `http://cp.cloudflare.com/generate_204` by default. For offline tests use synthetic loopback portals and a local target such as `--probe-url http://127.0.0.1:8080/`.
+
+## Kill switch
+
+IPC v11 adds the macOS `kill_switch` capability. While disconnected and unblocked, send `{"op":"patch_settings","patch":{"kill_switch":true}}` to opt in. Send `false` to opt out. The preference in `get_settings` defaults to false. The daemon serializes changes with connection requests.
+
+Read `kill_switch` from status and state events. An absent field means off. `enabled` is the saved preference without an active filter. `armed` means the helper confirmed the filter. Show the blocking warning when armed without a connected tunnel. `unknown` means Teleport cannot confirm the filter. Warn the user without claiming protection.
+
+Use `connect` to retry. An explicit `disconnect` releases protection even if the tunnel has stopped. Wait for the final reply and confirm both `disconnected` and an absent or `enabled` kill switch. A timeout does not establish that direct traffic is allowed.
 
 ## Tunnel recovery
 
@@ -96,7 +104,7 @@ Use `delete_node` with `node_id` for manual imports and `delete_subscription` wi
 
 ## CLI command changes
 
-The CLI now groups portal, subscription, settings and daemon commands. Upgrade the daemon, CLI and app together for IPC version 10. Update scripts to use the commands below and review the JSON and exit code changes. The old command names have no aliases.
+The CLI now groups portal, subscription, settings and daemon commands. Upgrade the daemon, CLI and app together for IPC version 11. Update scripts to use the commands below and review the JSON and exit code changes. The old command names have no aliases.
 
 | Previous command | Current command |
 | --- | --- |
@@ -142,7 +150,7 @@ Use `tp settings set --portal "New York"` to save a name or ID without changing 
 - `tp portal list --json` and `tp portal search --json <query>` return arrays of portal records. `tp portal show --json <name>` returns one record. Each adds `source_name`, `connected` (null if unavailable), `latency_ms` and `latency_tested_at_ms`. A timestamp with null latency means the last test failed.
 - Subscription list and show JSON include `name` and omit `url`. Scripts that need URLs must use `tp subscription list --json --include-urls`. Full URLs can contain access tokens. Subscription listings omit `last_error`, including when the daemon still sends it. The CLI omits raw input snippets (`detail.raw` and `detail.head`) and the submitted listener address from command errors. Treat provider metadata and logs as private even when the URL field is absent.
 - If an Xray array contains both usable and skipped profiles, `tp portal add`, `tp subscription add` and `tp subscription refresh` save the usable profiles and exit successfully. They report the skipped positions on stderr in text mode or in the optional `warning` field of the JSON result. IPC replies carry the same field.
-- `tp subscription refresh --json --id <id>` and `tp settings set --json …` now return `{"result":"ok"}` on success. If already disconnected, `tp disconnect --json` returns the current connection snapshot and sends no disconnect request.
+- `tp subscription refresh --json --id <id>` and `tp settings set --json …` now return `{"result":"ok"}` on success. If already disconnected with no outstanding kill switch, `tp disconnect --json` returns the current connection snapshot and sends no disconnect request.
 - `tp daemon events --json` writes one compact JSON object per line. When the daemon disconnects, the CLI drains queued events and exits with an I/O error. `tp daemon logs` defaults to 50 lines. Use `--verbose` for epoch milliseconds in text logs. An unreadable or malformed local subscription file produces a startup warning without the file path or contents.
 - `tp portal test` returns success once all requested measurements have results. Check each result’s `error` or `ttfb_ms` to distinguish a failed measurement from a successful one. A timeout or lost stream still fails the command.
 

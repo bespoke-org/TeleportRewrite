@@ -22,9 +22,11 @@ final class TestDaemon {
     var probeEvents: [String]?
     var probeEventInterval: Duration = .zero
     var supportsRefresh = false
+    var supportsKillSwitch = false
 
     private var capabilities: String {
         var names: [String] = []
+        if supportsKillSwitch { names.append(#""kill_switch""#) }
         if cachedProbes != nil || probeEvents != nil { names.append(#""probe_cache""#) }
         if probeEvents != nil { names.append(#""probe""#) }
         if supportsRefresh { names.append(#""subscription_fetch""#) }
@@ -69,7 +71,7 @@ final class TestDaemon {
                     if await self?.shouldDropHello() == true { return }
                     let capabilities = await self?.capabilities ?? ""
                     payload =
-                        #"{"result":"hello","protocol_version":10,"capabilities":[\#(capabilities)]}"#
+                        #"{"result":"hello","protocol_version":11,"capabilities":[\#(capabilities)]}"#
                 case "cached_probes":
                     payload = #"{"result":"probes","results":\#(await self?.cachedProbes ?? "[]")}"#
                 case "probe_nodes":

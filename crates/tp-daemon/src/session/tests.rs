@@ -69,6 +69,10 @@ impl Fixture {
     }
 
     async fn start_at(tag: &str, host: &str) -> Self {
+        Self::start_with(tag, host, false).await
+    }
+
+    async fn start_with(tag: &str, host: &str, kill_switch: bool) -> Self {
         let mut config = daemon_config(tag);
         let socket = config.state_dir.join("h");
         config.xray_bin = config.state_dir.join("fake-xray");
@@ -105,6 +109,7 @@ sys.exit(1)
         tp_settings::save(
             &config.settings_path(),
             &tp_settings::Settings {
+                kill_switch,
                 socks_listen: format!("127.0.0.1:{}", port - 1),
                 ..Default::default()
             },
@@ -220,7 +225,11 @@ sys.exit(1)
         );
         let uplink = self.network.borrow().clone().unwrap();
         write_response_frame(&mut stream, &Reply::PhysicalUplink(uplink.routers())).await;
-        let Call::TunUp { args } = read_request_frame(&mut stream).await else {
+        let Call::TunUp {
+            args,
+            owner: previous,
+        } = read_request_frame(&mut stream).await
+        else {
             panic!("expected TunUp")
         };
         assert_eq!(args.physical, uplink.routers());
@@ -284,6 +293,26 @@ sys.exit(1)
         .await;
         let (control, fd) = Tunnel::pair().unwrap();
         send_fd(stream.as_fd(), fd.as_fd()).unwrap();
+        if self.status().await.kill_switch != tp_contract::model::KillSwitch::Off {
+            let Call::Protect {
+                session: protected,
+                owner,
+                peers,
+            } = read_request_frame(&mut stream).await
+            else {
+                panic!("missing protection before commit")
+            };
+            assert_eq!(protected, *session);
+            if let Some(id) = previous {
+                assert_eq!(id, owner);
+            }
+            assert!(
+                !peers.is_empty()
+                    && peers.iter().all(|p| p.address.ip().is_loopback()
+                        && p.transport == tp_contract::model::PeerTransport::Tcp)
+            );
+            write_response_frame(&mut stream, &Reply::Ok).await;
+        }
         assert_eq!(
             read_request_frame(&mut stream).await,
             Call::CommitRoutes {
@@ -1133,4 +1162,125 @@ async fn lagged_state_subscriber_recovers_the_current_view() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(config.state_dir).unwrap();
+}
+
+impl Fixture {
+    async fn protected_connection(&mut self, session: &SessionRef) -> (UnixStream, Tunnel) {
+        let (mut helper, control) = self.prepare(session).await;
+        write_response_frame(&mut helper, &Reply::Ok).await;
+        assert_eq!(
+            self.wait_for(Stage::Connected).await.kill_switch,
+            tp_contract::model::KillSwitch::Armed
+        );
+        (helper, control)
+    }
+
+    async fn confirm_block(&self) {
+        let mut check = accept_status(&self.listener, None).await;
+        assert!(matches!(
+            read_request_frame(&mut check).await,
+            Call::CheckProtection { .. }
+        ));
+        write_response_frame(&mut check, &Reply::Protection { active: true }).await;
+    }
+
+    async fn allow_direct(&mut self, reply: Reply) {
+        let mut release = accept_status(&self.listener, None).await;
+        assert!(matches!(
+            read_request_frame(&mut release).await,
+            Call::AllowDirect { .. }
+        ));
+        write_response_frame(&mut release, &reply).await;
+    }
+}
+
+#[tokio::test]
+async fn protected_switch_crash_retry_and_explicit_release() {
+    use tp_contract::model::KillSwitch;
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start_with("protected", "localhost", true).await;
+        let old = session("old");
+        let (_helper, _child) = f.protected_connection(&old).await;
+        let request = Request::PatchSettings {
+            patch: tp_contract::model::SettingsPatch {
+                kill_switch: Some(false),
+                ..Default::default()
+            },
+        };
+        assert!(f.client.request(request).await.is_err());
+        let next = session("next");
+        let mut switching = f.switch(&f.nodes[1]).await;
+        f.release(&old).await;
+        f.confirm_block().await;
+        let (_second_helper, child) = f.protected_connection(&next).await;
+        assert!(matches!(
+            switching.next_reply().await.unwrap(),
+            Response::Status(_)
+        ));
+        drop(child);
+        f.release(&next).await;
+        f.confirm_block().await;
+        assert_eq!(
+            f.wait_for(Stage::Disconnected).await.kill_switch,
+            KillSwitch::Armed
+        );
+        let retry = Request::Connect {
+            node_id: f.nodes[1].clone(),
+            mode: RunMode::Tun,
+        };
+        f.client.request(retry).await.unwrap();
+        let recovered = session("recovered");
+        let (helper, _live) = f.protected_connection(&recovered).await;
+        drop(helper);
+        write_response_frame(&mut f.down(&recovered, true).await, &Reply::Ok).await;
+        f.confirm_block().await;
+        assert_eq!(
+            f.wait_for(Stage::Disconnected).await.kill_switch,
+            KillSwitch::Armed
+        );
+        let mut failed = f.client.submit(Request::Disconnect).await.unwrap();
+        f.allow_direct(failed_dns()).await;
+        assert!(failed.next_reply().await.is_err());
+        assert_eq!(f.status().await.kill_switch, KillSwitch::Unknown);
+        let mut released = f.client.submit(Request::Disconnect).await.unwrap();
+        f.allow_direct(Reply::Ok).await;
+        let Response::Status(view) = released.next_reply().await.unwrap() else {
+            panic!("missing release")
+        };
+        assert_eq!(view.kill_switch, KillSwitch::Enabled);
+        assert!(view.last_error.is_none());
+        assert!(!f.config.state_dir.join("kill-switch.json").exists());
+        f.finish().await;
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn protected_network_recovery_preserves_block_on_commit_failure() {
+    use tp_contract::model::KillSwitch;
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start_with("guard-recovery", "localhost", true).await;
+        let old = session("old");
+        let (_helper, _child) = f.protected_connection(&old).await;
+        assert_eq!(f.offline().await.kill_switch, KillSwitch::Armed);
+        update(&f.network, Some(ethernet()));
+        f.release(&old).await;
+        f.confirm_block().await;
+        let new = session("new");
+        let (mut commit, _child) = f.prepare(&new).await;
+        write_response_frame(&mut commit, &failed_dns()).await;
+        f.release(&new).await;
+        f.confirm_block().await;
+        assert_eq!(
+            f.wait_for(Stage::Disconnected).await.kill_switch,
+            KillSwitch::Armed
+        );
+        let mut release = f.client.submit(Request::Disconnect).await.unwrap();
+        f.allow_direct(Reply::Ok).await;
+        release.next_reply().await.unwrap();
+        f.finish().await;
+    })
+    .await
+    .unwrap()
 }

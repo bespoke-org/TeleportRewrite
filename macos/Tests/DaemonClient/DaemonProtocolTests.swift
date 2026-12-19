@@ -6,7 +6,7 @@ import Testing
 struct DaemonProtocolTests {
     @Test func requestFramesMatchTheWireProtocol() throws {
         let requests: [(DaemonRequest, UInt64, [String: Any])] = [
-            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 10]),
+            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 11]),
             (.subscribe, 2, ["op": "subscribe", "topics": ["state", "notice"]]),
             (.probeNodes(["a", "b"]), 20, ["op": "probe_nodes", "node_ids": ["a", "b"]]),
             (.cachedProbes(["a"]), 17, ["op": "cached_probes", "node_ids": ["a"]]),
@@ -17,6 +17,7 @@ struct DaemonProtocolTests {
                 .listNodes(source: .subscription("sub-2")), 4,
                 ["op": "list_nodes", "source": ["kind": "subscription", "id": "sub-2"]]
             ),
+            (.killSwitch(true), 21, ["op": "patch_settings", "patch": ["kill_switch": true]]),
             (.getSettings, 5, ["op": "get_settings"]),
             (.listSubscriptions, 10, ["op": "list_subscriptions"]),
             (.portal(.importNode("link")), 11, ["op": "import_nodes", "payload": "link"]),
@@ -184,7 +185,7 @@ struct DaemonProtocolTests {
     @Test func invalidHandshake() throws {
         for body in [
             #"{"result":"hello","protocol_version":9,"capabilities":[]}"#,
-            #"{"result":"hello","protocol_version":11,"capabilities":[]}"#,
+            #"{"result":"hello","protocol_version":12,"capabilities":[]}"#,
             #"{"result":"subscribed","topics":["log"]}"#,
         ] {
             let frame = #"{"kind":"response","id":1,"outcome":{"status":"ok","response":\#(body)}}"#

@@ -1,6 +1,6 @@
 //! Closed command set for the privileged helper.
 //!
-//! The helper knows seven operations: `Status`, `TunUp`, `TakeTunFd`, `CommitRoutes`, `TunDown`,
+//! Tunnel operations include `Status`, `TunUp`, `TakeTunFd`, `CommitRoutes`, `TunDown`,
 //! `RestoreStale` and `DiscoverPhysical`. Added on 2026-10-01, `DiscoverPhysical` reports the
 //! physical interface used by the default route without changing it. The helper has no proxy
 //! commands and accepts no arbitrary commands, paths or file writes. This implements the
@@ -33,8 +33,8 @@ pub use tp_contract::model::{SessionRef, TunUpArgs};
 use tp_contract::MAX_FRAME_BYTES;
 
 /// Helper protocol version, independent of the daemon's PROTOCOL_VERSION.
-/// Version 4 checks both default routers between DiscoverPhysical and TunUp.
-pub const HELPER_PROTOCOL_VERSION: u32 = 4;
+/// Version 5 adds session-bound kill switch operations.
+pub const HELPER_PROTOCOL_VERSION: u32 = 5;
 
 /// Requests from daemon to helper.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,10 +44,22 @@ pub enum Request {
     Status,
     TunUp {
         args: TunUpArgs,
+        owner: Option<String>,
     },
     /// The helper sends the TUN descriptor via SCM_RIGHTS after the response frame.
     TakeTunFd {
         session: SessionRef,
+    },
+    Protect {
+        session: SessionRef,
+        owner: String,
+        peers: Vec<tp_contract::model::TunnelPeer>,
+    },
+    CheckProtection {
+        owner: String,
+    },
+    AllowDirect {
+        owner: String,
     },
     CommitRoutes {
         session: SessionRef,
@@ -81,6 +93,9 @@ pub enum Response {
     /// The descriptor follows via SCM_RIGHTS. Read the entire frame before calling [`recv_fd_once`].
     TakeTunFd {
         session: SessionRef,
+    },
+    Protection {
+        active: bool,
     },
     /// Synchronous success without payload.
     Ok,
@@ -173,6 +188,7 @@ mod tests {
 
     fn tun_up() -> Request {
         Request::TunUp {
+            owner: None,
             args: TunUpArgs {
                 physical: physical(),
                 addresses: vec!["198.18.0.1/15".into()],
@@ -195,6 +211,20 @@ mod tests {
             tun_up(),
             Request::TakeTunFd {
                 session: session.clone(),
+            },
+            Request::Protect {
+                session: session.clone(),
+                owner: "example".into(),
+                peers: vec![tp_contract::model::TunnelPeer {
+                    address: "[2001:db8::1]:443".parse().unwrap(),
+                    transport: tp_contract::model::PeerTransport::Tcp,
+                }],
+            },
+            Request::CheckProtection {
+                owner: "example".into(),
+            },
+            Request::AllowDirect {
+                owner: "example".into(),
             },
             Request::CommitRoutes {
                 session: session.clone(),

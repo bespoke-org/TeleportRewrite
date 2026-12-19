@@ -18,6 +18,10 @@ struct MenuBarView: View {
             Divider()
                 .padding(.horizontal, 12)
 
+            if model.protectionWarning {
+                protectionNotice
+                Divider().padding(.horizontal, 12)
+            }
             if model.canRecoverAgent {
                 HStack {
                     Button("Check Again", action: model.retryStatus)
@@ -74,6 +78,34 @@ struct MenuBarView: View {
         }
     }
 
+    private var protectionNotice: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(
+                model.protectionUnconfirmed
+                    ? "Teleport can’t verify whether direct traffic is blocked."
+                    : status.isRecoveringVPN
+                        ? "The kill switch is blocking direct traffic while Teleport reconnects."
+                        : "The kill switch is blocking direct traffic until the VPN connects."
+            )
+            .fixedSize(horizontal: false, vertical: true)
+            if status.isAvailable {
+                HStack {
+                    if status.stage == .disconnected {
+                        Button("Retry Connection", action: model.retryProtectedConnection)
+                            .disabled(model.powerAction == nil)
+                    }
+                    Button("Allow Direct Traffic", action: model.allowDirectTraffic)
+                        .disabled(!model.canReleaseProtection)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
     private var header: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
@@ -90,9 +122,13 @@ struct MenuBarView: View {
                 }
             }
             Spacer(minLength: 0)
-            powerButton
-                .accessibilityIdentifier("connectionPower")
-                .disabled(model.powerAction == nil)
+            if model.protectionWarning {
+                Image(nsImage: MenuBarIcon.blocked).accessibilityHidden(true)
+            } else {
+                powerButton
+                    .accessibilityIdentifier("connectionPower")
+                    .disabled(model.powerAction == nil)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.top, 2)

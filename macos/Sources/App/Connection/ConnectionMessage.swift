@@ -50,6 +50,11 @@ enum ConnectionMessage: Equatable {
                 return .helperUnavailable
             }
         }
+        if failure?.isProtectionFailure == true {
+            return .text(
+                "Teleport couldn’t verify the kill switch. Check your firewall settings or choose another portal."
+            )
+        }
         if failure?.isRouteConflict == true {
             switch change {
             case .connect, .switchTo, nil:
@@ -107,6 +112,8 @@ extension ConnectionModel {
     }
 
     var statusTitle: String {
+        if protectionUnconfirmed { return "Kill switch unconfirmed" }
+        if blocking { return "Internet blocked" }
         if awaitingBackgroundApproval { return "Permission needed" }
         if case .failed = services.agentState {
             return services.canRetryRegistration

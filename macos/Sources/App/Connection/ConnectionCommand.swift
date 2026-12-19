@@ -48,7 +48,9 @@ extension ConnectionChange {
         case .switchTo(let id):
             status.connectedVPNNodeID == id
                 || (status.isRecoveringVPN && status.snapshot?.nodeID == id)
-        case .disconnect: status.stage == .disconnected
+        case .disconnect:
+            status.stage == .disconnected && status.snapshot?.killSwitch != .armed
+                && status.snapshot?.killSwitch != .unknown
         case .save: false  // Confirmed by the settings reply.
         }
     }

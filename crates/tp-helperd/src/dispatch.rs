@@ -108,7 +108,11 @@ fn dispatch_with(
             version: HELPER_PROTOCOL_VERSION,
             active_session: state.lock()?.as_ref().map(|s| s.session.clone()),
         })),
-        Request::TunUp { args } => {
+        Request::TunUp { args, owner } => {
+            #[cfg(target_os = "macos")]
+            network::guard::check_owner(owner.as_deref())?;
+            #[cfg(not(target_os = "macos"))]
+            let _ = owner;
             if state.lock()?.is_some() {
                 return Err(conflict("a TUN session is already active"));
             }
@@ -136,6 +140,31 @@ fn dispatch_with(
                 response: Response::TakeTunFd { session },
                 fd: Some(Arc::clone(&current.fd)),
             })
+        }
+        Request::Protect {
+            session,
+            owner,
+            peers,
+        } => {
+            if !state
+                .lock()?
+                .as_ref()
+                .is_some_and(|s| s.session == session && s.claimed)
+            {
+                return Err(conflict("Kill switch requires a claimed tunnel"));
+            }
+            network::guard::protect(&owner, &session.interface, &peers)?;
+            Ok(Outcome::reply(Response::Ok))
+        }
+        Request::CheckProtection { owner } => Ok(Outcome::reply(Response::Protection {
+            active: network::guard::check(&owner, false)?,
+        })),
+        Request::AllowDirect { owner } => {
+            if state.lock()?.is_some() {
+                return Err(conflict("Disconnect before releasing the kill switch"));
+            }
+            network::guard::check(&owner, true)?;
+            Ok(Outcome::reply(Response::Ok))
         }
         Request::CommitRoutes { session } => {
             let claimed = state

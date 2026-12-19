@@ -250,6 +250,13 @@ fn tun_down_in(session: &SessionRef, dir: &Path) -> Result<bool, ErrorBody> {
     else {
         return Ok(false);
     };
+    if dir == Path::new(DEFAULT_STATE_DIR) {
+        // A failed PF update must not strand routes and DNS or prevent explicit release.
+        // The daemon asks the helper to verify the remaining block after teardown.
+        if let Err(error) = crate::guard::block_if_owned() {
+            eprintln!("Could not restrict the kill switch during cleanup: {error}");
+        }
+    }
     rollback(snap, dir)?;
     Ok(true)
 }

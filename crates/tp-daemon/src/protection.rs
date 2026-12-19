@@ -1,0 +1,198 @@
+//! Separate from tun-session.json because a protected switch spans two tunnels.
+//! Write ownership before sending a cancellable request. A lost reply is not proof
+//! that the filter was installed or removed.
+
+use crate::{helper::HelperClient, storage};
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tp_contract::error::{conflict, internal, ErrorBody};
+use tp_contract::model::KillSwitch;
+use tp_helperproto::{Request, Response, SessionRef};
+
+pub(crate) type Pins = BTreeMap<String, Vec<IpAddr>>;
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Record {
+    owner: String,
+    pins: Pins,
+}
+
+#[derive(Default)]
+pub(super) struct Protection {
+    pub state: KillSwitch,
+    file: PathBuf,
+    record: Record,
+}
+
+impl Protection {
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.state = if enabled {
+            KillSwitch::Enabled
+        } else {
+            KillSwitch::Off
+        };
+    }
+
+    pub async fn restore(
+        &mut self,
+        dir: &Path,
+        socket: &Path,
+        enabled: bool,
+    ) -> Result<(), ErrorBody> {
+        self.file = dir.join("kill-switch.json");
+        self.set_enabled(enabled);
+        match std::fs::read(&self.file) {
+            Ok(bytes) => {
+                self.record = serde_json::from_slice(&bytes)
+                    .map_err(|_| internal("Invalid kill switch record"))?;
+                self.state = KillSwitch::Unknown;
+                self.reconcile(socket).await;
+                if !self.state.protected() {
+                    self.set_enabled(enabled);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(storage::file_error(&self.file, e)),
+        }
+        Ok(())
+    }
+
+    pub fn owner(&self) -> Option<String> {
+        self.state.protected().then(|| self.record.owner.clone())
+    }
+
+    pub fn pins(&self) -> Option<&Pins> {
+        self.state.protected().then_some(&self.record.pins)
+    }
+
+    pub fn remember_switch(&mut self, pins: Pins) {
+        self.record.pins.extend(pins);
+    }
+
+    pub async fn arm(
+        &mut self,
+        helper: &mut HelperClient,
+        session: &SessionRef,
+        peers: Vec<tp_contract::model::TunnelPeer>,
+        pins: Pins,
+    ) -> Result<(), ErrorBody> {
+        if self.record.owner.is_empty() {
+            self.record.owner = uuid::Uuid::new_v4().to_string();
+        }
+        self.record.pins = pins;
+        storage::write_json(&self.file, &self.record)?;
+        self.state = KillSwitch::Unknown;
+        let request = Request::Protect {
+            session: session.clone(),
+            owner: self.record.owner.clone(),
+            peers,
+        };
+        match tokio::time::timeout(Duration::from_secs(10), helper.exchange(request))
+            .await
+            .map_err(|_| conflict("Kill switch setup timed out"))??
+        {
+            Response::Ok => {
+                self.state = KillSwitch::Armed;
+                Ok(())
+            }
+            _ => Err(internal("Unexpected kill switch reply")),
+        }
+    }
+
+    async fn request(&self, socket: &Path, request: Request) -> Result<Response, ErrorBody> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut helper, _) = HelperClient::connect(socket).await?;
+            helper.exchange(request).await
+        })
+        .await
+        .map_err(|_| conflict("Kill switch helper timed out"))?
+    }
+
+    pub async fn reconcile(&mut self, socket: &Path) {
+        let request = Request::CheckProtection {
+            owner: self.record.owner.clone(),
+        };
+        self.state = match self.request(socket, request).await {
+            Ok(Response::Protection { active: true }) => KillSwitch::Armed,
+            Ok(Response::Protection { active: false }) if self.clear().is_ok() => {
+                KillSwitch::Enabled
+            }
+            _ => KillSwitch::Unknown,
+        };
+    }
+
+    pub async fn release(&mut self, socket: &Path) -> Result<(), ErrorBody> {
+        let request = Request::AllowDirect {
+            owner: self.record.owner.clone(),
+        };
+        self.state = KillSwitch::Unknown;
+        match self.request(socket, request).await? {
+            Response::Ok => self.clear(),
+            _ => Err(internal("Unexpected kill switch release reply")),
+        }
+    }
+
+    fn clear(&mut self) -> Result<(), ErrorBody> {
+        std::fs::remove_file(&self.file).map_err(|e| storage::file_error(&self.file, e))?;
+        self.record = Record::default();
+        self.state = KillSwitch::Enabled;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helper::tests::{
+        accept_status, daemon_config, read_request_frame, write_response_frame,
+    };
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn restart_checks_the_owner_and_never_assumes_a_saved_file_means_blocked() {
+        let config = daemon_config("ks-restart");
+        let dir = &config.state_dir;
+        let file = dir.join("kill-switch.json");
+        let socket = dir.join("h");
+        let mut record = Record {
+            owner: uuid::Uuid::new_v4().to_string(),
+            ..Default::default()
+        };
+        record
+            .pins
+            .insert("portal.test".into(), vec!["192.0.2.1".parse().unwrap()]);
+        storage::write_json(&file, &record).unwrap();
+        let mut guard = Protection::default();
+        guard.restore(dir, &socket, true).await.unwrap();
+        assert_eq!(guard.state, KillSwitch::Unknown);
+        assert!(file.exists());
+        let listener = UnixListener::bind(&socket).unwrap();
+        for active in [true, false] {
+            let helper = async {
+                let mut stream = accept_status(&listener, None).await;
+                assert_eq!(
+                    read_request_frame(&mut stream).await,
+                    Request::CheckProtection {
+                        owner: record.owner.clone()
+                    }
+                );
+                write_response_frame(&mut stream, &Response::Protection { active }).await;
+            };
+            let (restore, ()) = tokio::join!(guard.restore(dir, &socket, true), helper);
+            restore.unwrap();
+            assert_eq!(
+                guard.state,
+                if active {
+                    KillSwitch::Armed
+                } else {
+                    KillSwitch::Enabled
+                }
+            );
+            assert_eq!(guard.pins(), active.then_some(&record.pins));
+            assert_eq!(file.exists(), active);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
