@@ -112,7 +112,7 @@ If the daemon becomes unavailable, **Check Again** in the Teleport menu reopens 
 
 ## Kill switch
 
-The experimental kill switch is off by default. Disconnect before changing **Settings → General → Kill Switch**. The preference applies to the next VPN session, including connections started from the CLI. Merely enabling it leaves ordinary internet access available. Quitting the menu leaves the session running.
+The kill switch is off by default. Disconnect before changing **Settings → General → Kill Switch**. The preference applies to the next VPN session, including connections started from the CLI. Merely enabling it leaves ordinary internet access available. Quitting the menu leaves the session running.
 
 A crossed-out portal in the menu bar means the kill switch needs attention. **Internet blocked** means Teleport is blocking direct traffic during a switch, outage or failed startup after protection was armed. Network recovery still runs automatically. After a failure choose **Retry Connection** or run `tp connect`. **Kill switch unconfirmed** means Teleport cannot verify enforcement. Do not rely on protection in this state.
 
@@ -120,7 +120,7 @@ Choose **Allow Direct Traffic** or run `tp disconnect` to stop recovery and rele
 
 ### Enforcement and limitations
 
-The root helper uses its own PF anchor under the default macOS wildcard and holds one enable reference. It rejects pre-existing PF states because established flows can bypass new filter rules. It never resets the global state table. Custom firewalls and other VPNs may prevent setup. [Apple considers PF an implementation detail](https://developer.apple.com/documentation/technotes/tn3165-packet-filter-is-not-api). External changes to PF can invalidate protection between checks. Live macOS traffic verification is pending.
+The root helper uses its own PF anchor under the default macOS wildcard and holds one enable reference. It rejects pre-existing PF states because established flows can bypass new filter rules. It never resets the global state table. Custom firewalls and other VPNs may prevent setup. [Apple considers PF an implementation detail](https://developer.apple.com/documentation/technotes/tn3165-packet-filter-is-not-api). External changes to PF can invalidate protection between checks. Live testing so far covers macOS 27.3 with the built-in firewall and a separate PF rule. Compatibility with third-party firewalls remains unverified.
 
 The helper permits loopback, DHCP, IPv6 neighbor discovery, the current tunnel and the portal addresses, ports and transports needed by Xray. PF matches these endpoints system-wide. Other apps can reach the same endpoint, including a shared host on port 443. Local network access and unrelated direct latency checks can fail. A peer on port 53 is unsupported.
 
