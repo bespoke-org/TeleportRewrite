@@ -94,9 +94,7 @@ async fn tab_reads_only_the_requested_catalog_and_never_uses_saved_links() {
     ];
     for &(args, requests, expected) in cases {
         let daemon = async {
-            let mut conn = fixture
-                .handshake(vec![Capability::Subscriptions], None)
-                .await;
+            let mut conn = fixture.handshake(vec![Capability::Subscriptions]).await;
             for (request, response) in requests {
                 reply(&mut conn, request.clone(), response.clone()).await;
             }

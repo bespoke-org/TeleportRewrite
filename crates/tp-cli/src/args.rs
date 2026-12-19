@@ -31,6 +31,36 @@ pub struct Cli {
     pub command: CliCommand,
 }
 
+impl Cli {
+    pub fn parse_or_exit() -> Self {
+        Self::try_parse().unwrap_or_else(|error| {
+            // Clap can echo a misplaced link or configuration in both errors and suggestions.
+            if error.use_stderr()
+                && std::env::args_os()
+                    .skip(1)
+                    .any(|arg| is_sensitive(&arg.to_string_lossy()))
+            {
+                eprintln!("Invalid arguments. See 'tp --help'.");
+                eprintln!("Use 'tp portal add -' or 'tp subscription add -' to read from stdin.");
+                std::process::exit(error.exit_code());
+            }
+            error.exit()
+        })
+    }
+}
+
+pub(super) fn is_sensitive(text: &str) -> bool {
+    text.contains("://") || text.contains(['\n', '\r'])
+}
+
+// IDs are sent directly to the daemon and can appear in probe events.
+fn parse_id(text: &str) -> Result<String, &'static str> {
+    if is_sensitive(text) {
+        return Err("Expected an ID");
+    }
+    Ok(text.into())
+}
+
 #[derive(clap::Args, Debug)]
 pub struct Options {
     /// Daemon socket (required outside macOS).
@@ -71,7 +101,7 @@ pub enum CliCommand {
         #[arg(conflicts_with = "id", add = Live::Portal)]
         portal: Option<String>,
         /// Select by ID when names repeat.
-        #[arg(long, add = Live::PortalId)]
+        #[arg(long, value_parser = parse_id, add = Live::PortalId)]
         id: Option<String>,
     },
     /// Switch the active VPN to another portal.
@@ -83,7 +113,7 @@ pub enum CliCommand {
         #[arg(required_unless_present = "id", conflicts_with = "id", add = Live::Portal)]
         portal: Option<String>,
         /// Select by ID when names repeat.
-        #[arg(long, add = Live::PortalId)]
+        #[arg(long, value_parser = parse_id, add = Live::PortalId)]
         id: Option<String>,
     },
     /// Disconnect the VPN and stop automatic reconnection.
@@ -142,7 +172,7 @@ pub enum PortalCommand {
         #[arg(required_unless_present = "id", conflicts_with = "id", add = Live::Portal)]
         portal: Option<String>,
         /// Select by ID only.
-        #[arg(long, add = Live::PortalId)]
+        #[arg(long, value_parser = parse_id, add = Live::PortalId)]
         id: Option<String>,
     },
     /// Add standalone portals from links or a configuration.
@@ -165,13 +195,13 @@ pub enum PortalCommand {
         #[arg(conflicts_with = "ids", value_name = "PORTAL", add = Live::Portal)]
         portals: Vec<String>,
         /// Use only portal IDs.
-        #[arg(long = "id", value_name = "ID", num_args = 1.., add = Live::PortalId)]
+        #[arg(long = "id", value_name = "ID", num_args = 1.., value_parser = parse_id, add = Live::PortalId)]
         ids: Vec<String>,
     },
     /// Delete one standalone portal by ID.
     Delete {
         /// Standalone portal ID from tp portal list --verbose.
-        #[arg(add = Live::StandaloneId)]
+        #[arg(value_parser = parse_id, add = Live::StandaloneId)]
         id: String,
     },
 }
@@ -204,7 +234,7 @@ pub struct SubscriptionTarget {
     #[arg(required_unless_present = "id", conflicts_with = "id", add = Live::Subscription)]
     pub(crate) subscription: Option<String>,
     /// Select by ID only.
-    #[arg(long, add = Live::SubscriptionId)]
+    #[arg(long, value_parser = parse_id, add = Live::SubscriptionId)]
     pub(crate) id: Option<String>,
 }
 
@@ -246,7 +276,7 @@ pub enum SettingsCommand {
         #[arg(long, conflicts_with = "selected_node", add = Live::Portal)]
         portal: Option<String>,
         /// Save a portal by ID only, from tp portal list --verbose.
-        #[arg(long, value_name = "ID", add = Live::PortalId)]
+        #[arg(long, value_name = "ID", value_parser = parse_id, add = Live::PortalId)]
         selected_node: Option<String>,
         /// Base address for local listeners, e.g. 127.0.0.1:1080.
         #[arg(long, value_name = "IP:PORT")]

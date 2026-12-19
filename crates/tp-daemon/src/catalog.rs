@@ -12,10 +12,10 @@ use tp_contract::model::{timestamp_ms, LogLevel, NodeId, NoticeSeverity, Subscri
 use tp_contract::protocol::PortalTarget;
 use tp_subs::ParsedNode;
 
-pub(super) async fn load(config: &DaemonConfig) -> Catalog {
+pub(super) async fn load(config: &DaemonConfig) -> (Catalog, Option<&'static str>) {
     let mut catalog = Catalog::default();
     let mut subscriptions = load_at_startup(&config.subscriptions_path()).await;
-    load_subscription(config, &mut subscriptions).await;
+    let warning = load_subscription(config, &mut subscriptions).await;
     for record in subscriptions {
         catalog.add_subscription(record);
     }
@@ -23,7 +23,7 @@ pub(super) async fn load(config: &DaemonConfig) -> Catalog {
     if !manual.is_empty() {
         catalog.set_manual(manual);
     }
-    catalog
+    (catalog, warning)
 }
 
 // Keep other sources usable. Before adding to an empty list we retry the read under its lock.
@@ -248,7 +248,10 @@ impl Shared {
 /// Read the local subscription file into the catalog.
 /// On startup replace the previous local record with the current file, respecting edits and
 /// deletion. A malformed local file must not block startup or replace other subscriptions.
-async fn load_subscription(config: &DaemonConfig, subscriptions: &mut Vec<SubscriptionRecord>) {
+async fn load_subscription(
+    config: &DaemonConfig,
+    subscriptions: &mut Vec<SubscriptionRecord>,
+) -> Option<&'static str> {
     subscriptions.retain(|record| record.id != "local");
     let path = &config.subscription_file;
     let mut record = SubscriptionRecord {
@@ -256,11 +259,10 @@ async fn load_subscription(config: &DaemonConfig, subscriptions: &mut Vec<Subscr
         url: path.display().to_string(),
         ..Default::default()
     };
-    match tokio::fs::read(path).await {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-        Err(err) => {
-            tracing::error!(%err, "Could not read the local subscription file");
-        }
+    // Keep file contents, parser diagnostics and paths out of the shared log.
+    let warning = match tokio::fs::read(path).await {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => Some("Could not read the local subscription file. Check its permissions."),
         Ok(body) => match tp_subs::parse(&body) {
             Ok(parsed) => {
                 record.fetched_at_ms = file_mtime_ms(path);
@@ -270,13 +272,13 @@ async fn load_subscription(config: &DaemonConfig, subscriptions: &mut Vec<Subscr
                 record.announcement = parsed.announcement;
                 record.usage = parsed.usage;
                 record.nodes = parsed.nodes;
+                None
             }
-            Err(error) => {
-                tracing::error!(code = %error.code, "Could not parse the local subscription file")
-            }
+            Err(_) => Some("Could not parse the local subscription file. Check its format."),
         },
-    }
+    };
     subscriptions.push(record);
+    warning
 }
 
 fn file_mtime_ms(path: &Path) -> Option<u64> {

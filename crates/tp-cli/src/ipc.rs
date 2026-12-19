@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use tokio::sync::broadcast;
 #[cfg(target_os = "macos")]
 use tp_contract::error::ErrorCode;
-use tp_contract::error::{internal, unsupported, ErrorBody};
+use tp_contract::error::{internal, ErrorBody};
 use tp_contract::model::{Capability, ConnectionView, Topic};
 use tp_contract::protocol::{Event, Request, Response};
 use tp_ipc::Client;
@@ -32,50 +32,51 @@ pub(super) async fn submit(
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(super) async fn connect_managed(
-    socket: std::io::Result<PathBuf>,
-    topics: &[Topic],
-) -> Result<Client, ErrorBody> {
-    const HINT: &str = "Open Teleport or specify a daemon with --socket <path>.";
-    let path = socket.map_err(|e| ErrorBody::new(ErrorCode::Io, format!("{e}. {HINT}")))?;
-    Client::connect_with_topics(&path, CLIENT_VERSION, topics)
-        .await
-        .map_err(|mut error| {
+pub(super) enum Handshake<'a> {
+    Standard(&'a [Topic]),
+    Diagnostics,
+}
+
+impl Handshake<'_> {
+    async fn open(self, path: &Path) -> Result<Client, ErrorBody> {
+        match self {
+            Self::Standard(topics) => {
+                Client::connect_with_topics(path, CLIENT_VERSION, topics).await
+            }
+            Self::Diagnostics => Client::connect_for_diagnostics(path, CLIENT_VERSION).await,
+        }
+    }
+
+    pub(super) async fn connect(self, socket: Option<&Path>) -> Result<Client, ErrorBody> {
+        match socket {
+            Some(path) if crate::args::is_sensitive(&path.to_string_lossy()) => Err(
+                tp_contract::error::bad_request("Expected a local socket path"),
+            ),
+            Some(path) => self.open(path).await,
+            #[cfg(target_os = "macos")]
+            None => self.connect_managed(tp_ipc::service_socket()).await,
+            #[cfg(not(target_os = "macos"))]
+            None => Err(tp_contract::error::bad_request(
+                "--socket <path> is required",
+            )),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) async fn connect_managed(
+        self,
+        socket: std::io::Result<PathBuf>,
+    ) -> Result<Client, ErrorBody> {
+        const HINT: &str = "Open Teleport or specify a daemon with --socket <path>.";
+        let path = socket.map_err(|e| ErrorBody::new(ErrorCode::Io, format!("{e}. {HINT}")))?;
+        self.open(&path).await.map_err(|mut error| {
             if error.code == ErrorCode::Io {
                 error.message.push_str(". ");
                 error.message.push_str(HINT);
             }
             error
         })
-}
-
-pub(super) async fn connect(
-    socket: Option<&Path>,
-    required: Option<Capability>,
-    topics: &[Topic],
-) -> Result<Client, ErrorBody> {
-    let client = match socket {
-        Some(path) => Client::connect_with_topics(path, CLIENT_VERSION, topics).await?,
-        #[cfg(target_os = "macos")]
-        None => connect_managed(tp_ipc::service_socket(), topics).await?,
-        #[cfg(not(target_os = "macos"))]
-        None => {
-            return Err(tp_contract::error::bad_request(
-                "--socket <path> is required",
-            ))
-        }
-    };
-    let Some(required) = required else {
-        return Ok(client);
-    };
-    if !client.supports(required) {
-        return Err(unsupported(format!(
-            "The daemon does not support {}",
-            capability_str(required)
-        )));
     }
-    Ok(client)
 }
 
 /// Accept only synchronous `Ok`. An `Accepted` response requires a later event.

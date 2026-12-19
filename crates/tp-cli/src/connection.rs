@@ -91,7 +91,7 @@ pub(super) async fn start(
         Action::Switch => Request::SwitchNode { node_id },
     };
     let view = change_connection(&client, request, opts.timeout_ms).await?;
-    print_view(&client, &view, nodes, opts.json, opts.verbose).await?;
+    print_view(&client, &view, nodes, opts).await?;
 
     client.close().await;
     Ok(())
@@ -109,7 +109,7 @@ pub(super) async fn disconnect(opts: &Options) -> Result<(), ErrorBody> {
         }
     } else {
         let view = change_connection(&client, Request::Disconnect, opts.timeout_ms).await?;
-        print_view(&client, &view, Vec::new(), opts.json, opts.verbose).await?;
+        print_view(&client, &view, Vec::new(), opts).await?;
     }
 
     client.close().await;
@@ -200,16 +200,15 @@ async fn print_view(
     client: &Client,
     view: &ConnectionView,
     mut nodes: Vec<NodeView>,
-    json: bool,
-    verbose: bool,
+    opts: &Options,
 ) -> Result<(), ErrorBody> {
-    if json {
+    if opts.json {
         return print_json(view);
     }
     // A catalog too large for IPC closes the socket. Optional labels must wait until the action finishes.
     if nodes.is_empty() && view.node_id.is_some() {
-        nodes = portals::labels_after_action(client).await;
+        nodes = portals::best_effort_labels(client).await;
     }
-    print!("{}", output::confirmation(view, &nodes, verbose));
+    print!("{}", output::confirmation(view, &nodes, opts.verbose));
     Ok(())
 }

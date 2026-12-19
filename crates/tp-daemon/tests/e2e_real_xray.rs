@@ -1847,6 +1847,25 @@ async fn remote_subscription_failure_never_leaks_the_url() {
 }
 
 #[tokio::test]
+async fn malformed_local_file_warns_without_logging_its_contents() {
+    let harness = ControlHarness::start("bad-local", Some("{test-secret")).await;
+    let Response::Logs { logs } = harness
+        .client
+        .request(Request::TailLogs { lines: 50 })
+        .await
+        .unwrap()
+    else {
+        panic!("expected logs")
+    };
+    assert!(logs.iter().any(
+        |line| line.level == LogLevel::Warn && line.message.contains("local subscription file")
+    ));
+    assert!(!logs.iter().any(|line| line.message.contains("test-secret")));
+    assert!(list_nodes(&harness.client).await.is_empty());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn legacy_subscription_errors_are_ignored_and_dropped_on_save() {
     let dir = temp_dir("subs-legacy-error");
     let path = dir.join("subscriptions.json");

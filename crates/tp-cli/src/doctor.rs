@@ -3,9 +3,11 @@ use std::time::Duration;
 use serde::Serialize;
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::{DaemonHello, Stage};
-use tp_ipc::Client;
 
-use crate::{ipc::status, output, portals, print_json, Options, CLIENT_VERSION};
+use crate::{
+    ipc::{status, Handshake},
+    output, portals, print_json, Options,
+};
 
 #[derive(Serialize)]
 struct Report<'a> {
@@ -70,30 +72,10 @@ impl<'a> Report<'a> {
 }
 
 pub(super) async fn run(opts: &Options) -> Result<i32, ErrorBody> {
-    let path = match &opts.socket {
-        Some(path) => path.clone(),
-        #[cfg(target_os = "macos")]
-        None => {
-            tp_ipc::service_socket().map_err(|e| ErrorBody::new(ErrorCode::Io, e.to_string()))?
-        }
-        #[cfg(not(target_os = "macos"))]
-        None => {
-            return Err(tp_contract::error::bad_request(
-                "--socket <path> is required",
-            ))
-        }
-    };
     let check = async {
-        let client = Client::connect_for_diagnostics(&path, CLIENT_VERSION)
-            .await
-            .map_err(|mut error| {
-                if opts.socket.is_none() && error.code == ErrorCode::Io {
-                    error
-                        .message
-                        .push_str(". Open Teleport to start the daemon.");
-                }
-                error
-            })?;
+        let client = Handshake::Diagnostics
+            .connect(opts.socket.as_deref())
+            .await?;
         let stage = status(&client).await?.stage;
         let count = match &client.hello().diagnostics {
             Some(info) => info.portal_count,

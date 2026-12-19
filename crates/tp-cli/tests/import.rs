@@ -1,26 +1,52 @@
 use std::process::Command;
 
-#[test]
-fn inline_yaml_is_a_payload_and_never_part_of_a_usage_error() {
-    let yaml = "---\nproxies: []\n# test-secret";
-    let add = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_tp"))
-            .args(["--socket", "/invalid/socket", "portal", "add"])
-            .args(args)
-            .output()
-            .unwrap()
-    };
+fn run(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_tp"))
+        .args(["--socket", "/invalid/socket"])
+        .args(args)
+        .output()
+        .unwrap()
+}
 
-    let result = add(&["--json", yaml]);
+const YAML: &str = "---\nproxies: []\n# test-secret";
+
+#[test]
+fn inline_yaml_is_a_payload() {
+    let result = run(&["portal", "add", "--json", YAML]);
     assert_eq!(result.status.code(), Some(1));
     let error: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
     assert_eq!(error["code"], "io");
     assert!(!String::from_utf8_lossy(&result.stderr).contains("test-secret"));
-    assert!(add(&["--help"]).status.success());
+    assert!(run(&["portal", "add", "--help"]).status.success());
+}
 
-    for extra in [yaml, "vless://test-secret@example.invalid"] {
-        let rejected = add(&["-", extra]);
+#[test]
+fn misplaced_links_and_configs_stay_out_of_diagnostics() {
+    let url = "https://example.invalid/test-secret";
+    for args in [
+        &["portal", "add", "-", YAML][..],
+        &["portal", "add", "-", "vless://test-secret@example.invalid"],
+        &["subscription", url],
+        &["portal", "test", "--id", url],
+        &["subscription", "add", "--timeout-ms", url],
+        &[
+            "portal",
+            "add",
+            "--help=vless://test-secret@example.invalid",
+        ],
+    ] {
+        let rejected = run(args);
         assert_eq!(rejected.status.code(), Some(2));
-        assert!(!String::from_utf8_lossy(&rejected.stderr).contains("test-secret"));
+        let error = String::from_utf8_lossy(&rejected.stderr);
+        assert!(error.contains("--help") && !error.contains("test-secret"));
     }
+    let rejected = Command::new(env!("CARGO_BIN_EXE_tp"))
+        .args(["--socket", url, "--json", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("test-secret"));
+    let rejected = run(&["settings", "set", "--json", "--log-level", url]);
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("test-secret"));
 }

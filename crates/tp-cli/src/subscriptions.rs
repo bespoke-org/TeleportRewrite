@@ -147,10 +147,11 @@ fn select<'a>(
             item.id.as_str() == value || (!explicit && output::subscription_name(item) == *value)
         })
         .collect();
+    let label = output::diagnostic_label(value);
     let item = match matches.as_slice() {
         [] => {
             return Err(not_found(format!(
-                "No subscription matches {value:?}. See `tp subscription list -v`."
+                "No subscription matches {label:?}. See `tp subscription list -v`."
             )))
         }
         [item] => *item,
@@ -162,7 +163,7 @@ fn select<'a>(
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(conflict(format!(
-                "Multiple subscriptions match {value:?}. Choose one with --id ({ids})."
+                "Multiple subscriptions match {label:?}. Choose one with --id ({ids})."
             )));
         }
     };
@@ -241,6 +242,11 @@ mod tests {
             select(&items, &name("personal")).unwrap_err().code,
             ErrorCode::NotFound
         );
+        let url = name("https://example.invalid/test-secret");
+        assert!(!select(&items, &url)
+            .unwrap_err()
+            .message
+            .contains("test-secret"));
         for value in ["a", "Personal"] {
             let error = select(&items, &name(value)).unwrap_err();
             assert_eq!(error.code, ErrorCode::Conflict);

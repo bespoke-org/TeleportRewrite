@@ -1,7 +1,7 @@
 use super::*;
 use crate::ipc::capability_str;
 #[cfg(target_os = "macos")]
-use crate::ipc::connect_managed;
+use crate::ipc::Handshake;
 use tp_contract::model::ConnectionView;
 
 #[cfg(target_os = "macos")]
@@ -26,7 +26,11 @@ async fn managed_socket_errors_explain_how_to_recover() {
         Err(std::io::Error::other("directory unavailable")),
         Ok(std::env::temp_dir().join(format!("tp-cli-missing-{}.sock", std::process::id()))),
     ] {
-        let error = connect_managed(socket, &[]).await.err().unwrap();
+        let error = Handshake::Standard(&[])
+            .connect_managed(socket)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(error.code, ErrorCode::Io);
         assert!(error.message.contains("Open Teleport"));
         assert!(error.message.contains("--socket"));
@@ -34,26 +38,33 @@ async fn managed_socket_errors_explain_how_to_recover() {
 }
 
 #[tokio::test]
-async fn doctor_requests_only_diagnostics_and_status_and_reports_component_failures() {
+async fn doctor_checks_components_and_only_lists_nodes_for_older_daemons() {
     let fixture = TestDaemon::new("doctor").await;
-    for (xray_available, helper_available, code) in [
-        (true, None, 0),
-        (true, Some(false), 1),
-        (false, Some(true), 1),
+    let diagnostics = |xray_available, helper_available| {
+        Some(DaemonDiagnostics {
+            portal_count: 50_000,
+            xray_available,
+            helper_available,
+        })
+    };
+    for (info, code) in [
+        (diagnostics(true, None), 0),
+        (diagnostics(true, Some(false)), 1),
+        (diagnostics(false, Some(true)), 1),
+        (None, 0),
     ] {
         let daemon = async {
-            let diagnostics = DaemonDiagnostics {
-                portal_count: 50_000,
-                xray_available,
-                helper_available,
-            };
-            let mut conn = fixture.handshake(vec![], Some(diagnostics)).await;
+            let legacy = info.is_none();
+            let mut conn = fixture.hello(vec![], true, info).await;
             reply(
                 &mut conn,
                 Request::Status,
                 Response::Status(ConnectionView::default()),
             )
             .await;
+            if legacy {
+                reply_nodes(&mut conn, vec![]).await;
+            }
             assert!(conn.next_frame().await.is_err());
         };
         let cli = fixture.cli(&["doctor", "--json"]);
@@ -79,7 +90,7 @@ async fn unsupported_commands_stop_after_handshake_and_exit_with_two() {
     for args in commands {
         let cli = fixture.cli(args);
         let handshake = async {
-            let mut conn = fixture.handshake(vec![], None).await;
+            let mut conn = fixture.handshake(vec![]).await;
             match *args {
                 ["connect" | "switch", ..] => {
                     subscribe(&mut conn, &[Topic::State, Topic::Notice]).await

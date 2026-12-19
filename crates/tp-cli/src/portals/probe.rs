@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use tokio::sync::broadcast;
@@ -6,7 +7,7 @@ use tp_contract::model::{NodeId, ProbeResult};
 use tp_contract::protocol::{Event, Request};
 use tp_ipc::Client;
 
-use super::{labels_after_action, list, resolve};
+use super::{best_effort_labels, list, resolve};
 use crate::{ipc::submit, output, print_json, Options};
 
 pub(super) async fn run(
@@ -24,22 +25,15 @@ pub(super) async fn run(
     for portal in portals {
         node_ids.push(resolve(&nodes, &portal, "--id")?);
     }
-    let mut seen = std::collections::HashSet::new();
-    node_ids.retain(|id| seen.insert(id.clone()));
-    let events = submit(
-        client,
-        Request::ProbeNodes {
-            node_ids: node_ids.clone(),
-        },
-        "portal test",
-    )
-    .await?;
-    let results = wait_for_probes(events, opts.timeout_ms, node_ids).await?;
+    let mut pending = HashSet::new();
+    node_ids.retain(|id| pending.insert(id.clone()));
+    let events = submit(client, Request::ProbeNodes { node_ids }, "portal test").await?;
+    let results = wait_for_probes(events, opts.timeout_ms, pending).await?;
     if opts.json {
         print_json(&results)?;
     } else {
         if nodes.is_empty() {
-            nodes = labels_after_action(client).await;
+            nodes = best_effort_labels(client).await;
         }
         print!(
             "{}",
@@ -54,16 +48,15 @@ pub(super) async fn run(
 async fn wait_for_probes(
     mut events: broadcast::Receiver<Event>,
     timeout_ms: u64,
-    mut pending: Vec<NodeId>,
+    mut pending: HashSet<NodeId>,
 ) -> Result<Vec<ProbeResult>, ErrorBody> {
     let expected = pending.len();
     let waiting = async {
         let mut results = Vec::with_capacity(expected);
-        while results.len() < expected {
+        while !pending.is_empty() {
             match events.recv().await {
                 Ok(Event::Probe { result }) => {
-                    if let Some(index) = pending.iter().position(|id| id == &result.node_id) {
-                        pending.swap_remove(index);
+                    if pending.remove(&result.node_id) {
                         results.push(result);
                     }
                 }
@@ -110,7 +103,7 @@ mod tests {
             })
             .unwrap();
         }
-        let results = wait_for_probes(rx, 100, vec![NodeId::new("a"), NodeId::new("b")])
+        let results = wait_for_probes(rx, 100, HashSet::from([NodeId::new("a"), NodeId::new("b")]))
             .await
             .unwrap();
         assert_eq!(results[0].node_id.as_str(), "b");

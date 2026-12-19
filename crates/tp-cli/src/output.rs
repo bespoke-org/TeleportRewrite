@@ -52,6 +52,14 @@ fn bytes(count: u64) -> String {
     format!("{value:.2} {unit}")
 }
 
+pub(super) fn diagnostic_label(value: &str) -> &str {
+    if crate::args::is_sensitive(value) {
+        "<redacted>"
+    } else {
+        value
+    }
+}
+
 // Terminal-safe names can collide with literal replacement characters.
 pub(super) fn matches_label(node: &NodeView, value: &str) -> bool {
     node.name == value || (value.contains('�') && clean(&node.name) == value)

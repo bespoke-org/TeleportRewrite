@@ -32,16 +32,21 @@ impl TestDaemon {
         parse(&[&["tp", "--socket", path][..], args].concat())
     }
 
-    async fn handshake(
+    async fn handshake(&self, capabilities: Vec<Capability>) -> tp_ipc::Connection {
+        self.hello(capabilities, false, None).await
+    }
+
+    async fn hello(
         &self,
         capabilities: Vec<Capability>,
+        request_diagnostics: bool,
         diagnostics: Option<DaemonDiagnostics>,
     ) -> tp_ipc::Connection {
         let mut conn = self.server.accept().await.unwrap();
         let hello = Request::Hello {
             client_version: CLIENT_VERSION.into(),
             protocol_version: tp_contract::PROTOCOL_VERSION,
-            diagnostics: diagnostics.is_some(),
+            diagnostics: request_diagnostics,
         };
         let response = DaemonHello {
             daemon_version: "test".into(),

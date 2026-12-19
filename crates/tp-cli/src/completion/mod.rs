@@ -12,7 +12,7 @@ use clap_complete::engine::{self, ArgValueCandidates, ArgValueCompleter, Complet
 use tp_contract::error::ErrorBody;
 use tp_contract::model::{Capability, NodeSource};
 
-use crate::{ipc::connect, output, portals, settings::LOG_LEVELS, subscriptions, Cli};
+use crate::{ipc::Handshake, output, portals, settings::LOG_LEVELS, subscriptions, Cli};
 
 #[derive(Subcommand, Debug)]
 pub enum CompletionCommand {
@@ -173,7 +173,7 @@ impl Live {
         socket: Option<&Path>,
         remote_only: bool,
     ) -> Result<Vec<String>, ErrorBody> {
-        let client = connect(socket, None, &[]).await?;
+        let client = Handshake::Standard(&[]).connect(socket).await?;
         let values = match self {
             Self::Subscription | Self::SubscriptionId => {
                 if !client.supports(Capability::Subscriptions) {

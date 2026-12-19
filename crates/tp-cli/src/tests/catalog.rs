@@ -1,5 +1,5 @@
 use super::*;
-use crate::ipc::connect;
+use crate::ipc::Handshake;
 use tp_contract::model::{ConnectionView, ProbeResult, SettingsPatch, Stage};
 use tp_contract::protocol::Event;
 
@@ -21,6 +21,12 @@ fn exact_names_and_ids_never_guess_between_matches() {
             portals::resolve(&nodes, query, "--id").unwrap_err().code,
             ErrorCode::NotFound
         );
+    }
+    let link = "vless://test-secret@example.invalid";
+    let duplicates = [portal("a", link), portal("b", link)];
+    for items in [&nodes[..], &duplicates[..]] {
+        let error = portals::resolve(items, link, "--id").unwrap_err();
+        assert!(!error.message.contains("test-secret"));
     }
     let ambiguous = portals::resolve(&nodes, "Berlin", "--id").unwrap_err();
     assert!(ambiguous.message.contains("--id"));
@@ -148,7 +154,7 @@ async fn listing_uses_only_cached_batches_and_never_marks_a_reconnect_target_act
     let fixture = TestDaemon::new("list").await;
     let nodes: Vec<_> = (0..257).map(|i| portal(&i.to_string(), "Berlin")).collect();
     let daemon = async {
-        let mut conn = fixture.handshake(vec![Capability::ProbeCache], None).await;
+        let mut conn = fixture.handshake(vec![Capability::ProbeCache]).await;
         for batch in nodes.chunks(256) {
             let node_ids = batch.iter().map(|n| n.id.clone()).collect();
             let results = vec![ProbeResult::measured(batch[0].id.clone(), 42, 1)];
@@ -171,7 +177,8 @@ async fn listing_uses_only_cached_batches_and_never_marks_a_reconnect_target_act
         .await;
     };
     let render = async {
-        let client = connect(Some(fixture.server.path()), None, &[])
+        let client = Handshake::Standard(&[])
+            .connect(Some(fixture.server.path()))
             .await
             .unwrap();
         let rows = portals::overview(&client, nodes.clone()).await;
@@ -189,7 +196,7 @@ async fn saving_a_portal_resolves_before_patching_and_never_switches() {
     for name in ["Berlin", "Tokyo"] {
         let cli = fixture.cli(&["settings", "set", "--portal", name, "--json"]);
         let daemon = async {
-            let mut conn = fixture.handshake(vec![], None).await;
+            let mut conn = fixture.handshake(vec![]).await;
             let nodes = vec![
                 portal("a", "Berlin"),
                 portal("b", "Berlin"),
@@ -229,7 +236,7 @@ async fn probe_subscribes_only_to_results_before_submission() {
         "1000",
     ]);
     let daemon = async {
-        let mut conn = fixture.handshake(vec![Capability::Probe], None).await;
+        let mut conn = fixture.handshake(vec![Capability::Probe]).await;
         subscribe(&mut conn, &[Topic::Probe]).await;
         reply_nodes(&mut conn, vec![portal("target", "Berlin")]).await;
         let Frame::Request {
@@ -251,4 +258,40 @@ async fn probe_subscribes_only_to_results_before_submission() {
     };
     let (result, ()) = tokio::join!(execute(cli), daemon);
     result.unwrap();
+}
+
+#[tokio::test]
+async fn settings_do_not_wait_indefinitely_for_a_portal_label() {
+    use tp_contract::model::SettingsView;
+
+    let fixture = TestDaemon::new("settings-label").await;
+    let daemon = async {
+        let mut conn = fixture.handshake(vec![]).await;
+        let settings = SettingsView {
+            selected_node: Some(NodeId::new("saved")),
+            ..Default::default()
+        };
+        reply(
+            &mut conn,
+            Request::GetSettings,
+            Response::Settings(settings),
+        )
+        .await;
+        assert!(matches!(
+            conn.next_frame().await.unwrap(),
+            tp_contract::protocol::Frame::Request {
+                request: Request::ListNodes { source: None },
+                ..
+            }
+        ));
+        // Keep the socket open without answering the optional lookup.
+        assert!(conn.next_frame().await.is_err());
+    };
+    let cli = fixture.cli(&["settings", "get"]);
+    let (result, ()) = tokio::time::timeout(LABEL_TIMEOUT * 3, async {
+        tokio::join!(execute(cli), daemon)
+    })
+    .await
+    .expect("settings stalled on the catalog");
+    assert_eq!(result.unwrap(), 0);
 }

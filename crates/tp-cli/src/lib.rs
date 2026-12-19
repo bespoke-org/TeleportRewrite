@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use tp_contract::error::{internal, ErrorBody, ErrorCode};
+use tp_contract::error::{internal, unsupported, ErrorBody, ErrorCode};
 use tp_contract::model::{Capability, Topic};
 use tp_contract::protocol::Response;
 use tp_ipc::Client;
@@ -37,7 +37,7 @@ pub use args::{
 /// Version sent to the daemon, taken from the Cargo package.
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-// Once a change succeeds, a slow catalog must not delay confirmation indefinitely.
+// Optional labels must not hold up an otherwise complete result.
 const LABEL_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl Options {
@@ -46,7 +46,16 @@ impl Options {
         required: Option<Capability>,
         topics: &[Topic],
     ) -> Result<Client, ErrorBody> {
-        ipc::connect(self.socket.as_deref(), required, topics).await
+        let client = ipc::Handshake::Standard(topics)
+            .connect(self.socket.as_deref())
+            .await?;
+        if let Some(capability) = required.filter(|&cap| !client.supports(cap)) {
+            return Err(unsupported(format!(
+                "The daemon does not support {}",
+                ipc::capability_str(capability)
+            )));
+        }
+        Ok(client)
     }
 
     fn confirm(&self, message: impl std::fmt::Display) -> Result<(), ErrorBody> {
@@ -88,11 +97,12 @@ pub async fn run(cli: Cli) -> i32 {
     }
 }
 
-// Parser diagnostics can include the submitted link or the beginning of a provider response.
+// Validation errors can include the submitted value or the start of a provider response.
 fn strip_input(detail: Option<&mut serde_json::Value>) {
     if let Some(serde_json::Value::Object(fields)) = detail {
         fields.remove("raw");
         fields.remove("head");
+        fields.remove("socks_listen");
     }
 }
 

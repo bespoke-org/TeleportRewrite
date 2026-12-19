@@ -184,7 +184,7 @@ impl Daemon {
             settings.log_level = config.log_level;
         }
 
-        let catalog = catalog::load(&config).await;
+        let (catalog, warning) = catalog::load(&config).await;
         let node_count = catalog.unique_nodes().count();
         #[cfg(target_os = "macos")]
         let diagnostic_helper = tp_ipc::service_socket()
@@ -212,6 +212,10 @@ impl Daemon {
                 format!("Daemon initialized with {node_count} nodes"),
             )
             .await;
+        if let Some(message) = warning {
+            tracing::warn!("{message}");
+            shared.log_daemon(LogLevel::Warn, message).await;
+        }
         Ok(Daemon { shared, tun })
     }
 

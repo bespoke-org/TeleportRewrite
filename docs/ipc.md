@@ -114,7 +114,7 @@ The CLI now groups portal, subscription, settings and daemon commands. Update sc
 | `tp tail-logs <lines>` or `tp logs <lines>` | `tp daemon logs <lines>` |
 | `tp events` | `tp daemon events` |
 
-Both `add` commands accept `-` to read from stdin. Text output shows subscription titles or hostnames. Read a URL from stdin with `tp subscription add - < subscription-url.txt` to keep it out of shell history.
+Both `add` commands accept `-` to read from stdin. The CLI rejects links and multiline values in ID arguments. When a command fails to parse and contains a link or multiline argument, the CLI prints a generic usage hint and exits with 2. Text output shows subscription titles or hostnames. Read a URL from stdin with `tp subscription add - < subscription-url.txt` to keep it out of shell history.
 
 `tp portal search <query>` matches a substring of the portal name or source, ignoring case. Search and list accept `--source` and `--protocol` for exact case-insensitive matches. Apply `--sort latency` (fastest first, missing and failed tests last) or `--sort name`, then `--limit <count>`. With no matches, JSON output is an empty array and the command succeeds. Search, list and show only read cached results.
 
@@ -130,15 +130,15 @@ Human-readable output has changed. Use `tp portal list --verbose` for endpoints 
 
 `tp doctor` checks daemon and IPC compatibility, local components, portal count and connection stage. It never tests a portal or changes the connection. A failed component check exits with 1. Disconnection, zero portals and skipped checks are informational. Older daemons omit diagnostics, so component checks appear as skipped. In JSON, `null` means unchecked and `ok` indicates no reported failures. Failure to contact the daemon produces a command error. The overall check honors `--timeout-ms`.
 
-Use `tp settings set --portal "New York"` to save a name or ID without changing the current tunnel. For duplicate names, use `tp settings set --selected-node <id>`. Listener and log level changes take effect on the next connection.
+Use `tp settings set --portal "New York"` to save a name or ID without changing the current tunnel. For duplicate names, use `tp settings set --selected-node <id>`. Listener and log level changes take effect on the next connection. If the optional portal lookup takes longer than one second, `tp settings get` shows the saved ID.
 
 ### JSON changes for scripts
 
 - `tp status --json` retains the raw snapshot, including `stage`. While connected it adds `duration_seconds` and, when available, `portal`, `latency_ms` and `latency_tested_at_ms`. A saved selection while disconnected appears as `next_portal`. Other stages use `target_portal`. Portal details include ID, name, protocol, source and endpoint. These extra lookups have a one-second budget.
 - `tp portal list --json` and `tp portal search --json <query>` return arrays of portal records. `tp portal show --json <name>` returns one record. Each adds `source_name`, `connected` (null if unavailable), `latency_ms` and `latency_tested_at_ms`. A timestamp with null latency means the last test failed.
-- Subscription list and show JSON include `name` and omit `url`. Scripts that need URLs must use `tp subscription list --json --include-urls`. Full URLs can contain access tokens. Subscription listings omit `last_error`, including when the daemon still sends it. The CLI omits raw input snippets (`detail.raw` and `detail.head`) from command errors. Treat provider metadata and logs as private even when the URL field is absent.
+- Subscription list and show JSON include `name` and omit `url`. Scripts that need URLs must use `tp subscription list --json --include-urls`. Full URLs can contain access tokens. Subscription listings omit `last_error`, including when the daemon still sends it. The CLI omits raw input snippets (`detail.raw` and `detail.head`) and the submitted listener address from command errors. Treat provider metadata and logs as private even when the URL field is absent.
 - `tp subscription refresh --json --id <id>` and `tp settings set --json …` now return `{"result":"ok"}` on success. If already disconnected, `tp disconnect --json` returns the current connection snapshot and sends no disconnect request.
-- `tp daemon events --json` writes one compact JSON object per line. When the daemon disconnects, the CLI drains queued events and exits with an I/O error. `tp daemon logs` defaults to 50 lines. Use `--verbose` for epoch milliseconds in text logs.
+- `tp daemon events --json` writes one compact JSON object per line. When the daemon disconnects, the CLI drains queued events and exits with an I/O error. `tp daemon logs` defaults to 50 lines. Use `--verbose` for epoch milliseconds in text logs. An unreadable or malformed local subscription file produces a startup warning without the file path or contents.
 - `tp portal test` returns success once all requested measurements have results. Check each result’s `error` or `ttfb_ms` to distinguish a failed measurement from a successful one. A timeout or lost stream still fails the command.
 
 ## Shell completions

@@ -105,7 +105,7 @@ async fn quiet_status_only_reads_the_stage_and_distinguishes_unavailable() {
         (Stage::WaitingForNetwork, 1),
     ] {
         let daemon = async {
-            let mut conn = fixture.handshake(vec![Capability::ProbeCache], None).await;
+            let mut conn = fixture.handshake(vec![Capability::ProbeCache]).await;
             let view = ConnectionView {
                 stage,
                 node_id: Some(NodeId::new("abc")),

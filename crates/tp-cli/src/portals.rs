@@ -24,11 +24,11 @@ pub(super) async fn run(opts: &Options, command: PortalCommand) -> Result<(), Er
     match command {
         PortalCommand::List(filters) => {
             client = opts.open(None, &[]).await?;
-            display(&client, None, &filters, opts.json, opts.verbose).await?;
+            display(&client, None, &filters, opts).await?;
         }
         PortalCommand::Search { query, filters } => {
             client = opts.open(None, &[]).await?;
-            display(&client, Some(&query), &filters, opts.json, opts.verbose).await?;
+            display(&client, Some(&query), &filters, opts).await?;
         }
         PortalCommand::Show { portal, id } => {
             client = opts.open(None, &[]).await?;
@@ -119,7 +119,7 @@ pub(super) async fn list_from(
     }
 }
 
-pub(super) async fn labels_after_action(client: &Client) -> Vec<NodeView> {
+pub(super) async fn best_effort_labels(client: &Client) -> Vec<NodeView> {
     match tokio::time::timeout(crate::LABEL_TIMEOUT, list(client)).await {
         Ok(Ok(nodes)) => nodes,
         _ => Vec::new(),
@@ -132,9 +132,10 @@ pub(super) fn resolve(nodes: &[NodeView], value: &str, id_flag: &str) -> Result<
         .iter()
         .filter(|node| node.id.as_str() == value || output::matches_label(node, value))
         .collect();
+    let label = output::diagnostic_label(value);
     match matches.as_slice() {
         [] => Err(not_found(format!(
-            "No portal matches {value:?}. Run `tp portal list` to see available portals."
+            "No portal matches {label:?}. Run `tp portal list` to see available portals."
         ))),
         [node] if node.name == value || node.id.as_str() == value => Ok(node.id.clone()),
         [node] => Err(conflict(format!(
@@ -143,12 +144,12 @@ pub(super) fn resolve(nodes: &[NodeView], value: &str, id_flag: &str) -> Result<
         ))),
         _ => {
             let mut message =
-                format!("Multiple portals match {value:?}. Choose one with {id_flag}:");
+                format!("Multiple portals match {label:?}. Choose one with {id_flag}:");
             for node in matches {
                 let _ = write!(
                     message,
                     "\n  {}  {}  {}",
-                    clean(&node.name),
+                    clean(output::diagnostic_label(&node.name)),
                     clean(&node.endpoint),
                     clean(node.id.as_str())
                 );
@@ -345,19 +346,21 @@ async fn display(
     client: &Client,
     query: Option<&str>,
     filters: &PortalFilters,
-    json: bool,
-    verbose: bool,
+    opts: &Options,
 ) -> Result<(), ErrorBody> {
     let nodes = list(client).await?;
     let mut rows = overview(client, nodes).await;
     let empty_catalog = rows.is_empty();
     filter(&mut rows, query, filters);
-    if json {
+    if opts.json {
         print_json(&rows)?;
     } else if rows.is_empty() && !empty_catalog {
         println!("No matching portals.");
     } else {
-        print!("{}", output::portal_list(&rows, verbose, output::columns()));
+        print!(
+            "{}",
+            output::portal_list(&rows, opts.verbose, output::columns())
+        );
     }
     Ok(())
 }

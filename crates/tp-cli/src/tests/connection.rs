@@ -34,7 +34,7 @@ async fn connect_and_switch_resolve_before_sending_an_intent() {
     for &(args, expected) in cases {
         let cli = fixture.cli(args);
         let daemon = async {
-            let mut conn = fixture.handshake(vec![Capability::TunMode], None).await;
+            let mut conn = fixture.handshake(vec![Capability::TunMode]).await;
             subscribe(&mut conn, &[Topic::State, Topic::Notice]).await;
             if args.len() == 1 {
                 let settings = SettingsView {
@@ -101,7 +101,7 @@ async fn clean_disconnect_requires_an_active_attempt_and_a_fresh_status() {
         let cancelled = outcome.is_none();
         let cli = fixture.cli(&["--json", action, "--id", "b", "--timeout-ms", "1000"]);
         let daemon = async {
-            let mut conn = fixture.handshake(vec![Capability::TunMode], None).await;
+            let mut conn = fixture.handshake(vec![Capability::TunMode]).await;
             subscribe(&mut conn, &[Topic::State, Topic::Notice]).await;
             let node_id = NodeId::new("b");
             let request = intent(action, node_id.clone());

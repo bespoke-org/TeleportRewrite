@@ -18,7 +18,7 @@ pub(super) async fn run(opts: &Options, command: SettingsCommand) -> Result<(), 
                 print_json(&settings)?;
             } else {
                 if let Some(id) = &settings.selected_node {
-                    let nodes = portals::list(&client).await.unwrap_or_default();
+                    let nodes = portals::best_effort_labels(&client).await;
                     println!("Next connection  {}", output::label(&nodes, id));
                     if opts.verbose {
                         println!("Portal ID        {}", output::clean(id.as_str()));
@@ -92,6 +92,6 @@ pub(super) fn parse_log_level(text: &str) -> Result<LogLevel, ErrorBody> {
         .find(|candidate| candidate.as_str() == level)
         .ok_or_else(|| {
             let expected = LOG_LEVELS.map(LogLevel::as_str).join("/");
-            bad_request(format!("Unknown log level: {level} (expected {expected})"))
+            bad_request(format!("Unknown log level. Expected {expected}."))
         })
 }
