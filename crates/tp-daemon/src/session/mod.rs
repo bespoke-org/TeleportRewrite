@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
 use tp_contract::error::{conflict, internal, ErrorBody};
 use tp_contract::model::{
-    ConnectionView, NodeId, NoticeSeverity, RunMode, SettingsPatch, Stage, StatsView,
+    ConnectionView, KillSwitch, NodeId, NoticeSeverity, RunMode, SettingsPatch, Stage, StatsView,
 };
 use tp_contract::protocol::{Event, PortalTarget};
 use tp_state::{apply, begin_connect, begin_switch, Signal, State};
@@ -186,6 +186,9 @@ impl Session {
                 let mut result = Ok(());
                 if !commands.disconnects.is_empty() && self.tun.protection.state.requires_release()
                 {
+                    // The helper may flush the filter before its reply reaches us.
+                    self.tun.protection.state = KillSwitch::Unknown;
+                    self.publish_protection();
                     result = self.tun.protection.release(&self.tun.socket).await;
                     if result.is_ok() {
                         self.state = State::disconnected();
@@ -403,6 +406,12 @@ impl Session {
         commands: &mut Commands,
         recovery: &mut Option<Recovery>,
     ) -> Result<bool, ErrorBody> {
+        // An interrupted startup may have lost the helper's verification at commit.
+        // Rollback can stall, so report uncertainty before waiting for cleanup.
+        if self.state.stage() == Stage::Connecting && self.tun.protection.state.requires_release() {
+            self.tun.protection.state = KillSwitch::Unknown;
+            self.publish_protection();
+        }
         if matches!(self.state.stage(), Stage::Connected | Stage::Connecting) {
             self.transition(Signal::Disconnected)?;
             if recovery.is_none() {
@@ -518,27 +527,22 @@ impl Shared {
         // A rejected switch must leave both the old core and saved selection alone.
         let catalog = self.catalog.lock().await;
         let selected = catalog
-            .get_parsed(node)
-            .ok_or_else(|| tp_contract::error::not_found("Portal not found"))?;
+            .outbound_spec(node)
+            .map_err(|_| tp_contract::error::not_found("Portal not found"))?;
         if mode == RunMode::Tun {
-            let hosts = tp_subs::tunnel_hosts(&selected.outbound)?;
-            if let Some(pins) = pins {
-                if !hosts
-                    .iter()
-                    .any(|h| h.parse::<std::net::IpAddr>().is_ok() || pins.contains_key(h))
-                {
-                    return Err(conflict(
-                        "No known address for this portal while direct DNS is blocked",
-                    ));
-                }
-            }
-            if network.has_ipv4_gateway() {
-                let literals = hosts
+            let bypass = if let Some(pins) = pins {
+                // A recovery switch can replace an in-flight attempt. Validate the
+                // current catalog entry using only known addresses before accepting it.
+                let (_, routes) =
+                    connect::proxy_routes(&selected, KillSwitch::Armed, Some(pins)).await?;
+                routes.bypass
+            } else {
+                tp_subs::tunnel_hosts(&selected.outbound)?
                     .into_iter()
                     .filter_map(|host| host.parse().ok())
-                    .collect();
-                connect::select_dns_upstream(true, &literals)?;
-            }
+                    .collect()
+            };
+            connect::select_dns_upstream(network.has_ipv4_gateway(), &bypass)?;
         }
         self.save_settings_patch(&SettingsPatch {
             selected_node: Some(node.clone()),

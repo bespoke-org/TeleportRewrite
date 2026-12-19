@@ -52,7 +52,7 @@ IPC v11 adds the macOS `kill_switch` capability. While disconnected and unblocke
 
 Read `kill_switch` from status and state events. An absent field means off. `enabled` is the saved preference without an active filter. `armed` means the helper confirmed the filter. Show the blocking warning when armed without a connected tunnel. `unknown` means Teleport cannot confirm the filter. Warn the user without claiming protection.
 
-Use `connect` to retry. An explicit `disconnect` releases protection even if the tunnel has stopped. Wait for the final reply and confirm both `disconnected` and an absent or `enabled` kill switch. A timeout does not establish that direct traffic is allowed.
+Use `connect` to retry. An explicit `disconnect` releases protection even if the tunnel has stopped. Wait for the final reply and confirm both `disconnected` and an absent or `enabled` kill switch. The daemon reports `unknown` while the helper releases the filter or rechecks it after an interrupted startup. A timeout does not establish that direct traffic is allowed.
 
 ## Tunnel recovery
 

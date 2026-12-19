@@ -131,7 +131,6 @@ impl Protection {
         let request = Request::AllowDirect {
             owner: self.record.owner.clone(),
         };
-        self.state = KillSwitch::Unknown;
         match self.request(socket, request).await? {
             Response::Ok => self.clear(),
             _ => Err(internal("Unexpected kill switch release reply")),

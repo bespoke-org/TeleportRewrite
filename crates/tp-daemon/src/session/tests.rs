@@ -1190,6 +1190,10 @@ impl Fixture {
             read_request_frame(&mut release).await,
             Call::AllowDirect { .. }
         ));
+        assert_eq!(
+            self.status().await.kill_switch,
+            tp_contract::model::KillSwitch::Unknown
+        );
         write_response_frame(&mut release, &reply).await;
     }
 }
@@ -1210,24 +1214,30 @@ async fn rejected_protected_switch_preserves_the_tunnel_and_selection() {
         else {
             panic!("missing imported portal")
         };
-        let before = f.status().await;
-        let error = f
-            .client
-            .request(Request::SwitchNode {
-                mode: RunMode::Tun,
-                node_id: ids[0].clone(),
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::Conflict);
-        assert_eq!(f.status().await, before);
-        assert_eq!(
-            tp_settings::load(&f.config.settings_path())
-                .unwrap()
-                .selected_node
-                .as_ref(),
-            Some(&f.nodes[0])
-        );
+        for offline in [false, true] {
+            let before = if offline {
+                f.offline().await
+            } else {
+                f.status().await
+            };
+            let error = f
+                .client
+                .request(Request::SwitchNode {
+                    mode: RunMode::Tun,
+                    node_id: ids[0].clone(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert_eq!(f.status().await, before);
+            assert_eq!(
+                tp_settings::load(&f.config.settings_path())
+                    .unwrap()
+                    .selected_node
+                    .as_ref(),
+                Some(&f.nodes[0])
+            );
+        }
         let mut release = f.client.submit(Request::Disconnect).await.unwrap();
         write_response_frame(&mut f.down(&old, false).await, &failed_dns()).await;
         let mut retry = f.down(&old, false).await;
@@ -1320,7 +1330,9 @@ async fn protected_network_recovery_preserves_block_on_commit_failure() {
         let new = session("new");
         let (mut commit, _child) = f.prepare(&new).await;
         write_response_frame(&mut commit, &failed_dns()).await;
-        f.release(&new).await;
+        let mut down = f.down(&new, false).await;
+        assert_eq!(f.status().await.kill_switch, KillSwitch::Unknown);
+        write_response_frame(&mut down, &Reply::Ok).await;
         f.confirm_block().await;
         assert_eq!(
             f.wait_for(Stage::Disconnected).await.kill_switch,
@@ -1333,4 +1345,34 @@ async fn protected_network_recovery_preserves_block_on_commit_failure() {
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn protected_recovery_can_switch_back_to_a_pinned_hostname_during_commit() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start_with("back", "localhost", true).await;
+        let old = session("original");
+        let (_helper, _child) = f.protected_connection(&old).await;
+        f.offline().await;
+        f.switch(&f.nodes[1]).await.next_reply().await.unwrap();
+        f.release(&old).await;
+        f.confirm_block().await;
+        update(&f.network, Some(ethernet()));
+        let literal = session("literal");
+        let (_commit, _child) = f.prepare(&literal).await;
+        f.switch(&f.nodes[0]).await.next_reply().await.unwrap();
+        f.release(&literal).await;
+        f.confirm_block().await;
+        let restored = session("restored");
+        let (_helper, _child) = f.protected_connection(&restored).await;
+        assert_eq!(f.status().await.node_id.as_ref(), Some(&f.nodes[0]));
+        let mut release = f.client.submit(Request::Disconnect).await.unwrap();
+        f.release(&restored).await;
+        f.confirm_block().await;
+        f.allow_direct(Reply::Ok).await;
+        release.next_reply().await.unwrap();
+        f.finish().await;
+    })
+    .await
+    .unwrap();
 }

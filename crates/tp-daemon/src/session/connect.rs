@@ -98,6 +98,11 @@ pub(super) async fn proxy_routes(
         }
     }
     if routes.dns.is_empty() {
+        if pins.is_some() {
+            return Err(tp_contract::error::conflict(
+                "No known address for this portal while direct DNS is blocked",
+            ));
+        }
         return Err(ErrorBody::new(
             ErrorCode::DatapathUnavailable,
             "Could not resolve any proxy endpoint",
@@ -337,7 +342,13 @@ impl Session {
         let prefix = if dns_server_addr.is_ipv4() { 32 } else { 128 };
         default_routes.push(format!("{dns_server_addr}/{prefix}"));
         let addresses = Vec::from(TUN_ADDRESSES.map(str::to_owned));
-        let protection = proxy.peers.map(|peers| (peers, proxy.dns.clone()));
+        // A recovery switch can be superseded before commit. Keep its original
+        // pins for switching back, but grant exceptions only for the current peers.
+        let pins = match (expected, self.tun.protection.pins()) {
+            (Some(_), Some(pins)) => pins,
+            _ => &proxy.dns,
+        };
+        let protection = proxy.peers.map(|peers| (peers, pins.clone()));
         let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
             api_listen: api_addr,
             selected,
