@@ -16,6 +16,7 @@ tp-xrayconf.workspace = true
 tp-ipc.workspace = true
 tp-xray.workspace = true
 tp-helperproto.workspace = true
+tempfile = "3"
 which.workspace = true
 tokio.workspace = true
 uuid.workspace = true
@@ -31,3 +32,18 @@ libc.workspace = true
 socket2.workspace = true
 core-foundation = "0.10"
 system-configuration = "0.8"
+
+[dependencies.reqwest]
+version = "0.12.28"
+default-features = false
+features = ["rustls-tls", "http2"]
+
+[dependencies.domain]
+version = "0.13"
+default-features = false
+features = ["std"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

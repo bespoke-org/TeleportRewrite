@@ -172,7 +172,7 @@ impl Session {
         let socks_addr = parse_loopback_addr(&settings.socks_listen, "SOCKS listen address")?;
         let api_addr = api_addr_for(socks_addr)?;
         let xray_bin = self.shared.config.resolve_xray_bin()?;
-        let (selected, source) = {
+        let (selected, source, policy) = {
             let catalog = self.shared.catalog.lock().await;
             let (source, node) = catalog.entries_for(&node_id).next().ok_or_else(|| {
                 ErrorBody::new(
@@ -187,13 +187,30 @@ impl Session {
                     sniffing: node.sniffing.clone(),
                 },
                 PortalTarget::for_node(&node_id, source),
+                node.dns.clone(),
             )
         };
 
+        let dns = match policy {
+            Some(policy) => Some(
+                super::doh::Forwarder::start(policy, mode, &[socks_addr.port(), api_addr.port()])
+                    .await?,
+            ),
+            None => None,
+        };
+        let profile_dns = dns.as_ref().map(|dns| dns.config.clone());
         let config_path = self.shared.config.active_config_path();
         let (listener, required_addrs, tunnel) = match mode {
             RunMode::Proxy => {
+                let (selected, proxy_dns) = if profile_dns.is_some() {
+                    let (selected, routes) = proxy_routes(&selected, KillSwitch::Off, None).await?;
+                    (selected, routes.dns)
+                } else {
+                    (selected, Default::default())
+                };
                 let json = tp_xrayconf::generate(&tp_xrayconf::ConfigInputs {
+                    profile_dns,
+                    proxy_dns,
                     listen_socks: socks_addr,
                     api_listen: api_addr,
                     selected,
@@ -206,7 +223,13 @@ impl Session {
             }
             RunMode::Tun => {
                 let tunnel = self
-                    .prepare_tunnel(selected, api_addr, settings.log_level, expected)
+                    .prepare_tunnel(
+                        selected,
+                        api_addr,
+                        settings.log_level,
+                        expected,
+                        profile_dns,
+                    )
                     .await?;
                 (api_addr, vec![], Some(tunnel))
             }
@@ -227,6 +250,7 @@ impl Session {
         let core = self.core.insert(Core {
             source,
             helper: None,
+            dns,
             process,
             logs,
             stats: None,
@@ -287,6 +311,7 @@ impl Session {
         api_addr: SocketAddr,
         log_level: LogLevel,
         expected: Option<&Uplink>,
+        profile_dns: Option<tp_xrayconf::ProfileDns>,
     ) -> Result<(Tunnel, OwnedFd), ErrorBody> {
         let mut delays = [2, 5].into_iter();
         let ((selected, proxy), mut helper, physical) = loop {
@@ -350,6 +375,7 @@ impl Session {
         };
         let protection = proxy.peers.map(|peers| (peers, pins.clone()));
         let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
+            profile_dns,
             api_listen: api_addr,
             selected,
             proxy_dns: proxy.dns,

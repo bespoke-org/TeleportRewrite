@@ -25,6 +25,9 @@ impl Session {
             return Ok(());
         };
         let result = core.process.stop().await;
+        if let Some(dns) = core.dns {
+            dns.stop().await;
+        }
         core.logs.abort();
         let _ = core.logs.await;
         if let Err(error) = &result {

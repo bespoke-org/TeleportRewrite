@@ -6,6 +6,8 @@ The macOS app includes [Xray-core](https://github.com/XTLS/Xray-core) from the o
 
 The source tree’s `Cargo.lock` records the versions of the Rust dependencies. Each dependency retains its own license. The macOS helper uses `security-framework` and `security-framework-sys` (MIT OR Apache-2.0) for code signing checks.
 
+Profile DNS uses `domain` (BSD-3-Clause) for DNS wire messages, `reqwest` (MIT OR Apache-2.0) with rustls for HTTPS, and `tempfile` (MIT OR Apache-2.0) for private socket directories. The loopback tests use `rcgen` and `tokio-rustls` to serve synthetic HTTPS responses.
+
 ## XrayTun Next
 
 ```text

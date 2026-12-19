@@ -3,6 +3,7 @@
 
 mod cleanup;
 mod connect;
+mod doh;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -128,6 +129,7 @@ struct Core {
     // Preserve the actual origin even if a refresh changes the catalog while connected.
     source: PortalTarget,
     process: RunningDatapath,
+    dns: Option<doh::Forwarder>,
     helper: Option<crate::helper::HelperClient>,
     logs: JoinHandle<()>,
     stats: Option<StatsClient>,
@@ -565,6 +567,9 @@ impl Shared {
                     .collect()
             };
             connect::select_dns_upstream(network.has_ipv4_gateway(), &bypass)?;
+        } else if catalog.get_parsed(node).is_some_and(|p| p.dns.is_some()) {
+            // Profile DoH uses the same pinned bootstrap in proxy mode.
+            tp_subs::tunnel_hosts(&selected.outbound)?;
         }
         self.save_settings_patch(&SettingsPatch {
             selected_node: Some(node.clone()),
@@ -732,6 +737,12 @@ async fn wait_for_exit(core: &mut Option<Core>) -> ErrorBody {
                 Ok(code) => cleanup::interrupted(code),
                 Err(error) => error,
             },
+            _ = async {
+                match &mut core.dns {
+                    Some(dns) => dns.stopped().await,
+                    None => std::future::pending().await,
+                }
+            } => conflict("Profile DNS stopped unexpectedly"),
             // A restarted helper removes all peer and utun exceptions even if
             // Xray is still running. The original socket's EOF invalidates readiness.
             _ = async {

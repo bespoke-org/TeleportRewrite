@@ -133,6 +133,18 @@ fn sniffing(profile: &Value) -> Option<Value> {
     }))
 }
 
+fn dns(profile: &Value) -> Result<Option<crate::DnsPolicy>, ErrorBody> {
+    let invalid =
+        || bad_request("Unsupported profile DNS. Expected one or two HTTPS resolvers and UseIP");
+    let value = field(profile, "dns").map_err(|_| invalid())?;
+    if value.is_null() || value.as_object().is_some_and(|o| o.is_empty()) {
+        return Ok(None);
+    }
+    serde_json::from_value(value.clone())
+        .map(Some)
+        .map_err(|_| invalid())
+}
+
 fn parse_profile(profile: &Value) -> Option<ParsedNode> {
     if has_balancer(profile) {
         return group(profile);
@@ -148,6 +160,7 @@ fn parse_profile(profile: &Value) -> Option<ParsedNode> {
                 return None;
             }
             node.sniffing = sniffing(profile);
+            node.dns = dns(profile).ok()?;
             proxy = Some(node);
         }
     }
@@ -307,6 +320,7 @@ fn group(profile: &Value) -> Option<ParsedNode> {
         },
         outbound,
         sniffing: sniffing(profile),
+        dns: dns(profile).ok()?,
         original_link: None,
     })
 }
@@ -513,6 +527,7 @@ fn parse_object(document: &Value) -> Result<Vec<ParsedNode>, ErrorBody> {
     }
 
     let sniffing = sniffing(document);
+    let dns = dns(document)?;
     let mut nodes = Vec::new();
     for (index, outbound) in outbounds.iter().enumerate() {
         let name = outbound
@@ -525,6 +540,7 @@ fn parse_object(document: &Value) -> Result<Vec<ParsedNode>, ErrorBody> {
                 .with_detail(serde_json::json!({"index": index + 1, "reason": reason}))
         })? {
             node.sniffing = sniffing.clone();
+            node.dns = dns.clone();
             nodes.push(node);
         }
     }
@@ -573,6 +589,7 @@ fn convert(outbound: &Value, name: &str) -> Result<Option<ParsedNode>, String> {
         endpoint: endpoint_of(address, port),
         outbound: content,
         sniffing: None,
+        dns: None,
         original_link: None,
     }))
 }
@@ -750,6 +767,53 @@ mod tests {
         let mut other = proxy;
         other["settings"]["servers"][0]["addreſs"] = json!("other.test");
         assert!(member_host(&other).is_err());
+    }
+
+    #[test]
+    fn dns_stays_private_and_distinguishes_otherwise_identical_profiles() {
+        let proxy = json!({"protocol":"trojan","settings":{"servers":[{"address":"portal.test","port":443}]}});
+        let mut profile = json!({"outbounds":[proxy],"dns":{
+            "servers":["https://one.test/a",{"address":"https://[2001:db8::1]:8443/b"}],
+            "queryStrategy":"UseIP"
+        }});
+        let node = crate::parse(profile.to_string()).unwrap().nodes.remove(0);
+        let saved = serde_json::to_value(&node).unwrap();
+        assert_eq!(
+            saved["dns"],
+            json!({"servers":["https://one.test/a","https://[2001:db8::1]:8443/b"],"queryStrategy":"UseIP"})
+        );
+        assert_eq!(serde_json::from_value::<ParsedNode>(saved).unwrap(), node);
+        let other = profile.clone();
+        profile["dns"]["servers"] = json!(["https://three.test/c"]);
+        assert!(crate::parse(json!([profile, other]).to_string()).is_err());
+        profile.as_object_mut().unwrap().remove("dns");
+        let plain = crate::parse(profile.to_string()).unwrap().nodes.remove(0);
+        assert!(plain.dns.is_none());
+        assert_eq!(plain.id, node.id);
+        let legacy = serde_json::to_value(&plain).unwrap();
+        assert!(legacy.get("dns").is_none());
+        assert_eq!(serde_json::from_value::<ParsedNode>(legacy).unwrap(), plain);
+    }
+
+    #[test]
+    fn unsupported_dns_never_silently_uses_the_default_or_reports_urls() {
+        let proxy = json!({"protocol":"trojan","settings":{"servers":[{"address":"portal.test","port":443}]}});
+        for dns in [
+            json!({"servers":["http://secret.test/"]}),
+            json!({"servers":["https+local://secret.test/"]}),
+            json!({"servers":["https://secret@resolver.test/"]}),
+            json!({"servers":["https://secret.test/","localhost"]}),
+            json!({"servers":[{"address":"https://secret.test/","domains":["test"]}]}),
+            json!({"servers":["https://secret.test/"],"queryStrategy":"UseIPv6"}),
+            json!({"servers":["https://secret.test/"],"hosts":{"secret.test":"127.0.0.1"}}),
+            json!({"servers":[]}),
+        ] {
+            let profile = json!({"outbounds":[proxy],"dns":dns});
+            for document in [profile.clone(), json!([profile])] {
+                let error = crate::parse(document.to_string()).unwrap_err();
+                assert!(!format!("{error:?}").contains("secret"));
+            }
+        }
     }
 
     #[test]
