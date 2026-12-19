@@ -44,7 +44,7 @@ impl DnsPolicy {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub enum QueryStrategy {
+enum QueryStrategy {
     #[default]
     #[serde(rename = "UseIP")]
     UseIp,

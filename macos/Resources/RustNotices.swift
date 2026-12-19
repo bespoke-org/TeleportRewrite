@@ -42,8 +42,18 @@ let packages = metadata.packages.filter { $0.source != nil && included.contains(
 let prefixes = ["license", "licence", "notice", "copying", "copyright", "unlicense"]
 for package in packages.sorted(by: { ($0.name, $0.version) < ($1.name, $1.version) }) {
     let dir = URL(fileURLWithPath: package.manifestPath).deletingLastPathComponent()
-    let files = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { name in
-        prefixes.contains { name.lowercased().hasPrefix($0) }
+    var files: [String] = []
+    // Some packages include separate notices for vendored code and data.
+    guard let entries = FileManager.default.enumerator(atPath: dir.path) else {
+        throw CocoaError(.fileReadUnknown)
+    }
+    for case let path as String in entries {
+        let name = (path as NSString).lastPathComponent.lowercased()
+        if prefixes.contains(where: name.hasPrefix),
+            entries.fileAttributes?[.type] as? FileAttributeType == .typeRegular
+        {
+            files.append(path)
+        }
     }
     guard !files.isEmpty else {
         FileHandle.standardError.write(

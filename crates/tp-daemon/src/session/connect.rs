@@ -182,27 +182,22 @@ impl Session {
             )
         };
 
-        let dns = match policy {
-            Some(policy) => Some(
-                self.shared
-                    .start_profile_dns(policy, mode, &[socks_addr.port(), api_addr.port()])
-                    .await?,
-            ),
-            None => None,
-        };
-        let profile_dns = dns.as_ref().map(|dns| dns.config.clone());
         let config_path = self.shared.config.active_config_path();
-        let (listener, required_addrs, tunnel) = match mode {
+        let (listener, required_addrs, tunnel, dns) = match mode {
             RunMode::Proxy => {
-                let (selected, proxy_dns) = if profile_dns.is_some() {
+                let (selected, proxy_dns) = if policy.is_some() {
                     let (selected, routes) = proxy_routes(&selected, KillSwitch::Off, None).await?;
                     (selected, routes.dns)
                 } else {
                     (selected, Default::default())
                 };
+                let dns = self
+                    .shared
+                    .start_profile_dns(policy, None, &[socks_addr.port(), api_addr.port()])
+                    .await?;
                 let json = tp_xrayconf::generate(&tp_xrayconf::ConfigInputs {
                     dns: tp_xrayconf::SessionDns {
-                        profile: profile_dns,
+                        profile: dns.as_ref().map(|d| d.config.clone()),
                         pins: proxy_dns,
                     },
                     listen_socks: socks_addr,
@@ -213,19 +208,13 @@ impl Session {
                 self.shared.config.write_xray_config(&json)?;
                 tp_xray::validate_config(&xray_bin, &config_path).await?;
                 self.advance(Signal::ConfigReady)?;
-                (socks_addr, vec![api_addr], None)
+                (socks_addr, vec![api_addr], None, dns)
             }
             RunMode::Tun => {
-                let tunnel = self
-                    .prepare_tunnel(
-                        selected,
-                        api_addr,
-                        settings.log_level,
-                        expected,
-                        profile_dns,
-                    )
+                let (tunnel, fd, dns) = self
+                    .prepare_tunnel(selected, api_addr, settings.log_level, expected, policy)
                     .await?;
-                (api_addr, vec![], Some(tunnel))
+                (api_addr, vec![], Some((tunnel, fd)), dns)
             }
         };
 
@@ -252,7 +241,12 @@ impl Session {
         });
         let pid = core.process.pid();
         self.advance(Signal::CoreStarted { pid })?;
-        let ready_at_ms = self.core_mut()?.process.wait_ready().await?;
+        let core = self.core_mut()?;
+        core.process.wait_ready().await?;
+        if let Some(dns) = &core.dns {
+            core.process.during_startup(dns.wait_ready()).await??;
+        }
+        let ready_at_ms = now_ms();
         let signal = Signal::CoreReady { at_ms: ready_at_ms };
         if let Some(mut tunnel) = tunnel {
             self.advance(signal)?;
@@ -305,8 +299,8 @@ impl Session {
         api_addr: SocketAddr,
         log_level: LogLevel,
         expected: Option<&Uplink>,
-        profile_dns: Option<tp_xrayconf::ProfileDns>,
-    ) -> Result<(Tunnel, OwnedFd), ErrorBody> {
+        policy: Option<tp_subs::DnsPolicy>,
+    ) -> Result<(Tunnel, OwnedFd, Option<super::doh::Forwarder>), ErrorBody> {
         let mut delays = [2, 5].into_iter();
         let ((selected, proxy), mut helper, physical) = loop {
             let discovery = async {
@@ -368,9 +362,13 @@ impl Session {
             _ => &proxy.dns,
         };
         let protection = proxy.peers.map(|peers| (peers, pins.clone()));
+        let dns = self
+            .shared
+            .start_profile_dns(policy, Some(&proxy.dns), &[api_addr.port()])
+            .await?;
         let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
             dns: tp_xrayconf::SessionDns {
-                profile: profile_dns,
+                profile: dns.as_ref().map(|d| d.config.clone()),
                 pins: proxy.dns,
             },
             api_listen: api_addr,
@@ -415,7 +413,7 @@ impl Session {
         }
         // Probe cores have no TUN inbound to select the physical uplink for them.
         *self.shared.probe_interface.lock().await = Some(physical_interface);
-        Ok((Tunnel { helper, session }, fd))
+        Ok((Tunnel { helper, session }, fd, dns))
     }
 
     async fn warm_up_stats(&mut self, api_addr: SocketAddr) -> Result<(), ErrorBody> {

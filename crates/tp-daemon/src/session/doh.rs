@@ -1,20 +1,22 @@
 //! One forwarder per Xray process. The only possible HTTPS transport is a private
 //! Unix socket to an Xray inbound with a fixed destination through that portal.
+use crate::protection::Pins;
 use domain::base::{
-    iana::{Opcode, Rcode},
+    iana::{Class, Opcode, Rcode, Rtype},
+    message_builder::StaticCompressor,
     Message, MessageBuilder,
 };
-use domain::rdata::AllRecordData;
+use domain::rdata::{Aaaa, AllRecordData, A};
 use reqwest::{Client, Url};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::net::IpAddr;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
 use tp_contract::error::{ErrorBody, ErrorCode};
-use tp_contract::model::RunMode;
 use tp_subs::DnsPolicy;
 use tp_xrayconf::{DohDestination, ProfileDns, RelayPorts};
 
@@ -34,11 +36,14 @@ pub(super) struct Forwarder {
 impl crate::Shared {
     pub(super) async fn start_profile_dns(
         &self,
-        policy: DnsPolicy,
-        mode: RunMode,
+        policy: Option<DnsPolicy>,
+        tunnel_pins: Option<&Pins>,
         reserved: &[u16],
-    ) -> Result<Forwarder, ErrorBody> {
-        Forwarder::bind(policy, mode, reserved, || {
+    ) -> Result<Option<Forwarder>, ErrorBody> {
+        let Some(policy) = policy else {
+            return Ok(None);
+        };
+        Forwarder::bind(policy, tunnel_pins, reserved, || {
             #[cfg(test)]
             if let Some(cert) = &self.doh_test_root {
                 return Client::builder().add_root_certificate(cert.clone());
@@ -46,6 +51,7 @@ impl crate::Shared {
             Client::builder()
         })
         .await
+        .map(Some)
         .map_err(|_| {
             ErrorBody::new(
                 ErrorCode::DatapathUnavailable,
@@ -58,7 +64,7 @@ impl crate::Shared {
 impl Forwarder {
     async fn bind(
         policy: DnsPolicy,
-        mode: RunMode,
+        tunnel_pins: Option<&Pins>,
         reserved: &[u16],
         builder: impl Fn() -> reqwest::ClientBuilder,
     ) -> io::Result<Self> {
@@ -92,20 +98,30 @@ impl Forwarder {
             servers.push((url, client));
         }
         let mut task = JoinSet::new();
-        let servers = Arc::new(servers);
+        let pins = tunnel_pins
+            .into_iter()
+            .flatten()
+            .map(|(name, ips)| {
+                (
+                    name.strip_suffix('.').unwrap_or(name).to_lowercase(),
+                    ips.clone(),
+                )
+            })
+            .collect();
+        let servers = Arc::new(Resolver { servers, pins });
         let port = listen(&mut task, &servers, reserved).await?;
         // A shared datagram socket per original transport bounds work by
         // outstanding questions instead of the number of idle Xray flows.
-        let relay = if mode == RunMode::Tun {
-            let mut bind = async |udp| -> io::Result<u16> {
+        let relay = if tunnel_pins.is_some() {
+            let mut bind = async |transport| -> io::Result<u16> {
                 let socket = UdpSocket::bind(("127.0.0.1", 0)).await?;
                 let port = socket.local_addr()?.port();
-                task.spawn(relay(Arc::new(socket), servers.clone(), udp));
+                task.spawn(relay(Arc::new(socket), servers.clone(), transport));
                 Ok(port)
             };
             Some(RelayPorts {
-                udp: bind(true).await?,
-                tcp: bind(false).await?,
+                udp: bind(Transport::Udp).await?,
+                tcp: bind(Transport::Tcp).await?,
             })
         } else {
             None
@@ -122,6 +138,29 @@ impl Forwarder {
         })
     }
 
+    pub(super) async fn wait_ready(&self) -> Result<(), ErrorBody> {
+        // Connecting to dokodemo-door would open a stream to the resolver.
+        // Xray creates these paths in our fresh directory when binding.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for dest in &self.config.destinations {
+                while !dest
+                    .socket
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_socket())
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            ErrorBody::new(
+                ErrorCode::DatapathUnavailable,
+                "Xray did not open the profile DNS sockets",
+            )
+        })
+    }
+
     pub async fn stop(mut self) {
         self.task.shutdown().await;
     }
@@ -131,11 +170,20 @@ impl Forwarder {
     }
 }
 
-type Servers = Vec<(Url, Client)>;
+struct Resolver {
+    servers: Vec<(Url, Client)>,
+    pins: Pins,
+}
+
+#[derive(Clone, Copy)]
+enum Transport {
+    Udp,
+    Tcp,
+}
 
 async fn listen(
     task: &mut JoinSet<()>,
-    servers: &Arc<Servers>,
+    servers: &Arc<Resolver>,
     reserved: &[u16],
 ) -> io::Result<u16> {
     // Xray binds SOCKS and API only after we write its configuration.
@@ -152,7 +200,7 @@ async fn listen(
     Ok(port)
 }
 
-async fn serve(listener: TcpListener, servers: Arc<Servers>) {
+async fn serve(listener: TcpListener, servers: Arc<Resolver>) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -170,7 +218,7 @@ async fn serve(listener: TcpListener, servers: Arc<Servers>) {
 }
 
 // Xray opens one tcp+local connection per internal lookup.
-async fn handle(mut stream: TcpStream, servers: Arc<Servers>) -> Option<()> {
+async fn handle(mut stream: TcpStream, servers: Arc<Resolver>) -> Option<()> {
     let packet = tokio::time::timeout(Duration::from_secs(1), async {
         let len = stream.read_u16().await.ok()? as usize;
         if len > MAX_PACKET {
@@ -182,12 +230,12 @@ async fn handle(mut stream: TcpStream, servers: Arc<Servers>) -> Option<()> {
     })
     .await
     .ok()??;
-    let answer = resolve(&packet, &servers, false).await?;
+    let answer = resolve(&packet, &servers, Transport::Tcp).await?;
     stream.write_u16(answer.len() as u16).await.ok()?;
     stream.write_all(&answer).await.ok()
 }
 
-async fn relay(socket: Arc<UdpSocket>, servers: Arc<Servers>, udp_client: bool) {
+async fn relay(socket: Arc<UdpSocket>, servers: Arc<Resolver>, transport: Transport) {
     let mut tasks = JoinSet::new();
     let mut buf = [0; MAX_PACKET + 1];
     loop {
@@ -203,7 +251,7 @@ async fn relay(socket: Arc<UdpSocket>, servers: Arc<Servers>, udp_client: bool) 
                 let socket = socket.clone();
                 let servers = servers.clone();
                 tasks.spawn(async move {
-                    if let Some(answer) = resolve(&packet, &servers, udp_client).await {
+                    if let Some(answer) = resolve(&packet, &servers, transport).await {
                         let _ = socket.send_to(&answer, peer).await;
                     }
                 });
@@ -213,40 +261,77 @@ async fn relay(socket: Arc<UdpSocket>, servers: Arc<Servers>, udp_client: bool) 
     }
 }
 
-async fn resolve(packet: &[u8], servers: &Servers, udp_client: bool) -> Option<Vec<u8>> {
+async fn resolve(packet: &[u8], resolver: &Resolver, transport: Transport) -> Option<Vec<u8>> {
     let query = Message::from_slice(packet).ok()?;
     if query.header().qr()
         || query.header().opcode() != Opcode::QUERY
-        || query.sole_question().is_err()
         || query.iter().any(|r| r.is_err())
     {
         return None;
     }
-    for (url, client) in servers {
-        if let Some(answer) = request(query, url, client).await {
-            if udp_client {
-                let limit = query
-                    .opt()
-                    .map_or(512, |opt| opt.udp_payload_size().max(512));
-                if answer.len() > usize::from(limit) {
-                    // Send a complete question with TC set, never a partial record.
-                    let rcode = Message::from_slice(&answer).ok()?.header().rcode();
-                    return short_reply(query, rcode, true);
-                }
-            }
-            return Some(answer);
+    let question = query.sole_question().ok()?;
+    let limit = match transport {
+        Transport::Udp => usize::from(
+            query
+                .opt()
+                .map_or(512, |opt| opt.udp_payload_size().max(512)),
+        ),
+        Transport::Tcp => MAX_PACKET,
+    };
+    // Xray's static host answers ignore EDNS. Use the same startup pins for
+    // tunnel clients here so every reply respects the original transport.
+    if question.qclass() == Class::IN && matches!(question.qtype(), Rtype::A | Rtype::AAAA) {
+        if let Some(ips) = resolver
+            .pins
+            .get(&question.qname().to_string().to_ascii_lowercase())
+        {
+            let answer = local_reply(query, Rcode::NOERROR, false, ips)?;
+            return fit_reply(query, answer, limit);
         }
     }
-    short_reply(query, Rcode::SERVFAIL, false)
+    for (url, client) in &resolver.servers {
+        if let Some(answer) = request(query, url, client).await {
+            return fit_reply(query, answer, limit);
+        }
+    }
+    local_reply(query, Rcode::SERVFAIL, false, &[])
 }
 
-fn short_reply(query: &Message<[u8]>, rcode: Rcode, truncated: bool) -> Option<Vec<u8>> {
-    let mut answer = MessageBuilder::new_vec()
-        .start_answer(query, rcode)
+fn fit_reply(query: &Message<[u8]>, answer: Vec<u8>, limit: usize) -> Option<Vec<u8>> {
+    if answer.len() > MAX_PACKET {
+        return local_reply(query, Rcode::SERVFAIL, false, &[]);
+    }
+    if answer.len() <= limit {
+        return Some(answer);
+    }
+    let rcode = Message::from_slice(&answer).ok()?.header().rcode();
+    local_reply(query, rcode, true, &[])
+}
+
+fn local_reply(
+    query: &Message<[u8]>,
+    rcode: Rcode,
+    truncated: bool,
+    pins: &[IpAddr],
+) -> Option<Vec<u8>> {
+    let question = query.sole_question().ok()?;
+    let mut answer = MessageBuilder::from_target(StaticCompressor::new(Vec::new()))
         .ok()?
-        .additional();
+        .start_answer(query, rcode)
+        .ok()?;
     answer.header_mut().set_ra(true);
     answer.header_mut().set_tc(truncated);
+    // Match Xray's ten-second TTL for its own static host lookups.
+    for ip in pins {
+        match (question.qtype(), ip) {
+            (Rtype::A, IpAddr::V4(ip)) => answer.push((question.qname(), 10, A::from(*ip))).ok()?,
+            (Rtype::AAAA, IpAddr::V6(ip)) => {
+                answer.push((question.qname(), 10, Aaaa::from(*ip))).ok()?
+            }
+            _ => continue,
+        }
+    }
+    let mut answer = answer.additional();
     if let Some(request) = query.opt() {
         answer
             .opt(|opt| {
@@ -256,7 +341,7 @@ fn short_reply(query: &Message<[u8]>, rcode: Rcode, truncated: bool) -> Option<V
             })
             .ok()?;
     }
-    Some(answer.finish())
+    Some(answer.finish().into_target())
 }
 
 async fn request(query: &Message<[u8]>, url: &Url, client: &Client) -> Option<Vec<u8>> {

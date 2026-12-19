@@ -83,7 +83,7 @@ impl Shared {
             [] => read_records(&self.config.imported_nodes_path()).await?,
             nodes => nodes.to_vec(),
         };
-        let (merged, ids) = merge_imported(existing, parsed.nodes);
+        let (merged, ids) = merge_imported(existing, parsed.nodes)?;
         // Base64url IDs need two quotes and a comma each. Reserve 128 bytes for the
         // response envelope so an oversized reply cannot fail after the file is saved.
         let id_bytes: usize = ids.iter().map(|id| id.as_str().len() + 3).sum();

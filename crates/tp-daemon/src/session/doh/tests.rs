@@ -5,7 +5,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_rustls::{rustls, TlsAcceptor};
-use tp_contract::model::{LogLevel, NodeId};
+use tp_contract::model::{LogLevel, NodeId, RunMode};
 
 fn question(name: &str, kind: u8) -> Vec<u8> {
     let mut q = vec![1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, name.len() as u8];
@@ -37,7 +37,7 @@ async fn respond(
     let mut stream = BufReader::new(stream);
     let connect = headers(&mut stream).await;
     let host = connect[0].split_whitespace().nth(1).unwrap();
-    if host == "service.test:443" || host == "192.0.2.7:443" {
+    if matches!(host, "service.test:443" | "192.0.2.7:443" | "fail.test:443") {
         seen.send(format!("CONNECT {host}")).unwrap();
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nok")
@@ -187,7 +187,17 @@ async fn loopback() {
         "servers": ["https://one.test/dns-query?token=private", "https://two.test:8443/other?token=second"],
         "queryStrategy": "UseIP"
     })).unwrap();
-    let dns = Forwarder::bind(policy, RunMode::Tun, &[], || {
+    let pins: Pins = [
+        ("portal.test".into(), vec!["127.0.0.1".parse().unwrap()]),
+        (
+            "many.test.".into(),
+            (1..=20)
+                .map(|i| IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, i]))
+                .collect(),
+        ),
+    ]
+    .into();
+    let dns = Forwarder::bind(policy, Some(&pins), &[], || {
         Client::builder().add_root_certificate(root.clone())
     })
     .await
@@ -210,7 +220,7 @@ async fn loopback() {
         },
         dns: tp_xrayconf::SessionDns {
             profile: Some(dns.config.clone()),
-            pins: [("portal.test".into(), vec!["127.0.0.1".parse().unwrap()])].into(),
+            pins,
         },
         log_level: LogLevel::Info,
         addresses: vec!["198.18.0.1/15".into()],
@@ -338,28 +348,47 @@ async fn loopback() {
     }
 
     let mut tcp = TcpStream::connect(listen).await.unwrap();
-    for (limit, truncated) in [(None, true), (Some(600u16), true), (Some(1232), false)] {
-        let mut query = question("large", 16);
-        if let Some(size) = limit {
-            query[11] = 1;
-            query.extend([0, 0, 41]);
-            query.extend(size.to_be_bytes());
-            query.extend([0; 6]);
-        }
-        socket.send(&query).await.unwrap();
-        let mut buf = [0; 2048];
-        let n = socket.recv(&mut buf).await.unwrap();
-        let reply = Message::from_slice(&buf[..n]).unwrap();
-        assert!(reply.is_answer(Message::from_slice(&query).unwrap()));
-        assert_eq!(reply.header().tc(), truncated);
-        assert_eq!(reply.header_counts().ancount(), u16::from(!truncated));
-        assert!(n <= usize::from(limit.unwrap_or(512)));
-        assert_eq!(calls.try_recv().unwrap(), "one.test:443 large.test");
-        if truncated {
-            let full = tcp_query(&mut tcp, "large", 16).await;
-            assert_eq!(full.len(), 940);
-            assert!(!Message::from_slice(&full).unwrap().header().tc());
-            assert_eq!(calls.try_recv().unwrap(), "one.test:443 large.test");
+    for (name, kind, count) in [("large", 16, 1), ("MaNy", 28, 20)] {
+        for (limit, truncated) in [(None, true), (Some(530u16), true), (Some(1232), false)] {
+            let mut query = question(name, kind);
+            if let Some(size) = limit {
+                query[11] = 1;
+                query.extend([0, 0, 41]);
+                query.extend(size.to_be_bytes());
+                query.extend([0, 0, 0x80, 0, 0, 0]); // EDNS DNSSEC OK
+            }
+            socket.send(&query).await.unwrap();
+            let mut buf = [0; 2048];
+            let n = socket.recv(&mut buf).await.unwrap();
+            let reply = Message::from_slice(&buf[..n]).unwrap();
+            assert!(reply.is_answer(Message::from_slice(&query).unwrap()));
+            assert_eq!(reply.header().tc(), truncated);
+            if kind == 28 || truncated {
+                assert_eq!(reply.opt().map(|opt| opt.dnssec_ok()), limit.map(|_| true));
+            }
+            assert_eq!(
+                reply.header_counts().ancount(),
+                if truncated { 0 } else { count }
+            );
+            assert!(n <= usize::from(limit.unwrap_or(512)));
+            if truncated {
+                let full = tcp_query(&mut tcp, name, kind).await;
+                let reply = Message::from_slice(&full).unwrap();
+                assert!(!reply.header().tc());
+                assert_eq!(reply.header_counts().ancount(), count);
+                if kind == 16 {
+                    assert_eq!(full.len(), 940);
+                }
+            }
+            if kind == 16 {
+                for _ in 0..=usize::from(truncated) {
+                    assert_eq!(calls.try_recv().unwrap(), "one.test:443 large.test");
+                }
+            }
+            assert!(
+                calls.try_recv().is_err(),
+                "pinned addresses must stay local"
+            );
         }
     }
     for (name, kind) in [("address", 1), ("text", 16), ("service", 65)] {
@@ -439,10 +468,37 @@ fn test_server(keys: rcgen::CertifiedKey<rcgen::KeyPair>) -> TlsAcceptor {
 }
 
 #[tokio::test]
+async fn readiness_requires_each_private_listener_without_dialing_the_portal() {
+    use std::os::unix::net::UnixListener;
+    let policy =
+        serde_json::from_value(json!({"servers":["https://one.test/a","https://two.test/b"]}))
+            .unwrap();
+    let dns = Forwarder::bind(policy, None, &[], Client::builder)
+        .await
+        .unwrap();
+    let first = UnixListener::bind(&dns.config.destinations[0].socket).unwrap();
+    let path = &dns.config.destinations[1].socket;
+    std::fs::write(path, b"").unwrap();
+    assert!(timeout(Duration::from_millis(60), dns.wait_ready())
+        .await
+        .is_err());
+    std::fs::remove_file(path).unwrap();
+    let second = UnixListener::bind(path).unwrap();
+    dns.wait_ready().await.unwrap();
+    for socket in [first, second] {
+        socket.set_nonblocking(true).unwrap();
+        assert_eq!(
+            socket.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[tokio::test]
 async fn untrusted_resolver_cannot_supply_an_answer() {
     let tls = test_server(rcgen::generate_simple_self_signed(vec!["one.test".into()]).unwrap());
     let policy = serde_json::from_value(json!({"servers":["https://one.test/dns-query"]})).unwrap();
-    let dns = Forwarder::bind(policy, RunMode::Proxy, &[], Client::builder)
+    let dns = Forwarder::bind(policy, None, &[], Client::builder)
         .await
         .unwrap();
     let listener = tokio::net::UnixListener::bind(&dns.config.destinations[0].socket).unwrap();
@@ -479,23 +535,23 @@ async fn tcp_query(stream: &mut TcpStream, name: &str, kind: u8) -> Vec<u8> {
     reply
 }
 
-async fn socks_request(addr: &str) {
+async fn socks_request(addr: &str, host: &str) -> io::Result<[u8; 2]> {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream.write_all(&[5, 1, 0]).await.unwrap();
     let mut greeting = [0; 2];
     stream.read_exact(&mut greeting).await.unwrap();
     assert_eq!(greeting, [5, 0]);
-    stream
-        .write_all(b"\x05\x01\x00\x03\x0cservice.test\x01\xbb")
-        .await
-        .unwrap();
+    let mut request = vec![5, 1, 0, 3, host.len() as u8];
+    request.extend_from_slice(host.as_bytes());
+    request.extend_from_slice(&443u16.to_be_bytes());
+    stream.write_all(&request).await?;
     let mut reply = [0; 10];
-    stream.read_exact(&mut reply).await.unwrap();
+    stream.read_exact(&mut reply).await?;
     assert_eq!(&reply[..2], &[5, 0]);
-    stream.write_all(b"test").await.unwrap();
+    stream.write_all(b"test").await?;
     let mut body = [0; 2];
-    stream.read_exact(&mut body).await.unwrap();
-    assert_eq!(&body, b"ok");
+    stream.read_exact(&mut body).await?;
+    Ok(body)
 }
 
 #[tokio::test]
@@ -541,6 +597,11 @@ async fn switch_profiles() {
             "IP",
             "https://192.0.2.53/dns-query?token=private",
             "ForceIP"
+        ),
+        profile(
+            "Fallback",
+            "https://192.0.2.53/dns-query?token=private",
+            "UseIP"
         )
     ]);
     std::fs::write(&config.subscription_file, profiles.to_string()).unwrap();
@@ -628,8 +689,10 @@ async fn switch_profiles() {
         node_id: ids[i].clone(),
         mode,
     };
-    let error = client.request(switch(1)).await.unwrap_err();
-    assert!(error.message.contains("targetStrategy"));
+    for index in [1, 4] {
+        let error = client.request(switch(index)).await.unwrap_err();
+        assert!(error.message.contains("targetStrategy"));
+    }
     let saved = tp_settings::load(&config.settings_path()).unwrap();
     assert_eq!(saved.selected_node.as_ref(), Some(&ids[0]));
     assert_eq!(
@@ -647,18 +710,24 @@ async fn switch_profiles() {
     }
     // AsIs delegates domain resolution to the portal. ForceIP resolves via
     // profile DNS before sending an IP through the same HTTP CONNECT portal.
-    socks_request(&socks).await;
+    assert_eq!(&socks_request(&socks, "service.test").await.unwrap(), b"ok");
     assert_eq!(calls.try_recv().unwrap(), "CONNECT service.test:443");
     assert_eq!(complete(switch(3)).await.stage, Stage::Connected);
     assert!(!socket.exists());
     let (socket, addr) = sockets();
-    socks_request(&socks).await;
+    assert_eq!(&socks_request(&socks, "service.test").await.unwrap(), b"ok");
     assert_eq!(calls.try_recv().unwrap(), "192.0.2.53:443 service.test");
     let mut event = calls.try_recv().unwrap();
     if event == "192.0.2.53:443 service.test" {
         event = calls.try_recv().unwrap();
     }
     assert_eq!(event, "CONNECT 192.0.2.7:443");
+    // A failed ForceIP lookup must never become CONNECT fail.test:443.
+    assert!(socks_request(&socks, "fail.test").await.is_err());
+    assert_eq!(calls.try_recv().unwrap(), "192.0.2.53:443 fail.test");
+    while let Ok(event) = calls.try_recv() {
+        assert_eq!(event, "192.0.2.53:443 fail.test");
+    }
     assert_eq!(
         complete(Request::Disconnect).await.stage,
         Stage::Disconnected

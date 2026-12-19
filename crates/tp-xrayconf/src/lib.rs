@@ -222,7 +222,9 @@ fn finish_session(
         for proxy in &mut outbounds {
             // Keep the hostname for TLS while bootstrapping from the session's static pins.
             set_socket_option(proxy, "addressPortStrategy", None)?;
-            if !pins.is_empty() {
+            // Even a literal SOCKS server can return a hostname for its UDP relay.
+            // Never let an unsuccessful profile lookup fall through to the OS.
+            if profile.is_some() || !pins.is_empty() {
                 set_socket_option(proxy, "domainStrategy", Some("ForceIP"))?;
             }
         }
@@ -246,19 +248,11 @@ fn finish_session(
                 .as_ref()
                 .filter(|p| p.udp != 0 && p.tcp != 0 && p.udp != p.tcp)
                 .ok_or_else(|| bad_request("Missing profile DNS relay"))?;
-            // Keep static bootstrap answers, but forward every other question
-            // intact so the daemon sees the client's EDNS payload size.
-            let mut actions = Vec::new();
-            if let Some(hosts) = root["dns"]["hosts"].as_object() {
-                actions.push(json!({"qType":"1,28","action":"hijack",
-                    "domain":hosts.keys().collect::<Vec<_>>()}));
-            }
-            actions.push(json!({"action":"direct"}));
             for (network, tag, port) in [("udp", handler, ports.udp), ("tcp", relay, ports.tcp)] {
                 rules.push(intercept(network, &tag));
                 outbounds.push(
                     json!({"tag":tag, "protocol":"dns", "sendThrough":"127.0.0.1",
-                    "settings":{"rules":actions,"rewriteAddress":"127.0.0.1",
+                    "settings":{"rules":[{"action":"direct"}],"rewriteAddress":"127.0.0.1",
                         "rewritePort":port,"rewriteNetwork":"udp"}}),
                 );
             }
@@ -762,6 +756,29 @@ mod tests {
                 &json!({"type":"field","inboundTag":sources,"outboundTag":target})
             );
         }
+    }
+
+    #[test]
+    fn literal_socks_portal_uses_profile_dns_for_named_udp_relays() {
+        let mut input = inputs(spec("relay", "socks"));
+        input.selected.outbound["settings"] =
+            json!({"servers":[{"address":"127.0.0.1","port":1081}]});
+        input.selected.outbound["streamSettings"]["sockopt"] = json!({"domainStrategy":"UseIP"});
+        let strategy = |input: &ConfigInputs| {
+            let config: Value = serde_json::from_str(&generate(input).unwrap()).unwrap();
+            config["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"].clone()
+        };
+        assert_eq!(strategy(&input), "UseIP");
+        input.dns.profile = Some(ProfileDns {
+            port: 10300,
+            relay: None,
+            destinations: vec![DohDestination {
+                socket: "/tmp/example.sock".into(),
+                host: "one.test".into(),
+                port: 443,
+            }],
+        });
+        assert_eq!(strategy(&input), "ForceIP");
     }
 
     #[test]

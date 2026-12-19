@@ -503,8 +503,7 @@ impl Session {
             // Startup can also reuse an old pin for an unreachable group member.
             // Check the same set of peers and bypass routes before persisting it.
             let pins = self.tun.protection.switch_pins(routes.dns);
-            let (_, routes) = connect::proxy_routes(&spec, KillSwitch::Armed, Some(&pins)).await?;
-            connect::select_dns_upstream(network.has_ipv4_gateway(), &routes.bypass)?;
+            validate_pinned_routes(&spec, network, &pins).await?;
             // Refresh may have changed the target while DNS was in flight.
             let catalog = self.shared.catalog.lock().await;
             let (_, current) = catalog.connection_entry(node)?;
@@ -559,6 +558,16 @@ impl Session {
     }
 }
 
+async fn validate_pinned_routes(
+    spec: &tp_xrayconf::OutboundSpec,
+    network: &Network,
+    pins: &crate::protection::Pins,
+) -> Result<(), ErrorBody> {
+    let (_, routes) = connect::proxy_routes(spec, KillSwitch::Armed, Some(pins)).await?;
+    connect::select_dns_upstream(network.has_ipv4_gateway(), &routes.bypass)?;
+    Ok(())
+}
+
 impl Shared {
     async fn select_node(
         &self,
@@ -571,23 +580,17 @@ impl Shared {
         let catalog = self.catalog.lock().await;
         let (_, selected) = catalog.connection_entry(node)?;
         if mode == RunMode::Tun {
-            let bypass = if let Some(pins) = pins {
-                // A recovery switch can replace an in-flight attempt. Validate the
-                // current catalog entry using only known addresses before accepting it.
-                let (_, routes) = connect::proxy_routes(
-                    &crate::catalog::Catalog::outbound(selected),
-                    KillSwitch::Armed,
-                    Some(pins),
-                )
-                .await?;
-                routes.bypass
+            if let Some(pins) = pins {
+                // A recovery switch must use only previously known addresses.
+                validate_pinned_routes(&crate::catalog::Catalog::outbound(selected), network, pins)
+                    .await?;
             } else {
-                tp_subs::tunnel_hosts(&selected.outbound)?
+                let bypass = tp_subs::tunnel_hosts(&selected.outbound)?
                     .into_iter()
                     .filter_map(|host| host.parse().ok())
-                    .collect()
-            };
-            connect::select_dns_upstream(network.has_ipv4_gateway(), &bypass)?;
+                    .collect();
+                connect::select_dns_upstream(network.has_ipv4_gateway(), &bypass)?;
+            }
         } else if selected.dns.is_some() {
             // Profile DoH uses the same pinned bootstrap in proxy mode.
             tp_subs::tunnel_hosts(&selected.outbound)?;
