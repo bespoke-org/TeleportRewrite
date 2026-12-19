@@ -39,7 +39,7 @@ The [Unix request loop](../crates/tp-helperd/src/lib.rs) and [TUN session](../cr
 
 The daemon keeps the saved destination in `tp-settings`. The catalog resolves node IDs against the current sources. If a refresh removes the saved destination, its ID stays in settings and the daemon never substitutes another node.
 
-The [catalog](../crates/tp-daemon/src/catalog/nodes.rs) owns each subscription's nodes and metadata under one lock. It keeps lookup order separate from the subscription list. On startup the local file takes precedence, followed by saved remote subscriptions and manual imports. New sources join the end of the lookup order. Refresh fetches outside the lock, rechecks the subscription ID and saves before exposing the new nodes.
+The [catalog](../crates/tp-daemon/src/catalog/nodes.rs) owns each subscription's nodes and metadata under one lock. It keeps lookup order separate from the subscription list. On startup the local file takes precedence, followed by saved remote subscriptions and manual imports. New sources join the end of the lookup order. If sources assign different DNS policies to the same portal ID, the daemon rejects connection attempts until the conflict is resolved. This also applies when only one source specifies DNS. Refresh fetches outside the lock, rechecks the subscription ID and saves before exposing the new nodes.
 
 ## Connection rules
 

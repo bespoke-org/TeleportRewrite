@@ -140,9 +140,9 @@ fn dns(profile: &Value) -> Result<Option<crate::DnsPolicy>, ErrorBody> {
     if value.is_null() || value.as_object().is_some_and(|o| o.is_empty()) {
         return Ok(None);
     }
-    serde_json::from_value(value.clone())
-        .map(Some)
-        .map_err(|_| invalid())
+    let policy: crate::DnsPolicy = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+    policy.validate_endpoints()?;
+    Ok(Some(policy))
 }
 
 fn parse_profile(profile: &Value) -> Option<ParsedNode> {
@@ -448,11 +448,11 @@ fn proxy_members(outbound: &Value) -> Result<&[Value], ErrorBody> {
 impl ParsedNode {
     /// Check before accepting a switch and again at startup after any catalog refresh.
     pub fn validate_dns(&self) -> Result<(), ErrorBody> {
-        if self
-            .dns
-            .as_ref()
-            .is_some_and(crate::DnsPolicy::needs_hostname)
-        {
+        let Some(policy) = &self.dns else {
+            return Ok(());
+        };
+        policy.validate_endpoints()?;
+        if policy.needs_hostname() {
             // Xray applies targetStrategy to the DoH destination too. Resolving
             // that name through the same DoH server would need the answer first.
             for member in proxy_members(&self.outbound)? {
@@ -556,6 +556,7 @@ fn parse_object(document: &Value) -> Result<Vec<ParsedNode>, ErrorBody> {
 
     let sniffing = sniffing(document);
     let dns = dns(document)?;
+    let url_bytes = dns.as_ref().map_or(0, crate::DnsPolicy::url_bytes);
     let mut nodes = Vec::new();
     for (index, outbound) in outbounds.iter().enumerate() {
         let name = outbound
@@ -567,6 +568,13 @@ fn parse_object(document: &Value) -> Result<Vec<ParsedNode>, ErrorBody> {
             bad_request(format!("Failed to parse entry {}: {reason}", index + 1))
                 .with_detail(serde_json::json!({"index": index + 1, "reason": reason}))
         })? {
+            // One profile may expand into thousands of saved nodes. Bound the
+            // combined size of their copied resolver URLs to one subscription.
+            if url_bytes * (nodes.len() + 1) > crate::MAX_BODY_BYTES {
+                return Err(bad_request(
+                    "Combined DoH URLs exceed the subscription size limit",
+                ));
+            }
             node.sniffing = sniffing.clone();
             node.dns = dns.clone();
             nodes.push(node);
@@ -821,6 +829,41 @@ mod tests {
         let legacy = serde_json::to_value(&plain).unwrap();
         assert!(legacy.get("dns").is_none());
         assert_eq!(serde_json::from_value::<ParsedNode>(legacy).unwrap(), plain);
+    }
+
+    #[test]
+    fn doh_hostnames_must_be_valid_tls_names_at_import_and_on_reload() {
+        let profile = |len| {
+            json!({"outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"portal.test","port":443}]}}],
+            "dns":{"servers":[format!("https://{}.test/dns-query","a".repeat(len))]}})
+        };
+        let mut node = crate::parse(profile(63).to_string())
+            .unwrap()
+            .nodes
+            .remove(0);
+        node.validate_dns().unwrap();
+        let invalid = profile(64);
+        assert!(crate::parse(invalid.to_string()).is_err());
+        node.dns = serde_json::from_value(invalid["dns"].clone()).unwrap();
+        assert!(node.validate_dns().is_err());
+    }
+
+    #[test]
+    fn limits_doh_urls_before_copying_them_to_each_outbound() {
+        let proxy = json!({"protocol":"trojan","settings":{"servers":[{"address":"portal.test","port":443}]}});
+        let mut profile = json!({"outbounds":[proxy],"dns":{"servers":[format!("https://one.test/private/{}", "a".repeat(8192))]}});
+        let error = crate::parse(profile.to_string()).unwrap_err();
+        assert!(error.message.contains("8192"));
+        assert!(!format!("{error:?}").contains("private"));
+        let policy: crate::DnsPolicy = serde_json::from_value(profile["dns"].clone()).unwrap();
+        assert!(policy.validate_endpoints().is_err());
+
+        profile["dns"]["servers"][0] =
+            json!(format!("https://one.test/private/{}", "a".repeat(8000)));
+        profile["outbounds"] = json!(vec![proxy; 660]);
+        let error = crate::parse(profile.to_string()).unwrap_err();
+        assert!(error.message.contains("Combined"));
+        assert!(!format!("{error:?}").contains("private"));
     }
 
     #[test]

@@ -37,7 +37,15 @@ async fn respond(
     let mut stream = BufReader::new(stream);
     let connect = headers(&mut stream).await;
     let host = connect[0].split_whitespace().nth(1).unwrap();
-    let first = host == "one.test:443";
+    if host == "service.test:443" || host == "192.0.2.7:443" {
+        seen.send(format!("CONNECT {host}")).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nok")
+            .await
+            .unwrap();
+        return;
+    }
+    let first = matches!(host, "one.test:443" | "192.0.2.53:443");
     assert!(first || host == "two.test:8443");
     stream
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -101,11 +109,16 @@ async fn respond(
     if first && name.starts_with("mismatch.") {
         response[0] ^= 1;
     }
-    if code == 0 && !name.starts_with("empty.") {
+    if code == 0
+        && !name.starts_with("empty.")
+        && !(name == "service.test" && q.qtype().to_int() == 28)
+    {
+        let large = [vec![224u8], vec![b'a'; 224]].concat().repeat(4);
         let data: &[u8] = match q.qtype().to_int() {
             1 if first && name.starts_with("malformed.") => &[192, 0, 2],
             1 => &[192, 0, 2, 7],
             28 => &[0x20; 16],
+            16 if name == "large.test" => &large,
             16 => b"\x02ok",
             65 => &[0, 1, 0],
             _ => panic!("unexpected type"),
@@ -113,7 +126,8 @@ async fn respond(
         response[7] = 1;
         response.extend([0xc0, 12]);
         response.extend(q.qtype().to_int().to_be_bytes());
-        response.extend([0, 1, 0, 0, 0, 60, 0, data.len() as u8]);
+        response.extend([0, 1, 0, 0, 0, 60]);
+        response.extend((data.len() as u16).to_be_bytes());
         response.extend(data);
     }
     let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: {MEDIA}\r\nContent-Length: {}\r\n\r\n",response.len());
@@ -145,8 +159,12 @@ fn xray_bin() -> std::path::PathBuf {
 async fn test_portal(
     tasks: &mut JoinSet<()>,
 ) -> (u16, reqwest::Certificate, mpsc::UnboundedReceiver<String>) {
-    let keys =
-        rcgen::generate_simple_self_signed(vec!["one.test".into(), "two.test".into()]).unwrap();
+    let keys = rcgen::generate_simple_self_signed(vec![
+        "one.test".into(),
+        "two.test".into(),
+        "192.0.2.53".into(),
+    ])
+    .unwrap();
     let root = reqwest::Certificate::from_der(keys.cert.der()).unwrap();
     let tls = test_server(keys);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -205,14 +223,16 @@ async fn loopback() {
     .unwrap();
     assert!(!config.contains("private"));
     let mut config: Value = serde_json::from_str(&config).unwrap();
-    let handler = config["outbounds"]
+    let handlers = config["outbounds"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|o| o["protocol"] == "dns")
-        .unwrap();
-    assert_eq!(handler["sendThrough"], "127.0.0.1");
-    assert_eq!(handler["settings"]["rewriteAddress"], "127.0.0.1");
+        .filter(|o| o["protocol"] == "dns");
+    assert_eq!(handlers.clone().count(), 2);
+    for handler in handlers {
+        assert_eq!(handler["sendThrough"], "127.0.0.1");
+        assert_eq!(handler["settings"]["rewriteAddress"], "127.0.0.1");
+    }
     // Replace the TUN packet source. Deny unmatched traffic, including any
     // missing DoH route that would otherwise use the first group member.
     config["inbounds"][0] = json!({"tag":tp_xrayconf::TUN_TAG,"protocol":"dokodemo-door",
@@ -265,7 +285,6 @@ async fn loopback() {
         ("malformed", 1, 0, 1, true),
         ("truncated", 65, 0, 1, true),
         ("redirect", 65, 0, 1, true),
-        ("timeout", 1, 0, 1, true),
     ] {
         let query = question(name, kind);
         socket.send(&query).await.unwrap();
@@ -298,7 +317,51 @@ async fn loopback() {
         }
         assert!(calls.try_recv().is_err());
     }
+    // One flow can carry overlapping questions. A slow primary must not
+    // block a different question or mix up its answer with the retry.
+    let slow = question("timeout", 1);
+    socket.send(&slow).await.unwrap();
+    assert_eq!(calls.recv().await.unwrap(), "one.test:443 timeout.test");
+    let mut fast = question("fast", 16);
+    fast[1] += 1;
+    socket.send(&fast).await.unwrap();
+    for (q, expected) in [
+        (&fast, "one.test:443 fast.test"),
+        (&slow, "two.test:8443 timeout.test"),
+    ] {
+        let mut buf = [0; 512];
+        let n = socket.recv(&mut buf).await.unwrap();
+        let reply = Message::from_slice(&buf[..n]).unwrap();
+        assert!(reply.is_answer(Message::from_slice(q).unwrap()));
+        assert_eq!(reply.header_counts().ancount(), 1);
+        assert_eq!(calls.try_recv().unwrap(), expected);
+    }
+
     let mut tcp = TcpStream::connect(listen).await.unwrap();
+    for (limit, truncated) in [(None, true), (Some(600u16), true), (Some(1232), false)] {
+        let mut query = question("large", 16);
+        if let Some(size) = limit {
+            query[11] = 1;
+            query.extend([0, 0, 41]);
+            query.extend(size.to_be_bytes());
+            query.extend([0; 6]);
+        }
+        socket.send(&query).await.unwrap();
+        let mut buf = [0; 2048];
+        let n = socket.recv(&mut buf).await.unwrap();
+        let reply = Message::from_slice(&buf[..n]).unwrap();
+        assert!(reply.is_answer(Message::from_slice(&query).unwrap()));
+        assert_eq!(reply.header().tc(), truncated);
+        assert_eq!(reply.header_counts().ancount(), u16::from(!truncated));
+        assert!(n <= usize::from(limit.unwrap_or(512)));
+        assert_eq!(calls.try_recv().unwrap(), "one.test:443 large.test");
+        if truncated {
+            let full = tcp_query(&mut tcp, "large", 16).await;
+            assert_eq!(full.len(), 940);
+            assert!(!Message::from_slice(&full).unwrap().header().tc());
+            assert_eq!(calls.try_recv().unwrap(), "one.test:443 large.test");
+        }
+    }
     for (name, kind) in [("address", 1), ("text", 16), ("service", 65)] {
         let answer = tcp_query(&mut tcp, name, kind).await;
         assert_eq!(
@@ -416,6 +479,25 @@ async fn tcp_query(stream: &mut TcpStream, name: &str, kind: u8) -> Vec<u8> {
     reply
 }
 
+async fn socks_request(addr: &str) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(&[5, 1, 0]).await.unwrap();
+    let mut greeting = [0; 2];
+    stream.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [5, 0]);
+    stream
+        .write_all(b"\x05\x01\x00\x03\x0cservice.test\x01\xbb")
+        .await
+        .unwrap();
+    let mut reply = [0; 10];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply[..2], &[5, 0]);
+    stream.write_all(b"test").await.unwrap();
+    let mut body = [0; 2];
+    stream.read_exact(&mut body).await.unwrap();
+    assert_eq!(&body, b"ok");
+}
+
 #[tokio::test]
 #[ignore = "requires bundled Xray"]
 async fn switching_profiles_replaces_dns_and_disconnect_releases_it() {
@@ -454,13 +536,19 @@ async fn switch_profiles() {
             "https://one.test/dns-query?token=private",
             "ForceIP"
         ),
-        profile("Second", "https://two.test:8443/other?token=second", "AsIs")
+        profile("Second", "https://two.test:8443/other?token=second", "AsIs"),
+        profile(
+            "IP",
+            "https://192.0.2.53/dns-query?token=private",
+            "ForceIP"
+        )
     ]);
     std::fs::write(&config.subscription_file, profiles.to_string()).unwrap();
+    let socks = crate::session::tests::socks_listen();
     tp_settings::save(
         &config.settings_path(),
         &tp_settings::Settings {
-            socks_listen: crate::session::tests::socks_listen(),
+            socks_listen: socks.clone(),
             ..Default::default()
         },
     )
@@ -498,7 +586,7 @@ async fn switch_profiles() {
         };
         status
     };
-    let mut check_resolver = async |host: &str, name: &str| {
+    let sockets = || {
         let data: Value =
             serde_json::from_slice(&std::fs::read(config.active_config_path()).unwrap()).unwrap();
         let socket = std::path::PathBuf::from(data["inbounds"][2]["listen"].as_str().unwrap());
@@ -510,6 +598,10 @@ async fn switch_profiles() {
             .unwrap()
             .parse()
             .unwrap();
+        (socket, addr)
+    };
+    let mut check_resolver = async |host: &str, name: &str| {
+        let (socket, addr) = sockets();
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let reply = tcp_query(&mut stream, name, 1).await;
         assert_eq!(
@@ -553,6 +645,20 @@ async fn switch_profiles() {
     if addr != old_addr {
         assert!(TcpStream::connect(old_addr).await.is_err());
     }
+    // AsIs delegates domain resolution to the portal. ForceIP resolves via
+    // profile DNS before sending an IP through the same HTTP CONNECT portal.
+    socks_request(&socks).await;
+    assert_eq!(calls.try_recv().unwrap(), "CONNECT service.test:443");
+    assert_eq!(complete(switch(3)).await.stage, Stage::Connected);
+    assert!(!socket.exists());
+    let (socket, addr) = sockets();
+    socks_request(&socks).await;
+    assert_eq!(calls.try_recv().unwrap(), "192.0.2.53:443 service.test");
+    let mut event = calls.try_recv().unwrap();
+    if event == "192.0.2.53:443 service.test" {
+        event = calls.try_recv().unwrap();
+    }
+    assert_eq!(event, "CONNECT 192.0.2.7:443");
     assert_eq!(
         complete(Request::Disconnect).await.stage,
         Stage::Disconnected

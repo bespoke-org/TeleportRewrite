@@ -136,7 +136,7 @@ impl Catalog {
     }
 
     /// Find every source containing this node, in catalog order.
-    /// Connections use the first match. Deletion checks whether another copy remains.
+    /// Connections require matching DNS policies. Deletion checks whether another copy remains.
     pub(crate) fn entries_for<'catalog, 'id>(
         &'catalog self,
         id: &'id NodeId,
@@ -146,6 +146,25 @@ impl Catalog {
             let node = nodes.iter().find(|node| &node.id == id)?;
             Some((source, node))
         })
+    }
+
+    /// Settings identify a portal by ID only. Source order can change at
+    /// restart, so conflicting DNS policies cannot safely use first match.
+    pub(crate) fn connection_entry(
+        &self,
+        id: &NodeId,
+    ) -> Result<(&NodeSource, &ParsedNode), ErrorBody> {
+        let mut entries = self.entries_for(id);
+        let entry = entries
+            .next()
+            .ok_or_else(|| not_found("Portal not found"))?;
+        if entries.any(|(_, other)| other.dns != entry.1.dns) {
+            return Err(conflict(
+                "This portal has conflicting DNS settings. Update or remove the duplicate before connecting.",
+            ));
+        }
+        entry.1.validate_dns()?;
+        Ok(entry)
     }
 
     /// Filter by source before deduplicating IDs so shared portals remain manageable.
@@ -262,6 +281,48 @@ mod tests {
         tp_subs::parse_links(&line)
             .expect("build test node")
             .remove(0)
+    }
+
+    #[tokio::test]
+    async fn duplicate_dns_conflict_survives_restart_until_refresh_agrees() {
+        let config = crate::helper::tests::daemon_config("duplicate-dns");
+        let mut profile = json!({"outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"portal.test","port":443}]}}]});
+        let remote = tp_subs::parse(profile.to_string()).unwrap().nodes;
+        profile["dns"] = json!({"servers":["https://one.test/a","https://two.test/b"]});
+        let manual = tp_subs::parse(profile.to_string()).unwrap().nodes;
+        let id = manual[0].id.clone();
+        let policy = manual[0].dns.clone();
+        let mut catalog = Catalog::default();
+        catalog.set_manual(manual);
+        catalog.add_subscription(subscription("remote", remote));
+        write_json(&config.imported_nodes_path(), &catalog.manual()).unwrap();
+        let path = config.subscriptions_path();
+        write_json(&path, &catalog.subscriptions()).unwrap();
+        assert_eq!(
+            catalog.connection_entry(&id).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        let (mut fresh, _) = crate::catalog::load(&config).await;
+        assert_eq!(
+            fresh.connection_entry(&id).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        let remote = SubscriptionId::new("remote");
+        for matches in [false, true] {
+            profile["dns"]["servers"].as_array_mut().unwrap().reverse();
+            fresh
+                .refresh(
+                    &remote,
+                    "",
+                    tp_subs::parse(profile.to_string()).unwrap(),
+                    &path,
+                )
+                .unwrap();
+            assert_eq!(fresh.connection_entry(&id).is_ok(), matches);
+        }
+        let (again, _) = crate::catalog::load(&config).await;
+        assert_eq!(again.connection_entry(&id).unwrap().1.dns, policy);
+        std::fs::remove_dir_all(config.state_dir).unwrap();
     }
 
     #[test]

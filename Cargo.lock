@@ -1858,6 +1858,7 @@ version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "percent-encoding",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "serde_yaml",

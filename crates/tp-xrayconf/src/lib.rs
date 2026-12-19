@@ -74,8 +74,16 @@ pub struct SessionDns {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileDns {
     pub port: u16,
-    pub relay_port: Option<u16>,
+    pub relay: Option<RelayPorts>,
     pub destinations: Vec<DohDestination>,
+}
+
+/// Xray sends both transports over loopback UDP. The destination port
+/// tells the forwarder whether to apply the original client's UDP limit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelayPorts {
+    pub udp: u16,
+    pub tcp: u16,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -226,31 +234,40 @@ fn finish_session(
         let server = tun.dns_server_addr;
         let (handler, relay) = dns_tags(&selected.outbound, &outbounds)?;
 
-        // Match only the resolver installed by the helper. Upstream traffic
-        // must never re-enter this rule.
-        rules.push(json!({
-            "type":"field", "inboundTag":[TUN_TAG], "ip":[server], "port":53,
-            "network":"tcp,udp", "outboundTag":handler
-        }));
-
-        let mut outbound = json!({"tag":handler, "protocol":"dns", "settings":{
-            "rules":[{"qType":"1,28","action":"hijack"},{"action":"direct"}]
-        }});
-        let settings = &mut outbound["settings"];
+        let intercept = |network: &str, tag: &str| {
+            json!({
+                "type":"field","inboundTag":[TUN_TAG],"ip":[server],"port":53,
+                "network":network,"outboundTag":tag
+            })
+        };
         if let Some(profile) = profile {
-            // Xray's built-in resolver only handles A and AAAA. Send every other
-            // question to the same forwarder, including UDP from the tunnel.
-            settings["rewriteAddress"] = json!("127.0.0.1");
-            let port = profile
-                .relay_port
-                .filter(|p| *p != 0)
+            let ports = profile
+                .relay
+                .as_ref()
+                .filter(|p| p.udp != 0 && p.tcp != 0 && p.udp != p.tcp)
                 .ok_or_else(|| bad_request("Missing profile DNS relay"))?;
-            settings["rewritePort"] = json!(port);
-            settings["rewriteNetwork"] = json!("udp");
-            // Xray otherwise listens for relay replies on all interfaces.
-            outbound["sendThrough"] = json!("127.0.0.1");
-            outbounds.push(outbound);
+            // Keep static bootstrap answers, but forward every other question
+            // intact so the daemon sees the client's EDNS payload size.
+            let mut actions = Vec::new();
+            if let Some(hosts) = root["dns"]["hosts"].as_object() {
+                actions.push(json!({"qType":"1,28","action":"hijack",
+                    "domain":hosts.keys().collect::<Vec<_>>()}));
+            }
+            actions.push(json!({"action":"direct"}));
+            for (network, tag, port) in [("udp", handler, ports.udp), ("tcp", relay, ports.tcp)] {
+                rules.push(intercept(network, &tag));
+                outbounds.push(
+                    json!({"tag":tag, "protocol":"dns", "sendThrough":"127.0.0.1",
+                    "settings":{"rules":actions,"rewriteAddress":"127.0.0.1",
+                        "rewritePort":port,"rewriteNetwork":"udp"}}),
+                );
+            }
         } else {
+            rules.push(intercept("tcp,udp", &handler));
+            let mut outbound = json!({"tag":handler, "protocol":"dns", "settings":{
+                "rules":[{"qType":"1,28","action":"hijack"},{"action":"direct"}]
+            }});
+            let settings = &mut outbound["settings"];
             if server != tun.dns_upstream {
                 settings["rewriteAddress"] = json!(tun.dns_upstream);
             }

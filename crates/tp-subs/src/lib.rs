@@ -40,6 +40,9 @@ use serde::{Deserialize, Serialize};
 use tp_contract::error::{bad_request, ErrorBody};
 use tp_contract::model::{NodeId, SubscriptionUsage};
 
+/// Size budget for a subscription download and for resolver URLs copied across its nodes.
+pub const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
+
 /// Detected source format. Detection selects a parser without changing its output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

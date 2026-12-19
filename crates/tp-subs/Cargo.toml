@@ -14,3 +14,4 @@ serde_yaml.workspace = true
 base64.workspace = true
 url = { workspace = true, features = ["serde"] }
 percent-encoding.workspace = true
+rustls-pki-types = "1"

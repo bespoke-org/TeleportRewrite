@@ -174,13 +174,7 @@ impl Session {
         let xray_bin = self.shared.config.resolve_xray_bin()?;
         let (selected, source, policy) = {
             let catalog = self.shared.catalog.lock().await;
-            let (source, node) = catalog.entries_for(&node_id).next().ok_or_else(|| {
-                ErrorBody::new(
-                    ErrorCode::NotFound,
-                    "The selected destination is no longer in the catalog",
-                )
-            })?;
-            node.validate_dns()?;
+            let (source, node) = catalog.connection_entry(&node_id)?;
             (
                 crate::catalog::Catalog::outbound(node),
                 PortalTarget::for_node(&node_id, source),
@@ -527,6 +521,17 @@ mod tests {
         assert!(peers
             .iter()
             .any(|peer| peer.address == "192.0.2.1:8443".parse().unwrap()));
+        // The unresolved member is skipped during lookup. If the previous
+        // portal pinned it, switch preflight must validate its port too.
+        spec.outbound["outbounds"][5]["settings"]["servers"][0]["port"] = json!(53);
+        let (_, mut fresh) = proxy_routes(&spec, KillSwitch::Armed, None).await.unwrap();
+        fresh
+            .dns
+            .insert("bad\0name".into(), vec!["127.0.0.1".parse().unwrap()]);
+        assert!(
+            matches!(proxy_routes(&spec, KillSwitch::Armed, Some(&fresh.dns)).await,
+            Err(e) if e.code == ErrorCode::Conflict)
+        );
         spec.outbound["outbounds"] = json!([bad]);
         assert!(proxy_routes(&spec, KillSwitch::Off, None).await.is_err());
     }

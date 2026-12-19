@@ -489,19 +489,38 @@ impl Session {
         if matches!(intent, Intent::Switch(_)) && self.tun.protection.state.requires_release() {
             // Resolve a new target over the old VPN before any teardown. Never open
             // general outbound DNS while a protected session is between tunnels.
-            let spec = self.shared.outbound_spec(node).await?;
+            let spec = {
+                let catalog = self.shared.catalog.lock().await;
+                let (_, selected) = catalog.connection_entry(node)?;
+                crate::catalog::Catalog::outbound(selected)
+            };
             let (_, routes) = tokio::time::timeout(
                 Duration::from_secs(5),
                 connect::proxy_routes(&spec, self.tun.protection.state, None),
             )
             .await
             .map_err(|_| conflict("Could not resolve the new destination through the VPN"))??;
+            // Startup can also reuse an old pin for an unreachable group member.
+            // Check the same set of peers and bypass routes before persisting it.
+            let pins = self.tun.protection.switch_pins(routes.dns);
+            let (_, routes) = connect::proxy_routes(&spec, KillSwitch::Armed, Some(&pins)).await?;
             connect::select_dns_upstream(network.has_ipv4_gateway(), &routes.bypass)?;
-            self.tun.protection.remember_switch(routes.dns)?;
+            // Refresh may have changed the target while DNS was in flight.
+            let catalog = self.shared.catalog.lock().await;
+            let (_, current) = catalog.connection_entry(node)?;
+            if current.outbound != spec.outbound {
+                return Err(conflict("Portal changed during switch. Try again."));
+            }
+            let previous = self.tun.protection.replace_pins(pins)?;
+            if let Err(error) = self.shared.save_selection(node).await {
+                self.tun.protection.replace_pins(previous)?;
+                return Err(error);
+            }
+        } else {
+            self.shared
+                .select_node(node, mode, network, self.tun.protection.pins())
+                .await?;
         }
-        self.shared
-            .select_node(node, mode, network, self.tun.protection.pins())
-            .await?;
         Ok(next)
     }
 
@@ -550,10 +569,7 @@ impl Shared {
     ) -> Result<(), ErrorBody> {
         // A rejected switch must leave both the old core and saved selection alone.
         let catalog = self.catalog.lock().await;
-        let selected = catalog
-            .get_parsed(node)
-            .ok_or_else(|| tp_contract::error::not_found("Portal not found"))?;
-        selected.validate_dns()?;
+        let (_, selected) = catalog.connection_entry(node)?;
         if mode == RunMode::Tun {
             let bypass = if let Some(pins) = pins {
                 // A recovery switch can replace an in-flight attempt. Validate the
@@ -576,6 +592,10 @@ impl Shared {
             // Profile DoH uses the same pinned bootstrap in proxy mode.
             tp_subs::tunnel_hosts(&selected.outbound)?;
         }
+        self.save_selection(node).await
+    }
+
+    async fn save_selection(&self, node: &NodeId) -> Result<(), ErrorBody> {
         self.save_settings_patch(&SettingsPatch {
             selected_node: Some(node.clone()),
             ..Default::default()

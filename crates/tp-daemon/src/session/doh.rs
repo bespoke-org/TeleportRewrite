@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::RunMode;
 use tp_subs::DnsPolicy;
-use tp_xrayconf::{DohDestination, ProfileDns};
+use tp_xrayconf::{DohDestination, ProfileDns, RelayPorts};
 
 const QUERY_LIMIT: usize = 64;
 const MEDIA: &str = "application/dns-message";
@@ -94,19 +94,25 @@ impl Forwarder {
         let mut task = JoinSet::new();
         let servers = Arc::new(servers);
         let port = listen(&mut task, &servers, reserved).await?;
-        // Xray retains a relay per source port. A single loopback UDP socket
-        // bounds work by outstanding questions, independent of idle tunnel flows.
-        let relay_port = if mode == RunMode::Tun {
-            let socket = UdpSocket::bind(("127.0.0.1", 0)).await?;
-            let port = socket.local_addr()?.port();
-            task.spawn(relay(Arc::new(socket), servers));
-            Some(port)
+        // A shared datagram socket per original transport bounds work by
+        // outstanding questions instead of the number of idle Xray flows.
+        let relay = if mode == RunMode::Tun {
+            let mut bind = async |udp| -> io::Result<u16> {
+                let socket = UdpSocket::bind(("127.0.0.1", 0)).await?;
+                let port = socket.local_addr()?.port();
+                task.spawn(relay(Arc::new(socket), servers.clone(), udp));
+                Ok(port)
+            };
+            Some(RelayPorts {
+                udp: bind(true).await?,
+                tcp: bind(false).await?,
+            })
         } else {
             None
         };
         let config = ProfileDns {
             port,
-            relay_port,
+            relay,
             destinations,
         };
         Ok(Self {
@@ -176,12 +182,12 @@ async fn handle(mut stream: TcpStream, servers: Arc<Servers>) -> Option<()> {
     })
     .await
     .ok()??;
-    let answer = resolve(&packet, &servers).await?;
+    let answer = resolve(&packet, &servers, false).await?;
     stream.write_u16(answer.len() as u16).await.ok()?;
     stream.write_all(&answer).await.ok()
 }
 
-async fn relay(socket: Arc<UdpSocket>, servers: Arc<Servers>) {
+async fn relay(socket: Arc<UdpSocket>, servers: Arc<Servers>, udp_client: bool) {
     let mut tasks = JoinSet::new();
     let mut buf = [0; MAX_PACKET + 1];
     loop {
@@ -197,7 +203,7 @@ async fn relay(socket: Arc<UdpSocket>, servers: Arc<Servers>) {
                 let socket = socket.clone();
                 let servers = servers.clone();
                 tasks.spawn(async move {
-                    if let Some(answer) = resolve(&packet, &servers).await {
+                    if let Some(answer) = resolve(&packet, &servers, udp_client).await {
                         let _ = socket.send_to(&answer, peer).await;
                     }
                 });
@@ -207,7 +213,7 @@ async fn relay(socket: Arc<UdpSocket>, servers: Arc<Servers>) {
     }
 }
 
-async fn resolve(packet: &[u8], servers: &Servers) -> Option<Vec<u8>> {
+async fn resolve(packet: &[u8], servers: &Servers, udp_client: bool) -> Option<Vec<u8>> {
     let query = Message::from_slice(packet).ok()?;
     if query.header().qr()
         || query.header().opcode() != Opcode::QUERY
@@ -218,13 +224,38 @@ async fn resolve(packet: &[u8], servers: &Servers) -> Option<Vec<u8>> {
     }
     for (url, client) in servers {
         if let Some(answer) = request(query, url, client).await {
+            if udp_client {
+                let limit = query
+                    .opt()
+                    .map_or(512, |opt| opt.udp_payload_size().max(512));
+                if answer.len() > usize::from(limit) {
+                    // Send a complete question with TC set, never a partial record.
+                    let rcode = Message::from_slice(&answer).ok()?.header().rcode();
+                    return short_reply(query, rcode, true);
+                }
+            }
             return Some(answer);
         }
     }
+    short_reply(query, Rcode::SERVFAIL, false)
+}
+
+fn short_reply(query: &Message<[u8]>, rcode: Rcode, truncated: bool) -> Option<Vec<u8>> {
     let mut answer = MessageBuilder::new_vec()
-        .start_answer(query, Rcode::SERVFAIL)
-        .ok()?;
+        .start_answer(query, rcode)
+        .ok()?
+        .additional();
     answer.header_mut().set_ra(true);
+    answer.header_mut().set_tc(truncated);
+    if let Some(request) = query.opt() {
+        answer
+            .opt(|opt| {
+                opt.set_udp_payload_size(MAX_PACKET as u16);
+                opt.set_dnssec_ok(request.dnssec_ok());
+                Ok(())
+            })
+            .ok()?;
+    }
     Some(answer.finish())
 }
 

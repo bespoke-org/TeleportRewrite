@@ -1283,19 +1283,66 @@ impl Fixture {
 #[tokio::test]
 async fn rejected_protected_switch_preserves_the_tunnel_and_selection() {
     timeout(DEADLINE, async {
-        let mut f = Fixture::start_with("bad-peer", "localhost", true).await;
+        let mut f = Fixture::start_with("bad-peer", "127.0.0.1", true).await;
         let old = session("original");
         let (_helper, _child) = f.protected_connection(&old).await;
-        let Response::NodesImported { ids, .. } = f
+        let file = f.config.state_dir.join("kill-switch.json");
+        let saved = std::fs::read(&file).unwrap();
+        let Response::NodesImported { ids: recursive, .. } = f
             .client
             .request(Request::ImportNodes {
-                payload: "trojan://test@127.0.0.1:53#unsupported".into(),
+                payload:
+                    serde_json::json!({"outbounds":[{"protocol":"trojan","targetStrategy":"ForceIP",
+                "settings":{"servers":[{"address":"localhost","port":443}]}}],
+                "dns":{"servers":["https://one.test/dns-query"]}})
+                    .to_string(),
             })
             .await
             .unwrap()
         else {
             panic!("missing imported portal")
         };
+        let error = f
+            .client
+            .request(Request::SwitchNode {
+                mode: RunMode::Tun,
+                node_id: recursive[0].clone(),
+            })
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("targetStrategy"));
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        let Response::NodesImported { ids, .. } = f
+            .client
+            .request(Request::ImportNodes {
+                payload:
+                    "trojan://test@127.0.0.1:53#unsupported\ntrojan://test@localhost:444#valid"
+                        .into(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("missing imported portal")
+        };
+        // A valid switch that cannot save its selection must roll back the
+        // new localhost pin before the old tunnel continues.
+        let settings = f.config.settings_path();
+        let backup = settings.with_extension("backup");
+        std::fs::rename(&settings, &backup).unwrap();
+        std::fs::create_dir(&settings).unwrap();
+        let error = f
+            .client
+            .request(Request::SwitchNode {
+                mode: RunMode::Tun,
+                node_id: ids[1].clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Io);
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        std::fs::remove_dir(&settings).unwrap();
+        std::fs::rename(backup, settings).unwrap();
+
         for offline in [false, true] {
             let before = if offline {
                 f.offline().await
