@@ -79,52 +79,34 @@ impl Catalog {
         self.prune_probes();
     }
 
-    pub(super) fn subscription(&self, id: &SubscriptionId) -> Option<&SubscriptionRecord> {
-        self.subscription_index(id).map(|i| &self.subscriptions[i])
-    }
-
-    // Match ordered() even if a saved file has more than one row for an ID.
-    fn populated_rows<'a>(
-        &'a self,
-        id: &'a SubscriptionId,
-    ) -> impl Iterator<Item = (usize, &'a SubscriptionRecord)> {
-        self.subscriptions
+    // Legacy files can contain repeated IDs. Never share, fetch or mutate an ambiguous row.
+    pub(super) fn unique_index(&self, id: &SubscriptionId) -> Result<usize, ErrorBody> {
+        let mut matches = self
+            .subscriptions
             .iter()
             .enumerate()
-            .rev()
-            .filter(move |(_, record)| record.id == id.as_str() && !record.nodes.is_empty())
-    }
-
-    fn subscription_index(&self, id: &SubscriptionId) -> Option<usize> {
-        self.populated_rows(id)
+            .filter(|(_, r)| r.id == id.as_str());
+        let (index, _) = matches
             .next()
-            .map(|(i, _)| i)
-            .or_else(|| self.subscriptions.iter().position(|r| r.id == id.as_str()))
-    }
-
-    pub(super) fn fallback_contains(&self, id: &SubscriptionId, node: &NodeId) -> bool {
-        self.populated_rows(id)
-            .nth(1)
-            .is_some_and(|(_, row)| row.nodes.iter().any(|n| &n.id == node))
+            .ok_or_else(|| not_found("Subscription not found"))?;
+        if matches.next().is_some() {
+            return Err(conflict(
+                "Multiple subscriptions share this ID. Cannot select one safely.",
+            ));
+        }
+        Ok(index)
     }
 
     pub(super) fn remove_subscription(
         &mut self,
-        id: &SubscriptionId,
+        index: usize,
         path: &Path,
     ) -> Result<(), ErrorBody> {
-        let index = self
-            .subscription_index(id)
-            .ok_or_else(|| not_found("Subscription not found"))?;
         let mut remaining: Vec<_> = self.subscriptions.iter().collect();
         remaining.remove(index);
         write_json(path, &remaining)?;
-        self.subscriptions.remove(index);
-        if self.populated_rows(id).next().is_none() {
-            self.order.retain(
-                |source| !matches!(source, NodeSource::Subscription { id: key } if key == id),
-            );
-        }
+        let removed = self.subscriptions.remove(index);
+        self.order.retain(|source| !matches!(source, NodeSource::Subscription { id } if id.as_str() == removed.id));
         self.prune_probes();
         Ok(())
     }
@@ -137,9 +119,7 @@ impl Catalog {
         mut parsed: tp_subs::Subscription,
         path: &Path,
     ) -> Result<(usize, Option<String>), ErrorBody> {
-        let index = self
-            .subscription_index(id)
-            .ok_or_else(|| not_found(format!("Subscription {id} does not exist")))?;
+        let index = self.unique_index(id)?;
         let current = &mut self.subscriptions[index];
         if current.url != url {
             return Err(conflict("Subscription changed during refresh"));
@@ -318,9 +298,7 @@ mod tests {
         assert!(!catalog.record_probe(&spec, &result));
         let current = catalog.outbound_spec(&node.id).unwrap();
         assert!(catalog.record_probe(&current, &result));
-        catalog
-            .remove_subscription(&SubscriptionId::new("second"), &path)
-            .unwrap();
+        catalog.remove_subscription(1, &path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(catalog.probe(&node.id), Some(&result));
     }
@@ -337,6 +315,15 @@ mod tests {
         let result = ProbeResult::measured(node.id.clone(), 10, 1);
         assert!(catalog.record_probe(&spec, &result));
         let replacement = || tp_subs::parse("trojan://fake@new.example:443#NEW");
+        let error = catalog
+            .refresh(
+                &id,
+                "https://changed.example",
+                replacement().unwrap(),
+                &path,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
         let missing = path.join("subscriptions.json");
         let error = catalog
             .refresh(&id, "", replacement().unwrap(), &missing)
@@ -345,7 +332,7 @@ mod tests {
         assert_eq!(catalog.get_parsed(&node.id), Some(&node));
         assert_eq!(catalog.probe(&node.id), Some(&result));
         let error = catalog
-            .remove_subscription(&id, &path.join("subscriptions.json"))
+            .remove_subscription(0, &path.join("subscriptions.json"))
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Io);
         assert_eq!(catalog.subscriptions()[0].id, "first");
@@ -353,7 +340,7 @@ mod tests {
         assert_eq!(catalog.list(None)[0].source, Some(sub_source("first")));
         assert_eq!(catalog.probe(&node.id), Some(&result));
 
-        catalog.remove_subscription(&id, &path).unwrap();
+        catalog.remove_subscription(0, &path).unwrap();
         let error = catalog
             .refresh(&id, "", replacement().unwrap(), &path)
             .unwrap_err();
@@ -378,52 +365,13 @@ mod tests {
         catalog.add_subscription(subscription("same", vec![]));
         assert_eq!(catalog.unique_nodes().collect::<Vec<_>>(), [&last]);
         assert_eq!(catalog.subscriptions().len(), 3);
-    }
-
-    #[test]
-    fn refresh_and_delete_follow_the_active_duplicate_across_restart() {
-        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let id = SubscriptionId::new("same");
-        let node = parsed("vless", "example.test", "shared");
-        let mut catalog = Catalog::default();
-        for url in ["https://first.example", "https://last.example"] {
-            let mut record = subscription("same", vec![node.clone()]);
-            record.url = url.into();
-            catalog.add_subscription(record);
-        }
-        let spec = catalog.outbound_spec(&node.id).unwrap();
-        let sample = ProbeResult::measured(node.id.clone(), 42, 1);
-        assert!(catalog.record_probe(&spec, &sample));
-        let changed = || {
-            tp_subs::parse("vless://other@example.test:443?encryption=none&security=none#shared")
-        };
-        let url = "https://last.example";
-        assert_eq!(catalog.subscription(&id).unwrap().url, url);
-        catalog
-            .refresh(&id, url, changed().unwrap(), &path)
-            .unwrap();
-        assert!(catalog.probe(&node.id).is_none());
-        let updated = catalog.get_parsed(&node.id).unwrap();
-        assert_ne!(updated.outbound, spec.outbound);
-        let saved: Vec<SubscriptionRecord> =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let mut restarted = Catalog::default();
-        for record in saved {
-            restarted.add_subscription(record);
-        }
-        assert_eq!(restarted.get_parsed(&node.id), Some(updated));
-        assert!(restarted.fallback_contains(&id, &node.id));
-        restarted.remove_subscription(&id, &path).unwrap();
-        let stale = restarted
-            .refresh(&id, url, changed().unwrap(), &path)
-            .unwrap_err();
-        assert_eq!(stale.code, ErrorCode::Conflict);
         assert_eq!(
-            restarted.subscription(&id).unwrap().url,
-            "https://first.example"
+            catalog
+                .unique_index(&SubscriptionId::new("same"))
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
         );
-        assert_eq!(restarted.get_parsed(&node.id), Some(&node));
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

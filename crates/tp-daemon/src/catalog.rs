@@ -60,10 +60,10 @@ impl Shared {
                 .and_then(|node| node.original_link.clone())
                 .ok_or_else(|| not_found("No saved link for this standalone portal")),
             PortalTarget::Subscription(id) => {
-                let record = catalog
-                    .subscription(&id)
-                    .filter(|record| record.id != "local")
-                    .ok_or_else(|| not_found("Remote subscription not found"))?;
+                if id.as_str() == "local" {
+                    return Err(not_found("Remote subscription not found"));
+                }
+                let record = &catalog.subscriptions()[catalog.unique_index(&id)?];
                 subs::validate_url(&record.url)
             }
         }
@@ -134,9 +134,10 @@ impl Shared {
                         "File subscriptions are managed outside Teleport",
                     ));
                 }
+                let index = catalog.unique_index(id)?;
                 self.clear_selection_if_last_source(&catalog, &target)
                     .await?;
-                catalog.remove_subscription(id, &self.config.subscriptions_path())?;
+                catalog.remove_subscription(index, &self.config.subscriptions_path())?;
             }
         }
         Ok(())
@@ -156,7 +157,6 @@ impl Shared {
                 return false;
             };
             entries.next().is_none() && &PortalTarget::for_node(id, source) == target
-                && !matches!(target, PortalTarget::Subscription(sub) if catalog.fallback_contains(sub, id))
         });
         if should_clear {
             let mut next = settings.clone();
@@ -217,14 +217,12 @@ impl Shared {
         }
         // Release the lock after obtaining the URL. A fetch can take 20 seconds and must not block
         // ListSubscriptions.
-        let url = self
-            .catalog
-            .lock()
-            .await
-            .subscription(&id)
-            .ok_or_else(|| not_found(format!("Subscription {id} does not exist")))?
-            .url
-            .clone();
+        let url = {
+            let catalog = self.catalog.lock().await;
+            catalog.subscriptions()[catalog.unique_index(&id)?]
+                .url
+                .clone()
+        };
         let parsed = subs::fetch(&url).await?;
         let (node_count, warning) = self.catalog.lock().await.refresh(
             &id,

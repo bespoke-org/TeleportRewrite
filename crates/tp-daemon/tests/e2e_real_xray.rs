@@ -577,10 +577,9 @@ async fn disconnected_switch_is_rejected() {
     let switch = Request::SwitchNode {
         node_id: nodes[0].id.clone(),
     };
-    assert_eq!(
-        harness.client.request(switch).await.unwrap_err().code,
-        ErrorCode::Conflict
-    );
+    let error = harness.client.request(switch).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains("tp connect <portal>"));
     let Response::Settings(settings) = harness.client.request(Request::GetSettings).await.unwrap()
     else {
         panic!("expected settings")
@@ -2030,6 +2029,41 @@ async fn failed_startup_reads_protect_both_files_until_they_can_be_loaded() {
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(records.len(), count);
     }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn ambiguous_subscription_changes_preserve_the_selection_and_saved_file() {
+    let dir = temp_dir("duplicate-subs");
+    let path = dir.join("subscriptions.json");
+    let nodes = tp_subs::parse_links("trojan://fake@shared.example:443#Shared").unwrap();
+    let saved = json!([
+        {"id":"same","url":"http://127.0.0.1:1/old"},
+        {"id":"same","url":"http://127.0.0.1:1/new","nodes":nodes}
+    ])
+    .to_string();
+    std::fs::write(&path, &saved).unwrap();
+    let harness = ControlHarness::start_in(dir).await;
+    let client = &harness.client;
+    client.request(select_node(&nodes[0].id)).await.unwrap();
+    let id = SubscriptionId::new("same");
+    for request in [
+        Request::ShareLink {
+            target: PortalTarget::Subscription(id.clone()),
+        },
+        Request::RefreshSubscription { id: id.clone() },
+        Request::DeleteSubscription { id },
+    ] {
+        assert_eq!(
+            client.request(request).await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
+    assert!(
+        matches!(client.request(Request::GetSettings).await.unwrap(),
+        Response::Settings(settings) if settings.selected_node.as_ref() == Some(&nodes[0].id))
+    );
     harness.shutdown().await;
 }
 
