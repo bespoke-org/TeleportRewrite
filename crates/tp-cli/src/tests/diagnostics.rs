@@ -38,7 +38,7 @@ async fn managed_socket_errors_explain_how_to_recover() {
 }
 
 #[tokio::test]
-async fn doctor_checks_components_and_only_lists_nodes_for_older_daemons() {
+async fn doctor_checks_components_without_listing_portals() {
     let fixture = TestDaemon::new("doctor").await;
     let diagnostics = |xray_available, helper_available| {
         Some(DaemonDiagnostics {
@@ -51,10 +51,8 @@ async fn doctor_checks_components_and_only_lists_nodes_for_older_daemons() {
         (diagnostics(true, None), 0),
         (diagnostics(true, Some(false)), 1),
         (diagnostics(false, Some(true)), 1),
-        (None, 0),
     ] {
         let daemon = async {
-            let legacy = info.is_none();
             let mut conn = fixture.hello(vec![], true, info).await;
             reply(
                 &mut conn,
@@ -62,9 +60,6 @@ async fn doctor_checks_components_and_only_lists_nodes_for_older_daemons() {
                 Response::Status(ConnectionView::default()),
             )
             .await;
-            if legacy {
-                reply_nodes(&mut conn, vec![]).await;
-            }
             assert!(conn.next_frame().await.is_err());
         };
         let cli = fixture.cli(&["doctor", "--json"]);

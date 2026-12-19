@@ -128,7 +128,7 @@ Human-readable output has changed. Use `tp portal list --verbose` for endpoints 
 
 `tp status --quiet` (or `-q`) suppresses all output, including errors, and takes precedence over `--json` and `--verbose`. It exits with 0 for `stage == "connected"`, 1 for every other stage and 2 if the daemon cannot provide status within `--timeout-ms` (default 30000). Quiet mode skips portal, settings and latency lookups.
 
-`tp doctor` checks daemon and IPC compatibility, local components, portal count and connection stage. It never tests a portal or changes the connection. A failed component check exits with 1. Disconnection, zero portals and skipped checks are informational. Older daemons omit diagnostics, so component checks appear as skipped. In JSON, `null` means unchecked and `ok` indicates no reported failures. Failure to contact the daemon produces a command error. The overall check honors `--timeout-ms`.
+`tp doctor` checks daemon and IPC compatibility, local components, portal count and connection stage. It never tests a portal or changes the connection. A failed component check exits with 1. Disconnection, zero portals and skipped checks are informational. In JSON, `mode` distinguishes a local proxy from a VPN, `helper_available: null` means unchecked and `ok` indicates no reported failures. Failure to contact the daemon produces a command error. The overall check honors `--timeout-ms`.
 
 Use `tp settings set --portal "New York"` to save a name or ID without changing the current tunnel. For duplicate names, use `tp settings set --selected-node <id>`. Listener and log level changes take effect on the next connection. If the optional portal lookup takes longer than one second, `tp settings get` shows the saved ID.
 
