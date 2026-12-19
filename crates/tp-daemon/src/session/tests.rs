@@ -657,6 +657,55 @@ async fn switch_waits_for_teardown_and_preserves_mode() {
 }
 
 #[tokio::test]
+async fn sign_in_during_manual_switch_defers_the_replacement() {
+    Fixture::recovery("switch-login", async |f, old, _child| {
+        let target = f.nodes[1].clone();
+        let mut switched = f.switch(&target).await;
+        let mut down = f.down(old, false).await;
+        update(&f.network, None);
+        write_response_frame(&mut down, &Reply::Ok).await;
+
+        f.expect_no_setup().await;
+        let Response::Status(waiting) = switched.next_reply().await.unwrap() else {
+            panic!("expected pending switch")
+        };
+        assert_eq!(waiting.stage, Stage::WaitingForNetwork);
+        assert_eq!(waiting.node_id.as_ref(), Some(&target));
+
+        update(&f.network, Some(ethernet()));
+        let new = session("replacement");
+        let _new = f.connect(&new).await;
+        assert_eq!(f.status().await.node_id, Some(target));
+        f.disconnect(&new).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sign_in_during_commit_cancels_a_superseded_switch() {
+    Fixture::recovery("superseded", async |f, old, _child| {
+        let mut switched = f.switch(&f.nodes[1]).await;
+        f.release(old).await;
+        let interrupted = session("interrupted");
+        let (_commit, _replacement) = f.prepare(&interrupted).await;
+        f.offline().await;
+        let mut cleanup = f.down(&interrupted, false).await;
+        f.switch(&f.nodes[0]).await.next_reply().await.unwrap();
+        write_response_frame(&mut cleanup, &Reply::Ok).await;
+        assert_eq!(
+            switched.next_reply().await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(f.status().await.node_id, Some(f.nodes[0].clone()));
+        f.client.request(Request::Disconnect).await.unwrap();
+        f.wait_for(Stage::Disconnected).await;
+        update(&f.network, Some(wifi()));
+        f.expect_no_setup().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn disconnect_during_switch_teardown_cancels_the_replacement() {
     timeout(DEADLINE, async {
         let mut f = Fixture::start("cancel").await;
@@ -1038,6 +1087,25 @@ async fn route_discovery_retries_are_bounded_and_leave_the_actual_error() {
         let error = f.wait_for(Stage::Disconnected).await.last_error.unwrap();
         assert_eq!(error.message, "Missing default route");
         assert_eq!(error.detail.unwrap()["reason"], "route_unavailable");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn restore_dns_before_sign_in_and_resume_on_the_same_lease() {
+    Fixture::recovery("sign-in", async |f, old, _child| {
+        f.offline().await;
+        // No switch, disconnect or child exit to trigger cleanup.
+        f.release(old).await;
+        f.expect_no_setup().await;
+        assert!(!f.recorded());
+        assert_eq!(f.status().await.stage, Stage::WaitingForNetwork);
+
+        update(&f.network, Some(wifi()));
+        let new = session("signed-in");
+        let _new = f.connect(&new).await;
+        assert_eq!(f.status().await.node_id, Some(f.nodes[0].clone()));
+        f.disconnect(&new).await;
     })
     .await;
 }
