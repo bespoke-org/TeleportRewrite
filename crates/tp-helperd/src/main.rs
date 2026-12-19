@@ -74,6 +74,9 @@ mod app {
             eprintln!("Invalid --state-dir {}: {error}", cli.state_dir.display());
             return ExitCode::FAILURE;
         }
+        if let Err(error) = tp_macosnet::guard::block_if_owned() {
+            tracing::error!(%error, "Could not restore kill switch");
+        }
         match tp_macosnet::restore_stale(&cli.state_dir) {
             Ok(Some(interface)) => {
                 tracing::warn!(interface = %interface, "Restored TUN state left by the previous crash");

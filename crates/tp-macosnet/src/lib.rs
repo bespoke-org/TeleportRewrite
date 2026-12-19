@@ -4,6 +4,7 @@
 //! Only the privileged helper calls this crate (see docs/macos.md). Other platforms
 //! build a stub returning Unsupported, allowing cargo test --workspace to run on Linux.
 
+pub mod guard;
 pub mod model;
 #[cfg(any(target_os = "macos", test))]
 mod validate;

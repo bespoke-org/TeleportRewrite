@@ -51,6 +51,8 @@ package struct DaemonFailure: Equatable, Decodable, LocalizedError, Sendable {
         rawCode == "datapath_unavailable" && reason == "xray_unavailable"
     }
 
+    package var isProtectionFailure: Bool { reason == "kill_switch_setup" }
+
     package var isRouteUnavailable: Bool { reason == "route_unavailable" }
 
     package var isRouteConflict: Bool {
@@ -69,7 +71,12 @@ package struct DaemonFailure: Equatable, Decodable, LocalizedError, Sendable {
     }
 }
 
+package enum KillSwitch: String, Decodable, Sendable {
+    case enabled, armed, unknown
+}
+
 package struct ConnectionSnapshot: Equatable, Decodable, Sendable {
+    package var killSwitch: KillSwitch?
     package let stage: ConnectionStage
     package let mode: RunMode?
     package let nodeID: String?
@@ -79,6 +86,7 @@ package struct ConnectionSnapshot: Equatable, Decodable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case stage, mode
+        case killSwitch = "kill_switch"
         case nodeID = "node_id"
         case lastError = "last_error"
     }
@@ -214,6 +222,7 @@ package enum PortalCapability: String, Sendable {
     case subscriptions
     case subscriptionFetch = "subscription_fetch"
     case portalSharing = "portal_sharing"
+    case killSwitch = "kill_switch"
     case portalDeletion = "portal_deletion"
 }
 

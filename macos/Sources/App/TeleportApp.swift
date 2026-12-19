@@ -52,7 +52,7 @@ struct TeleportApp: App {
         MenuBarExtra {
             MenuBarView(model: model)
         } label: {
-            MenuBarLabel(connected: model.status.isVPNConnected)
+            MenuBarLabel(connected: model.status.isVPNConnected, warning: model.protectionWarning)
         }
         .menuBarExtraStyle(.window)
 

@@ -189,7 +189,7 @@ mod tests {
             default_routes: vec![],
             dns_servers: vec![],
         };
-        let request = Request::TunUp { args };
+        let request = Request::TunUp { args, owner: None };
         let (mut client, server) = UnixStream::pair().unwrap();
         client
             .write_all(&tp_helperproto::encode_request(&request).unwrap())

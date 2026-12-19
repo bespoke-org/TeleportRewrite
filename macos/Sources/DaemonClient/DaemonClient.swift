@@ -156,6 +156,18 @@ package struct DaemonClient: Sendable {
         return result
     }
 
+    @concurrent
+    package func setKillSwitch(_ enabled: Bool) async throws {
+        _ = try await open { connection, capabilities in
+            guard capabilities.contains(.killSwitch) else {
+                throw DaemonProtocolError.unsupportedOperation
+            }
+            guard case .ok = try await request(.killSwitch(enabled), on: connection) else {
+                throw DaemonProtocolError.unexpectedFrame
+            }
+        }
+    }
+
     @discardableResult
     @concurrent
     package func submit(_ change: ConnectionChange, timeout: Duration = .seconds(30)) async throws

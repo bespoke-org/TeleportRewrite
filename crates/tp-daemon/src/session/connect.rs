@@ -2,14 +2,15 @@
 
 use super::{Core, Session};
 use crate::network::Uplink;
+use crate::protection::Pins;
 use crate::{helper::HelperClient, logs, now_ms};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use std::time::Duration;
 use tp_contract::error::{bad_request, internal, ErrorBody, ErrorCode};
-use tp_contract::model::{LogLevel, NoticeSeverity, RunMode};
+use tp_contract::model::{KillSwitch, LogLevel, NoticeSeverity, RunMode, TunnelPeer};
 use tp_contract::protocol::PortalTarget;
 use tp_helperproto::{SessionRef, TunUpArgs};
 use tp_state::{Signal, State};
@@ -28,9 +29,10 @@ const TUN_MTU: u16 = 1420;
 const TUN_DEFAULT_ROUTES: &[&str] = &["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"];
 
 #[derive(Default)]
-struct ProxyRoutes {
-    bypass: BTreeSet<Ipv4Addr>,
-    dns: BTreeMap<String, Vec<IpAddr>>,
+pub(super) struct ProxyRoutes {
+    pub(super) bypass: BTreeSet<Ipv4Addr>,
+    pub(super) dns: Pins,
+    peers: Option<Vec<TunnelPeer>>,
 }
 
 // A physical /32 takes precedence over the tunnel, even for an idle group member.
@@ -53,12 +55,31 @@ pub(super) fn select_dns_upstream(
 
 /// Resolve each distinct host once, before system DNS moves into the tunnel. Lookups run
 /// together so a group of unreachable servers costs one resolver timeout.
-async fn proxy_routes(spec: &OutboundSpec) -> Result<(OutboundSpec, ProxyRoutes), ErrorBody> {
+pub(super) async fn proxy_routes(
+    spec: &OutboundSpec,
+    kill_switch: KillSwitch,
+    pins: Option<&Pins>,
+) -> Result<(OutboundSpec, ProxyRoutes), ErrorBody> {
     let mut selected = spec.clone();
     let mut routes = ProxyRoutes::default();
-    let hosts = tp_subs::tunnel_hosts(&spec.outbound)?;
+    let endpoints = tp_subs::tunnel_endpoints(&spec.outbound)?;
+    let mut hosts = BTreeSet::new();
     let mut lookups = tokio::task::JoinSet::new();
-    for host in hosts {
+    for (host, ..) in &endpoints {
+        if !hosts.insert(host) {
+            continue;
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            routes.dns.insert(host.clone(), vec![ip]);
+            continue;
+        }
+        if let Some(pins) = pins {
+            if let Some(ips) = pins.get(host) {
+                routes.dns.insert(host.clone(), ips.clone());
+            }
+            continue;
+        }
+        let host = host.clone();
         lookups.spawn(async move {
             let ips = tokio::net::lookup_host((host.as_str(), 0))
                 .await
@@ -77,6 +98,11 @@ async fn proxy_routes(spec: &OutboundSpec) -> Result<(OutboundSpec, ProxyRoutes)
         }
     }
     if routes.dns.is_empty() {
+        if pins.is_some() {
+            return Err(tp_contract::error::conflict(
+                "No known address for this portal while direct DNS is blocked",
+            ));
+        }
         return Err(ErrorBody::new(
             ErrorCode::DatapathUnavailable,
             "Could not resolve any proxy endpoint",
@@ -87,9 +113,11 @@ async fn proxy_routes(spec: &OutboundSpec) -> Result<(OutboundSpec, ProxyRoutes)
         let profile = &mut selected.outbound;
         let fallback = profile["routing"]["balancers"][0]["fallbackTag"].clone();
         let members = profile["outbounds"].as_array_mut().unwrap();
-        members.retain(|member| {
-            tp_subs::member_host(member).is_ok_and(|h| routes.dns.contains_key(&h))
-        });
+        if routes.dns.len() < hosts.len() {
+            members.retain(|member| {
+                tp_subs::member_host(member).is_ok_and(|h| routes.dns.contains_key(&h))
+            });
+        }
         if fallback.as_str().is_some_and(|tag| !tag.is_empty())
             && !members.iter().any(|m| m["tag"] == fallback)
         {
@@ -103,6 +131,20 @@ async fn proxy_routes(spec: &OutboundSpec) -> Result<(OutboundSpec, ProxyRoutes)
                 routes.bypass.insert(*ip);
             }
         }
+    }
+    if kill_switch != KillSwitch::Off {
+        let mut peers = BTreeSet::new();
+        for (host, port, transport) in endpoints {
+            if let Some(ips) = routes.dns.get(&host) {
+                peers.extend(ips.iter().map(|&ip| TunnelPeer {
+                    address: SocketAddr::new(ip, port),
+                    transport,
+                }));
+            }
+        }
+        let peers = Vec::from_iter(peers);
+        TunnelPeer::validate(&peers)?;
+        routes.peers = Some(peers);
     }
     routes.dns.retain(|host, _| host.parse::<IpAddr>().is_err());
     Ok((selected, routes))
@@ -184,6 +226,7 @@ impl Session {
         let logs = tokio::spawn(logs::pump_logs(Arc::clone(&self.shared), process.logs()));
         let core = self.core.insert(Core {
             source,
+            helper: None,
             process,
             logs,
             stats: None,
@@ -210,6 +253,9 @@ impl Session {
                         "Timed out committing TUN routes",
                     )
                 })??;
+            if self.tun.protection.state.requires_release() {
+                self.core_mut()?.helper = Some(tunnel.helper);
+            }
             self.advance(Signal::RoutesCommitted)?;
         } else {
             self.warm_up_stats(api_addr).await?;
@@ -245,7 +291,8 @@ impl Session {
         let mut delays = [2, 5].into_iter();
         let ((selected, proxy), mut helper, physical) = loop {
             let discovery = async {
-                let proxy = proxy_routes(&selected).await?;
+                let protection = &self.tun.protection;
+                let proxy = proxy_routes(&selected, protection.state, protection.pins()).await?;
                 let mut helper = HelperClient::connect_for_tun(&self.tun.socket).await?;
                 let physical = helper.discover_physical().await?;
                 if expected.is_some_and(|path| path.routers() != physical) {
@@ -295,6 +342,13 @@ impl Session {
         let prefix = if dns_server_addr.is_ipv4() { 32 } else { 128 };
         default_routes.push(format!("{dns_server_addr}/{prefix}"));
         let addresses = Vec::from(TUN_ADDRESSES.map(str::to_owned));
+        // A recovery switch can be superseded before commit. Keep its original
+        // pins for switching back, but grant exceptions only for the current peers.
+        let pins = match (expected, self.tun.protection.pins()) {
+            (Some(_), Some(pins)) => pins,
+            _ => &proxy.dns,
+        };
+        let protection = proxy.peers.map(|peers| (peers, pins.clone()));
         let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
             api_listen: api_addr,
             selected,
@@ -312,18 +366,31 @@ impl Session {
         self.advance(Signal::ConfigReady)?;
 
         let session = helper
-            .tun_up(TunUpArgs {
-                physical,
-                addresses,
-                mtu: TUN_MTU,
-                bypass_routes: proxy.bypass.iter().map(|ip| format!("{ip}/32")).collect(),
-                default_routes,
-                dns_servers: vec![dns_server_addr.to_string()],
-            })
+            .tun_up(
+                TunUpArgs {
+                    physical,
+                    addresses,
+                    mtu: TUN_MTU,
+                    bypass_routes: proxy.bypass.iter().map(|ip| format!("{ip}/32")).collect(),
+                    default_routes,
+                    dns_servers: vec![dns_server_addr.to_string()],
+                },
+                self.tun.protection.owner(),
+            )
             .await?;
         // The helper releases an unclaimed session if this connection closes.
         self.tun.remember(&session)?;
         let fd = helper.take_tun_fd(&session).await?;
+        if let Some((peers, pins)) = protection {
+            self.tun
+                .protection
+                .arm(&mut helper, &session, peers, pins)
+                .await
+                .map_err(|error| {
+                    error.with_detail(serde_json::json!({"reason":"kill_switch_setup"}))
+                })?;
+            self.publish_protection();
+        }
         // Probe cores have no TUN inbound to select the physical uplink for them.
         *self.shared.probe_interface.lock().await = Some(physical_interface);
         Ok((Tunnel { helper, session }, fd))
@@ -403,7 +470,7 @@ mod tests {
                 "routing":{"balancers":[{"tag":"auto","selector":["pool-"],"fallbackTag":"pool-4"}]}
             }),
         };
-        let (live, routes) = proxy_routes(&spec).await.unwrap();
+        let (live, routes) = proxy_routes(&spec, KillSwitch::Off, None).await.unwrap();
         assert_eq!(
             routes.bypass,
             BTreeSet::from([Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)])
@@ -421,8 +488,19 @@ mod tests {
             "pool-4"
         );
         assert_eq!(spec.outbound["outbounds"].as_array().unwrap().len(), 6);
+        // Retry with only pinned hosts. Each distinct port still needs its own exception.
+        spec.outbound["outbounds"][1]["settings"]["servers"][0]["port"] = json!(8443);
+        let (live, routes) = proxy_routes(&spec, KillSwitch::Armed, Some(&Pins::new()))
+            .await
+            .unwrap();
+        assert_eq!(live.outbound["outbounds"].as_array().unwrap().len(), 3);
+        let peers = routes.peers.unwrap();
+        assert_eq!(peers.len(), 3);
+        assert!(peers
+            .iter()
+            .any(|peer| peer.address == "192.0.2.1:8443".parse().unwrap()));
         spec.outbound["outbounds"] = json!([bad]);
-        assert!(proxy_routes(&spec).await.is_err());
+        assert!(proxy_routes(&spec, KillSwitch::Off, None).await.is_err());
     }
 
     #[test]
@@ -453,12 +531,16 @@ mod tests {
             outbound: node.outbound,
             sniffing: node.sniffing,
         };
-        assert!(matches!(proxy_routes(&spec).await, Err(e) if e.code == ErrorCode::InvalidRequest));
+        assert!(
+            matches!(proxy_routes(&spec, KillSwitch::Off, None).await, Err(e) if e.code == ErrorCode::InvalidRequest)
+        );
         spec.outbound["settings"]["address"] = json!(null);
-        assert!(proxy_routes(&spec).await.is_ok());
+        assert!(proxy_routes(&spec, KillSwitch::Off, None).await.is_ok());
         spec.outbound["streamSettings"] = json!({"network":"xhttp","xhttpSettings":{
             "extra":{"downloadSettings":{"address":"down.test"}}
         }});
-        assert!(matches!(proxy_routes(&spec).await, Err(e) if e.code == ErrorCode::InvalidRequest));
+        assert!(
+            matches!(proxy_routes(&spec, KillSwitch::Off, None).await, Err(e) if e.code == ErrorCode::InvalidRequest)
+        );
     }
 }

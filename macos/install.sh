@@ -63,6 +63,7 @@ inspect_installation() {
 }
 
 check_recovery() {
+    [[ ! -e /var/run/teleport-kill-switch ]] || fail "Release the kill switch with tp disconnect before continuing."
     [[ "$data_dir" == /* ]] || fail "The daemon's data directory must be an absolute path."
     [[ ! -e "$data_dir/tun-session.json" && ! -e "$helper_dir/helper-session.json" ]] ||
         fail "Teleport has an outstanding tunnel cleanup. Resolve it before continuing."

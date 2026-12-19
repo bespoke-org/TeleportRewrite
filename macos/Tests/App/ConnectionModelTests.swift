@@ -6,6 +6,40 @@ import Testing
 
 @MainActor
 struct ConnectionModelTests {
+    @Test func killSwitchRestoresWarningAndWaitsForRelease() async throws {
+        let daemon = TestDaemon()
+        daemon.supportsKillSwitch = true
+        let model = try await openPanel(
+            daemon, snapshot: #""stage":"disconnected","kill_switch":"armed""#)
+        #expect(model.blocking && !model.canChangeProtection)
+        #expect(model.statusTitle == "Internet blocked")
+        #expect(model.powerAction == .connect("oslo"))
+        model.allowDirectTraffic()
+        model.allowDirectTraffic()
+        try await waitUntil { daemon.commands == ["disconnect"] }
+        #expect(model.blocking)
+        daemon.emit(#"{"event":"state","view":{"stage":"disconnected","kill_switch":"enabled"}}"#)
+        try await waitUntil { model.canChangeProtection }
+        #expect(!model.protectionWarning && model.killSwitch == .enabled)
+        model.setKillSwitch(false)
+        model.setKillSwitch(false)
+        try await waitUntil { daemon.commands == ["disconnect", "patch_settings"] }
+    }
+
+    @Test func killSwitchTracksRecoveryAndUnknownState() async throws {
+        let daemon = TestDaemon()
+        let model = try await openPanel(
+            daemon, snapshot: #""stage":"reconnecting","mode":"tun","kill_switch":"armed""#)
+        #expect(model.blocking)
+        daemon.emit(
+            #"{"event":"state","view":{"stage":"connected","mode":"tun","kill_switch":"armed"}}"#)
+        try await waitUntil { model.status.isVPNConnected }
+        #expect(!model.protectionWarning && !model.canChangeProtection)
+        daemon.emit(#"{"event":"state","view":{"stage":"disconnected","kill_switch":"unknown"}}"#)
+        try await waitUntil { model.protectionUnconfirmed }
+        #expect(!model.blocking && !model.canChangeProtection)
+    }
+
     @Test func openingMenuPreloadsPortalsBeforeSettings() async throws {
         let daemon = TestDaemon()
         try await daemon.start(snapshot: #""stage":"disconnected""#)
@@ -667,7 +701,13 @@ struct ConnectionModelTests {
             daemon.setSnapshot(#""stage":"disconnected""#)
             daemon.dropAcknowledgement()
         } else {
-            daemon.emit(#"{"event":"state","view":{"stage":"disconnected"}}"#)
+            // Only the event-first ordering avoids a status recheck. The reply
+            // and the observation normally race over independent sockets.
+            daemon.emit(
+                #"{"event":"state","view":{"stage":"disconnected"}}"#, completesChange: false)
+            try await waitUntil { model.status.stage == .disconnected }
+            daemon.finishChange(
+                #"{"status":"ok","response":{"result":"status","stage":"disconnected"}}"#)
         }
         daemon.savedDestination("warsaw")
         try await waitUntil { model.powerAction == .connect("warsaw") }

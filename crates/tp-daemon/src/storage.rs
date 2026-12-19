@@ -70,17 +70,25 @@ pub(crate) fn merge_imported(
     (existing, ids)
 }
 
-/// Only a missing file means there is no saved data. Never overwrite an unreadable list.
 pub(super) async fn read_records<T: serde::de::DeserializeOwned>(
     path: &Path,
 ) -> Result<Vec<T>, ErrorBody> {
+    Ok(read_json(path).await?.unwrap_or_default())
+}
+
+/// Only a missing file means there is no saved data. Never overwrite an unreadable record.
+pub(super) async fn read_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<T>, ErrorBody> {
     let bytes = match tokio::fs::read(path).await {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(file_error(path, error)),
     };
     // A decoding error can include the provider's raw data.
-    serde_json::from_slice(&bytes).map_err(|_| file_error(path, "Invalid saved portal data"))
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| file_error(path, "Invalid saved data"))
 }
 
 pub(crate) fn file_error(path: &Path, error: impl std::fmt::Display) -> ErrorBody {

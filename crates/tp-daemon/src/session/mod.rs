@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
 use tp_contract::error::{conflict, internal, ErrorBody};
 use tp_contract::model::{
-    ConnectionView, NodeId, NoticeSeverity, RunMode, SettingsPatch, Stage, StatsView,
+    ConnectionView, KillSwitch, NodeId, NoticeSeverity, RunMode, SettingsPatch, Stage, StatsView,
 };
 use tp_contract::protocol::{Event, PortalTarget};
 use tp_state::{apply, begin_connect, begin_switch, Signal, State};
@@ -33,6 +33,7 @@ enum Command {
         completion: Completion,
         accepted: oneshot::Sender<Result<(), ErrorBody>>,
     },
+    Configure(SettingsPatch, oneshot::Sender<Result<(), ErrorBody>>),
     Delete(PortalTarget, oneshot::Sender<Result<(), ErrorBody>>),
     Disconnect(Completion),
     Sample(oneshot::Sender<ConnectionView>),
@@ -70,6 +71,13 @@ impl Handle {
         self.send(Command::Delete(target, tx)).await?;
         rx.await
             .map_err(|_| internal("Session stopped before acknowledging deletion"))?
+    }
+
+    pub(super) async fn configure(&self, patch: SettingsPatch) -> Result<(), ErrorBody> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Command::Configure(patch, tx)).await?;
+        rx.await
+            .map_err(|_| internal("Session stopped before saving settings"))?
     }
 
     pub(super) async fn disconnect(&self, completion: Completion) -> Result<(), ErrorBody> {
@@ -120,6 +128,7 @@ struct Core {
     // Preserve the actual origin even if a refresh changes the catalog while connected.
     source: PortalTarget,
     process: RunningDatapath,
+    helper: Option<crate::helper::HelperClient>,
     logs: JoinHandle<()>,
     stats: Option<StatsClient>,
     sample: Option<(StatsView, Instant)>,
@@ -174,8 +183,20 @@ impl Session {
         while !*self.stopping.borrow() {
             if recovery.is_none() && self.state.stage() == Stage::Disconnected {
                 network = Network::default();
+                let mut result = Ok(());
+                if !commands.disconnects.is_empty() && self.tun.protection.state.requires_release()
+                {
+                    // The helper may flush the filter before its reply reaches us.
+                    self.tun.protection.state = KillSwitch::Unknown;
+                    self.publish_protection();
+                    result = self.tun.protection.release(&self.tun.socket).await;
+                    if result.is_ok() {
+                        self.state = State::disconnected();
+                    }
+                    self.publish();
+                }
                 for completion in commands.disconnects.drain(..) {
-                    completion.finish(Ok(self.shared.bus.connection()));
+                    completion.finish(result.clone().map(|_| self.shared.bus.connection()));
                 }
             }
             let command = tokio::select! {
@@ -183,7 +204,11 @@ impl Session {
                 _ = self.stopping.changed() => break,
                 Some(online) = network.changed() => {
                     if let State::Connected { mode: RunMode::Tun, node_id, .. } = &self.state {
-                        recovery.get_or_insert_with(|| Recovery::new(node_id.clone(), network.clone()));
+                        recovery.get_or_insert_with(|| {
+                            let mut pending = Recovery::new(node_id.clone(), network.clone());
+                            pending.pins = self.tun.protection.pins().cloned();
+                            pending
+                        });
                     }
                     if let Some(pending) = &mut recovery {
                         pending.network_changed(online, &self.shared);
@@ -226,6 +251,21 @@ impl Session {
                     }
                     let _ = reply.send(self.publish());
                 }
+                Some(Command::Configure(patch, reply)) => {
+                    let result = if self.state.stage() != Stage::Disconnected
+                        || self.tun.protection.state.requires_release()
+                    {
+                        Err(conflict("Disconnect before changing the kill switch"))
+                    } else {
+                        self.shared.patch_settings(&patch).await.map(|()| {
+                            if let Some(enabled) = patch.kill_switch {
+                                self.tun.protection.set_enabled(enabled);
+                            }
+                            self.publish();
+                        })
+                    };
+                    let _ = reply.send(result);
+                }
                 Some(Command::Delete(target, reply)) => {
                     let result = if self.core.as_ref().is_some_and(|core| core.source == target) {
                         Err(conflict(
@@ -238,7 +278,9 @@ impl Session {
                 }
                 Some(Command::Disconnect(completion)) => {
                     commands.wait_for_disconnect(completion);
-                    self.teardown(None, commands, &mut recovery).await?;
+                    if self.state.stage() != Stage::Disconnected {
+                        self.teardown(None, commands, &mut recovery).await?;
+                    }
                 }
                 Some(Command::Start {
                     node,
@@ -364,6 +406,12 @@ impl Session {
         commands: &mut Commands,
         recovery: &mut Option<Recovery>,
     ) -> Result<bool, ErrorBody> {
+        // An interrupted startup may have lost the helper's verification at commit.
+        // Rollback can stall, so report uncertainty before waiting for cleanup.
+        if self.state.stage() == Stage::Connecting && self.tun.protection.state.requires_release() {
+            self.tun.protection.state = KillSwitch::Unknown;
+            self.publish_protection();
+        }
         if matches!(self.state.stage(), Stage::Connected | Stage::Connecting) {
             self.transition(Signal::Disconnected)?;
             if recovery.is_none() {
@@ -392,7 +440,7 @@ impl Session {
 
     /// Check the current state and persist the selection before acknowledging an intent.
     async fn accept(
-        &self,
+        &mut self,
         node: &NodeId,
         intent: Intent,
         network: &Network,
@@ -409,7 +457,27 @@ impl Session {
                 "The active session uses a different mode. Check `tp status` before switching.",
             ));
         }
-        self.shared.select_node(node, mode, network).await?;
+        if mode == RunMode::Proxy && self.tun.protection.state.requires_release() {
+            return Err(conflict(
+                "Release the kill switch before starting a local proxy",
+            ));
+        }
+        if matches!(intent, Intent::Switch(_)) && self.tun.protection.state.requires_release() {
+            // Resolve a new target over the old VPN before any teardown. Never open
+            // general outbound DNS while a protected session is between tunnels.
+            let spec = self.shared.outbound_spec(node).await?;
+            let (_, routes) = tokio::time::timeout(
+                Duration::from_secs(5),
+                connect::proxy_routes(&spec, self.tun.protection.state, None),
+            )
+            .await
+            .map_err(|_| conflict("Could not resolve the new destination through the VPN"))??;
+            connect::select_dns_upstream(network.has_ipv4_gateway(), &routes.bypass)?;
+            self.tun.protection.remember_switch(routes.dns)?;
+        }
+        self.shared
+            .select_node(node, mode, network, self.tun.protection.pins())
+            .await?;
         Ok(next)
     }
 
@@ -429,10 +497,19 @@ impl Session {
         Ok(())
     }
 
+    fn publish_protection(&self) {
+        let mut view = self.shared.bus.connection();
+        if view.kill_switch != self.tun.protection.state {
+            view.kill_switch = self.tun.protection.state;
+            self.shared.publish_connection(&view);
+        }
+    }
+
     fn publish(&self) -> ConnectionView {
         let core = self.core.as_ref();
         let stats = core.and_then(|core| core.sample).map(|(sample, _)| sample);
         let mut view = tp_state::to_view(&self.state, stats, None);
+        view.kill_switch = self.tun.protection.state;
         view.datapath.version = core.map(|core| core.process.version().to_owned());
         self.shared.publish_connection(&view);
         view
@@ -445,21 +522,27 @@ impl Shared {
         node: &NodeId,
         mode: RunMode,
         network: &Network,
+        pins: Option<&crate::protection::Pins>,
     ) -> Result<(), ErrorBody> {
         // A rejected switch must leave both the old core and saved selection alone.
         let catalog = self.catalog.lock().await;
         let selected = catalog
-            .get_parsed(node)
-            .ok_or_else(|| tp_contract::error::not_found("Portal not found"))?;
+            .outbound_spec(node)
+            .map_err(|_| tp_contract::error::not_found("Portal not found"))?;
         if mode == RunMode::Tun {
-            let hosts = tp_subs::tunnel_hosts(&selected.outbound)?;
-            if network.has_ipv4_gateway() {
-                let literals = hosts
+            let bypass = if let Some(pins) = pins {
+                // A recovery switch can replace an in-flight attempt. Validate the
+                // current catalog entry using only known addresses before accepting it.
+                let (_, routes) =
+                    connect::proxy_routes(&selected, KillSwitch::Armed, Some(pins)).await?;
+                routes.bypass
+            } else {
+                tp_subs::tunnel_hosts(&selected.outbound)?
                     .into_iter()
                     .filter_map(|host| host.parse().ok())
-                    .collect();
-                connect::select_dns_upstream(true, &literals)?;
-            }
+                    .collect()
+            };
+            connect::select_dns_upstream(network.has_ipv4_gateway(), &bypass)?;
         }
         self.save_settings_patch(&SettingsPatch {
             selected_node: Some(node.clone()),
@@ -499,6 +582,7 @@ struct Recovery {
     network: Network,
     ready: Option<Instant>,
     limit: Option<Instant>,
+    pins: Option<crate::protection::Pins>,
 }
 
 impl Recovery {
@@ -508,6 +592,7 @@ impl Recovery {
             network,
             ready: None,
             limit: None,
+            pins: None,
         }
     }
 
@@ -541,6 +626,7 @@ impl Recovery {
             } else {
                 Stage::WaitingForNetwork
             },
+            kill_switch: shared.bus.connection().kill_switch,
             node_id: Some(self.node.clone()),
             mode: Some(RunMode::Tun),
             ..Default::default()
@@ -587,7 +673,7 @@ impl Commands {
                 Some(pending),
             ) => {
                 let result = shared
-                    .select_node(&node, RunMode::Tun, &pending.network)
+                    .select_node(&node, RunMode::Tun, &pending.network, pending.pins.as_ref())
                     .await;
                 let changed = result.is_ok() && node != pending.node;
                 if changed {
@@ -601,7 +687,12 @@ impl Commands {
                 let _ = accepted.send(result);
                 return changed;
             }
-            (Command::Start { accepted, .. } | Command::Delete(_, accepted), _) => {
+            (
+                Command::Start { accepted, .. }
+                | Command::Delete(_, accepted)
+                | Command::Configure(_, accepted),
+                _,
+            ) => {
                 let _ = accepted.send(Err(conflict("A connection change is already in progress")));
             }
             (Command::Sample(reply), _) => {
@@ -614,9 +705,19 @@ impl Commands {
 
 async fn wait_for_exit(core: &mut Option<Core>) -> ErrorBody {
     match core {
-        Some(core) => match core.process.wait_exit().await {
-            Ok(code) => cleanup::interrupted(code),
-            Err(error) => error,
+        Some(core) => tokio::select! {
+            result = core.process.wait_exit() => match result {
+                Ok(code) => cleanup::interrupted(code),
+                Err(error) => error,
+            },
+            // A restarted helper removes all peer and utun exceptions even if
+            // Xray is still running. The original socket's EOF invalidates readiness.
+            _ = async {
+                match &mut core.helper {
+                    Some(helper) => helper.lost().await,
+                    None => std::future::pending().await,
+                }
+            } => conflict("Lost connection to the kill switch helper"),
         },
         None => std::future::pending().await,
     }

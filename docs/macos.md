@@ -24,17 +24,17 @@ If you already have `/Applications/TeleportRewrite.app`, `just reinstall` update
 
 To switch to the new filename, first make sure `/Applications/Teleport.app` is free. Disconnect, run `just uninstall`, then `just install`. Your preferences, subscriptions and destinations carry over. If you linked `tp` from Settings, [install the link again](#command-line-tool). Avoid renaming a registered app in Finder.
 
-### Upgrading to IPC v10
+### Upgrading to IPC v11
 
-The installer checks that the running daemon is disconnected before replacing it. If you see `Protocol version 10 does not match daemon version 8`, disconnect Teleport and run the following from the current checkout.
+The installer checks that the running daemon is disconnected before replacing it. If you see `Protocol version 11 does not match daemon version 10`, disconnect Teleport and run the following from the current checkout.
 
 ```sh
 previous=$(mktemp -d)
-git archive a8f3e00 | tar -x -C "$previous"
+git archive 0165625 | tar -x -C "$previous"
 TP_CLI_MANIFEST="$previous/Cargo.toml" just reinstall
 ```
 
-For other versions, replace `a8f3e00` with the commit used to build the installed daemon. For IPC v9 use `72e0a1c`, for v7 use `7f31d24`, for v6 use `39f82e2`, for v2 use `c32d8e9`, and for v1 use `4d77ead`. Only the status checks use the previous CLI. The app, daemon and helper build from the current checkout. Once the upgrade succeeds, you can discard the temporary directory and use `just reinstall` normally. To remove an older installation instead, use the same override with `just uninstall`.
+For other versions, replace `0165625` with the commit used to build the installed daemon. For IPC v9 use `72e0a1c`, for v8 use `a8f3e00`, for v7 use `7f31d24`, for v6 use `39f82e2`, for v2 use `c32d8e9`, and for v1 use `4d77ead`. Only the status checks use the previous CLI. The app, daemon and helper build from the current checkout. Once the upgrade succeeds, you can discard the temporary directory and use `just reinstall` normally. To remove an older installation instead, use the same override with `just uninstall`.
 
 ### Installing again after uninstall
 
@@ -110,6 +110,26 @@ On first Connect, the app registers the [LaunchDaemon](../macos/Resources/dev.be
 
 If the daemon becomes unavailable, **Check Again** in the Teleport menu reopens the status connection. **Reset Connection** re-registers the user agent and can interrupt a running tunnel. Quitting the menu leaves the agent and any active connection running.
 
+## Kill switch
+
+The kill switch is off by default. Disconnect before changing **Settings → General → Kill Switch**. The preference applies to the next VPN session, including connections started from the CLI. Merely enabling it leaves ordinary internet access available. Quitting the menu leaves the session running.
+
+A crossed-out portal in the menu bar means the kill switch needs attention. **Internet blocked** means Teleport is blocking direct traffic during a switch, outage or failed startup after protection was armed. Network recovery still runs automatically. After a failure choose **Retry Connection** or run `tp connect`. **Kill switch unconfirmed** means Teleport cannot verify enforcement. Do not rely on protection in this state.
+
+Choose **Allow Direct Traffic** or run `tp disconnect` to stop recovery and release the block. Deliberately disconnecting a working VPN also releases it. The preference stays on for the next connection. To sign in to guest Wi-Fi, allow direct traffic, sign in, then reconnect. All apps can use the regular network during this time. Release waits for the helper to finish restoring routes and DNS. If cleanup keeps failing, restarting the Mac clears this session’s filter. The kill switch does not provide boot-time protection.
+
+### Enforcement and limitations
+
+The root helper uses its own PF anchor under the default macOS wildcard and holds one enable reference. It rejects pre-existing PF states because established flows can bypass new filter rules. It never resets the global state table. Custom firewalls and other VPNs may prevent setup. [Apple considers PF an implementation detail](https://developer.apple.com/documentation/technotes/tn3165-packet-filter-is-not-api). External changes to PF can invalidate protection between checks. Reserve the `com.apple/000.Teleport` anchor for Teleport. During cleanup the helper treats rules with Teleport’s expected shape and labels in that anchor as its own. Live testing so far covers macOS 27.3 with the built-in firewall and a separate PF rule. Compatibility with third-party firewalls remains unverified.
+
+The helper permits loopback, DHCP, IPv6 neighbor discovery, the current tunnel and the portal addresses, ports and transports needed by Xray. PF matches these endpoints system-wide. Other apps can reach the same endpoint, including a shared host on port 443. Local network access and unrelated direct latency checks can fail. A peer on port 53 is unsupported.
+
+The initial portal hostname lookup precedes protection. A protected switch resolves the next portal through the old VPN before teardown. Recovery reuses pinned addresses from the private `kill-switch.json` record. When no known address works, retry with a known address or explicitly release protection before resolving again. The helper keeps its owner and PF token in `/var/run/teleport-kill-switch`. It checks the full rule list when arming, after route commit and after teardown. It removes peer and tunnel exceptions during teardown and checks ownership before release. Never delete recovery records to bypass an installation check.
+
+### Live verification checklist
+
+On an authorized test Mac, use synthetic portals and controlled IPv4, IPv6 and DNS destinations. Establish direct controls before and after each run. Capture the physical interface separately from tunnel traffic. Exercise both existing and new flows while switching portals, losing Wi-Fi, waking from sleep, terminating Xray and restarting the helper. Force a failed reconnect and a successful retry. Check the warning after reopening the menu and verify that only the documented exceptions reach the physical interface. Confirm that intentional disconnect restores both automatic and manual DNS, that unrelated PF rules and enable references survive, and that the preference remains enabled.
+
 ## Tunnel setup and recovery
 
 1. The helper restores outstanding network changes before serving requests. Once it binds `/var/run/teleport-helper.sock` and sets permissions, it posts a [Darwin notification](../crates/tp-helperproto/src/ready.rs). When opening a new tunnel the daemon can wait up to ten seconds for this signal. It repeats only the socket open. The helper still [verifies the peer](../crates/tp-helperd/src/trust.rs) using its audit token and the embedded signing requirement.
@@ -117,7 +137,7 @@ If the daemon becomes unavailable, **Check Again** in the Teleport menu reopens 
 3. At startup the daemon checks the latest profile again and resolves each server hostname once before changing routes or DNS. Names that differ only in ASCII case share a lookup. Xray uses the resolved addresses for the session and retains the original hostname for TLS and REALITY. The daemon checks the [helper protocol](../crates/tp-helperproto/src/lib.rs) with Status and discovers the physical uplink. TunUp checks that the interface and both default routers still match discovery before creating the tunnel. TakeTunFd transfers the descriptor with SCM_RIGHTS. Closing the socket discards an unclaimed session.
 4. [tp-xray](../crates/tp-xray/src/process.rs) makes the descriptor inheritable by Xray. Xray validates the TUN configuration during startup. Only after readiness does the daemon request CommitRoutes. The helper checks for more-specific unscoped routes into `2000::/3`, allowing local traffic and directly connected LANs. A conflict stops setup before any route or DNS changes. Otherwise the helper routes both IPv4 and IPv6 through utun using two /1 routes per family. IPv4 host routes and an interface-scoped IPv6 default keep Xray connected to the portal. The helper also requests a scoped IPv4 default for probes. It records the routes it adds and the previous DNS settings for teardown.
 5. The helper installs a tunnel host route for the resolver so a more specific subnet cannot divert DNS. An existing conflicting host route stops setup. On IPv6-only uplinks, macOS ignores IPv4 resolvers even when the tunnel can reach them, so Teleport gives macOS `2606:4700:4700::1111`. Xray still sends queries through the portal to `1.1.1.1` so portals with IPv4-only egress can resolve names. With an IPv4 gateway, the helper sets the service’s DNS server to `1.1.1.1`, or `1.0.0.1` if an endpoint needs a physical route to `1.1.1.1`. When the current IPv4 gateway is known, Teleport rejects a switch to a group containing both literal addresses before stopping the old VPN. Conflicts that depend on hostname resolution or a changed uplink are checked during startup.
-6. [Xray](../crates/tp-xrayconf/src/lib.rs) intercepts TCP and UDP queries from the tunnel to port 53 of the chosen resolver. Its built-in resolver caches IPv4 and IPv6 address lookups. It sends these queries upstream over TCP to avoid truncated UDP replies. Apps asking for an active proxy’s hostname also receive its startup addresses from Xray’s static host table. Teleport refreshes those addresses on reconnect. Other record types, including TXT and HTTPS, pass through unchanged. They keep the app’s transport unless the selected proxy or a group member uses HTTP CONNECT or SOCKS, in which case Xray forwards them over TCP. Both paths use the selected server or group. Apps using their own encrypted DNS choose their own resolver.
+6. [Xray](../crates/tp-xrayconf/src/lib.rs) intercepts TCP and UDP queries from the tunnel to port 53 of the chosen resolver. Its built-in resolver caches IPv4 and IPv6 address lookups. It sends these queries upstream over TCP to avoid truncated UDP replies. Apps asking for an active proxy’s hostname also receive its startup addresses from Xray’s static host table. Teleport refreshes those addresses on reconnect unless the kill switch requires pinned addresses. Other record types, including TXT and HTTPS, pass through unchanged. They keep the app’s transport unless the selected proxy or a group member uses HTTP CONNECT or SOCKS, in which case Xray forwards them over TCP. Both paths use the selected server or group. Apps using their own encrypted DNS choose their own resolver.
 7. During disconnect the daemon stops Xray and asks the helper to undo that session's changes. It stays in Disconnecting until cleanup succeeds. If interrupted, the daemon finishes cleanup on its next launch before accepting requests. See [session cleanup](../crates/tp-daemon/src/session/cleanup.rs) and [rollback](../crates/tp-macosnet/src/imp/mod.rs).
 
 At the default Info level, Teleport keeps its own status messages and limits tunnel Xray logs to warnings and errors. This keeps routine DNS queries and answers out of log history. Debug enables detailed Xray output and access logs, which can include domain names and IP addresses.

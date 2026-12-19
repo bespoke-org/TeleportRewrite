@@ -9,6 +9,15 @@ struct DaemonRequest: Encodable, Sendable {
     let id: UInt64
     private let request: Body
 
+    private struct Patch: Encodable, Sendable {
+        var selectedNode: String?
+        var killSwitch: Bool?
+        private enum CodingKeys: String, CodingKey {
+            case selectedNode = "selected_node"
+            case killSwitch = "kill_switch"
+        }
+    }
+
     private struct Body: Encodable, Sendable {
         let op: String
         var clientVersion: String?
@@ -16,7 +25,7 @@ struct DaemonRequest: Encodable, Sendable {
         var topics: [String]?
         var nodeIDs: [String]?
         var source: Destination.Source?
-        var patch: [String: String]?
+        var patch: Patch?
         var nodeID: String?
         var mode: RunMode?
         var payload: String?
@@ -77,10 +86,14 @@ struct DaemonRequest: Encodable, Sendable {
         }
     }
 
+    static func killSwitch(_ enabled: Bool) -> Self {
+        Self(id: 21, request: Body(op: "patch_settings", patch: Patch(killSwitch: enabled)))
+    }
+
     static func change(_ change: ConnectionChange) -> Self {
         switch change {
         case .save(let id):
-            Self(id: 6, request: Body(op: "patch_settings", patch: ["selected_node": id]))
+            Self(id: 6, request: Body(op: "patch_settings", patch: Patch(selectedNode: id)))
         case .switchTo(let id):
             Self(id: 7, request: Body(op: "switch_node", nodeID: id, mode: .tun))
         case .connect(let id): Self(id: 8, request: Body(op: "connect", nodeID: id, mode: .tun))
@@ -99,7 +112,7 @@ struct DaemonRequest: Encodable, Sendable {
 }
 
 enum DaemonProtocol {
-    static let version: UInt32 = 10
+    static let version: UInt32 = 11
     static let maximumLength = 1_024 * 1_024
 
     static func payloadLength(_ prefix: Data) throws -> Int {

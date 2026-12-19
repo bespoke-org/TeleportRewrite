@@ -2,29 +2,32 @@ import SwiftUI
 
 struct MenuBarLabel: View {
     let connected: Bool
+    var warning = false
     @AppStorage("animateMenuBarIcon") private var animate = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hasOverlay = false
 
     var body: some View {
-        let motion = animate && !reduceMotion
+        let motion = animate && !reduceMotion && !warning
         // MenuBarExtra flattens the label to a template. Keep a complete static
         // icon if SwiftUI ever stops exposing the native button.
         let openIcon = motion && hasOverlay ? MenuBarIcon.connectedRing : MenuBarIcon.connected
-        Image(nsImage: connected ? openIcon : MenuBarIcon.disconnected)
-            .accessibilityLabel("Teleport")
-            .accessibilityIdentifier("teleportStatusItem")
-            .task(id: [connected, motion]) {
-                guard !Task.isCancelled else { return }
-                for window in NSApp.windows {
-                    if let button = window.contentView.flatMap(statusButton) {
-                        PortalAnimation.update(on: button, connected: connected, animate: motion)
-                        hasOverlay = motion
-                        return
-                    }
+        Image(
+            nsImage: warning ? MenuBarIcon.blocked : connected ? openIcon : MenuBarIcon.disconnected
+        )
+        .accessibilityLabel(warning ? "Teleport kill switch warning" : "Teleport")
+        .accessibilityIdentifier("teleportStatusItem")
+        .task(id: [connected, motion]) {
+            guard !Task.isCancelled else { return }
+            for window in NSApp.windows {
+                if let button = window.contentView.flatMap(statusButton) {
+                    PortalAnimation.update(on: button, connected: connected, animate: motion)
+                    hasOverlay = motion
+                    return
                 }
-                hasOverlay = false
             }
+            hasOverlay = false
+        }
     }
 
     private func statusButton(in view: NSView) -> NSStatusBarButton? {

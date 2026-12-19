@@ -56,6 +56,10 @@ impl Session {
             }
             delay = (delay * 2).min(Duration::from_secs(30));
         }
+        if self.tun.protection.state.requires_release() {
+            self.tun.protection.reconcile(&self.tun.socket).await;
+            self.publish_protection();
+        }
         if let Some(error) = cause {
             self.transition(Signal::CoreExited {
                 error: error.clone(),

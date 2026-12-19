@@ -30,7 +30,7 @@ mod uri;
 mod vless;
 mod xray_json;
 
-pub use xray_json::{member_host, tunnel_hosts};
+pub use xray_json::{member_host, tunnel_endpoints, tunnel_hosts};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;

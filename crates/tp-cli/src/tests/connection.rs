@@ -174,3 +174,34 @@ async fn only_the_request_outcome_can_confirm_a_vpn_connection() {
         assert_eq!(result.err().map(|e| e.code), error);
     }
 }
+
+#[tokio::test]
+async fn disconnect_releases_a_block_even_when_the_tunnel_is_down() {
+    use tp_contract::model::KillSwitch;
+    let fixture = TestDaemon::new("blocked").await;
+    let cli = fixture.cli(&["disconnect"]);
+    let daemon = async {
+        let mut conn = fixture.handshake(vec![Capability::KillSwitch]).await;
+        reply(
+            &mut conn,
+            Request::Status,
+            Response::Status(ConnectionView {
+                kill_switch: KillSwitch::Armed,
+                ..Default::default()
+            }),
+        )
+        .await;
+        let id = reply(&mut conn, Request::Disconnect, Response::Accepted).await;
+        conn.send(Frame::response(
+            id,
+            Outcome::ok(Response::Status(ConnectionView {
+                kill_switch: KillSwitch::Enabled,
+                ..Default::default()
+            })),
+        ))
+        .await
+        .unwrap();
+    };
+    let (result, ()) = tokio::join!(execute(cli), daemon);
+    result.unwrap();
+}

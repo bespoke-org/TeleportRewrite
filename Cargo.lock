@@ -1002,6 +1002,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tp-contract",
+ "tp-settings",
 ]
 
 [[package]]

@@ -16,6 +16,45 @@ final class ConnectionModel {
     @ObservationIgnored private var changeRequest: Task<Void, Never>?
     @ObservationIgnored private var reloadAfterSave = false
 
+    private(set) var killSwitch: KillSwitch?
+    private(set) var savingProtection = false
+    var protectionError = false
+
+    var blocking: Bool { killSwitch == .armed && !status.isVPNConnected && status.isAvailable }
+    var protectionUnconfirmed: Bool {
+        killSwitch == .unknown || (killSwitch == .armed && !status.isAvailable)
+    }
+    var protectionWarning: Bool { blocking || protectionUnconfirmed }
+    var canChangeProtection: Bool {
+        status.stage == .disconnected && !protectionWarning && pendingChange == nil
+            && !savingProtection
+            && (catalog.list ?? portals.list)?.capabilities.contains(.killSwitch) == true
+    }
+
+    func setKillSwitch(_ enabled: Bool) {
+        guard let client, canChangeProtection, enabled != (killSwitch != nil) else { return }
+        savingProtection = true
+        Task {
+            defer { savingProtection = false }
+            do { try await client.setKillSwitch(enabled) } catch { protectionError = true }
+            startObservation(refresh: true)
+        }
+    }
+
+    var canReleaseProtection: Bool {
+        protectionWarning && status.isAvailable && (pendingChange == nil || canCancelConnection)
+    }
+
+    func retryProtectedConnection() {
+        guard protectionWarning, case .connect(let id) = powerAction else { return }
+        submit(.connect(id))
+    }
+
+    func allowDirectTraffic() {
+        guard canReleaseProtection else { return }
+        submit(.disconnect)
+    }
+
     var catalog: DestinationCatalog { destinations.catalog }
     var pendingChange: ConnectionChange? { command.change }
     var canCancelConnection: Bool {
@@ -125,7 +164,8 @@ final class ConnectionModel {
         switch update {
         case .reported(let snapshot):
             // An existing session takes precedence, even if it ends before the catalog arrives.
-            if snapshot.stage != .disconnected { cancelLaunchConnection() }
+            killSwitch = snapshot.killSwitch
+            if snapshot.stage != .disconnected || protectionWarning { cancelLaunchConnection() }
             if update != previous {
                 handleStateChange(snapshot, previousStage: previous.stage)
             } else if case .checkingSuccess = command,
@@ -210,6 +250,7 @@ final class ConnectionModel {
     }
 
     var powerAction: ConnectionChange? {
+        if savingProtection { return nil }
         if canCancelConnection { return .disconnect }
         guard pendingChange == nil else { return nil }
         switch status.stage {

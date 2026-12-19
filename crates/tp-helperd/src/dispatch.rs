@@ -15,6 +15,7 @@ struct ActiveSession {
     session: SessionRef,
     fd: Arc<OwnedFd>,
     claimed: bool,
+    policy: Option<String>,
 }
 
 /// In-process state for the single active TUN session.
@@ -108,7 +109,11 @@ fn dispatch_with(
             version: HELPER_PROTOCOL_VERSION,
             active_session: state.lock()?.as_ref().map(|s| s.session.clone()),
         })),
-        Request::TunUp { args } => {
+        Request::TunUp { args, owner } => {
+            #[cfg(target_os = "macos")]
+            network::guard::check_owner(owner.as_deref())?;
+            #[cfg(not(target_os = "macos"))]
+            let _ = owner;
             if state.lock()?.is_some() {
                 return Err(conflict("a TUN session is already active"));
             }
@@ -117,6 +122,7 @@ fn dispatch_with(
                 session: session.clone(),
                 fd: Arc::new(fd),
                 claimed: false,
+                policy: None,
             });
             tracing::info!(id = %session.id, interface = %session.interface, "TUN session created");
             Ok(Outcome::reply(Response::TunUp { session }))
@@ -137,6 +143,29 @@ fn dispatch_with(
                 fd: Some(Arc::clone(&current.fd)),
             })
         }
+        Request::Protect {
+            session,
+            owner,
+            peers,
+        } => {
+            let mut active = state.lock()?;
+            let current = active
+                .as_mut()
+                .filter(|s| s.session == session && s.claimed)
+                .ok_or_else(|| conflict("Kill switch requires a claimed tunnel"))?;
+            current.policy = Some(network::guard::protect(&owner, &session.interface, &peers)?);
+            Ok(Outcome::reply(Response::Ok))
+        }
+        Request::CheckProtection { owner } => Ok(Outcome::reply(Response::Protection {
+            active: network::guard::check(&owner)?,
+        })),
+        Request::AllowDirect { owner } => {
+            if state.lock()?.is_some() {
+                return Err(conflict("Disconnect before releasing the kill switch"));
+            }
+            network::guard::release(&owner)?;
+            Ok(Outcome::reply(Response::Ok))
+        }
         Request::CommitRoutes { session } => {
             let claimed = state
                 .lock()?
@@ -150,6 +179,9 @@ fn dispatch_with(
                 ));
             }
             commit(&session)?;
+            if let Some(policy) = state.lock()?.as_ref().and_then(|s| s.policy.as_ref()) {
+                network::guard::verify(policy)?;
+            }
             tracing::info!(id = %session.id, "Committed default routes and DNS");
             Ok(Outcome::reply(Response::Ok))
         }
@@ -193,6 +225,7 @@ mod tests {
             session: session.clone(),
             fd: Arc::new(fd),
             claimed: false,
+            policy: None,
         });
         (state, session)
     }

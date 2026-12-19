@@ -83,7 +83,7 @@ Press Tab after `tp connect `, `tp subscription show ` or `tp portal list --sour
 
 ## Privacy and security
 
-- Teleport has no kill switch. Traffic can bypass the proxy while Teleport reconnects.
+- The [kill switch](docs/macos.md#kill-switch) is off by default. When it’s off, direct traffic can resume while Teleport reconnects.
 - The [network helper](docs/macos.md#tunnel-setup-and-recovery) runs as root to change routes and DNS.
 - Teleport stores credentials and subscription URLs [locally](docs/macos.md#local-files). Uninstalling keeps this data.
 - [Latency checks](docs/ipc.md#portal-latency) send a request through each tested portal to Cloudflare by default.

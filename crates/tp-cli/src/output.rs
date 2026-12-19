@@ -201,12 +201,24 @@ pub(super) fn status(
             writeln!(text, "  Error code {}", error.code).unwrap();
         }
     }
+    use tp_contract::model::KillSwitch;
+    match view.kill_switch {
+        KillSwitch::Armed if view.stage != Stage::Connected => text.push_str(
+            "  Internet blocked by kill switch. Run `tp disconnect` to allow direct traffic.\n",
+        ),
+        KillSwitch::Unknown => text
+            .push_str("  Kill switch unconfirmed. Run `tp disconnect` to allow direct traffic.\n"),
+        KillSwitch::Armed => text.push_str("  Kill switch armed\n"),
+        _ => {}
+    }
     let hint = match view.stage {
         Stage::Disconnected if view.last_error.is_some() => {
             Some("Run `tp daemon logs 20` for details.")
         }
         Stage::Disconnected if portal.is_none() => Some("Run `tp portal list` to choose a portal."),
-        Stage::Reconnecting => Some("Traffic may bypass the VPN while reconnecting."),
+        Stage::Reconnecting if !view.kill_switch.requires_release() => {
+            Some("Traffic may bypass the VPN while reconnecting.")
+        }
         Stage::WaitingForNetwork => Some("Teleport will reconnect automatically."),
         _ => None,
     };

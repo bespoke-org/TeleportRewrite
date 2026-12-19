@@ -11,3 +11,6 @@ serde.workspace = true
 serde_json.workspace = true
 tp-contract.workspace = true
 libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tp-settings.workspace = true

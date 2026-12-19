@@ -52,8 +52,9 @@ use tp_helperproto::{
     HELPER_PROTOCOL_VERSION,
 };
 
-/// Only the session identity is stored here. The privileged helper owns the rollback snapshot.
+/// The privileged helper owns the rollback snapshot and the PF enable reference.
 pub(super) struct TunCleanup {
+    pub(super) protection: crate::protection::Protection,
     record: PathBuf,
     pub(super) socket: PathBuf,
 }
@@ -61,6 +62,7 @@ pub(super) struct TunCleanup {
 impl TunCleanup {
     pub(super) fn new(state_dir: &Path, socket: &Path) -> Self {
         Self {
+            protection: crate::protection::Protection::new(state_dir),
             record: state_dir.join("tun-session.json"),
             socket: socket.to_owned(),
         }
@@ -72,13 +74,9 @@ impl TunCleanup {
 
     /// Keep the record until the helper confirms cleanup. Each attempt uses a new connection.
     pub(super) async fn release(&self) -> Result<(), ErrorBody> {
-        let contents = match std::fs::read(&self.record) {
-            Ok(contents) => contents,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(crate::storage::file_error(&self.record, e)),
+        let Some(owned) = crate::storage::read_json::<SessionRef>(&self.record).await? else {
+            return Ok(());
         };
-        let owned: SessionRef = serde_json::from_slice(&contents)
-            .map_err(|e| crate::storage::file_error(&self.record, e))?;
         let cleanup = async {
             let (mut helper, active) = HelperClient::connect(&self.socket).await?;
             // A newer session belongs to another connection. An empty helper may still have our snapshot.
@@ -170,9 +168,16 @@ impl HelperClient {
         }
     }
 
-    /// Create the TUN session (first startup phase).
-    pub async fn tun_up(&mut self, args: TunUpArgs) -> Result<SessionRef, ErrorBody> {
-        match self.exchange(Request::TunUp { args }).await? {
+    pub(super) async fn lost(&mut self) {
+        let _ = self.stream.read(&mut [0]).await;
+    }
+
+    pub async fn tun_up(
+        &mut self,
+        args: TunUpArgs,
+        owner: Option<String>,
+    ) -> Result<SessionRef, ErrorBody> {
+        match self.exchange(Request::TunUp { args, owner }).await? {
             Response::TunUp { session } => Ok(session),
             other => Err(unexpected_response("TunUp", &other)),
         }
@@ -241,7 +246,7 @@ impl HelperClient {
     }
 
     /// Write one request and read one response, converting helper errors to Err.
-    async fn exchange(&mut self, request: Request) -> Result<Response, ErrorBody> {
+    pub(super) async fn exchange(&mut self, request: Request) -> Result<Response, ErrorBody> {
         write_request(&mut self.stream, &request).await?;
         match read_response(&mut self.stream).await? {
             Response::Error { error } => Err(error),
@@ -464,18 +469,21 @@ pub(crate) mod tests {
             stream: daemon_side,
         };
         let error = client
-            .tun_up(TunUpArgs {
-                physical: tp_contract::model::PhysicalUplink {
-                    interface: "en0".into(),
-                    ipv4: Some([192, 0, 2, 1].into()),
-                    ipv6: None,
+            .tun_up(
+                TunUpArgs {
+                    physical: tp_contract::model::PhysicalUplink {
+                        interface: "en0".into(),
+                        ipv4: Some([192, 0, 2, 1].into()),
+                        ipv6: None,
+                    },
+                    addresses: vec!["198.18.0.1/15".into()],
+                    mtu: 1420,
+                    bypass_routes: Vec::new(),
+                    default_routes: Vec::new(),
+                    dns_servers: Vec::new(),
                 },
-                addresses: vec!["198.18.0.1/15".into()],
-                mtu: 1420,
-                bypass_routes: Vec::new(),
-                default_routes: Vec::new(),
-                dns_servers: Vec::new(),
-            })
+                None,
+            )
             .await
             .expect_err("unexpected response must produce an error");
         assert_eq!(error.code, ErrorCode::Internal, "{error}");

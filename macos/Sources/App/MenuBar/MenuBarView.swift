@@ -18,6 +18,10 @@ struct MenuBarView: View {
             Divider()
                 .padding(.horizontal, 12)
 
+            if model.protectionWarning {
+                protectionNotice
+                Divider().padding(.horizontal, 12)
+            }
             if model.canRecoverAgent {
                 HStack {
                     Button("Check Again", action: model.retryStatus)
@@ -72,6 +76,35 @@ struct MenuBarView: View {
         } message: {
             Text("If Teleport is connected, resetting can disconnect it.")
         }
+    }
+
+    private var protectionNotice: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(
+                model.protectionUnconfirmed
+                    ? "Teleport can’t verify whether direct traffic is blocked."
+                    : status.isRecoveringVPN
+                        ? "The kill switch is blocking direct traffic while Teleport reconnects."
+                        : "The kill switch is blocking direct traffic until the VPN connects."
+            )
+            .fixedSize(horizontal: false, vertical: true)
+            if status.isAvailable {
+                HStack {
+                    if status.stage == .disconnected {
+                        Button("Retry Connection", action: model.retryProtectedConnection)
+                            .disabled(model.powerAction == nil)
+                    }
+                    Button("Allow Direct Traffic", action: model.allowDirectTraffic)
+                        .disabled(!model.canReleaseProtection)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 
     private var header: some View {
@@ -145,8 +178,15 @@ struct MenuBarView: View {
         let cancelling = model.canCancelConnection
         switch model.powerAction {
         case .disconnect:
-            label = cancelling ? "Cancel Connection" : "Disconnect"
-            help = cancelling ? "Cancel the connection attempt" : "Disconnect from this destination"
+            if model.protectionWarning {
+                label = "Allow Direct Traffic"
+                help = "Cancel the connection attempt and allow direct traffic"
+            } else {
+                label = cancelling ? "Cancel Connection" : "Disconnect"
+                help =
+                    cancelling
+                    ? "Cancel the connection attempt" : "Disconnect from this destination"
+            }
         case .connect:
             label = "Connect"
             help = "Connect to the selected destination"

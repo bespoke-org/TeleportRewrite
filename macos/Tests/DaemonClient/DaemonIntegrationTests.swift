@@ -54,6 +54,17 @@ struct DaemonIntegrationTests {
 
         let list = try await client.destinationList()
         #expect(list.savedNodeID == nil)
+        #expect(list.capabilities.contains(.killSwitch))
+        try await client.setKillSwitch(true)
+        let enabled = try #require(
+            await updates.first(where: { @Sendable in $0.snapshot?.killSwitch == .enabled }))
+        #expect(enabled.stage == .disconnected)
+        try await client.setKillSwitch(false)
+        let disabled = try #require(
+            await updates.first(where: { @Sendable in
+                $0.isAvailable && $0.snapshot?.killSwitch == nil
+            }))
+        #expect(disabled.stage == .disconnected)
         #expect(list.capabilities.contains(.probeCache))
         #expect(list.capabilities.contains(.probe))
         // Unknown IDs exercise the probe event stream without starting Xray or touching the network.
