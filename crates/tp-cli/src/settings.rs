@@ -18,7 +18,11 @@ pub(super) async fn run(opts: &Options, command: SettingsCommand) -> Result<(), 
                 print_json(&settings)?;
             } else {
                 if let Some(id) = &settings.selected_node {
-                    let nodes = portals::best_effort_labels(&client).await;
+                    let nodes = portals::best_effort_labels(
+                        &client,
+                        tokio::time::Instant::now() + crate::LABEL_TIMEOUT,
+                    )
+                    .await;
                     println!("Next connection  {}", output::label(&nodes, id));
                     if opts.verbose {
                         println!("Portal ID        {}", output::clean(id.as_str()));

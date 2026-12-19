@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::time::SystemTime;
+use tokio::time::Instant;
 
 use tp_contract::error::{bad_request, conflict, not_found, ErrorBody};
 use tp_contract::model::{
     timestamp_ms, Capability, ConnectionView, NodeId, NodeSource, NodeView, ProbeResult, Stage,
-    SubscriptionView,
+    SubscriptionId, SubscriptionView,
 };
 use tp_contract::protocol::{Request, Response};
 use tp_ipc::Client;
@@ -17,9 +18,13 @@ use crate::{
     print_json, read_payload, settings, subscriptions, Options, PortalCommand, PortalFilters,
 };
 
-mod probe;
+pub(super) mod probe;
 
-pub(super) async fn run(opts: &Options, command: PortalCommand) -> Result<(), ErrorBody> {
+pub(super) async fn run(
+    opts: &Options,
+    command: PortalCommand,
+    deadline: Instant,
+) -> Result<(), ErrorBody> {
     let client;
     match command {
         PortalCommand::List(filters) => {
@@ -38,7 +43,7 @@ pub(super) async fn run(opts: &Options, command: PortalCommand) -> Result<(), Er
                 None => resolve(&nodes, portal.as_deref().unwrap_or_default(), "--id")?,
             };
             nodes.retain(|node| node.id == id);
-            let item = overview(&client, nodes)
+            let item = overview(&client, nodes, None, &PortalFilters::default())
                 .await
                 .into_iter()
                 .next()
@@ -83,7 +88,18 @@ pub(super) async fn run(opts: &Options, command: PortalCommand) -> Result<(), Er
                 ));
             }
             client = opts.open(Some(Capability::Probe), &[]).await?;
-            probe::run(&client, opts, portals, ids).await?;
+            let (mut nodes, results) = probe::measure(&client, portals, ids, deadline).await?;
+            if opts.json {
+                print_json(&results)?;
+            } else {
+                if nodes.is_empty() {
+                    nodes = best_effort_labels(&client, deadline).await;
+                }
+                print!(
+                    "{}",
+                    output::probe_results(&nodes, &results, opts.verbose, output::columns())
+                );
+            }
         }
         PortalCommand::Delete { id } => {
             client = opts.open(Some(Capability::PortalDeletion), &[]).await?;
@@ -119,8 +135,13 @@ pub(super) async fn list_from(
     }
 }
 
-pub(super) async fn best_effort_labels(client: &Client) -> Vec<NodeView> {
-    match tokio::time::timeout(crate::LABEL_TIMEOUT, list(client)).await {
+pub(super) async fn best_effort_labels(client: &Client, deadline: Instant) -> Vec<NodeView> {
+    match tokio::time::timeout_at(
+        deadline.min(Instant::now() + crate::LABEL_TIMEOUT),
+        list(client),
+    )
+    .await
+    {
         Ok(Ok(nodes)) => nodes,
         _ => Vec::new(),
     }
@@ -191,7 +212,7 @@ pub(super) async fn status_portal(
     let label = output::label(&nodes, &id);
     let mut node = nodes.into_iter().find(|n| n.id == id)?;
     let subscriptions = sources(client, std::slice::from_ref(&node)).await;
-    let source = source_name(&node, &source_names(&subscriptions));
+    let source = source_name(&node, &source_names(&subscriptions)).to_owned();
     if verbose && view.stage == Stage::Connected {
         node.probe = cached_probes(client, std::slice::from_ref(&node))
             .await
@@ -208,12 +229,13 @@ pub(super) async fn source_labels(client: &Client) -> Result<Vec<String>, ErrorB
     let nodes = list(client).await?;
     let subscriptions = sources(client, &nodes).await;
     let titles = source_names(&subscriptions);
-    Ok(nodes.iter().map(|n| source_name(n, &titles)).collect())
+    Ok(nodes
+        .iter()
+        .map(|n| source_name(n, &titles).to_owned())
+        .collect())
 }
 
-fn source_names(
-    subscriptions: &[SubscriptionView],
-) -> HashMap<&tp_contract::model::SubscriptionId, String> {
+pub(super) fn source_names(subscriptions: &[SubscriptionView]) -> HashMap<&SubscriptionId, String> {
     // The catalog uses the last populated record for each subscription ID.
     subscriptions
         .iter()
@@ -222,16 +244,12 @@ fn source_names(
         .collect()
 }
 
-fn source_name(
-    node: &NodeView,
-    titles: &HashMap<&tp_contract::model::SubscriptionId, String>,
-) -> String {
+fn source_name<'a>(node: &NodeView, titles: &'a HashMap<&SubscriptionId, String>) -> &'a str {
     match &node.source {
-        Some(NodeSource::Subscription { id }) => titles
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| "Subscription".into()),
-        _ => "Standalone".into(),
+        Some(NodeSource::Subscription { id }) => {
+            titles.get(id).map_or("Subscription", String::as_str)
+        }
+        _ => "Standalone",
     }
 }
 
@@ -278,11 +296,10 @@ pub(super) struct PortalRow {
 
 pub(super) fn rows(
     nodes: Vec<NodeView>,
-    subscriptions: &[SubscriptionView],
+    names: &HashMap<&SubscriptionId, String>,
     samples: &HashMap<NodeId, ProbeResult>,
     view: Option<&ConnectionView>,
 ) -> Vec<PortalRow> {
-    let names = source_names(subscriptions);
     nodes
         .into_iter()
         .map(|node| {
@@ -297,49 +314,55 @@ pub(super) fn rows(
                 }),
                 latency_ms: sample.and_then(|s| s.ttfb_ms),
                 latency_tested_at_ms: sample.map(|s| s.at_ms),
-                source_name: source_name(&node, &names),
+                source_name: source_name(&node, names).to_owned(),
                 node,
             }
         })
         .collect()
 }
 
-pub(super) async fn overview(client: &Client, nodes: Vec<NodeView>) -> Vec<PortalRow> {
+pub(super) async fn overview(
+    client: &Client,
+    mut nodes: Vec<NodeView>,
+    query: Option<&str>,
+    filters: &PortalFilters,
+) -> Vec<PortalRow> {
+    if let Some(protocol) = &filters.protocol {
+        nodes.retain(|node| node.protocol.eq_ignore_ascii_case(protocol));
+    }
+    let subscriptions = sources(client, &nodes).await;
+    let names = source_names(&subscriptions);
+    if query.is_some() || filters.source.is_some() {
+        let query = query.map(str::to_lowercase);
+        let source = filters.source.as_deref().map(str::to_lowercase);
+        nodes.retain(|node| {
+            let label = source_name(node, &names).to_lowercase();
+            source.as_ref().is_none_or(|s| label == *s)
+                && query
+                    .as_ref()
+                    .is_none_or(|q| node.name.to_lowercase().contains(q) || label.contains(q))
+        });
+    }
     if nodes.is_empty() {
         return Vec::new();
     }
-    let subscriptions = sources(client, &nodes).await;
+    let limit = filters.limit.map_or(usize::MAX, |n| n as usize);
+    if matches!(filters.sort, Some(PortalSort::Name)) {
+        nodes.sort_by_cached_key(|node| node.name.to_lowercase());
+    }
+    // Only latency ordering needs samples beyond the requested page.
+    let by_latency = matches!(filters.sort, Some(PortalSort::Latency));
+    if !by_latency {
+        nodes.truncate(limit);
+    }
     let samples = cached_probes(client, &nodes).await;
     let view = status(client).await.ok();
-    rows(nodes, &subscriptions, &samples, view.as_ref())
-}
-
-pub(super) fn filter(rows: &mut Vec<PortalRow>, query: Option<&str>, filters: &PortalFilters) {
-    let query = query.map(str::to_lowercase);
-    let source = filters.source.as_deref().map(str::to_lowercase);
-    rows.retain(|row| {
-        filters
-            .protocol
-            .as_ref()
-            .is_none_or(|p| row.node.protocol.eq_ignore_ascii_case(p))
-            && source
-                .as_ref()
-                .is_none_or(|s| row.source_name.to_lowercase() == *s)
-            && query.as_ref().is_none_or(|q| {
-                row.node.name.to_lowercase().contains(q)
-                    || row.source_name.to_lowercase().contains(q)
-            })
-    });
-    match filters.sort {
-        Some(PortalSort::Latency) => {
-            rows.sort_by_key(|row| (row.latency_ms.is_none(), row.latency_ms))
-        }
-        Some(PortalSort::Name) => rows.sort_by_cached_key(|row| row.node.name.to_lowercase()),
-        None => {}
+    let mut rows = rows(nodes, &names, &samples, view.as_ref());
+    if by_latency {
+        rows.sort_by_key(|row| (row.latency_ms.is_none(), row.latency_ms));
+        rows.truncate(limit);
     }
-    if let Some(limit) = filters.limit {
-        rows.truncate(limit as usize);
-    }
+    rows
 }
 
 async fn display(
@@ -349,9 +372,8 @@ async fn display(
     opts: &Options,
 ) -> Result<(), ErrorBody> {
     let nodes = list(client).await?;
-    let mut rows = overview(client, nodes).await;
-    let empty_catalog = rows.is_empty();
-    filter(&mut rows, query, filters);
+    let empty_catalog = nodes.is_empty();
+    let rows = overview(client, nodes, query, filters).await;
     if opts.json {
         print_json(&rows)?;
     } else if rows.is_empty() && !empty_catalog {

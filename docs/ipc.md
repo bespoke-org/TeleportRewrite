@@ -96,10 +96,12 @@ Use `delete_node` with `node_id` for manual imports and `delete_subscription` wi
 
 ## CLI command changes
 
-The CLI now groups portal, subscription, settings and daemon commands. Update scripts to use the new names. The old names have no aliases. IPC operations and exit codes for existing commands are unchanged. See the JSON changes below before updating scripts.
+The CLI now groups portal, subscription, settings and daemon commands. Upgrade the daemon, CLI and app together for IPC version 9. Update scripts to use the commands below and review the JSON and exit code changes. The old command names have no aliases.
 
 | Previous command | Current command |
 | --- | --- |
+| `tp connect "$id"` | `tp connect --id "$id"` |
+| `tp switch "$id"` | `tp switch --id "$id"` |
 | `tp nodes` | `tp portal list` |
 | `tp import-nodes <payload>` | `tp portal add <payload>` |
 | `tp probe <id>…` | `tp portal test --id <id>…` |
@@ -110,17 +112,19 @@ The CLI now groups portal, subscription, settings and daemon commands. Update sc
 | `tp delete-subscription <id>` | `tp subscription delete --id <id>` |
 | `tp get-settings` | `tp settings get` |
 | `tp patch-settings` | `tp settings set` |
-| `tp hello` or `tp info` | `tp daemon info` |
-| `tp tail-logs <lines>` or `tp logs <lines>` | `tp daemon logs <lines>` |
+| `tp hello` | `tp daemon info` |
+| `tp tail-logs <lines>` | `tp daemon logs <lines>` |
 | `tp events` | `tp daemon events` |
 
 Both `add` commands accept `-` to read from stdin. The CLI rejects links and multiline values in ID arguments. When a command fails to parse and contains a link or multiline argument, the CLI prints a generic usage hint and exits with 2. Text output shows subscription titles or hostnames. Read a URL from stdin with `tp subscription add - < subscription-url.txt` to keep it out of shell history.
 
-`tp portal search <query>` matches a substring of the portal name or source, ignoring case. Search and list accept `--source` and `--protocol` for exact case-insensitive matches. Apply `--sort latency` (fastest first, missing and failed tests last) or `--sort name`, then `--limit <count>`. With no matches, JSON output is an empty array and the command succeeds. Search, list and show only read cached results.
+`tp portal search <query>` matches a substring of the portal name or source, ignoring case. Search and list accept `--source` and `--protocol` for exact case-insensitive matches. A portal shared by several sources appears once. The source filter matches the source displayed in that row. Apply `--sort latency` (fastest first, missing and failed tests last) or `--sort name`, then `--limit <count>`. With no matches, JSON output is an empty array and the command succeeds. Search, list and show only read cached results.
 
-`tp subscription show`, `refresh` and `delete` accept an exact name or ID. The name is the profile title, falling back to the hostname. Use `tp subscription list -v` and `--id <id>` to disambiguate. Scripts should pass IDs with `--id` so a stale ID cannot match a new title. Show reads cached details, including usage and UTC expiry when supplied. Refresh contacts the provider. Delete removes the subscription and its cached portals.
+`tp subscription show`, `refresh` and `delete` accept an exact name or ID. The name is the profile title, falling back to the hostname. Use `tp subscription list -v` and `--id <id>` to disambiguate. Scripts should pass IDs with `--id` so a stale ID cannot match a new title. Show reads cached details, including usage and UTC expiry when supplied. Refresh contacts the provider. Delete removes the subscription and its cached portals. If multiple saved entries share an ID, the daemon rejects sharing, refreshing or deleting that ID.
 
-`tp portal show`, `tp connect`, `tp switch` and `tp portal test` accept case-sensitive portal names or IDs. If a name matches multiple portals or another portal’s ID, the CLI lists the candidates and stops. Pass `--id` to select by ID only. For example, `tp portal test --id <id1> <id2>` tests two specific portals. Deletion still takes a standalone portal ID. Connecting without an argument reads the saved ID from `get_settings`. Only the connected state confirms an active connection.
+`tp portal show`, `tp connect`, `tp switch` and `tp portal test` accept case-sensitive portal names or IDs. If a name matches multiple portals or another portal’s ID, the CLI lists the candidates and stops. Scripts should pass `--id` to select by ID only. A stale positional ID can match the name of a different portal. For example, `tp portal test --id <id1> <id2>` tests two specific portals. Each resolved ID is tested once, even if supplied more than once. Deletion still takes a standalone portal ID. Connecting without an argument reads the saved ID from `get_settings`. Only the connected state confirms an active connection.
+
+For `connect`, `switch`, `disconnect` and `portal test`, `--timeout-ms` covers the whole request, including the handshake, target lookup and final reply. When the CLI times out and closes the socket, outstanding manual tests are cancelled. Connection changes already submitted continue. Check `tp status` before retrying a connection change.
 
 Human-readable output has changed. Use `tp portal list --verbose` for endpoints and IDs, `tp status --verbose` for connection details and `tp daemon info --verbose` for daemon capabilities. Scripts can read IDs from `tp --json portal list` and pass them to `tp connect --id <id>`. The text table gets latency from `cached_probes` when available. A dash means no sample is available and `Failed` means the last measurement failed.
 

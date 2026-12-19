@@ -14,6 +14,27 @@ fn intent(action: &str, node_id: NodeId) -> Request {
 }
 
 #[tokio::test]
+async fn action_timeout_includes_the_handshake() {
+    let fixture = TestDaemon::new("deadline").await;
+    for args in [
+        "connect --id x",
+        "switch Berlin",
+        "disconnect",
+        "portal test --id x",
+    ] {
+        let mut cli = fixture.cli(&args.split_whitespace().collect::<Vec<_>>());
+        cli.options.timeout_ms = 25;
+        // The socket accepts connections but never answers hello.
+        let error = tokio::time::timeout(Duration::from_secs(2), execute(cli))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Io);
+        assert!(error.message.contains("Timed out"));
+    }
+}
+
+#[tokio::test]
 async fn connect_and_switch_resolve_before_sending_an_intent() {
     use tp_contract::model::SettingsView;
     let fixture = TestDaemon::new("target").await;
@@ -29,6 +50,7 @@ async fn connect_and_switch_resolve_before_sending_an_intent() {
         (&["connect", "New York"], Some("c")),
         (&["switch", "New York"], Some("c")),
         (&["switch", "--id", "a"], Some("a")),
+        (&["connect", "--id", "New York"], Some("New York")),
     ];
     for &(args, expected) in cases {
         let cli = fixture.cli(args);

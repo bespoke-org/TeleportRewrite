@@ -129,19 +129,35 @@ fn report_error(error: &ErrorBody, json: bool, verbose: bool) {
 }
 
 async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
+    let ms = cli.options.timeout_ms;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+    let message = match &cli.command {
+        CliCommand::Connect { .. } | CliCommand::Switch { .. } | CliCommand::Disconnect => {
+            "Timed out waiting for the connection change. Check `tp status` before retrying."
+        }
+        CliCommand::Portal(PortalCommand::Test { .. }) => "Timed out testing portals.",
+        _ => return dispatch(cli, deadline).await,
+    };
+    // Include the handshake, target resolution and acceptance in the same budget.
+    tokio::time::timeout_at(deadline, dispatch(cli, deadline))
+        .await
+        .map_err(|_| ErrorBody::new(ErrorCode::Io, message))?
+}
+
+async fn dispatch(cli: Cli, deadline: tokio::time::Instant) -> Result<i32, ErrorBody> {
     let opts = cli.options;
     match cli.command {
         CliCommand::Completion(command) => return completion::run(command).await,
         CliCommand::Doctor => return doctor::run(&opts).await,
         CliCommand::Status { quiet } => return connection::show_status(&opts, quiet).await,
         CliCommand::Connect { portal, id } => {
-            connection::start(&opts, connection::Action::Connect, portal, id).await?
+            connection::start(&opts, connection::Action::Connect, portal, id, deadline).await?
         }
         CliCommand::Switch { portal, id } => {
-            connection::start(&opts, connection::Action::Switch, portal, id).await?
+            connection::start(&opts, connection::Action::Switch, portal, id, deadline).await?
         }
-        CliCommand::Disconnect => connection::disconnect(&opts).await?,
-        CliCommand::Portal(command) => portals::run(&opts, command).await?,
+        CliCommand::Disconnect => connection::disconnect(&opts, deadline).await?,
+        CliCommand::Portal(command) => portals::run(&opts, command, deadline).await?,
         CliCommand::Subscription(command) => subscriptions::run(&opts, command).await?,
         CliCommand::Settings(command) => settings::run(&opts, command).await?,
         CliCommand::Daemon(command) => daemon::run(&opts, command).await?,

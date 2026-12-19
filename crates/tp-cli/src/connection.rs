@@ -1,4 +1,5 @@
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
+use tokio::time::Instant;
 
 use tp_contract::error::{conflict, internal, ErrorBody, ErrorCode};
 use tp_contract::model::{
@@ -65,6 +66,7 @@ pub(super) async fn start(
     action: Action,
     portal: Option<String>,
     id: Option<String>,
+    deadline: Instant,
 ) -> Result<(), ErrorBody> {
     let client = opts.open(Some(Capability::TunMode), &[]).await?;
     let mut nodes = Vec::new();
@@ -86,14 +88,14 @@ pub(super) async fn start(
         },
         Action::Switch => Request::SwitchNode { node_id },
     };
-    let view = change_connection(&client, request, opts.timeout_ms).await?;
-    print_view(&client, &view, nodes, opts).await?;
+    let view = change_connection(&client, request, deadline).await?;
+    print_view(&client, &view, nodes, opts, deadline).await?;
 
     client.close().await;
     Ok(())
 }
 
-pub(super) async fn disconnect(opts: &Options) -> Result<(), ErrorBody> {
+pub(super) async fn disconnect(opts: &Options, deadline: Instant) -> Result<(), ErrorBody> {
     let client = opts.open(None, &[]).await?;
     // Read the current state first to avoid issuing a disconnect when already disconnected.
     let current = status(&client).await?;
@@ -104,8 +106,8 @@ pub(super) async fn disconnect(opts: &Options) -> Result<(), ErrorBody> {
             println!("Already disconnected");
         }
     } else {
-        let view = change_connection(&client, Request::Disconnect, opts.timeout_ms).await?;
-        print_view(&client, &view, Vec::new(), opts).await?;
+        let view = change_connection(&client, Request::Disconnect, deadline).await?;
+        print_view(&client, &view, Vec::new(), opts, deadline).await?;
     }
 
     client.close().await;
@@ -115,7 +117,7 @@ pub(super) async fn disconnect(opts: &Options) -> Result<(), ErrorBody> {
 async fn change_connection(
     client: &Client,
     request: Request,
-    timeout_ms: u64,
+    deadline: Instant,
 ) -> Result<ConnectionView, ErrorBody> {
     let (what, target) = match &request {
         Request::Connect { node_id, .. } => ("connect", Some(node_id.clone())),
@@ -123,11 +125,14 @@ async fn change_connection(
         Request::Disconnect => ("disconnect", None),
         _ => return Err(internal("Expected a connection command")),
     };
+    if Instant::now() >= deadline {
+        return Err(ErrorBody::new(
+            ErrorCode::Io,
+            format!("Timed out before sending {what}."),
+        ));
+    }
     let mut replies = client.submit(request).await?;
-    let response = tokio::time::timeout(Duration::from_millis(timeout_ms), replies.next_reply())
-        .await
-        .map_err(|_| ErrorBody::new(ErrorCode::Io,
-            format!("Timed out waiting for {what} after {timeout_ms}ms. Check `tp status` before retrying.")))??;
+    let response = replies.next_reply().await?;
     let Response::Status(view) = response else {
         return Err(unexpected(what));
     };
@@ -152,13 +157,14 @@ async fn print_view(
     view: &ConnectionView,
     mut nodes: Vec<NodeView>,
     opts: &Options,
+    deadline: Instant,
 ) -> Result<(), ErrorBody> {
     if opts.json {
         return print_json(view);
     }
     // A catalog too large for IPC closes the socket. Optional labels must wait until the action finishes.
     if nodes.is_empty() && view.node_id.is_some() {
-        nodes = portals::best_effort_labels(client).await;
+        nodes = portals::best_effort_labels(client, deadline).await;
     }
     print!("{}", output::confirmation(view, &nodes, opts.verbose));
     Ok(())

@@ -68,10 +68,14 @@ pub(super) async fn run(opts: &Options, command: SubscriptionCommand) -> Result<
         }
         SubscriptionCommand::Refresh(target) => {
             client = opts.open(Some(Capability::SubscriptionFetch), &[]).await?;
+            let explicit = target.id.is_some();
             let id = resolve(&client, target).await?;
             request_ok(&client, Request::RefreshSubscription { id: id.clone() }).await?;
-            if opts.json {
-                print_json(&Response::Ok)?;
+            if explicit || opts.json {
+                opts.confirm(format_args!(
+                    "Refreshed subscription {}",
+                    output::clean(id.as_str())
+                ))?;
             } else {
                 confirmation(&client, "Refreshed", &id, opts.verbose).await;
             }
@@ -179,10 +183,13 @@ fn duplicate_id() -> ErrorBody {
 }
 
 async fn resolve(client: &Client, target: SubscriptionTarget) -> Result<SubscriptionId, ErrorBody> {
+    if let Some(id) = target.id {
+        return Ok(SubscriptionId::new(id));
+    }
     if !client.supports(Capability::Subscriptions) {
-        return target.id.map(SubscriptionId::new).ok_or_else(|| {
-            unsupported("Subscription names require catalog access. Specify --id instead.")
-        });
+        return Err(unsupported(
+            "Subscription names require catalog access. Specify --id instead.",
+        ));
     }
     let items = list(client).await?;
     Ok(select(&items, &target)?.id.clone())

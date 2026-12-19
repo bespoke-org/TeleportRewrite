@@ -1,21 +1,21 @@
 use std::collections::HashSet;
-use std::time::Duration;
+use tokio::time::Instant;
 
 use tp_contract::error::{ErrorBody, ErrorCode};
-use tp_contract::model::{NodeId, ProbeResult};
+use tp_contract::model::{NodeId, NodeView, ProbeResult};
 use tp_contract::protocol::{Request, Response};
 use tp_ipc::Client;
 
-use super::{best_effort_labels, list, resolve};
-use crate::{ipc::unexpected, output, print_json, Options};
+use super::{list, resolve};
+use crate::ipc::unexpected;
 
-pub(super) async fn run(
+pub(crate) async fn measure(
     client: &Client,
-    opts: &Options,
     portals: Vec<String>,
     ids: Vec<String>,
-) -> Result<(), ErrorBody> {
-    let mut nodes = if portals.is_empty() {
+    deadline: Instant,
+) -> Result<(Vec<NodeView>, Vec<ProbeResult>), ErrorBody> {
+    let nodes = if portals.is_empty() {
         Vec::new()
     } else {
         list(client).await?
@@ -26,48 +26,20 @@ pub(super) async fn run(
     }
     let mut pending = HashSet::new();
     node_ids.retain(|id| pending.insert(id.clone()));
-    let mut replies = client.submit(Request::ProbeNodes { node_ids }).await?;
-    let results = wait_for_probes(&mut replies, opts.timeout_ms, pending).await?;
-    if opts.json {
-        print_json(&results)?;
-    } else {
-        if nodes.is_empty() {
-            nodes = best_effort_labels(client).await;
-        }
-        print!(
-            "{}",
-            output::probe_results(&nodes, &results, opts.verbose, output::columns())
-        );
+    if Instant::now() >= deadline {
+        return Err(ErrorBody::new(
+            ErrorCode::Io,
+            "Timed out before testing portals.",
+        ));
     }
-
-    Ok(())
-}
-
-async fn wait_for_probes(
-    replies: &mut tp_ipc::Replies,
-    timeout_ms: u64,
-    mut pending: HashSet<NodeId>,
-) -> Result<Vec<ProbeResult>, ErrorBody> {
-    let expected = pending.len();
-    let waiting = async {
-        let mut results = Vec::with_capacity(expected);
-        loop {
-            match replies.next_reply().await? {
-                Response::Probe { sample } if pending.remove(&sample.node_id) => {
-                    results.push(sample)
-                }
-                Response::Ok if pending.is_empty() => return Ok(results),
-                _ => return Err(unexpected("portal test")),
-            }
+    let mut replies = client.submit(Request::ProbeNodes { node_ids }).await?;
+    let mut results = Vec::with_capacity(pending.len());
+    loop {
+        match replies.next_reply().await? {
+            Response::Probe { sample } if pending.remove(&sample.node_id) => results.push(sample),
+            Response::Ok if pending.is_empty() => break,
+            _ => return Err(unexpected("portal test")),
         }
-    };
-
-    tokio::time::timeout(Duration::from_millis(timeout_ms), waiting)
-        .await
-        .map_err(|_| {
-            ErrorBody::new(
-                ErrorCode::Io,
-                format!("Timed out waiting for {expected} probe results after {timeout_ms}ms"),
-            )
-        })?
+    }
+    Ok((nodes, results))
 }

@@ -75,7 +75,7 @@ pub struct Options {
     #[arg(short, long, global = true, display_order = 102)]
     pub verbose: bool,
 
-    /// Timeout for connection changes, tests, doctor and quiet status.
+    /// Total timeout for connection changes, portal tests, doctor and quiet status.
     #[arg(long, global = true, display_order = 103, value_name = "MS", default_value_t = DEFAULT_TIMEOUT_MS)]
     pub timeout_ms: u64,
 }
@@ -100,7 +100,7 @@ pub enum CliCommand {
         /// Exact name or ID from tp portal list --verbose.
         #[arg(conflicts_with = "id", add = Live::Portal)]
         portal: Option<String>,
-        /// Select by ID when names repeat.
+        /// Match only IDs. Use this in scripts or when names repeat.
         #[arg(long, value_parser = parse_id, add = Live::PortalId)]
         id: Option<String>,
     },
@@ -112,7 +112,7 @@ pub enum CliCommand {
         /// Exact name or ID from tp portal list --verbose.
         #[arg(required_unless_present = "id", conflicts_with = "id", add = Live::Portal)]
         portal: Option<String>,
-        /// Select by ID when names repeat.
+        /// Match only IDs. Use this in scripts or when names repeat.
         #[arg(long, value_parser = parse_id, add = Live::PortalId)]
         id: Option<String>,
     },
@@ -185,7 +185,7 @@ pub enum PortalCommand {
     },
     /// Measure latency through one or more portals.
     ///
-    /// Contacts each portal directly, even with the VPN active. Providers can see your
+    /// Contacts each distinct portal directly, even with the VPN active. Providers can see your
     /// network's public IP. Use tp portal list for cached measurements.
     #[command(
         after_help = "Examples:\n  tp portal test Berlin \"New York\"\n  tp portal test --id <id> <id>"
@@ -208,7 +208,7 @@ pub enum PortalCommand {
 
 #[derive(clap::Args, Debug, Default)]
 pub struct PortalFilters {
-    /// Match a source name exactly, ignoring case.
+    /// Match the displayed source exactly, ignoring case.
     #[arg(long, add = Live::Source)]
     pub(crate) source: Option<String>,
     /// Match a protocol such as vless or trojan.
