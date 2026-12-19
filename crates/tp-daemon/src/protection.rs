@@ -19,7 +19,6 @@ struct Record {
     pins: Pins,
 }
 
-#[derive(Default)]
 pub(super) struct Protection {
     pub state: KillSwitch,
     file: PathBuf,
@@ -27,6 +26,14 @@ pub(super) struct Protection {
 }
 
 impl Protection {
+    pub fn new(dir: &Path) -> Self {
+        Self {
+            state: KillSwitch::Off,
+            file: dir.join("kill-switch.json"),
+            record: Record::default(),
+        }
+    }
+
     pub fn set_enabled(&mut self, enabled: bool) {
         self.state = if enabled {
             KillSwitch::Enabled
@@ -35,26 +42,13 @@ impl Protection {
         };
     }
 
-    pub async fn restore(
-        &mut self,
-        dir: &Path,
-        socket: &Path,
-        enabled: bool,
-    ) -> Result<(), ErrorBody> {
-        self.file = dir.join("kill-switch.json");
-        self.set_enabled(enabled);
-        match std::fs::read(&self.file) {
-            Ok(bytes) => {
-                self.record = serde_json::from_slice(&bytes)
-                    .map_err(|_| internal("Invalid kill switch record"))?;
-                self.state = KillSwitch::Unknown;
-                self.reconcile(socket).await;
-                if !self.state.requires_release() {
-                    self.set_enabled(enabled);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(storage::file_error(&self.file, e)),
+    pub async fn restore(&mut self, socket: &Path, enabled: bool) -> Result<(), ErrorBody> {
+        if let Some(record) = storage::read_json(&self.file).await? {
+            self.record = record;
+            self.reconcile(socket).await;
+        }
+        if !self.state.requires_release() {
+            self.set_enabled(enabled);
         }
         Ok(())
     }
@@ -122,13 +116,15 @@ impl Protection {
         let request = Request::CheckProtection {
             owner: self.record.owner.clone(),
         };
-        self.state = match self.request(socket, request).await {
-            Ok(Response::Protection { active: true }) => KillSwitch::Armed,
-            Ok(Response::Protection { active: false }) if self.clear().is_ok() => {
-                KillSwitch::Enabled
+        self.state = KillSwitch::Unknown;
+        match self.request(socket, request).await {
+            Ok(Response::Protection { active: true }) => self.state = KillSwitch::Armed,
+            Ok(Response::Protection { active: false }) => {
+                // A failed removal leaves the record and status unknown for retry.
+                let _ = self.clear();
             }
-            _ => KillSwitch::Unknown,
-        };
+            _ => {}
+        }
     }
 
     pub async fn release(&mut self, socket: &Path) -> Result<(), ErrorBody> {
@@ -172,15 +168,15 @@ mod tests {
             .pins
             .insert("portal.test".into(), vec!["192.0.2.1".parse().unwrap()]);
         storage::write_json(&file, &record).unwrap();
-        let mut guard = Protection::default();
-        guard.restore(dir, &socket, true).await.unwrap();
+        let mut guard = Protection::new(dir);
+        guard.restore(&socket, true).await.unwrap();
         assert_eq!(guard.state, KillSwitch::Unknown);
         assert!(file.exists());
         let listener = UnixListener::bind(&socket).unwrap();
         let next = Pins::from([("next.test".into(), vec!["192.0.2.2".parse().unwrap()])]);
         guard.remember_switch(next.clone()).unwrap();
         record.pins.extend(next);
-        let mut guard = Protection::default();
+        let mut guard = Protection::new(dir);
         for active in [true, false] {
             let helper = async {
                 let mut stream = accept_status(&listener, None).await;
@@ -192,7 +188,7 @@ mod tests {
                 );
                 write_response_frame(&mut stream, &Response::Protection { active }).await;
             };
-            let (restore, ()) = tokio::join!(guard.restore(dir, &socket, true), helper);
+            let (restore, ()) = tokio::join!(guard.restore(&socket, true), helper);
             restore.unwrap();
             assert_eq!(
                 guard.state,
@@ -205,6 +201,9 @@ mod tests {
             assert_eq!(guard.pins(), active.then_some(&record.pins));
             assert_eq!(file.exists(), active);
         }
+        std::fs::write(&file, b"null").unwrap();
+        assert!(guard.restore(&socket, false).await.is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"null");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

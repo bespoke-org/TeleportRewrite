@@ -62,7 +62,7 @@ pub(super) struct TunCleanup {
 impl TunCleanup {
     pub(super) fn new(state_dir: &Path, socket: &Path) -> Self {
         Self {
-            protection: Default::default(),
+            protection: crate::protection::Protection::new(state_dir),
             record: state_dir.join("tun-session.json"),
             socket: socket.to_owned(),
         }
@@ -74,13 +74,9 @@ impl TunCleanup {
 
     /// Keep the record until the helper confirms cleanup. Each attempt uses a new connection.
     pub(super) async fn release(&self) -> Result<(), ErrorBody> {
-        let contents = match std::fs::read(&self.record) {
-            Ok(contents) => contents,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(crate::storage::file_error(&self.record, e)),
+        let Some(owned) = crate::storage::read_json::<SessionRef>(&self.record).await? else {
+            return Ok(());
         };
-        let owned: SessionRef = serde_json::from_slice(&contents)
-            .map_err(|e| crate::storage::file_error(&self.record, e))?;
         let cleanup = async {
             let (mut helper, active) = HelperClient::connect(&self.socket).await?;
             // A newer session belongs to another connection. An empty helper may still have our snapshot.

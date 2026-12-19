@@ -186,7 +186,7 @@ impl Daemon {
         }
 
         tun.protection
-            .restore(&config.state_dir, helper_socket, settings.kill_switch)
+            .restore(helper_socket, settings.kill_switch)
             .await?;
         let (catalog, warning) = catalog::load(&config).await;
         let node_count = catalog.unique_nodes().count();

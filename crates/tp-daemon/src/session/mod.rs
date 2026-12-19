@@ -457,13 +457,12 @@ impl Session {
             // Resolve a new target over the old VPN before any teardown. Never open
             // general outbound DNS while a protected session is between tunnels.
             let spec = self.shared.outbound_spec(node).await?;
-            let (selected, routes) =
-                tokio::time::timeout(Duration::from_secs(5), connect::proxy_routes(&spec, None))
-                    .await
-                    .map_err(|_| {
-                        conflict("Could not resolve the new destination through the VPN")
-                    })??;
-            routes.peers(&selected)?;
+            let (_, routes) = tokio::time::timeout(
+                Duration::from_secs(5),
+                connect::proxy_routes(&spec, self.tun.protection.state, None),
+            )
+            .await
+            .map_err(|_| conflict("Could not resolve the new destination through the VPN"))??;
             connect::select_dns_upstream(network.has_ipv4_gateway(), &routes.bypass)?;
             self.tun.protection.remember_switch(routes.dns)?;
         }

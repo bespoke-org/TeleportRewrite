@@ -99,7 +99,7 @@ mod macos {
     use super::*;
     use std::fs;
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
     use std::process::{Command, Stdio};
 
     const ANCHOR: &str = "com.apple/000.Teleport";
@@ -157,17 +157,7 @@ mod macos {
         token_for(owner).map(|_| ())
     }
 
-    fn anchors() -> Result<Vec<String>, ErrorBody> {
-        Ok(pf(&["-a", "com.apple", "-s", "Anchors"], None)?
-            .split_whitespace()
-            .map(|s| s.strip_prefix("com.apple/").unwrap_or(s).to_owned())
-            .collect())
-    }
-
     fn occupied() -> Result<bool, ErrorBody> {
-        if !anchors()?.iter().any(|a| a == "000.Teleport") {
-            return Ok(false);
-        }
         let installed = pf(&["-a", ANCHOR, "-sr"], None)?;
         if installed.trim().is_empty() {
             return Ok(false);
@@ -192,8 +182,11 @@ mod macos {
 
     pub fn verify(expected: &str) -> Result<(), ErrorBody> {
         preflight()?;
-        if anchors()?.first().map(String::as_str) != Some("000.Teleport")
-            || !pf(&["-si"], None)?.contains("Status: Enabled")
+        let anchors = pf(&["-a", "com.apple", "-s", "Anchors"], None)?;
+        if !matches!(
+            anchors.split_whitespace().next(),
+            Some("000.Teleport" | ANCHOR)
+        ) || !pf(&["-si"], None)?.contains("Status: Enabled")
             || !owned_rules(expected)
             || pf(&["-a", ANCHOR, "-sr"], None)?.trim() != expected.trim()
         {
@@ -204,6 +197,13 @@ mod macos {
 
     // pfctl expands lists and adds address families. Compare its canonical
     // output with the full installed ruleset, including the order of exceptions.
+    pub(super) fn parse(policy: &str) -> Result<String, ErrorBody> {
+        pf(
+            &["-a", ANCHOR, "-o", "none", "-nv", "-f", "-"],
+            Some(policy),
+        )
+    }
+
     fn load(policy: &str) -> Result<String, ErrorBody> {
         pf(&["-a", ANCHOR, "-o", "none", "-v", "-f", "-"], Some(policy))
     }
@@ -228,18 +228,10 @@ mod macos {
                 .lines()
                 .find_map(|line| line.strip_prefix("Token : ")?.trim().parse::<u64>().ok())
                 .ok_or_else(failure)?;
-            let tmp = format!("{RECORD}.tmp");
-            let save = || -> std::io::Result<()> {
-                let mut file = fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .mode(0o600)
-                    .open(&tmp)?;
-                serde_json::to_writer(&mut file, &(owner, token))?;
-                fs::rename(&tmp, RECORD)
-            };
-            if save().is_err() {
+            let saved = tp_settings::write_private(Path::new(RECORD), |file| {
+                serde_json::to_writer(file, &(owner, token)).map_err(Into::into)
+            });
+            if saved.is_err() {
                 pf(&["-X", &token.to_string()], None)?;
                 return Err(failure());
             }
@@ -262,10 +254,7 @@ mod macos {
         if token_for(Some(owner))?.is_none() {
             return Ok(false);
         }
-        let expected = pf(
-            &["-a", ANCHOR, "-o", "none", "-nv", "-f", "-"],
-            Some(&rules(None)?),
-        )?;
+        let expected = parse(&rules(None)?)?;
         verify(&expected)?;
         Ok(true)
     }
@@ -337,32 +326,7 @@ mod tests {
             assert!(policy.ends_with("block drop out quick all label \"teleport-block\"\n"));
             assert!(!policy.contains("port 53 "));
             #[cfg(target_os = "macos")]
-            {
-                use std::io::Write;
-                let mut parser = std::process::Command::new("/sbin/pfctl")
-                    .args([
-                        "-a",
-                        "com.apple/000.Teleport",
-                        "-o",
-                        "none",
-                        "-nv",
-                        "-f",
-                        "-",
-                    ])
-                    .stdout(std::process::Stdio::piped())
-                    .stdin(std::process::Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                parser
-                    .stdin
-                    .take()
-                    .unwrap()
-                    .write_all(policy.as_bytes())
-                    .unwrap();
-                let parsed = parser.wait_with_output().unwrap();
-                assert!(parsed.status.success());
-                assert!(owned_rules(std::str::from_utf8(&parsed.stdout).unwrap()));
-            }
+            assert!(owned_rules(&macos::parse(&policy).unwrap()));
         }
         assert!(rules(Some(("utun0\npass all", &peers))).is_err());
         assert!(rules(Some((

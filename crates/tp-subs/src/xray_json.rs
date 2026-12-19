@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tp_contract::error::{bad_request, ErrorBody};
+use tp_contract::model::PeerTransport;
 
 use crate::{endpoint_of, node_id, ParsedNode};
 
@@ -410,6 +411,14 @@ fn text_field<'a>(object: &'a Value, name: &str) -> Result<&'a str, &'static str
 /// Check a stored proxy or group without consulting the network. Startup repeats
 /// this check because the subscription can change while a switch is in progress.
 pub fn tunnel_hosts(outbound: &Value) -> Result<BTreeSet<String>, ErrorBody> {
+    Ok(tunnel_endpoints(outbound)?
+        .into_iter()
+        .map(|(host, ..)| host)
+        .collect())
+}
+
+/// Return each member's dial target in profile order, including shared hosts.
+pub fn tunnel_endpoints(outbound: &Value) -> Result<Vec<(String, u16, PeerTransport)>, ErrorBody> {
     let members = if outbound.get("protocol").is_some() {
         std::slice::from_ref(outbound)
     } else {
@@ -421,7 +430,7 @@ pub fn tunnel_hosts(outbound: &Value) -> Result<BTreeSet<String>, ErrorBody> {
     };
     members
         .iter()
-        .map(member_host)
+        .map(member_endpoint)
         .collect::<Result<_, _>>()
         .map_err(bad_request)
 }
@@ -432,9 +441,7 @@ pub fn member_host(member: &Value) -> Result<String, &'static str> {
 }
 
 /// Use exactly the dial endpoint validated for TUN configuration.
-pub fn member_endpoint(
-    member: &Value,
-) -> Result<(String, u16, tp_contract::model::PeerTransport), &'static str> {
+fn member_endpoint(member: &Value) -> Result<(String, u16, PeerTransport), &'static str> {
     let protocol = member["protocol"]
         .as_str()
         .ok_or("Missing proxy protocol")?
@@ -478,7 +485,6 @@ pub fn member_endpoint(
     }
     // Fold case only for lookup. Keep the final dot for the system resolver
     // and leave the original outbound spelling intact for TLS.
-    use tp_contract::model::PeerTransport;
     let transport = match (protocol.as_str(), network.as_str()) {
         ("hysteria", _) | (_, "hysteria" | "quic" | "kcp" | "mkcp") => PeerTransport::Udp,
         ("ss" | "shadowsocks" | "socks", _) | (_, "xhttp" | "splithttp") => PeerTransport::Both,
