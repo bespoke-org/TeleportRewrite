@@ -203,15 +203,10 @@ impl Session {
                 biased;
                 _ = self.stopping.changed() => break,
                 Some(online) = network.changed() => {
-                    if let State::Connected { mode: RunMode::Tun, node_id, .. } = &self.state {
-                        recovery.get_or_insert_with(|| {
-                            let mut pending = Recovery::new(node_id.clone(), network.clone());
-                            pending.pins = self.tun.protection.pins().cloned();
-                            pending
-                        });
-                    }
-                    if let Some(pending) = &mut recovery {
-                        pending.network_changed(online, &self.shared);
+                    self.network_changed(online, &network, &mut recovery);
+                    // The login page may need the service's own DNS before the path is usable.
+                    if !online && recovery.is_some() && self.core.is_some() {
+                        self.teardown(None, commands, &mut recovery).await?;
                     }
                     continue;
                 }
@@ -296,7 +291,8 @@ impl Session {
                         self.start(next, commands, &mut network, &mut recovery)
                             .await?;
                         let view = self.shared.bus.connection();
-                        completion.finish(if view.stage == Stage::Connected {
+                        let pending = recovery.as_ref().is_some_and(|r| r.node == node);
+                        completion.finish(if view.stage == Stage::Connected || pending {
                             Ok(view)
                         } else {
                             Err(view
@@ -313,6 +309,29 @@ impl Session {
         Ok(())
     }
 
+    fn network_changed(&self, online: bool, network: &Network, recovery: &mut Option<Recovery>) {
+        if let State::Connected {
+            mode: RunMode::Tun,
+            node_id,
+            ..
+        }
+        | State::Connecting {
+            mode: RunMode::Tun,
+            node_id,
+            ..
+        } = &self.state
+        {
+            recovery.get_or_insert_with(|| {
+                let mut pending = Recovery::new(node_id.clone(), network.clone());
+                pending.pins = self.tun.protection.pins().cloned();
+                pending
+            });
+        }
+        if let Some(pending) = recovery {
+            pending.network_changed(online, &self.shared);
+        }
+    }
+
     async fn start(
         &mut self,
         next: State,
@@ -320,7 +339,8 @@ impl Session {
         network: &mut Network,
         recovery: &mut Option<Recovery>,
     ) -> Result<(), ErrorBody> {
-        if self.state.stage() == Stage::Connected {
+        let switching = self.state.stage() == Stage::Connected;
+        if switching {
             // A switch goes directly from stopping the old core to starting its replacement.
             // Only a cancellation can leave us idle after rollback.
             if self.rollback(None, commands, recovery).await? || *self.stopping.borrow() {
@@ -340,6 +360,7 @@ impl Session {
         let shared = self.shared.clone();
         // Hold the startup future across rejected commands. A replacement target or
         // a new path cancels this attempt and leaves recovery pending after rollback.
+        let mut path_change = None;
         let cause = {
             let mut attempt = network.clone();
             let recovering = recovery.is_some();
@@ -358,10 +379,8 @@ impl Session {
                             break None;
                         }
                     }
-                    Some(online) = network.changed(), if recovery.is_some() => {
-                        if let Some(pending) = recovery {
-                            pending.network_changed(online, &shared);
-                        }
+                    Some(online) = network.changed(), if switching || recovering => {
+                        path_change = Some(online);
                         break None;
                     }
                     result = &mut startup => {
@@ -377,6 +396,9 @@ impl Session {
                 }
             }
         };
+        if let Some(online) = path_change {
+            self.network_changed(online, network, recovery);
+        }
         self.teardown(cause, commands, recovery).await?;
         Ok(())
     }

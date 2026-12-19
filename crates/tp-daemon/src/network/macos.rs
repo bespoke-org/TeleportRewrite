@@ -2,6 +2,7 @@ use super::{update, Network, Path, Uplink};
 use core_foundation::{
     array::CFArray,
     base::{CFType, TCFType},
+    boolean::CFBoolean,
     dictionary::CFDictionary,
     propertylist::CFPropertyList,
     runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopRunResult},
@@ -52,11 +53,45 @@ fn sample(
     let (v6_interface, ipv6) = v6.unzip();
     // Xray binds both families to one interface. Follow the helper's IPv4-first choice.
     let ipv6 = ipv6.filter(|_| v4_interface.is_none() || v4_interface == v6_interface);
+    let interface = v4_interface.or(v6_interface)?;
+    // DHCP can finish before macOS probes for a login page. Keep using the
+    // service's own DNS until Captive Network Assistant finishes on this interface.
+    let captive = format!("State:/Network/Interface/{interface}/CaptiveNetwork");
+    if config(&captive).is_some_and(sign_in_pending) {
+        return None;
+    }
     Some(Uplink {
-        interface: v4_interface.or(v6_interface)?,
+        interface,
         ipv4,
         ipv6,
     })
+}
+
+fn sign_in_pending(status: CFDictionary) -> bool {
+    if value(&status, "WaitingOnUI")
+        .and_then(|v| v.downcast_into::<CFBoolean>())
+        .is_some_and(bool::from)
+    {
+        return true;
+    }
+    // This store schema is undocumented. Don't strand recovery on unfamiliar values.
+    matches!(
+        value(&status, "Stage").and_then(string).as_deref(),
+        Some(
+            "Detecting"
+                | "Probe"
+                | "Probing"
+                | "Evaluate"
+                | "ThirdPartyApp"
+                | "Websheet"
+                | "WebSheet"
+                | "Login"
+                | "UIRequired"
+                | "CredentialQuery"
+                | "Authenticating"
+                | "Offline"
+        )
+    )
 }
 
 fn path<A: FromStr + Copy + Ord + Into<IpAddr>>(
@@ -143,6 +178,7 @@ fn run(
         &CFArray::from_CFTypes(&[
             CFString::new("State:/Network/Interface/[^/]+/IPv[46]"),
             CFString::new("State:/Network/Service/[^/]+/IPv6"),
+            CFString::new("State:/Network/Interface/[^/]+/CaptiveNetwork"),
         ]),
     ) {
         return Err("could not subscribe to network changes");
@@ -193,8 +229,8 @@ async fn native_observer_reports_a_new_wake_time_and_stops() {
     .unwrap();
 }
 
-#[test]
-fn observes_single_and_dual_stack_paths() {
+#[cfg(test)]
+fn wifi_v4(key: &str) -> Option<CFPropertyList> {
     use core_foundation::propertylist::CFPropertyListSubClass;
     let global = CFDictionary::from_CFType_pairs(&[
         (CFString::new("PrimaryInterface"), CFString::new("en7")),
@@ -206,11 +242,49 @@ fn observes_single_and_dual_stack_paths() {
         CFArray::from_CFTypes(&[CFString::new("192.0.2.3")]),
     )])
     .into_untyped();
-    let v4 = |key: &str| match key {
+    match key {
         IPV4 => Some(global.to_CFPropertyList()),
         "State:/Network/Interface/en7/IPv4" => Some(details.to_CFPropertyList()),
         _ => None,
+    }
+}
+
+#[test]
+fn captive_state_alone_can_suspend_and_resume_the_primary_path() {
+    use core_foundation::propertylist::CFPropertyListSubClass;
+    let observe = |interface: &str, stage: &str, waiting: bool| {
+        let status = CFDictionary::from_CFType_pairs(&[
+            (CFString::new("Stage"), CFString::new(stage).as_CFType()),
+            (
+                CFString::new("WaitingOnUI"),
+                CFBoolean::from(waiting).as_CFType(),
+            ),
+        ]);
+        let captive = format!("State:/Network/Interface/{interface}/CaptiveNetwork");
+        sample(
+            |key| {
+                if key == captive {
+                    Some(status.to_untyped().to_CFPropertyList())
+                } else {
+                    wifi_v4(key)
+                }
+            },
+            &mut None,
+        )
     };
+    let online = sample(wifi_v4, &mut None).unwrap();
+    for stage in ["Detecting", "Websheet", "Offline"] {
+        assert!(observe("en7", stage, false).is_none());
+    }
+    assert!(observe("en7", "Online", true).is_none());
+    assert!(observe("en7", "Online", false).as_ref() == Some(&online));
+    assert!(observe("en7", "Unrecognized", false).as_ref() == Some(&online));
+    assert!(observe("en8", "Websheet", true).as_ref() == Some(&online));
+}
+
+#[test]
+fn observes_single_and_dual_stack_paths() {
+    use core_foundation::propertylist::CFPropertyListSubClass;
     let router = CFDictionary::from_CFType_pairs(&[
         (CFString::new("PrimaryInterface"), CFString::new("en7")),
         (CFString::new("Router"), CFString::new("fe80::1%en7")),
@@ -226,14 +300,14 @@ fn observes_single_and_dual_stack_paths() {
             |key| match key {
                 IPV6 => Some(router.to_CFPropertyList()),
                 "State:/Network/Interface/en7/IPv6" => Some(addresses.to_CFPropertyList()),
-                _ if include_v4 => v4(key),
+                _ if include_v4 => wifi_v4(key),
                 _ => None,
             },
             &mut None,
         )
         .unwrap()
     };
-    let v4_only = sample(v4, &mut None).unwrap();
+    let v4_only = sample(wifi_v4, &mut None).unwrap();
     let v6_only = with_v6(&["2001:db8::3"], false);
     assert!(v6_only.ipv4.is_none() && v6_only.ipv6.is_some());
     let dual = |ips: &[&str]| with_v6(ips, true);
