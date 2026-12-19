@@ -333,8 +333,6 @@ pub struct SubscriptionView {
     pub usage: Option<SubscriptionUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<crate::error::ErrorBody>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,6 +375,17 @@ pub struct DaemonHello {
     pub capabilities: Vec<Capability>,
     pub pid: u32,
     pub started_at_ms: u64,
+    /// Present only on an explicit diagnostic handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<DaemonDiagnostics>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonDiagnostics {
+    pub portal_count: usize,
+    pub xray_available: bool,
+    /// Standalone daemons never contact the system helper for diagnostics.
+    pub helper_available: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

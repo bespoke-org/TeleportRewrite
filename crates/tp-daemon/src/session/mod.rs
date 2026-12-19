@@ -18,22 +18,23 @@ use tp_contract::protocol::{Event, PortalTarget};
 use tp_state::{apply, begin_connect, begin_switch, Signal, State};
 use tp_xray::{RunningDatapath, StatsClient};
 
-use crate::{helper::TunCleanup, network::Network, now_ms, Shared};
+use crate::{helper::TunCleanup, ipc::Completion, network::Network, now_ms, Shared};
 
 #[derive(Clone, Copy)]
 pub(super) enum Intent {
     Connect(RunMode),
-    Switch,
+    Switch(RunMode),
 }
 
 enum Command {
     Start {
         node: NodeId,
         intent: Intent,
+        completion: Completion,
         accepted: oneshot::Sender<Result<(), ErrorBody>>,
     },
     Delete(PortalTarget, oneshot::Sender<Result<(), ErrorBody>>),
-    Disconnect,
+    Disconnect(Completion),
     Sample(oneshot::Sender<ConnectionView>),
 }
 
@@ -44,12 +45,18 @@ pub(super) struct Handle {
 }
 
 impl Handle {
-    pub(super) async fn start(&self, node: NodeId, intent: Intent) -> Result<(), ErrorBody> {
+    pub(super) async fn start(
+        &self,
+        node: NodeId,
+        intent: Intent,
+        completion: Completion,
+    ) -> Result<(), ErrorBody> {
         let (accepted, reply) = oneshot::channel();
         self.send(Command::Start {
             node,
             intent,
             accepted,
+            completion,
         })
         .await?;
         reply
@@ -65,8 +72,8 @@ impl Handle {
             .map_err(|_| internal("Session stopped before acknowledging deletion"))?
     }
 
-    pub(super) async fn disconnect(&self) -> Result<(), ErrorBody> {
-        self.send(Command::Disconnect).await
+    pub(super) async fn disconnect(&self, completion: Completion) -> Result<(), ErrorBody> {
+        self.send(Command::Disconnect(completion)).await
     }
 
     async fn send(&self, command: Command) -> Result<(), ErrorBody> {
@@ -90,6 +97,14 @@ impl Handle {
         }
         self.view.borrow().clone()
     }
+}
+
+const COMMAND_CAPACITY: usize = 16;
+
+struct Commands {
+    rx: mpsc::Receiver<Command>,
+    // Multiple clients can cancel the same startup. All must wait for rollback.
+    disconnects: Vec<Completion>,
 }
 
 struct Session {
@@ -116,7 +131,7 @@ pub(super) fn spawn(
     stopping: watch::Receiver<bool>,
     observe: impl Fn() -> Network + Send + 'static,
 ) -> (Handle, JoinHandle<Result<(), ErrorBody>>) {
-    let (commands, rx) = mpsc::channel(16);
+    let (commands, rx) = mpsc::channel(COMMAND_CAPACITY);
     let handle = Handle {
         commands,
         view: shared.bus.watch_connection(),
@@ -134,9 +149,13 @@ pub(super) fn spawn(
 impl Session {
     async fn run(
         mut self,
-        mut commands: mpsc::Receiver<Command>,
+        rx: mpsc::Receiver<Command>,
         observe: impl Fn() -> Network + Send,
     ) -> Result<(), ErrorBody> {
+        let mut commands = Commands {
+            rx,
+            disconnects: Vec::new(),
+        };
         let result = self.serve(&mut commands, observe).await;
         let stopped = self.stop_core().await;
         // Even an unconfirmed process exit must not block the final rollback attempt.
@@ -147,7 +166,7 @@ impl Session {
 
     async fn serve(
         &mut self,
-        commands: &mut mpsc::Receiver<Command>,
+        commands: &mut Commands,
         observe: impl Fn() -> Network + Send,
     ) -> Result<(), ErrorBody> {
         let mut network = Network::default();
@@ -155,6 +174,9 @@ impl Session {
         while !*self.stopping.borrow() {
             if recovery.is_none() && self.state.stage() == Stage::Disconnected {
                 network = Network::default();
+                for completion in commands.disconnects.drain(..) {
+                    completion.finish(Ok(self.shared.bus.connection()));
+                }
             }
             let command = tokio::select! {
                 biased;
@@ -172,7 +194,7 @@ impl Session {
                     self.teardown(recovery.is_none().then_some(error), commands, &mut recovery).await?;
                     continue;
                 }
-                command = commands.recv() => command,
+                command = commands.rx.recv() => command,
                 Some(node) = Recovery::ready(recovery.as_ref()) => {
                     let next = match self.state {
                         State::Connected { .. } => begin_switch(&self.state, node),
@@ -185,7 +207,10 @@ impl Session {
             match command {
                 None => break,
                 Some(command) if recovery.is_some() => {
-                    if command.interrupt(&self.shared, &mut recovery).await {
+                    if commands
+                        .interrupt(command, &self.shared, &mut recovery)
+                        .await
+                    {
                         if self.core.is_some() {
                             self.teardown(None, commands, &mut recovery).await?;
                         } else if recovery.is_none() {
@@ -211,13 +236,15 @@ impl Session {
                     };
                     let _ = reply.send(result);
                 }
-                Some(Command::Disconnect) => {
+                Some(Command::Disconnect(completion)) => {
+                    commands.wait_for_disconnect(completion);
                     self.teardown(None, commands, &mut recovery).await?;
                 }
                 Some(Command::Start {
                     node,
                     intent,
                     accepted,
+                    completion,
                 }) => match self.accept(&node, intent, &network).await {
                     Ok(next) => {
                         let _ = accepted.send(Ok(()));
@@ -226,6 +253,14 @@ impl Session {
                         }
                         self.start(next, commands, &mut network, &mut recovery)
                             .await?;
+                        let view = self.shared.bus.connection();
+                        completion.finish(if view.stage == Stage::Connected {
+                            Ok(view)
+                        } else {
+                            Err(view
+                                .last_error
+                                .unwrap_or_else(|| conflict("Connection change cancelled")))
+                        });
                     }
                     Err(error) => {
                         let _ = accepted.send(Err(error));
@@ -239,7 +274,7 @@ impl Session {
     async fn start(
         &mut self,
         next: State,
-        commands: &mut mpsc::Receiver<Command>,
+        commands: &mut Commands,
         network: &mut Network,
         recovery: &mut Option<Recovery>,
     ) -> Result<(), ErrorBody> {
@@ -276,8 +311,8 @@ impl Session {
                 tokio::select! {
                     biased;
                     _ = stopping.changed() => return Ok(()),
-                    Some(command) = commands.recv() => {
-                        if command.interrupt(&shared, recovery).await {
+                    Some(command) = commands.rx.recv() => {
+                        if commands.interrupt(command, &shared, recovery).await {
                             break None;
                         }
                     }
@@ -307,7 +342,7 @@ impl Session {
     async fn teardown(
         &mut self,
         cause: Option<ErrorBody>,
-        commands: &mut mpsc::Receiver<Command>,
+        commands: &mut Commands,
         recovery: &mut Option<Recovery>,
     ) -> Result<(), ErrorBody> {
         self.rollback(cause.as_ref(), commands, recovery).await?;
@@ -326,7 +361,7 @@ impl Session {
     async fn rollback(
         &mut self,
         cause: Option<&ErrorBody>,
-        commands: &mut mpsc::Receiver<Command>,
+        commands: &mut Commands,
         recovery: &mut Option<Recovery>,
     ) -> Result<bool, ErrorBody> {
         if matches!(self.state.stage(), Stage::Connected | Stage::Connecting) {
@@ -346,8 +381,8 @@ impl Session {
         loop {
             tokio::select! {
                 biased;
-                Some(command) = commands.recv() => {
-                    superseded |= command.interrupt(&shared, recovery).await;
+                Some(command) = commands.rx.recv() => {
+                    superseded |= commands.interrupt(command, &shared, recovery).await;
                 }
                 result = &mut operation => break result?,
             }
@@ -364,11 +399,16 @@ impl Session {
     ) -> Result<State, ErrorBody> {
         let next = match intent {
             Intent::Connect(mode) => begin_connect(&self.state, mode, node.clone()),
-            Intent::Switch => begin_switch(&self.state, node.clone()),
+            Intent::Switch(_) => begin_switch(&self.state, node.clone()),
         }?;
         let State::Connecting { mode, .. } = next else {
             return Err(internal("Expected a connecting session"));
         };
+        if matches!(intent, Intent::Switch(expected) if expected != mode) {
+            return Err(conflict(
+                "The active session uses a different mode. Check `tp status` before switching.",
+            ));
+        }
         self.shared.select_node(node, mode, network).await?;
         Ok(next)
     }
@@ -508,11 +548,27 @@ impl Recovery {
     }
 }
 
-impl Command {
+impl Commands {
+    fn wait_for_disconnect(&mut self, completion: Completion) {
+        // A helper can retry cleanup indefinitely. Bound the number of retained
+        // reply slots even if callers repeatedly time out and reconnect.
+        if self.disconnects.len() >= COMMAND_CAPACITY {
+            completion.finish(Err(conflict("Disconnect already in progress")));
+        } else {
+            self.disconnects.push(completion);
+        }
+    }
+
     /// A disconnect or new target can interrupt startup, but rollback must always finish.
-    async fn interrupt(self, shared: &Shared, recovery: &mut Option<Recovery>) -> bool {
-        match (self, recovery) {
-            (Command::Disconnect, pending) => {
+    async fn interrupt(
+        &mut self,
+        command: Command,
+        shared: &Shared,
+        recovery: &mut Option<Recovery>,
+    ) -> bool {
+        match (command, recovery) {
+            (Command::Disconnect(completion), pending) => {
+                self.wait_for_disconnect(completion);
                 if pending.take().is_some() {
                     shared.publish_connection(&ConnectionView {
                         stage: Stage::Disconnecting,
@@ -523,9 +579,10 @@ impl Command {
             }
             (
                 Command::Start {
-                    intent: Intent::Switch,
+                    intent: Intent::Switch(RunMode::Tun),
                     node,
                     accepted,
+                    completion,
                 },
                 Some(pending),
             ) => {
@@ -536,6 +593,10 @@ impl Command {
                 if changed {
                     pending.node = node;
                     pending.publish(shared);
+                }
+                if result.is_ok() {
+                    // The target is saved, but recovery has not restored the VPN yet.
+                    completion.finish(Ok(shared.bus.connection()));
                 }
                 let _ = accepted.send(result);
                 return changed;

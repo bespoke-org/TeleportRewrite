@@ -1,7 +1,7 @@
 //! Local AF_UNIX client and server using length-prefixed JSON frames.
 //! Frames start with a big-endian
 //! u32 payload length bounded by MAX_FRAME_BYTES. Reject oversized frames instead of fragmenting
-//! them. The transport waits for actual I/O, dispatches responses via oneshot channels and
+//! them. The transport waits for actual I/O, dispatches responses by request ID and
 //! broadcasts events.
 
 use std::collections::HashMap;
@@ -13,10 +13,10 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, oneshot, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 
 use tp_contract::error::{bad_request, internal, ErrorBody, ErrorCode};
-use tp_contract::model::{DaemonHello, Notice, NoticeSeverity, Topic, ALL_TOPICS};
+use tp_contract::model::{Capability, DaemonHello, Notice, NoticeSeverity, Topic, ALL_TOPICS};
 use tp_contract::protocol::{Event, EventSeq, Frame, Outcome, Request, RequestId, Response};
 use tp_contract::MAX_FRAME_BYTES;
 
@@ -253,15 +253,25 @@ fn take_frame(buffer: &mut Vec<u8>) -> Result<Option<Frame>, ErrorBody> {
 /// A local client. Construction performs hello and verifies the protocol version.
 pub struct Client {
     inner: Arc<ClientInner>,
+    events: broadcast::WeakSender<Event>,
     reader_task: tokio::task::JoinHandle<()>,
+}
+
+type Reply = Result<Response, ErrorBody>;
+
+/// Private replies for a single command, independent of observer subscriptions.
+pub struct Replies(mpsc::Receiver<Reply>);
+
+impl Replies {
+    pub async fn next_reply(&mut self) -> Reply {
+        self.0.recv().await.unwrap_or_else(|| Err(closed_error()))
+    }
 }
 
 struct ClientInner {
     hello: DaemonHello,
     next_request_id: AtomicU64,
-    pending: Mutex<HashMap<RequestId, oneshot::Sender<Result<Response, ErrorBody>>>>,
-    events: broadcast::Sender<Event>,
-    last_seq: Mutex<Option<EventSeq>>,
+    pending: Mutex<HashMap<RequestId, mpsc::Sender<Reply>>>,
     /// None means the connection closed. Further requests immediately return Io.
     writer: Mutex<Option<OwnedWriteHalf>>,
 }
@@ -279,6 +289,23 @@ impl Client {
         client_version: &str,
         topics: &[Topic],
     ) -> Result<Client, ErrorBody> {
+        Self::open(path, client_version, topics, false).await
+    }
+
+    /// Ask for local component checks only when a user runs diagnostics.
+    pub async fn connect_for_diagnostics(
+        path: &Path,
+        client_version: &str,
+    ) -> Result<Client, ErrorBody> {
+        Self::open(path, client_version, &[], true).await
+    }
+
+    async fn open(
+        path: &Path,
+        client_version: &str,
+        topics: &[Topic],
+        diagnostics: bool,
+    ) -> Result<Client, ErrorBody> {
         let stream = UnixStream::connect(path)
             .await
             .map_err(|e| io_error(format!("Could not connect to {}", path.display()), e))?;
@@ -294,6 +321,7 @@ impl Client {
                 Request::Hello {
                     client_version: client_version.to_string(),
                     protocol_version: tp_contract::PROTOCOL_VERSION,
+                    diagnostics,
                 },
             ),
         )
@@ -333,19 +361,40 @@ impl Client {
             hello,
             next_request_id: AtomicU64::new(FIRST_REQUEST_ID),
             pending: Mutex::new(HashMap::new()),
-            events,
-            last_seq: Mutex::new(None),
             writer: Mutex::new(Some(writer)),
         });
-        let reader_task = tokio::spawn(reader_loop(reader, inner.clone()));
-        Ok(Client { inner, reader_task })
+        // The socket reader owns the only sender so a daemon exit closes every event stream.
+        let subscriptions = events.downgrade();
+        let reader_task = tokio::spawn(reader_loop(reader, inner.clone(), events));
+        Ok(Client {
+            inner,
+            events: subscriptions,
+            reader_task,
+        })
     }
 
-    /// Send a request and wait for its response. Requests may run concurrently because the client
-    /// matches IDs. Events arrive independently via Client::events.
-    pub async fn request(&self, request: Request) -> Result<Response, ErrorBody> {
+    /// Wait for the first reply only. For commands this is the acceptance decision.
+    pub async fn request(&self, request: Request) -> Reply {
+        self.replies(request).await?.next_reply().await
+    }
+
+    /// Keep the reply stream until the command finishes, even if it finishes before we wake.
+    pub async fn submit(&self, request: Request) -> Result<Replies, ErrorBody> {
+        let mut replies = self.replies(request).await?;
+        match replies.next_reply().await? {
+            Response::Accepted => Ok(replies),
+            _ => Err(internal("Expected command acceptance")),
+        }
+    }
+
+    async fn replies(&self, request: Request) -> Result<Replies, ErrorBody> {
         let id = self.inner.next_request_id.fetch_add(1, Ordering::Relaxed);
-        let (sender, receiver) = oneshot::channel();
+        // Space for acceptance, at most one result per requested ID and a terminal reply.
+        let capacity = match &request {
+            Request::ProbeNodes { node_ids } => node_ids.len() + 2,
+            _ => 2,
+        };
+        let (sender, receiver) = mpsc::channel(capacity);
         self.inner.pending.lock().await.insert(id, sender);
 
         let written = {
@@ -360,23 +409,27 @@ impl Client {
             return Err(error);
         }
 
-        // The reader resolves every outstanding request with Io when the connection closes.
-        match receiver.await {
-            Ok(result) => result,
-            Err(_) => Err(closed_error()),
-        }
+        Ok(Replies(receiver))
     }
 
     /// Stream subscribed events. Broadcast consumers can lag independently.
     /// Call events() before triggering an operation whose events you need. The daemon does not
     /// replay earlier events. Sequence checking detects gaps in delivery.
     pub fn events(&self) -> broadcast::Receiver<Event> {
-        self.inner.events.subscribe()
+        match self.events.upgrade() {
+            Some(events) => events.subscribe(),
+            None => broadcast::channel(1).1, // Already closed, even for a late subscriber.
+        }
     }
 
     /// Actual daemon version, PID and protocol version from the handshake.
     pub fn hello(&self) -> &DaemonHello {
         &self.inner.hello
+    }
+
+    /// Whether the daemon advertised the capability during the handshake.
+    pub fn supports(&self, capability: Capability) -> bool {
+        self.hello().capabilities.contains(&capability)
     }
 
     /// Close explicitly: stop the reader, close the writer so the peer sees EOF, then wake pending
@@ -406,19 +459,30 @@ impl ClientInner {
             guard.drain().map(|(_, sender)| sender).collect()
         };
         for sender in waiters {
-            let _ = sender.send(Err(error.clone()));
+            let _ = sender.try_send(Err(error.clone()));
         }
     }
 
     async fn settle(&self, id: RequestId, outcome: Outcome) {
-        let waiter = self.pending.lock().await.remove(&id);
+        let waiter = {
+            let mut pending = self.pending.lock().await;
+            match &outcome {
+                Outcome::Ok {
+                    response: Response::Accepted | Response::Probe { .. },
+                } => pending.get(&id).cloned(),
+                _ => pending.remove(&id),
+            }
+        };
         let result = match outcome {
             Outcome::Ok { response } => Ok(response),
             Outcome::Error { error } => Err(error),
         };
         match waiter {
             Some(sender) => {
-                let _ = sender.send(result);
+                if let Err(mpsc::error::TrySendError::Full(_)) = sender.try_send(result) {
+                    self.fail_pending(internal("Too many replies for request"))
+                        .await;
+                }
             }
             None => {
                 // An unmatched response ID invalidates the connection's request mapping. Fail all
@@ -431,38 +495,44 @@ impl ClientInner {
             }
         }
     }
+}
 
-    async fn deliver_event(&self, seq: EventSeq, event: Event) {
-        let gap = {
-            let mut last = self.last_seq.lock().await;
-            let gap = last
-                .map(|previous| previous + 1)
-                .filter(|expected| *expected != seq);
-            *last = Some(seq);
-            gap
+fn deliver_event(
+    events: &broadcast::Sender<Event>,
+    last: &mut Option<EventSeq>,
+    seq: EventSeq,
+    event: Event,
+) {
+    if let Some(expected) = last
+        .replace(seq)
+        .and_then(|n| n.checked_add(1))
+        .filter(|n| *n != seq)
+    {
+        // Emit a local notice for observed gaps. Do not fabricate the missing events.
+        tracing::error!(expected, seq, "Event sequence gap");
+        let notice = Notice {
+            severity: NoticeSeverity::Error,
+            code: ErrorCode::Internal,
+            message: format!("Event sequence gap: expected {expected}, received {seq}"),
+            at_ms: now_ms(),
         };
-        if let Some(expected) = gap {
-            // Emit a local notice for observed gaps. Do not fabricate the missing events.
-            tracing::error!(expected, seq, "Event sequence gap");
-            let notice = Notice {
-                severity: NoticeSeverity::Error,
-                code: ErrorCode::Internal,
-                message: format!("Event sequence gap: expected {expected}, received {seq}"),
-                at_ms: now_ms(),
-            };
-            let _ = self.events.send(Event::Notice { notice });
-        }
-        let _ = self.events.send(event);
+        let _ = events.send(Event::Notice { notice });
     }
+    let _ = events.send(event);
 }
 
 /// Sole reader for this connection. Dispatch responses by ID, broadcast events and wake pending
 /// callers when the loop ends.
-async fn reader_loop(mut reader: FrameReader<OwnedReadHalf>, inner: Arc<ClientInner>) {
+async fn reader_loop(
+    mut reader: FrameReader<OwnedReadHalf>,
+    inner: Arc<ClientInner>,
+    events: broadcast::Sender<Event>,
+) {
+    let mut last_seq = None;
     loop {
         match reader.next_frame().await {
             Ok(Frame::Response { id, outcome }) => inner.settle(id, outcome).await,
-            Ok(Frame::Event { seq, event }) => inner.deliver_event(seq, event).await,
+            Ok(Frame::Event { seq, event }) => deliver_event(&events, &mut last_seq, seq, event),
             Ok(Frame::Request { id, .. }) => {
                 // A Request on the client side is a protocol error. Record it in the log.
                 tracing::error!(
@@ -471,6 +541,7 @@ async fn reader_loop(mut reader: FrameReader<OwnedReadHalf>, inner: Arc<ClientIn
                 );
             }
             Err(error) => {
+                inner.writer.lock().await.take();
                 inner.fail_pending(error).await;
                 return;
             }

@@ -5,10 +5,12 @@ use crate::{
     Shared,
 };
 use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tp_bus::EventStream;
-use tp_contract::error::{bad_request, ErrorBody};
-use tp_contract::model::{Capability, DaemonHello};
-use tp_contract::protocol::{Event, Frame, Outcome, PortalTarget, Request, Response};
+use tp_contract::error::{bad_request, conflict, ErrorBody};
+use tp_contract::model::{Capability, ConnectionView, DaemonDiagnostics, DaemonHello};
+use tp_contract::protocol::{Event, Frame, Outcome, PortalTarget, Request, RequestId, Response};
 use tp_ipc::Connection;
 
 impl Shared {
@@ -43,7 +45,48 @@ impl Shared {
             ],
             pid: std::process::id(),
             started_at_ms: self.started_at_ms,
+            diagnostics: None,
         }
+    }
+}
+
+async fn diagnose(
+    config: &crate::DaemonConfig,
+    portal_count: usize,
+    helper_socket: Option<&std::path::Path>,
+) -> DaemonDiagnostics {
+    // Resolve the configured executable without launching it. The helper handshake sends Status only.
+    let xray_available = config.resolve_xray_bin().is_ok();
+    let helper_available = if let Some(path) = helper_socket {
+        let check = crate::helper::HelperClient::connect(path);
+        Some(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), check).await,
+            Ok(Ok(_))
+        ))
+    } else {
+        None
+    };
+    DaemonDiagnostics {
+        portal_count,
+        xray_available,
+        helper_available,
+    }
+}
+
+/// Reserve the terminal reply before accepting a change. The session owner must never
+/// wait for a client to read its socket, including during rollback.
+pub(super) struct Completion {
+    id: RequestId,
+    permit: mpsc::OwnedPermit<Frame>,
+}
+
+impl Completion {
+    pub(super) fn finish(self, result: Result<ConnectionView, ErrorBody>) {
+        let outcome = match result {
+            Ok(view) => Outcome::ok(Response::Status(view)),
+            Err(error) => Outcome::error(error),
+        };
+        self.permit.send(Frame::response(self.id, outcome));
     }
 }
 
@@ -55,9 +98,19 @@ pub(super) async fn handle_connection(shared: Arc<Shared>, session: Handle, mut 
     };
     let hello = match request {
         Request::Hello {
-            protocol_version, ..
+            protocol_version,
+            diagnostics,
+            ..
         } if protocol_version == tp_contract::PROTOCOL_VERSION => {
-            Outcome::ok(Response::Hello(shared.hello()))
+            let mut hello = shared.hello();
+            if diagnostics {
+                // A full catalog can exceed the IPC frame limit. Only send the count.
+                let count = shared.catalog.lock().await.unique_nodes().count();
+                hello.diagnostics = Some(
+                    diagnose(&shared.config, count, shared.diagnostic_helper.as_deref()).await,
+                );
+            }
+            Outcome::ok(Response::Hello(hello))
         }
         Request::Hello {
             protocol_version, ..
@@ -72,16 +125,25 @@ pub(super) async fn handle_connection(shared: Arc<Shared>, session: Handle, mut 
         return;
     }
 
+    // Closing a socket cancels its manual probes. Session changes keep running.
+    let mut probes = JoinSet::new();
+    let (replies, mut ready) = mpsc::channel(tp_ipc::EVENT_BACKLOG);
     let mut events: Option<EventStream> = None;
     let mut seq: u64 = 0;
 
     loop {
         tokio::select! {
             biased;
+            Some(result) = probes.join_next(), if !probes.is_empty() => {
+                if result.is_err() { break; }
+            }
+            Some(reply) = ready.recv() => {
+                if conn.send(reply).await.is_err() { break; }
+            }
             frame = conn.next_frame() => {
                 match frame {
                     Ok(Frame::Request { id, request }) => {
-                        let outcome = match dispatch(&shared, &session, &mut events, request).await {
+                        let outcome = match dispatch(&shared, &session, &mut events, id, request, &replies, &mut probes).await {
                             Ok(response) => Outcome::ok(response),
                             Err(error) => Outcome::error(error),
                         };
@@ -130,8 +192,18 @@ async fn dispatch(
     shared: &Arc<Shared>,
     session: &Handle,
     events: &mut Option<EventStream>,
+    id: RequestId,
     request: Request,
+    replies: &mpsc::Sender<Frame>,
+    probes: &mut JoinSet<()>,
 ) -> Result<Response, ErrorBody> {
+    let completion = || {
+        replies
+            .clone()
+            .try_reserve_owned()
+            .map(|permit| Completion { id, permit })
+            .map_err(|_| conflict("Too many pending replies on this connection"))
+    };
     Ok(match request {
         Request::Hello { .. } => return Err(bad_request("hello may only be sent once")),
         Request::Subscribe { topics } => {
@@ -143,19 +215,26 @@ async fn dispatch(
             nodes: shared.catalog.lock().await.list(source.as_ref()),
         },
         Request::Connect { node_id, mode } => {
-            session.start(node_id, Intent::Connect(mode)).await?;
+            session
+                .start(node_id, Intent::Connect(mode), completion()?)
+                .await?;
             Response::Accepted
         }
         Request::Disconnect => {
-            session.disconnect().await?;
+            session.disconnect(completion()?).await?;
             Response::Accepted
         }
-        Request::SwitchNode { node_id } => {
-            session.start(node_id, Intent::Switch).await?;
+        Request::SwitchNode { node_id, mode } => {
+            session
+                .start(node_id, Intent::Switch(mode), completion()?)
+                .await?;
             Response::Accepted
         }
         Request::ProbeNodes { node_ids } => {
-            shared.start_probe(node_ids);
+            if probes.len() >= 16 {
+                return Err(conflict("Too many pending probes on this connection"));
+            }
+            probes.spawn(shared.clone().manual_probes(node_ids, id, replies.clone()));
             Response::Accepted
         }
         Request::CachedProbes { node_ids } => {
@@ -173,7 +252,7 @@ async fn dispatch(
         Request::GetSettings => Response::Settings(shared.settings_view().await),
         Request::PatchSettings { patch } => {
             shared.patch_settings(&patch).await?;
-            Response::Ok
+            Response::Ok { warning: None }
         }
         Request::ShareLink { target } => {
             let link = shared.share_link(target).await?;
@@ -185,36 +264,67 @@ async fn dispatch(
             }
             Response::ShareLink { link }
         }
-        Request::ListSubscriptions => Response::Subscriptions {
+        Request::ListSubscriptions { summary } => Response::Subscriptions {
             subscriptions: shared
                 .catalog
                 .lock()
                 .await
                 .subscriptions()
                 .iter()
-                .map(subs::view)
+                .map(|record| subs::view(record, summary))
                 .collect(),
         },
         Request::DeleteNode { node_id } => {
             session.delete(PortalTarget::Portal(node_id)).await?;
-            Response::Ok
+            Response::Ok { warning: None }
         }
         Request::DeleteSubscription { id } => {
             session.delete(PortalTarget::Subscription(id)).await?;
-            Response::Ok
+            Response::Ok { warning: None }
         }
-        Request::ImportNodes { payload } => Response::NodesImported {
-            ids: shared.import_nodes(payload).await?,
-        },
-        Request::AddSubscription { url } => Response::SubscriptionAdded {
-            id: shared.add_subscription(url).await?,
-        },
-        Request::RefreshSubscription { id } => {
-            shared.refresh_subscription(id).await?;
-            Response::Ok
+        Request::ImportNodes { payload } => {
+            let (ids, warning) = shared.import_nodes(payload).await?;
+            Response::NodesImported { ids, warning }
         }
+        Request::AddSubscription { url } => {
+            let (id, warning) = shared.add_subscription(url).await?;
+            Response::SubscriptionAdded { id, warning }
+        }
+        Request::RefreshSubscription { id } => Response::Ok {
+            warning: shared.refresh_subscription(id).await?,
+        },
         Request::TailLogs { lines } => Response::Logs {
             logs: shared.tail_logs(lines).await,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helper::tests::{accept_status, daemon_config};
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn diagnostics_check_the_executable_and_only_request_helper_status() {
+        let mut config = daemon_config("doctor");
+        let path = config.state_dir.join("helper");
+        config.xray_bin = config.state_dir.join("missing");
+        let missing = diagnose(&config, 3, Some(&path)).await;
+        assert!(!missing.xray_available);
+        assert_eq!(missing.helper_available, Some(false));
+
+        config.xray_bin = std::env::current_exe().unwrap();
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(diagnose(&config, 3, None).await.helper_available, None);
+        let helper = async {
+            let mut socket = accept_status(&listener, None).await;
+            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (report, ()) = tokio::join!(diagnose(&config, 3, Some(&path)), helper);
+        assert_eq!(report.portal_count, 3);
+        assert!(report.xray_available);
+        assert_eq!(report.helper_available, Some(true));
+        std::fs::remove_dir_all(&config.state_dir).unwrap();
+    }
 }

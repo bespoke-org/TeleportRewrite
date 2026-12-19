@@ -24,17 +24,17 @@ If you already have `/Applications/TeleportRewrite.app`, `just reinstall` update
 
 To switch to the new filename, first make sure `/Applications/Teleport.app` is free. Disconnect, run `just uninstall`, then `just install`. Your preferences, subscriptions and destinations carry over. If you linked `tp` from Settings, [install the link again](#command-line-tool). Avoid renaming a registered app in Finder.
 
-### Upgrading to IPC v8
+### Upgrading to IPC v10
 
-The installer checks that the running daemon is disconnected before replacing it. If you see `Protocol version 8 does not match daemon version 7`, disconnect Teleport and run the following from the current checkout.
+The installer checks that the running daemon is disconnected before replacing it. If you see `Protocol version 10 does not match daemon version 8`, disconnect Teleport and run the following from the current checkout.
 
 ```sh
 previous=$(mktemp -d)
-git archive 7f31d24 | tar -x -C "$previous"
+git archive a8f3e00 | tar -x -C "$previous"
 TP_CLI_MANIFEST="$previous/Cargo.toml" just reinstall
 ```
 
-For earlier versions, replace `7f31d24` with the commit used to build the installed daemon. For IPC v6 use `39f82e2`, for v2 use `c32d8e9`, and for v1 use `4d77ead`. Only the status checks use the previous CLI. The app, daemon and helper build from the current checkout. Once the upgrade succeeds, you can discard the temporary directory and use `just reinstall` normally. To remove an older installation instead, use the same override with `just uninstall`.
+For other versions, replace `a8f3e00` with the commit used to build the installed daemon. For IPC v9 use `72e0a1c`, for v7 use `7f31d24`, for v6 use `39f82e2`, for v2 use `c32d8e9`, and for v1 use `4d77ead`. Only the status checks use the previous CLI. The app, daemon and helper build from the current checkout. Once the upgrade succeeds, you can discard the temporary directory and use `just reinstall` normally. To remove an older installation instead, use the same override with `just uninstall`.
 
 ### Installing again after uninstall
 

@@ -48,9 +48,7 @@ struct DaemonRequest: Encodable, Sendable {
         Self(id: 4, request: Body(op: "list_nodes", source: source))
     }
 
-    static let subscribeProbes = Self(id: 19, request: Body(op: "subscribe", topics: ["probe"]))
-
-    var followsSubscription: Bool { request.op == "probe_nodes" || request.op == "status" }
+    var followsSubscription: Bool { request.op == "status" }
 
     static func probeNodes(_ ids: [String]) -> Self {
         Self(id: 20, request: Body(op: "probe_nodes", nodeIDs: ids))
@@ -83,7 +81,8 @@ struct DaemonRequest: Encodable, Sendable {
         switch change {
         case .save(let id):
             Self(id: 6, request: Body(op: "patch_settings", patch: ["selected_node": id]))
-        case .switchTo(let id): Self(id: 7, request: Body(op: "switch_node", nodeID: id))
+        case .switchTo(let id):
+            Self(id: 7, request: Body(op: "switch_node", nodeID: id, mode: .tun))
         case .connect(let id): Self(id: 8, request: Body(op: "connect", nodeID: id, mode: .tun))
         case .disconnect: Self(id: 9, request: Body(op: "disconnect"))
         }
@@ -100,7 +99,7 @@ struct DaemonRequest: Encodable, Sendable {
 }
 
 enum DaemonProtocol {
-    static let version: UInt32 = 8
+    static let version: UInt32 = 10
     static let maximumLength = 1_024 * 1_024
 
     static func payloadLength(_ prefix: Data) throws -> Int {
@@ -129,7 +128,8 @@ struct IncomingFrame: Decodable {
 
     enum Reply: Decodable {
         case hello(Set<PortalCapability>)
-        case subscribed, subscribedToProbes
+        case subscribed
+        case probe(ProbeResult)
         case status(ConnectionSnapshot)
         case nodes([Destination])
         case probes([ProbeResult])
@@ -141,7 +141,7 @@ struct IncomingFrame: Decodable {
         case ok, accepted
 
         private enum CodingKeys: String, CodingKey {
-            case result, link, results, topics, nodes, subscriptions, capabilities, ids, id
+            case result, sample, link, results, topics, nodes, subscriptions, capabilities, ids, id
             case protocolVersion = "protocol_version"
             case selectedNode = "selected_node"
         }
@@ -156,9 +156,7 @@ struct IncomingFrame: Decodable {
             case "subscribed"
             where try values.decode([String].self, forKey: .topics).contains("state"):
                 self = .subscribed
-            case "subscribed"
-            where try values.decode([String].self, forKey: .topics).contains("probe"):
-                self = .subscribedToProbes
+            case "probe": self = .probe(try values.decode(ProbeResult.self, forKey: .sample))
             case "status":
                 self = .status(try ConnectionSnapshot(from: decoder))
             case "probes": self = .probes(try values.decode([ProbeResult].self, forKey: .results))
@@ -185,19 +183,16 @@ struct IncomingFrame: Decodable {
 
     enum Event: Decodable {
         case state(ConnectionSnapshot)
-        case probe(ProbeResult)
         case errorNotice
         case other
 
-        private enum Keys: CodingKey { case event, view, notice, severity, result }
+        private enum Keys: CodingKey { case event, view, notice, severity }
 
         init(from decoder: Decoder) throws {
             let fields = try decoder.container(keyedBy: Keys.self)
             switch try fields.decode(String.self, forKey: .event) {
             case "state":
                 self = .state(try fields.decode(ConnectionSnapshot.self, forKey: .view))
-            case "probe":
-                self = .probe(try fields.decode(ProbeResult.self, forKey: .result))
             case "notice":
                 let notice = try fields.nestedContainer(keyedBy: Keys.self, forKey: .notice)
                 self =

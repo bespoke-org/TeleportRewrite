@@ -19,7 +19,7 @@ pub mod protocol;
 
 /// Wire protocol version. Changing it breaks compatibility: reject clients and daemons with different
 /// versions explicitly.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// Maximum frame size (1 MiB). Reject larger frames with `invalid_request`; the protocol does not
 /// reassemble fragments.

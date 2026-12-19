@@ -51,6 +51,7 @@ fn hello(protocol_version: u32) -> DaemonHello {
         capabilities: vec![Capability::ProxyMode, Capability::Stats],
         pid: std::process::id(),
         started_at_ms: 1,
+        diagnostics: None,
     }
 }
 
@@ -264,6 +265,45 @@ async fn closed_connection_wakes_in_flight_request_with_io() {
 }
 
 #[tokio::test]
+async fn event_receivers_drain_then_close_after_daemon_exit() {
+    let dir = TempDir::new("eof");
+    let server = Server::bind(&dir.socket()).await.unwrap();
+    let srv = tokio::spawn(async move {
+        let mut conn = server.accept().await.unwrap();
+        serve_handshake(&mut conn, PROTOCOL_VERSION).await;
+        let (id, _) = expect_request(&mut conn).await;
+        conn.send(Frame::event(1, log_event("last"))).await.unwrap();
+        conn.send(Frame::response(
+            id,
+            Outcome::ok(Response::Ok { warning: None }),
+        ))
+        .await
+        .unwrap();
+    });
+    let client = Client::connect(&dir.socket(), "cli").await.unwrap();
+    let mut events = client.events();
+    client.request(Request::Status).await.unwrap();
+    srv.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert_eq!(events.recv().await.unwrap(), log_event("last"));
+        assert_eq!(
+            events.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        );
+        assert_eq!(
+            client.events().recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        );
+        assert_eq!(
+            client.request(Request::Status).await.unwrap_err().code,
+            ErrorCode::Io
+        );
+    })
+    .await
+    .expect("event stream stayed open after the daemon closed the socket");
+}
+
+#[tokio::test]
 async fn response_id_mismatch_is_internal() {
     let dir = TempDir::new("orphan");
     let server = Server::bind(&dir.socket()).await.unwrap();
@@ -272,9 +312,12 @@ async fn response_id_mismatch_is_internal() {
         serve_handshake(&mut conn, PROTOCOL_VERSION).await;
         let (id, _) = expect_request(&mut conn).await;
         // Send an incorrect response ID: the client must detect an internal protocol error.
-        conn.send(Frame::response(id + 1000, Outcome::ok(Response::Ok)))
-            .await
-            .unwrap();
+        conn.send(Frame::response(
+            id + 1000,
+            Outcome::ok(Response::Ok { warning: None }),
+        ))
+        .await
+        .unwrap();
         while conn.next_frame().await.is_ok() {}
     });
 

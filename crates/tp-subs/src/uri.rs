@@ -27,10 +27,7 @@ pub(crate) fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
             return Ok(bytes);
         }
     }
-    Err(format!(
-        "could not decode with any of the four base64 variants (prefix: {})",
-        snippet(&cleaned, 32)
-    ))
+    Err("invalid base64 data".into())
 }
 
 pub(crate) fn scheme(line: &str) -> Option<&'static str> {
@@ -89,7 +86,7 @@ fn parse_vmess(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
         "tls" | "1" | "true" => "tls".into(),
         _ => "none".into(),
     };
-    let stream_json = stream::render(&s, line)?;
+    let stream_json = stream::render(&s, &format!("line {line_no}"))?;
 
     let name = fragment
         .filter(|n| !n.trim().is_empty())
@@ -166,7 +163,7 @@ fn parse_ss(line: &str, line_no: usize) -> Result<ParsedNode, ErrorBody> {
             "level": 0
         }]
     });
-    let stream_json = stream::render(&Stream::with_network("tcp"), line)?;
+    let stream_json = stream::render(&Stream::with_network("tcp"), &format!("line {line_no}"))?;
     Ok(assemble(
         "shadowsocks",
         &address,
@@ -472,8 +469,10 @@ mod tests {
             tp_contract::error::ErrorCode::InvalidRequest,
             "{err:?}"
         );
+        assert!(!err.message.contains("not-base64"));
         let detail = err.detail.expect("error detail");
         assert_eq!(detail["line"], json!(42));
+        assert!(!detail["reason"].as_str().unwrap().contains("not-base64"));
         assert!(detail["raw"]
             .as_str()
             .is_some_and(|raw| raw.contains("not-base64")));

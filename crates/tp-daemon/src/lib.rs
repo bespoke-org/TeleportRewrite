@@ -116,6 +116,7 @@ struct Shared {
     probe_lock: Mutex<()>,
     probe_interface: Mutex<Option<String>>,
     started_at_ms: u64,
+    diagnostic_helper: Option<PathBuf>,
 }
 
 impl Shared {
@@ -183,22 +184,18 @@ impl Daemon {
             settings.log_level = config.log_level;
         }
 
-        let catalog = catalog::load(&config).await;
+        let (catalog, warning) = catalog::load(&config).await;
         let node_count = catalog.unique_nodes().count();
-        let broken: Vec<_> = catalog
-            .subscriptions()
-            .iter()
-            .filter_map(|record| {
-                let error = record.last_error.as_ref()?;
-                Some(format!(
-                    "Subscription {} has an error: {}",
-                    subs::redact_url(&record.url),
-                    error.message
-                ))
-            })
-            .collect();
+        #[cfg(target_os = "macos")]
+        let diagnostic_helper = tp_ipc::service_socket()
+            .ok()
+            .filter(|socket| *socket == config.socket_path)
+            .map(|_| helper_socket.to_owned());
+        #[cfg(not(target_os = "macos"))]
+        let diagnostic_helper = None;
         let shared = Arc::new(Shared {
             _state_dir_lock: directory,
+            diagnostic_helper,
             config,
             bus: Bus::new(tp_ipc::EVENT_BACKLOG),
             catalog: Mutex::new(catalog),
@@ -215,8 +212,9 @@ impl Daemon {
                 format!("Daemon initialized with {node_count} nodes"),
             )
             .await;
-        for line in broken {
-            shared.log_daemon(LogLevel::Error, line).await;
+        if let Some(message) = warning {
+            tracing::warn!("{message}");
+            shared.log_daemon(LogLevel::Warn, message).await;
         }
         Ok(Daemon { shared, tun })
     }

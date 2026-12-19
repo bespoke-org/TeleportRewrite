@@ -56,6 +56,7 @@ struct Fixture {
     listener: UnixListener,
     network: watch::Sender<Option<Uplink>>,
     client: Client,
+    initial: tp_ipc::Replies,
     nodes: Vec<NodeId>,
     view: watch::Receiver<ConnectionView>,
     stop: oneshot::Sender<()>,
@@ -133,12 +134,13 @@ sys.exit(1)
             node_id: nodes[0].clone(),
             mode: RunMode::Tun,
         };
-        assert_eq!(client.request(request).await.unwrap(), Response::Accepted);
+        let initial = client.submit(request).await.unwrap();
         Self {
             config,
             listener,
             network,
             client,
+            initial,
             nodes,
             view,
             stop,
@@ -173,14 +175,12 @@ sys.exit(1)
             .is_err());
     }
 
-    async fn switch(&self, node: &NodeId) {
+    async fn switch(&self, node: &NodeId) -> tp_ipc::Replies {
         let switch = Request::SwitchNode {
+            mode: RunMode::Tun,
             node_id: node.clone(),
         };
-        assert_eq!(
-            self.client.request(switch).await.unwrap(),
-            Response::Accepted
-        );
+        self.client.submit(switch).await.unwrap()
     }
 
     async fn reject_route(&self, reply: Reply) {
@@ -426,7 +426,7 @@ async fn failed_commit_waits_for_confirmed_teardown() {
                 Event::State { view } if view.stage == Stage::Disconnected => {
                     break view.last_error.unwrap()
                 }
-                Event::Notice { .. } => panic!("CLI would miss the detailed failure"),
+                Event::Notice { .. } => panic!("failure notice preceded the detailed state"),
                 _ => {}
             }
         };
@@ -437,6 +437,10 @@ async fn failed_commit_waits_for_confirmed_teardown() {
     timeout(DEADLINE, async {
         let mut f = Fixture::start("commit").await;
         fail_commit(&mut f).await;
+        assert_eq!(
+            f.initial.next_reply().await.unwrap_err(),
+            f.status().await.last_error.unwrap()
+        );
         f.finish().await;
     })
     .await
@@ -537,17 +541,20 @@ async fn incompatible_tunnel_target_preserves_active_and_recovering_sessions() {
         assert_rejected(
             f,
             Request::SwitchNode {
+                mode: RunMode::Tun,
                 node_id: ids[2].clone(),
             },
             ErrorCode::InvalidRequest,
         )
         .await;
         let collision = Request::SwitchNode {
+            mode: RunMode::Tun,
             node_id: ids[0].clone(),
         };
         assert_rejected(f, collision, ErrorCode::Conflict).await;
         let node_id = ids[1].clone();
         let switch = Request::SwitchNode {
+            mode: RunMode::Tun,
             node_id: node_id.clone(),
         };
         assert_rejected(f, switch.clone(), ErrorCode::InvalidRequest).await;
@@ -579,11 +586,15 @@ async fn switch_waits_for_teardown_and_preserves_mode() {
             .await
             .unwrap();
         let mut events = observer.events();
-        f.switch(&target).await;
+        let mut switched = f.switch(&target).await;
         let mut down = f.down(&first, false).await;
         assert_eq!(f.status().await.stage, Stage::Disconnecting);
         write_response_frame(&mut down, &Reply::Ok).await;
         let _new = f.connect(&second).await;
+        assert_eq!(
+            switched.next_reply().await.unwrap(),
+            Response::Status(f.status().await)
+        );
         // A watch receiver can coalesce transitions. Check the actual IPC event stream.
         for stage in [Stage::Disconnecting, Stage::Connecting] {
             loop {
@@ -610,17 +621,15 @@ async fn disconnect_during_switch_teardown_cancels_the_replacement() {
         let mut f = Fixture::start("cancel").await;
         let owned = session("first");
         let _old = f.connect(&owned).await;
-        let switch = Request::SwitchNode {
-            node_id: f.nodes[1].clone(),
-        };
-        assert_eq!(f.client.request(switch).await.unwrap(), Response::Accepted);
+        let mut switched = f.switch(&f.nodes[1]).await;
         let mut down = f.down(&owned, false).await;
-        assert_eq!(
-            f.client.request(Request::Disconnect).await.unwrap(),
-            Response::Accepted
-        );
+        let other = Client::connect_with_topics(&f.config.socket_path, "cancel", &[]).await.unwrap();
+        let mut stopped = other.submit(Request::Disconnect).await.unwrap();
         assert_eq!(f.status().await.stage, Stage::Disconnecting);
+        assert!(timeout(Duration::from_millis(50), stopped.next_reply()).await.is_err());
         write_response_frame(&mut down, &Reply::Ok).await;
+        assert_eq!(switched.next_reply().await.unwrap_err().code, ErrorCode::Conflict);
+        assert!(matches!(stopped.next_reply().await.unwrap(), Response::Status(view) if view.stage == Stage::Disconnected));
 
         // A second helper connection would mean it started setting up the replacement.
         tokio::select! {
@@ -775,7 +784,10 @@ async fn cannot_delete_a_switch_target_or_active_portal() {
             node_id: node_id.clone(),
         };
         f.client
-            .request(Request::SwitchNode { node_id })
+            .request(Request::SwitchNode {
+                mode: RunMode::Tun,
+                node_id,
+            })
             .await
             .unwrap();
         let mut down = f.down(&first, false).await;
@@ -793,7 +805,10 @@ async fn cannot_delete_a_switch_target_or_active_portal() {
         f.client.request(Request::Disconnect).await.unwrap();
         write_response_frame(&mut f.down(&second, false).await, &Reply::Ok).await;
         f.wait_for(Stage::Disconnected).await;
-        assert_eq!(f.client.request(delete).await.unwrap(), Response::Ok);
+        assert_eq!(
+            f.client.request(delete).await.unwrap(),
+            Response::Ok { warning: None }
+        );
         f.finish().await;
     })
     .await
@@ -870,7 +885,12 @@ async fn offline_switch_waits_for_one_settled_path_and_uses_the_new_portal() {
         assert_eq!(waiting.node_id, Some(f.nodes[0].clone()));
         let target = f.nodes[1].clone();
         for (index, node) in [&target, &f.nodes[0], &target].into_iter().enumerate() {
-            f.switch(node).await;
+            let mut switched = f.switch(node).await;
+            let Response::Status(selected) = switched.next_reply().await.unwrap() else {
+                panic!("expected recovery target")
+            };
+            assert_eq!(selected.stage, Stage::WaitingForNetwork);
+            assert_eq!(selected.node_id.as_ref(), Some(node));
             if index == 0 {
                 f.release(old).await;
             }

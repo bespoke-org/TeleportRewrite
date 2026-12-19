@@ -1,0 +1,85 @@
+use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
+
+#[cfg(target_os = "macos")]
+use tp_contract::error::ErrorCode;
+use tp_contract::error::{internal, ErrorBody};
+use tp_contract::model::{Capability, ConnectionView, Topic};
+use tp_contract::protocol::{Request, Response};
+use tp_ipc::Client;
+
+use crate::CLIENT_VERSION;
+
+pub(super) async fn status(client: &Client) -> Result<ConnectionView, ErrorBody> {
+    match client.request(Request::Status).await? {
+        Response::Status(view) => Ok(view),
+        _ => Err(unexpected("status")),
+    }
+}
+
+pub(super) enum Handshake<'a> {
+    Standard(&'a [Topic]),
+    Diagnostics,
+}
+
+impl Handshake<'_> {
+    async fn open(self, path: &Path) -> Result<Client, ErrorBody> {
+        match self {
+            Self::Standard(topics) => {
+                Client::connect_with_topics(path, CLIENT_VERSION, topics).await
+            }
+            Self::Diagnostics => Client::connect_for_diagnostics(path, CLIENT_VERSION).await,
+        }
+    }
+
+    pub(super) async fn connect(self, socket: Option<&Path>) -> Result<Client, ErrorBody> {
+        match socket {
+            Some(path) if crate::args::is_sensitive(&path.to_string_lossy()) => Err(
+                tp_contract::error::bad_request("Expected a local socket path"),
+            ),
+            Some(path) => self.open(path).await,
+            #[cfg(target_os = "macos")]
+            None => self.connect_managed(tp_ipc::service_socket()).await,
+            #[cfg(not(target_os = "macos"))]
+            None => Err(tp_contract::error::bad_request(
+                "--socket <path> is required",
+            )),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) async fn connect_managed(
+        self,
+        socket: std::io::Result<PathBuf>,
+    ) -> Result<Client, ErrorBody> {
+        const HINT: &str = "Open Teleport or specify a daemon with --socket <path>.";
+        let path = socket.map_err(|e| ErrorBody::new(ErrorCode::Io, format!("{e}. {HINT}")))?;
+        self.open(&path).await.map_err(|mut error| {
+            if error.code == ErrorCode::Io {
+                error.message.push_str(". ");
+                error.message.push_str(HINT);
+            }
+            error
+        })
+    }
+}
+
+/// Accept only synchronous `Ok`. An `Accepted` response requires a terminal reply.
+pub(super) async fn request_ok(client: &Client, request: Request) -> Result<(), ErrorBody> {
+    match client.request(request).await? {
+        Response::Ok { warning: None } => Ok(()),
+        _ => Err(unexpected("ok")),
+    }
+}
+
+pub(super) fn unexpected(what: &str) -> ErrorBody {
+    internal(format!("Unexpected response for {what}"))
+}
+
+pub(super) fn capability_str(capability: Capability) -> String {
+    let serde_json::Value::String(name) = serde_json::json!(capability) else {
+        unreachable!("capabilities serialize as wire names")
+    };
+    name
+}

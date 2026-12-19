@@ -530,6 +530,67 @@ fn select_node(id: &NodeId) -> Request {
     }
 }
 
+#[tokio::test]
+async fn overlapping_probes_are_private_to_the_request_and_socket() {
+    let harness = ControlHarness::start("overlap", None).await;
+    let other = tp_ipc::Client::connect_with_topics(&harness.dir.join("daemon.sock"), "other", &[])
+        .await
+        .unwrap();
+    let mut observer = harness.client.events();
+    // Missing IDs return immediately without contacting a provider. Both sockets
+    // start at the same request ID and all three requests share one portal.
+    let check = async |client: &tp_ipc::Client, suffix: &str| {
+        let node_ids = vec![NodeId::new("shared"), NodeId::new(suffix)];
+        let mut replies = client
+            .submit(Request::ProbeNodes {
+                node_ids: node_ids.clone(),
+            })
+            .await
+            .unwrap();
+        for id in node_ids {
+            let Response::Probe { sample } = replies.next_reply().await.unwrap() else {
+                panic!("missing result")
+            };
+            assert_eq!(sample.node_id, id);
+            assert_eq!(sample.error.unwrap().code, ErrorCode::NotFound);
+        }
+        assert_eq!(
+            replies.next_reply().await.unwrap(),
+            Response::Ok { warning: None }
+        );
+    };
+    tokio::time::timeout(STOP_DEADLINE, async {
+        tokio::join!(
+            check(&harness.client, "one"),
+            check(&other, r#"{"password":"synthetic"}"#),
+            check(&harness.client, "three")
+        );
+    })
+    .await
+    .unwrap();
+    // A later catalog change is a barrier on the broadcast stream.
+    harness
+        .client
+        .request(Request::ImportNodes {
+            payload: "trojan://fake@example.invalid:443#Barrier".into(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(STOP_DEADLINE, async {
+        loop {
+            match observer.recv().await.unwrap() {
+                Event::Probe { .. } => panic!("unknown ID was broadcast"),
+                Event::Log { line } if line.message.contains("Imported") => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    other.close().await;
+    harness.shutdown().await;
+}
+
 /// A stale switch must not select a node or start a proxy after the tunnel has stopped.
 #[tokio::test]
 async fn disconnected_switch_is_rejected() {
@@ -537,12 +598,12 @@ async fn disconnected_switch_is_rejected() {
     let harness = ControlHarness::start("idle-switch", Some(&source)).await;
     let nodes = list_nodes(&harness.client).await;
     let switch = Request::SwitchNode {
+        mode: RunMode::Tun,
         node_id: nodes[0].id.clone(),
     };
-    assert_eq!(
-        harness.client.request(switch).await.unwrap_err().code,
-        ErrorCode::Conflict
-    );
+    let error = harness.client.request(switch).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains("tp connect <portal>"));
     let Response::Settings(settings) = harness.client.request(Request::GetSettings).await.unwrap()
     else {
         panic!("expected settings")
@@ -587,7 +648,7 @@ async fn add_subscription(client: &tp_ipc::Client, url: &str) -> SubscriptionId 
         .await
         .expect("AddSubscription response")
     {
-        Response::SubscriptionAdded { id } => id,
+        Response::SubscriptionAdded { id, .. } => id,
         other => panic!("AddSubscription expected SubscriptionAdded, got {other:?}"),
     }
 }
@@ -595,7 +656,7 @@ async fn add_subscription(client: &tp_ipc::Client, url: &str) -> SubscriptionId 
 /// Check the response variant here so the tests can focus on the list contents.
 async fn list_subscriptions(client: &tp_ipc::Client) -> Vec<SubscriptionView> {
     match client
-        .request(Request::ListSubscriptions)
+        .request(Request::ListSubscriptions { summary: false })
         .await
         .expect("ListSubscriptions response")
     {
@@ -867,7 +928,7 @@ async fn real_xray_end_to_end() {
         })
         .await
         .expect("ImportNodes response");
-    let Response::NodesImported { ids } = response else {
+    let Response::NodesImported { ids, .. } = response else {
         panic!("import must return node IDs, got {response:?}");
     };
     assert_eq!(ids.len(), 1);
@@ -957,8 +1018,24 @@ async fn real_xray_end_to_end() {
     );
 
     // 8. Switch nodes, check for a new process, and repeat the request.
+    // A VPN-only switch must not change an active proxy or its saved selection.
+    let rejected = client
+        .request(Request::SwitchNode {
+            node_id: node2.clone(),
+            mode: RunMode::Tun,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code, ErrorCode::Conflict);
+    assert!(
+        matches!(client.request(Request::GetSettings).await.unwrap(),
+        Response::Settings(settings) if settings.selected_node.as_ref() == Some(&node1))
+    );
+    assert!(matches!(client.request(Request::Status).await.unwrap(),
+        Response::Status(view) if view.datapath.pid == Some(pid1) && view.node_id.as_ref() == Some(&node1)));
     let response = client
         .request(Request::SwitchNode {
+            mode: RunMode::Proxy,
             node_id: node2.clone(),
         })
         .await
@@ -1095,7 +1172,7 @@ async fn real_xray_end_to_end() {
     let mut wrong_name = hysteria;
     wrong_name["remarks"] = "Bad certificate".into();
     wrong_name["outbounds"][0]["streamSettings"]["tlsSettings"]["serverName"] = "wrong.test".into();
-    let Response::NodesImported { ids } = client
+    let Response::NodesImported { ids, .. } = client
         .request(Request::ImportNodes {
             payload: serde_json::json!([wrong_auth, wrong_name]).to_string(),
         })
@@ -1124,7 +1201,7 @@ async fn real_xray_end_to_end() {
     // Exercise Xray's actual health selection and fallback on new connections in one session.
     let (port, delay, member) = controlled_member().await;
     let group = balanced_profile(port, server_port, origin_addr);
-    let Response::NodesImported { ids } = client
+    let Response::NodesImported { ids, .. } = client
         .request(Request::ImportNodes {
             payload: json!([group]).to_string(),
         })
@@ -1179,7 +1256,7 @@ async fn real_xray_end_to_end() {
     cold["burstObservatory"] = json!({"subjectSelector":["pool-"],"pingConfig":{
         "destination":format!("http://{origin_addr}/health"), "timeout":"2s","sampling":1
     }});
-    let Response::NodesImported { ids: cold_ids } = client
+    let Response::NodesImported { ids: cold_ids, .. } = client
         .request(Request::ImportNodes {
             payload: cold.to_string(),
         })
@@ -1218,7 +1295,7 @@ async fn real_xray_end_to_end() {
         })
         .await
         .expect("set error-only logging");
-    assert_eq!(reply, Response::Ok);
+    assert_eq!(reply, Response::Ok { warning: None });
     let mut previous_pid = pid2;
     for round in 1..=3u32 {
         let node = if round % 2 == 1 {
@@ -1539,10 +1616,6 @@ async fn remote_subscription_add_list_and_refresh() {
         fetched_at_ms > 1_700_000_000_000,
         "fetched_at_ms must be a real timestamp: {fetched_at_ms}"
     );
-    assert!(
-        remote.last_error.is_none(),
-        "successful fetch must clear errors: {remote:?}"
-    );
 
     // Fetched nodes must enter the catalog under their subscription for grouping in the UI.
     let nodes = list_nodes(&harness.client).await;
@@ -1571,7 +1644,7 @@ async fn remote_subscription_add_list_and_refresh() {
         .request(Request::RefreshSubscription { id: id.clone() })
         .await
         .expect("RefreshSubscription response");
-    assert_eq!(response, Response::Ok);
+    assert_eq!(response, Response::Ok { warning: None });
     assert_eq!(
         hits.load(Ordering::SeqCst),
         2,
@@ -1589,10 +1662,6 @@ async fn remote_subscription_add_list_and_refresh() {
     assert!(
         remote.fetched_at_ms.is_some(),
         "successful refresh must update fetched_at_ms: {remote:?}"
-    );
-    assert!(
-        remote.last_error.is_none(),
-        "successful refresh must clear the last error: {remote:?}"
     );
 
     // 3. File-backed subscriptions cannot be refreshed remotely.
@@ -1644,6 +1713,22 @@ async fn refresh_keeps_a_missing_selection_without_choosing_another_node() {
 }
 
 #[tokio::test]
+async fn partial_import_reports_skipped_profiles_on_the_request() {
+    let harness = ControlHarness::start("partial-import", None).await;
+    let payload = json!([profile("First", UUID_1, 443), null]).to_string();
+    let reply = harness
+        .client
+        .request(Request::ImportNodes { payload })
+        .await
+        .unwrap();
+    assert!(
+        matches!(reply, Response::NodesImported {ids, warning: Some(warning)}
+        if ids.len() == 1 && warning.contains("[2]"))
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
     let (origin, _) = subscription_responses(|index| {
         let first = profile("First", UUID_1, 443);
@@ -1658,7 +1743,19 @@ async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
     });
     let harness = ControlHarness::start("arrays", None).await;
     let client = &harness.client;
-    let id = add_subscription(client, &format!("http://{origin}/sub")).await;
+    let Response::SubscriptionAdded {
+        id,
+        warning: Some(warning),
+    } = client
+        .request(Request::AddSubscription {
+            url: format!("http://{origin}/sub"),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("missing skipped-profile warning")
+    };
+    assert!(warning.contains("[2]") && !warning.contains("secret"));
     let nodes = list_nodes(client).await;
     assert_eq!(nodes.len(), 2);
     let selected = nodes
@@ -1669,14 +1766,19 @@ async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
         .clone();
     client.request(select_node(&selected)).await.unwrap();
     let refresh = || Request::RefreshSubscription { id: id.clone() };
-    client.request(refresh()).await.unwrap();
+    let Response::Ok {
+        warning: Some(warning),
+    } = client.request(refresh()).await.unwrap()
+    else {
+        panic!("missing skipped-profile warning")
+    };
+    assert!(warning.contains("[3]") && !warning.contains("secret"));
     let refreshed = list_nodes(client).await;
     assert_eq!(refreshed.len(), 2);
     assert_eq!(refreshed[0].name, "Automatic");
     assert_eq!(refreshed[0].id, selected);
     let view = &list_subscriptions(client).await[0];
     assert_eq!(view.node_count, 2);
-    assert!(view.last_error.is_none());
     let Response::Logs { logs } = client
         .request(Request::TailLogs { lines: 20 })
         .await
@@ -1754,6 +1856,7 @@ async fn provider_metadata_follows_the_last_successful_subscription() {
     });
     let harness = ControlHarness::start("metadata", None).await;
     let id = add_subscription(&harness.client, &format!("http://{origin}/sub")).await;
+    let path = harness.dir.join("subscriptions.json");
     for (index, (notice, usage, title, failed)) in [
         (Some("Tonight"), Some(&initial), Some("North"), false),
         (Some("Tomorrow"), Some(&refreshed), Some("South"), false),
@@ -1766,6 +1869,8 @@ async fn provider_metadata_follows_the_last_successful_subscription() {
     .into_iter()
     .enumerate()
     {
+        let previous = std::fs::read(&path).unwrap();
+        let before = list_subscriptions(&harness.client).await;
         if index > 0 {
             let result = harness
                 .client
@@ -1779,11 +1884,20 @@ async fn provider_metadata_follows_the_last_successful_subscription() {
         assert_eq!(views[0].announcement.as_deref(), notice, "step {index}");
         assert_eq!(views[0].profile_title.as_deref(), title, "step {index}");
         assert_eq!(views[0].usage.as_ref(), usage, "step {index}");
-        assert_eq!(views[0].last_error.is_some(), failed);
         assert_eq!(views[0].node_count, 1);
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(harness.dir.join("subscriptions.json")).unwrap())
-                .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        if failed {
+            assert_eq!(
+                views, before,
+                "failed refresh changed subscription metadata"
+            );
+            assert!(
+                bytes == previous,
+                "failed refresh rewrote the cached subscription"
+            );
+        }
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(saved[0].get("last_error").is_none());
         assert_eq!(saved[0]["announcement"].as_str(), notice);
         assert_eq!(saved[0]["profile_title"].as_str(), title);
         assert_eq!(saved[0]["usage"], serde_json::json!(usage));
@@ -1840,6 +1954,60 @@ async fn remote_subscription_failure_never_leaks_the_url() {
         "failed fetch must not persist a subscription record"
     );
 
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_local_file_warns_without_logging_its_contents() {
+    let harness = ControlHarness::start("bad-local", Some("{test-secret")).await;
+    let Response::Logs { logs } = harness
+        .client
+        .request(Request::TailLogs { lines: 50 })
+        .await
+        .unwrap()
+    else {
+        panic!("expected logs")
+    };
+    assert!(logs.iter().any(
+        |line| line.level == LogLevel::Warn && line.message.contains("local subscription file")
+    ));
+    assert!(!logs.iter().any(|line| line.message.contains("test-secret")));
+    assert!(list_nodes(&harness.client).await.is_empty());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_subscription_errors_are_ignored_and_dropped_on_save() {
+    let dir = temp_dir("subs-legacy-error");
+    let path = dir.join("subscriptions.json");
+    let saved = json!([{
+        "id": "old", "url": "https://example.invalid/sub", "fetched_at_ms": 123,
+        "last_error": {"code": "io", "message": "stale failure"}
+    }]);
+    std::fs::write(&path, saved.to_string()).unwrap();
+    let harness = ControlHarness::start_in(dir).await;
+    let client = &harness.client;
+    let views = list_subscriptions(client).await;
+    assert_eq!(views[0].fetched_at_ms, Some(123));
+    let Response::Logs { logs } = client
+        .request(Request::TailLogs { lines: 50 })
+        .await
+        .unwrap()
+    else {
+        panic!("expected logs")
+    };
+    assert!(!logs
+        .iter()
+        .any(|line| line.message.contains("stale failure")));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved.to_string());
+
+    let (origin, _) = start_subscription_server("trojan://fake@node.example:443#Portal".into());
+    add_subscription(client, &format!("http://{origin}/sub")).await;
+    let records: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(records[0]["id"], "old");
+    assert_eq!(records[0]["fetched_at_ms"], 123);
+    assert!(records[0].get("last_error").is_none());
     harness.shutdown().await;
 }
 
@@ -1935,6 +2103,41 @@ async fn failed_startup_reads_protect_both_files_until_they_can_be_loaded() {
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(records.len(), count);
     }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn ambiguous_subscription_changes_preserve_the_selection_and_saved_file() {
+    let dir = temp_dir("duplicate-subs");
+    let path = dir.join("subscriptions.json");
+    let nodes = tp_subs::parse_links("trojan://fake@shared.example:443#Shared").unwrap();
+    let saved = json!([
+        {"id":"same","url":"http://127.0.0.1:1/old"},
+        {"id":"same","url":"http://127.0.0.1:1/new","nodes":nodes}
+    ])
+    .to_string();
+    std::fs::write(&path, &saved).unwrap();
+    let harness = ControlHarness::start_in(dir).await;
+    let client = &harness.client;
+    client.request(select_node(&nodes[0].id)).await.unwrap();
+    let id = SubscriptionId::new("same");
+    for request in [
+        Request::ShareLink {
+            target: PortalTarget::Subscription(id.clone()),
+        },
+        Request::RefreshSubscription { id: id.clone() },
+        Request::DeleteSubscription { id },
+    ] {
+        assert_eq!(
+            client.request(request).await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
+    assert!(
+        matches!(client.request(Request::GetSettings).await.unwrap(),
+        Response::Settings(settings) if settings.selected_node.as_ref() == Some(&nodes[0].id))
+    );
     harness.shutdown().await;
 }
 

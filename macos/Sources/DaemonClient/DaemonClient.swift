@@ -96,31 +96,27 @@ package struct DaemonClient: Sendable {
         publish: @escaping @Sendable (ProbeResult) async -> Void
     ) async throws {
         guard !ids.isEmpty else { return }
+        let command = DaemonRequest.probeNodes(ids)
         let (connection, _) = try await open { connection, capabilities in
             guard capabilities.contains(.probe) else {
                 throw DaemonProtocolError.unsupportedOperation
             }
-            guard case .subscribedToProbes = try await request(.subscribeProbes, on: connection),
-                case .accepted = try await request(.probeNodes(ids), on: connection)
+            guard case .accepted = try await request(command, on: connection)
             else { throw DaemonProtocolError.unexpectedFrame }
         }
 
-        // All requests share one queue. Other batches can make progress while ours waits.
-        // Bound the wait for each matching result in case the event stream dropped one.
         var pending = Set(ids)
-        var lastMatch = ContinuousClock.now
-        while !pending.isEmpty {
+        while true {
             try Task.checkCancellation()
-            let remaining = Duration.seconds(600) - lastMatch.duration(to: .now)
-            guard remaining > .zero else { throw DaemonProtocolError.timeout }
-            let event = try await withTimeout(min(idleTimeout, remaining)) {
-                try await readFrame(connection).subscriptionEvent()
+            let reply = try await withTimeout(idleTimeout) {
+                try await readFrame(connection).reply(to: command)
             }
-            guard case .probe(let result) = event, pending.remove(result.nodeID) != nil else {
-                continue
+            switch reply {
+            case .probe(let result) where pending.remove(result.nodeID) != nil:
+                await publish(result)
+            case .ok where pending.isEmpty: return
+            default: throw DaemonProtocolError.unexpectedFrame
             }
-            await publish(result)
-            lastMatch = .now
         }
     }
 
@@ -160,17 +156,27 @@ package struct DaemonClient: Sendable {
         return result
     }
 
+    @discardableResult
     @concurrent
-    package func submit(_ change: ConnectionChange) async throws {
-        _ = try await open { connection, _ in
+    package func submit(_ change: ConnectionChange, timeout: Duration = .seconds(30)) async throws
+        -> ConnectionSnapshot?
+    {
+        let command = DaemonRequest.change(change)
+        let (connection, _) = try await open { connection, _ in
             try Task.checkCancellation()
-            let reply = try await request(.change(change), on: connection)
+            let reply = try await request(command, on: connection)
             switch (change, reply) {
             case (.save, .ok), (.switchTo, .accepted), (.connect, .accepted),
                 (.disconnect, .accepted):
                 break
             default: throw DaemonProtocolError.unexpectedFrame
             }
+        }
+        if case .save = change { return nil }
+        return try await withTimeout(timeout) {
+            guard case .status(let snapshot) = try await readFrame(connection).reply(to: command)
+            else { throw DaemonProtocolError.unexpectedFrame }
+            return snapshot
         }
     }
 

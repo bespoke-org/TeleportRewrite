@@ -40,6 +40,9 @@ tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "process"
 uuid = { version = "1", default-features = false, features = ["v4"] }
 base64 = "0.22"
 url = "2.5.9"
+unicode-width = "0.2.2"
+chrono = { version = "0.4.45", default-features = false, features = ["alloc"] }
+terminal_size = "0.4.4"
 percent-encoding = "2"
 serde_yaml = "0.9"
 h2 = "0.4"
@@ -47,6 +50,7 @@ http = "1"
 bytes = "1"
 prost = "0.14"
 clap = { version = "4", features = ["derive"] }
+clap_complete = { version = "=4.6.12", features = ["unstable-dynamic"] }
 which = "8.0.7"
 # Send SIGTERM to the Xray child. Tokio's Child only offers SIGKILL.
 # libc is already a transitive dependency of Tokio.

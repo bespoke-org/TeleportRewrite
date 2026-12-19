@@ -12,10 +12,10 @@ use tp_contract::model::{timestamp_ms, LogLevel, NodeId, NoticeSeverity, Subscri
 use tp_contract::protocol::PortalTarget;
 use tp_subs::ParsedNode;
 
-pub(super) async fn load(config: &DaemonConfig) -> Catalog {
+pub(super) async fn load(config: &DaemonConfig) -> (Catalog, Option<&'static str>) {
     let mut catalog = Catalog::default();
     let mut subscriptions = load_at_startup(&config.subscriptions_path()).await;
-    load_subscription(config, &mut subscriptions).await;
+    let warning = load_subscription(config, &mut subscriptions).await;
     for record in subscriptions {
         catalog.add_subscription(record);
     }
@@ -23,7 +23,7 @@ pub(super) async fn load(config: &DaemonConfig) -> Catalog {
     if !manual.is_empty() {
         catalog.set_manual(manual);
     }
-    catalog
+    (catalog, warning)
 }
 
 // Keep other sources usable. Before adding to an empty list we retry the read under its lock.
@@ -35,7 +35,7 @@ async fn load_at_startup<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> 
 }
 
 impl Shared {
-    async fn report_skipped_profiles(&self, warning: Option<String>) {
+    async fn report_skipped_profiles(&self, warning: Option<&str>) {
         if let Some(message) = warning {
             self.emit_notice(NoticeSeverity::Warning, ErrorCode::Unsupported, message)
                 .await;
@@ -60,10 +60,10 @@ impl Shared {
                 .and_then(|node| node.original_link.clone())
                 .ok_or_else(|| not_found("No saved link for this standalone portal")),
             PortalTarget::Subscription(id) => {
-                let record = catalog
-                    .subscription(&id)
-                    .filter(|record| record.id != "local")
-                    .ok_or_else(|| not_found("Remote subscription not found"))?;
+                if id.as_str() == "local" {
+                    return Err(not_found("Remote subscription not found"));
+                }
+                let record = &catalog.subscriptions()[catalog.unique_index(&id)?];
                 subs::validate_url(&record.url)
             }
         }
@@ -73,7 +73,10 @@ impl Shared {
     /// entries.
     /// Manual import runs offline. Remote fetching uses add_subscription. Surface parse and I/O
     /// errors rather than treating failures as empty imports.
-    pub(super) async fn import_nodes(&self, payload: String) -> Result<Vec<NodeId>, ErrorBody> {
+    pub(super) async fn import_nodes(
+        &self,
+        payload: String,
+    ) -> Result<(Vec<NodeId>, Option<String>), ErrorBody> {
         let parsed = tp_subs::parse(&payload)?;
         let mut catalog = self.catalog.lock().await;
         let existing = match catalog.manual() {
@@ -84,7 +87,8 @@ impl Shared {
         // Base64url IDs need two quotes and a comma each. Reserve 128 bytes for the
         // response envelope so an oversized reply cannot fail after the file is saved.
         let id_bytes: usize = ids.iter().map(|id| id.as_str().len() + 3).sum();
-        if id_bytes + 128 > tp_contract::MAX_FRAME_BYTES as usize {
+        let warning_bytes = parsed.warning.as_ref().map_or(0, |w| w.len() + 16);
+        if id_bytes + warning_bytes + 128 > tp_contract::MAX_FRAME_BYTES as usize {
             return Err(bad_request(
                 "Import too large. Paste fewer links at a time.",
             ));
@@ -92,7 +96,8 @@ impl Shared {
         let total = merged.len();
         self.save_manual_nodes(&mut catalog, merged)?;
         drop(catalog);
-        self.report_skipped_profiles(parsed.warning).await;
+        self.report_skipped_profiles(parsed.warning.as_deref())
+            .await;
         self.log_daemon(
             LogLevel::Info,
             format!(
@@ -101,7 +106,7 @@ impl Shared {
             ),
         )
         .await;
-        Ok(ids)
+        Ok((ids, parsed.warning))
     }
 
     fn save_manual_nodes(
@@ -134,9 +139,10 @@ impl Shared {
                         "File subscriptions are managed outside Teleport",
                     ));
                 }
+                let index = catalog.unique_index(id)?;
                 self.clear_selection_if_last_source(&catalog, &target)
                     .await?;
-                catalog.remove_subscription(id, &self.config.subscriptions_path())?;
+                catalog.remove_subscription(index, &self.config.subscriptions_path())?;
             }
         }
         Ok(())
@@ -156,7 +162,6 @@ impl Shared {
                 return false;
             };
             entries.next().is_none() && &PortalTarget::for_node(id, source) == target
-                && !matches!(target, PortalTarget::Subscription(sub) if catalog.fallback_contains(sub, id))
         });
         if should_clear {
             let mut next = settings.clone();
@@ -172,7 +177,7 @@ impl Shared {
     pub(super) async fn add_subscription(
         &self,
         raw_url: String,
-    ) -> Result<SubscriptionId, ErrorBody> {
+    ) -> Result<(SubscriptionId, Option<String>), ErrorBody> {
         let url = subs::validate_url(&raw_url)?;
         let mut parsed = subs::fetch(&url).await?;
         let node_count = parsed.nodes.len();
@@ -195,7 +200,7 @@ impl Shared {
                 catalog.add_subscription(record);
             }
         }
-        self.report_skipped_profiles(warning).await;
+        self.report_skipped_profiles(warning.as_deref()).await;
         self.log_daemon(
             LogLevel::Info,
             // Log only the host because subscription URLs can contain access tokens.
@@ -205,12 +210,14 @@ impl Shared {
             ),
         )
         .await;
-        Ok(id)
+        Ok((id, warning))
     }
 
     /// Fetch a subscription again and replace its nodes.
-    /// Persist last_error for later inspection and report the failure to the caller immediately.
-    pub(super) async fn refresh_subscription(&self, id: SubscriptionId) -> Result<(), ErrorBody> {
+    pub(super) async fn refresh_subscription(
+        &self,
+        id: SubscriptionId,
+    ) -> Result<Option<String>, ErrorBody> {
         if id.as_str() == "local" {
             return Err(bad_request(
                 "Local file subscriptions reload from --subscription-file at startup and cannot be refreshed remotely",
@@ -218,22 +225,20 @@ impl Shared {
         }
         // Release the lock after obtaining the URL. A fetch can take 20 seconds and must not block
         // ListSubscriptions.
-        let url = self
-            .catalog
-            .lock()
-            .await
-            .subscription(&id)
-            .ok_or_else(|| not_found(format!("Subscription {id} does not exist")))?
-            .url
-            .clone();
-        let result = subs::fetch(&url).await;
+        let url = {
+            let catalog = self.catalog.lock().await;
+            catalog.subscriptions()[catalog.unique_index(&id)?]
+                .url
+                .clone()
+        };
+        let parsed = subs::fetch(&url).await?;
         let (node_count, warning) = self.catalog.lock().await.refresh(
             &id,
             &url,
-            result,
+            parsed,
             &self.config.subscriptions_path(),
         )?;
-        self.report_skipped_profiles(warning).await;
+        self.report_skipped_profiles(warning.as_deref()).await;
         self.log_daemon(
             LogLevel::Info,
             format!(
@@ -242,14 +247,17 @@ impl Shared {
             ),
         )
         .await;
-        Ok(())
+        Ok(warning)
     }
 }
 
 /// Read the local subscription file into the catalog.
 /// On startup replace the previous local record with the current file, respecting edits and
-/// deletion. Parse failures allow startup to proceed but appear in last_error and in the log.
-async fn load_subscription(config: &DaemonConfig, subscriptions: &mut Vec<SubscriptionRecord>) {
+/// deletion. A malformed local file must not block startup or replace other subscriptions.
+async fn load_subscription(
+    config: &DaemonConfig,
+    subscriptions: &mut Vec<SubscriptionRecord>,
+) -> Option<&'static str> {
     subscriptions.retain(|record| record.id != "local");
     let path = &config.subscription_file;
     let mut record = SubscriptionRecord {
@@ -257,30 +265,26 @@ async fn load_subscription(config: &DaemonConfig, subscriptions: &mut Vec<Subscr
         url: path.display().to_string(),
         ..Default::default()
     };
-    match tokio::fs::read(path).await {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-        Err(err) => {
-            record.last_error = Some(ErrorBody::new(
-                ErrorCode::Io,
-                format!("Could not read subscription file: {err}"),
-            ))
-        }
-        Ok(body) => {
-            record.fetched_at_ms = file_mtime_ms(path);
-            match tp_subs::parse(&body) {
-                Ok(parsed) => {
-                    if let Some(message) = parsed.warning {
-                        tracing::warn!("{message}");
-                    }
-                    record.announcement = parsed.announcement;
-                    record.usage = parsed.usage;
-                    record.nodes = parsed.nodes;
+    // Keep file contents, parser diagnostics and paths out of the shared log.
+    let warning = match tokio::fs::read(path).await {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => Some("Could not read the local subscription file. Check its permissions."),
+        Ok(body) => match tp_subs::parse(&body) {
+            Ok(parsed) => {
+                record.fetched_at_ms = file_mtime_ms(path);
+                if let Some(message) = parsed.warning {
+                    tracing::warn!("{message}");
                 }
-                Err(error) => record.last_error = Some(error),
+                record.announcement = parsed.announcement;
+                record.usage = parsed.usage;
+                record.nodes = parsed.nodes;
+                None
             }
-        }
-    }
+            Err(_) => Some("Could not parse the local subscription file. Check its format."),
+        },
+    };
     subscriptions.push(record);
+    warning
 }
 
 fn file_mtime_ms(path: &Path) -> Option<u64> {
