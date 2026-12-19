@@ -241,7 +241,10 @@ fn ipv6_conflict<'a>(table: &'a str, tunnel: &str) -> Option<&'a str> {
         // routes can also use link# gateways, so a missing G flag alone is insufficient.
         let connected =
             gateway.starts_with("link#") && flags.contains('C') && !flags.contains(['G', 'S']);
-        if interface == tunnel || interface == "lo0" || flags.contains(['I', 'L']) || connected {
+        // A static on-link host route can carry both L and S (UHLS) and outrank the tunnel.
+        let neighbor = flags.contains('L') && !flags.contains('S');
+        if interface == tunnel || interface == "lo0" || flags.contains('I') || neighbor || connected
+        {
             return None;
         }
         let (IpAddr::V6(net), prefix) = parse_netstat_destination(dest)? else {
@@ -790,6 +793,8 @@ destination: default
 ::/1 utun4 USc utun4
 2001:db8:1::/64 link#6 UC en0
 2001:db8:1::2 00:11:22:33:44:55 UHLWI en0
+2001:db8:1::3 link#6 UHLW en0
+2001:db8::4 link#6 UHLSI en0
 2001:db8::1 ::1 UHL lo0
 2000::/3 fe80::1%en0 UGSI en0
 fd00::/8 fe80::1%en0 UGS en0
@@ -800,6 +805,7 @@ ff00::/8 link#5 UmCI utun5";
             "2000::/3 fe80::1%en0 UGS en0",
             "::/2 fe80::1%en0 UGS en0",
             "2001:db8::42 fe80::1%en0 UGHS en0",
+            "2001:db8::42 link#6 UHLS en0",
             "2001:db8::/32 link#5 USc utun5",
             "2000::/3 link#8 USc ppp0",
             "2000::/3 link#8 U ipsec0",
