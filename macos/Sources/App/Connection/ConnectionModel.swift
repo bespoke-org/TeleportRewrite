@@ -128,7 +128,11 @@ final class ConnectionModel {
             if snapshot.stage != .disconnected { cancelLaunchConnection() }
             // A refresh can repeat the previous attempt's failure. Only changes are new
             // events, but even an unchanged snapshot can answer a pending status check.
-            if update != previous { handleStateChange(snapshot, previousStage: previous.stage) }
+            if update != previous
+                || (snapshot.lastError?.isConnectionInterrupted == true && pendingChange != nil)
+            {
+                handleStateChange(snapshot, previousStage: previous.stage)
+            }
             reconcile(from: previous.stage)
         case .unavailable where update != previous:
             // The observation socket reconnects independently of command delivery.
@@ -155,6 +159,12 @@ final class ConnectionModel {
                 finishChange(error: .text("The connection changed while waiting for permission."))
             }
             return
+        }
+        // The command socket owns the outcome until its reply is lost or times out.
+        switch command {
+        case .submitting(.save): break
+        case .submitting: return
+        default: break
         }
         let failure = snapshot.stage == .disconnected ? snapshot.lastError : nil
         if failure?.isConnectionInterrupted == true {
@@ -235,7 +245,7 @@ final class ConnectionModel {
         } else {
             command = .submitting(change)
         }
-        changeRequest = Task { [weak self, services] in
+        changeRequest = Task { [weak self, services, confirmationTimeout] in
             do {
                 try Task.checkCancellation()
                 if case .preparingHelper(let target) = self?.command {
@@ -258,9 +268,21 @@ final class ConnectionModel {
                     }
                     command = .submitting(change)
                 }
-                try await client.submit(change)
-                guard !Task.isCancelled else { return }
-                self?.accepted(change)
+                let result = try await client.submit(change, timeout: confirmationTimeout)
+                guard !Task.isCancelled, let self else { return }
+                if case .save(let target) = change {
+                    destinations.saved(target)
+                } else if let result, change.isConfirmed(by: .reported(result)) {
+                    // An observer can already have a newer state. Never overwrite it with
+                    // a command snapshot, even when the snapshot confirms this change.
+                    if !change.isConfirmed(by: status) { return recheck(.checking(change)) }
+                } else if let result, result.stage == .connected, !result.isVPNConnected {
+                    return finishChange(
+                        error: .text("Disconnect this session and reconnect to start the VPN."))
+                } else {
+                    return finishChange(error: .unconfirmed(change))
+                }
+                finishChange()
             } catch {
                 guard !Task.isCancelled else { return }
                 if let original {
@@ -276,26 +298,18 @@ final class ConnectionModel {
         if let failure = error as? DaemonFailure {
             let message = ConnectionMessage.failure(
                 for: change, failure, managedHelper: services.hasManagedHelper)
-            finishChange(error: change.isConfirmed(by: status) ? nil : message)
+            finishChange(error: message)
         } else if case .save = change {
             // Only settings can confirm a save.
             finishChange(error: .unconfirmed(change))
+        } else if case DaemonProtocolError.timeout = error {
+            recheck(.timedOut(change))
+            return
         } else {
             recheck(.checking(change))
             return
         }
         destinations.refresh()
-    }
-
-    private func accepted(_ change: ConnectionChange) {
-        if case .save(let target) = change {
-            destinations.saved(target)
-            finishChange()
-        } else {
-            // The observation socket may already have delivered the result.
-            waitForConfirmation(change)
-            reconcile(from: nil)
-        }
     }
 
     private func waitForConfirmation(_ change: ConnectionChange, message: ConnectionMessage? = nil)

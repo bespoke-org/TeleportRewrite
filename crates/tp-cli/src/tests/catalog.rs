@@ -222,7 +222,7 @@ async fn saving_a_portal_resolves_before_patching_and_never_switches() {
 }
 
 #[tokio::test]
-async fn probe_subscribes_only_to_results_before_submission() {
+async fn probe_uses_the_private_result_even_when_the_same_portal_is_being_checked() {
     use tp_contract::protocol::{Frame, Outcome};
 
     let fixture = TestDaemon::new("burst").await;
@@ -237,7 +237,6 @@ async fn probe_subscribes_only_to_results_before_submission() {
     ]);
     let daemon = async {
         let mut conn = fixture.handshake(vec![Capability::Probe]).await;
-        subscribe(&mut conn, &[Topic::Probe]).await;
         reply_nodes(&mut conn, vec![portal("target", "Berlin")]).await;
         let Frame::Request {
             id,
@@ -247,14 +246,16 @@ async fn probe_subscribes_only_to_results_before_submission() {
             panic!("expected probe")
         };
         assert_eq!(node_ids, [NodeId::new("target")]);
-        // An immediate result may arrive before the acceptance reply.
-        let result = ProbeResult::measured(node_ids[0].clone(), 42, 1);
+        let result = ProbeResult::measured(node_ids[0].clone(), 91, 1);
+        let sample = ProbeResult::measured(node_ids[0].clone(), 12, 2);
         conn.send(Frame::event(1, Event::Probe { result }))
             .await
             .unwrap();
-        conn.send(Frame::response(id, Outcome::ok(Response::Accepted)))
-            .await
-            .unwrap();
+        for response in [Response::Accepted, Response::Probe { sample }, Response::Ok] {
+            conn.send(Frame::response(id, Outcome::ok(response)))
+                .await
+                .unwrap();
+        }
     };
     let (result, ()) = tokio::join!(execute(cli), daemon);
     result.unwrap();

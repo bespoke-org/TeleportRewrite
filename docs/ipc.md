@@ -11,22 +11,22 @@ For a standalone daemon, pass `--socket` before or after the command. The CLI on
 Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-endian payload length. The maximum payload is 1 MiB. The first request on every connection must be a hello.
 
 ```json
-{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":8}}
+{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":9}}
 ```
 
-1. Match each response to its request ID. A protocol version mismatch ends the connection. The hello response advertises capabilities. Clients should offer only supported operations.
-2. Subscribe to `state` and `notice` before requesting `status`. The initial snapshot supersedes earlier state frames. Event sequence numbers start at 1 per connection. A gap means the client should report missing events and refresh its snapshot.
+1. Match each response to its request ID on the same socket. Keep each ID unique until its terminal reply. A protocol version mismatch ends the connection. The hello response advertises capabilities. Clients should offer only supported operations.
+2. To observe live changes, subscribe to `state` and `notice` before requesting `status`. The initial snapshot supersedes earlier state frames. Event sequence numbers start at 1 per connection. A gap means the client should report missing events and refresh its snapshot.
 3. Read `list_nodes` and `get_settings` for the picker. Use node IDs because display names can repeat. For remote subscriptions, the picker also reads `list_subscriptions` and uses the provider title or hostname unless the user chose a name. Subscription URLs can contain credentials. A successful `patch_settings` confirms a saved selection immediately.
-4. For `connect`, `switch_node` and `disconnect`, an `accepted` reply starts the wait for completion. Swift sends commands on separate connections, so the matching state can arrive first. Confirm the desired node and TUN mode for connect and switch.
+4. For `connect`, `switch_node` and `disconnect`, an `accepted` reply starts the wait for completion. The daemon sends a final `status` response or an error on that request ID. An initial error rejects the request immediately. For VPN connections, verify `connected`, the target ID and `tun` mode. A switch during recovery confirms the saved target with `waiting_for_network` or `reconnecting`. The CLI reports this with a nonzero exit code because the VPN is still unavailable.
 5. After losing the observation socket, reconnect, subscribe and fetch a fresh snapshot. Never replay a command merely because its reply was lost.
 
-For local diagnostics only, add `"diagnostics":true` to the hello request. Supporting daemons include a `diagnostics` object with `portal_count`, `xray_available` and `helper_available`. The daemon checks its configured executable without launching it. On the managed macOS socket it requests helper status with a two-second timeout. Standalone daemons skip the helper and send `null`. Ordinary handshakes perform neither check.
+For local diagnostics only, add `"diagnostics":true` to the hello request. The daemon includes a `diagnostics` object with `portal_count`, `xray_available` and `helper_available`. The daemon checks its configured executable without launching it. On the managed macOS socket it requests helper status with a two-second timeout. Standalone daemons skip the helper and send `null`. Ordinary handshakes perform neither check.
 
-The CLI subscribes to `state` and `notice` for connection changes, to `probe` for `tp portal test`, and to all topics for `tp daemon events`. Other commands skip subscription. Every Rust client reserves room for a recovered snapshot plus the daemon’s full backlog because subscriptions can change after the handshake.
+Only `tp daemon events` subscribes to broadcasts in the CLI. The menu observes state and notices on a separate connection. A delayed notice, a concurrent change or a scheduled probe cannot complete another request. Every Rust client reserves room for a recovered snapshot plus the daemon’s full backlog because subscriptions can change after the handshake.
 
 The daemon assigns sequence numbers after filtering events for each client. Overflow in the shared buffer therefore leaves no sequence gap. If a subscriber to `state` missed the latest connection state, the daemon sends that snapshot before the retained events. All retained events keep their original order. Earlier lost transitions, logs, notices and probe results cannot be replayed.
 
-During a manual switch the daemon reports `disconnecting` on the old node, then `connecting` on the replacement. It publishes `disconnected` after cancellation or failure once cleanup finishes. Events can already be queued when a command is accepted. Check a fresh `status` before treating an unexpected clean disconnect as an interrupted switch.
+During a manual switch the daemon reports `disconnecting` on the old node, then `connecting` on the replacement. It publishes `disconnected` after cancellation or failure once cleanup finishes. The disconnect reply also waits for cleanup. Disconnecting during a switch ends the switch request with a conflict. Losing the command socket leaves the outcome unknown. Check `status` before deciding whether to try again.
 
 Notices are broadcasts and omit the originating request ID. The Swift client checks the capabilities required for portal changes. It does not check sequence gaps. The [Rust client](../crates/tp-ipc/src/lib.rs) checks event sequences.
 
@@ -36,7 +36,7 @@ A `datapath_unavailable` error with `detail.reason` set to `xray_unavailable` me
 
 With `probe_cache`, send `{"op":"cached_probes","node_ids":["n1"]}` for up to 256 IDs per request while loading the picker. This returns measurements without changing the queue or contacting portals. Separate replies keep the catalog within the frame size limit.
 
-The macOS menu reads a snapshot when the panel opens. To request a measurement explicitly, as `tp portal test` does, subscribe to `probe` events and use `probe_nodes` with the `probe` capability. Events are shared and arrive in completion order. Match them by node ID.
+The macOS menu reads a snapshot when the panel opens. With the `probe` capability, send `probe_nodes` to start a manual check. After `accepted`, expect one reply like `{"result":"probe","sample":{"node_id":"n1","ttfb_ms":12,"at_ms":123}}` per requested ID in completion order, followed by `{"result":"ok"}`. Each reply uses the original request ID. Individual measurement failures appear in `sample.error`. Observers still receive `probe` events from both scheduled and manual checks. Closing the requesting socket cancels outstanding manual probes. Connection changes continue independently of the caller.
 
 Every portal follows the same 24-hour interval, including failed probes. The background scheduler takes up to eight due portals per minute. It skips missed ticks after sleep. Opening or scrolling the picker leaves the schedule unchanged. Only an explicit probe can repeat a fresh measurement.
 

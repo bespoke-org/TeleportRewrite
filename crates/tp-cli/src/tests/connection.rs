@@ -1,6 +1,6 @@
 use super::*;
 use tp_contract::model::{ConnectionView, RunMode, Stage};
-use tp_contract::protocol::Event;
+use tp_contract::protocol::{Event, Frame, Outcome};
 
 fn intent(action: &str, node_id: NodeId) -> Request {
     match action {
@@ -16,7 +16,6 @@ fn intent(action: &str, node_id: NodeId) -> Request {
 #[tokio::test]
 async fn connect_and_switch_resolve_before_sending_an_intent() {
     use tp_contract::model::SettingsView;
-    use tp_contract::protocol::Frame;
     let fixture = TestDaemon::new("target").await;
     let nodes = vec![
         portal("a", "Berlin"),
@@ -35,7 +34,6 @@ async fn connect_and_switch_resolve_before_sending_an_intent() {
         let cli = fixture.cli(args);
         let daemon = async {
             let mut conn = fixture.handshake(vec![Capability::TunMode]).await;
-            subscribe(&mut conn, &[Topic::State, Topic::Notice]).await;
             if args.len() == 1 {
                 let settings = SettingsView {
                     selected_node: expected.map(NodeId::new),
@@ -55,14 +53,14 @@ async fn connect_and_switch_resolve_before_sending_an_intent() {
                 return;
             };
             let request = intent(args[0], NodeId::new(id));
-            reply(&mut conn, request, Response::Accepted).await;
+            let rid = reply(&mut conn, request, Response::Accepted).await;
             let view = ConnectionView {
                 stage: Stage::Connected,
                 node_id: Some(NodeId::new(id)),
                 mode: Some(RunMode::Tun),
                 ..Default::default()
             };
-            conn.send(Frame::event(1, Event::State { view }))
+            conn.send(Frame::response(rid, Outcome::ok(Response::Status(view))))
                 .await
                 .unwrap();
             if args.len() == 1 || args[1] == "--id" {
@@ -86,70 +84,68 @@ async fn connect_and_switch_resolve_before_sending_an_intent() {
 }
 
 #[tokio::test]
-async fn clean_disconnect_requires_an_active_attempt_and_a_fresh_status() {
-    use tp_contract::protocol::Frame;
-
-    let fixture = TestDaemon::new("switch").await;
-    for (action, outcome) in [
-        ("switch", None),
-        ("switch", Some(RunMode::Tun)),
-        ("switch", Some(RunMode::Proxy)),
-        ("connect", None),
-        ("connect", Some(RunMode::Tun)),
-        ("connect", Some(RunMode::Proxy)),
+async fn only_the_request_outcome_can_confirm_a_vpn_connection() {
+    use tp_contract::model::{Notice, NoticeSeverity};
+    let fixture = TestDaemon::new("change").await;
+    for (stage, mode, error) in [
+        (Stage::Connected, RunMode::Tun, None),
+        (Stage::Connected, RunMode::Proxy, Some(ErrorCode::Conflict)),
+        (
+            Stage::WaitingForNetwork,
+            RunMode::Tun,
+            Some(ErrorCode::Conflict),
+        ),
+        (
+            Stage::Disconnected,
+            RunMode::Tun,
+            Some(ErrorCode::CoreExitedEarly),
+        ),
     ] {
-        let cancelled = outcome.is_none();
+        let action = if stage == Stage::WaitingForNetwork {
+            "switch"
+        } else {
+            "connect"
+        };
         let cli = fixture.cli(&["--json", action, "--id", "b", "--timeout-ms", "1000"]);
         let daemon = async {
             let mut conn = fixture.handshake(vec![Capability::TunMode]).await;
-            subscribe(&mut conn, &[Topic::State, Topic::Notice]).await;
             let node_id = NodeId::new("b");
-            let request = intent(action, node_id.clone());
-            reply(&mut conn, request, Response::Accepted).await;
-            let idle = ConnectionView::default();
-            let starting = ConnectionView {
-                stage: Stage::Connecting,
-                node_id: Some(node_id),
-                mode: Some(RunMode::Tun),
-                ..Default::default()
+            let rid = reply(
+                &mut conn,
+                intent(action, node_id.clone()),
+                Response::Accepted,
+            )
+            .await;
+            let notice = Notice {
+                severity: NoticeSeverity::Error,
+                code: ErrorCode::Io,
+                message: "previous attempt".into(),
+                at_ms: 1,
             };
-            let connected = ConnectionView {
-                stage: Stage::Connected,
-                mode: outcome,
-                ..starting.clone()
+            conn.send(Frame::event(1, Event::Notice { notice }))
+                .await
+                .unwrap();
+            conn.send(Frame::event(
+                2,
+                Event::State {
+                    view: ConnectionView::default(),
+                },
+            ))
+            .await
+            .unwrap();
+            let outcome = if stage == Stage::Disconnected {
+                Outcome::error(ErrorBody::new(ErrorCode::CoreExitedEarly, "Startup failed"))
+            } else {
+                Outcome::ok(Response::Status(ConnectionView {
+                    stage,
+                    mode: Some(mode),
+                    node_id: Some(node_id),
+                    ..Default::default()
+                }))
             };
-            let views = match (action, cancelled) {
-                ("connect", false) => vec![idle.clone(), starting.clone(), connected.clone()],
-                ("connect", true) => vec![idle.clone(), starting.clone(), idle.clone()],
-                _ => vec![idle.clone()],
-            };
-            for (index, view) in views.into_iter().enumerate() {
-                conn.send(Frame::event(index as u64 + 1, Event::State { view }))
-                    .await
-                    .unwrap();
-            }
-            if action == "connect" && !cancelled {
-                // Ignore the old idle event before startup, even if a status would still be idle.
-                assert!(conn.next_frame().await.is_err());
-                return;
-            }
-            let current = match outcome {
-                None => idle,
-                Some(RunMode::Tun) => starting,
-                Some(RunMode::Proxy) => connected.clone(),
-            };
-            reply(&mut conn, Request::Status, Response::Status(current)).await;
-            if outcome == Some(RunMode::Tun) {
-                conn.send(Frame::event(2, Event::State { view: connected }))
-                    .await
-                    .unwrap();
-            }
+            conn.send(Frame::response(rid, outcome)).await.unwrap();
         };
         let (result, ()) = tokio::join!(execute(cli), daemon);
-        if outcome != Some(RunMode::Tun) {
-            assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
-        } else {
-            result.unwrap();
-        }
+        assert_eq!(result.err().map(|e| e.code), error);
     }
 }

@@ -1,7 +1,7 @@
 //! Local AF_UNIX client and server using length-prefixed JSON frames.
 //! Frames start with a big-endian
 //! u32 payload length bounded by MAX_FRAME_BYTES. Reject oversized frames instead of fragmenting
-//! them. The transport waits for actual I/O, dispatches responses via oneshot channels and
+//! them. The transport waits for actual I/O, dispatches responses by request ID and
 //! broadcasts events.
 
 use std::collections::HashMap;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, oneshot, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 
 use tp_contract::error::{bad_request, internal, ErrorBody, ErrorCode};
 use tp_contract::model::{Capability, DaemonHello, Notice, NoticeSeverity, Topic, ALL_TOPICS};
@@ -257,10 +257,21 @@ pub struct Client {
     reader_task: tokio::task::JoinHandle<()>,
 }
 
+type Reply = Result<Response, ErrorBody>;
+
+/// Private replies for a single command, independent of observer subscriptions.
+pub struct Replies(mpsc::Receiver<Reply>);
+
+impl Replies {
+    pub async fn next_reply(&mut self) -> Reply {
+        self.0.recv().await.unwrap_or_else(|| Err(closed_error()))
+    }
+}
+
 struct ClientInner {
     hello: DaemonHello,
     next_request_id: AtomicU64,
-    pending: Mutex<HashMap<RequestId, oneshot::Sender<Result<Response, ErrorBody>>>>,
+    pending: Mutex<HashMap<RequestId, mpsc::Sender<Reply>>>,
     /// None means the connection closed. Further requests immediately return Io.
     writer: Mutex<Option<OwnedWriteHalf>>,
 }
@@ -362,11 +373,28 @@ impl Client {
         })
     }
 
-    /// Send a request and wait for its response. Requests may run concurrently because the client
-    /// matches IDs. Events arrive independently via Client::events.
-    pub async fn request(&self, request: Request) -> Result<Response, ErrorBody> {
+    /// Wait for the first reply only. For commands this is the acceptance decision.
+    pub async fn request(&self, request: Request) -> Reply {
+        self.replies(request).await?.next_reply().await
+    }
+
+    /// Keep the reply stream until the command finishes, even if it finishes before we wake.
+    pub async fn submit(&self, request: Request) -> Result<Replies, ErrorBody> {
+        let mut replies = self.replies(request).await?;
+        match replies.next_reply().await? {
+            Response::Accepted => Ok(replies),
+            _ => Err(internal("Expected command acceptance")),
+        }
+    }
+
+    async fn replies(&self, request: Request) -> Result<Replies, ErrorBody> {
         let id = self.inner.next_request_id.fetch_add(1, Ordering::Relaxed);
-        let (sender, receiver) = oneshot::channel();
+        // Space for acceptance, at most one result per requested ID and a terminal reply.
+        let capacity = match &request {
+            Request::ProbeNodes { node_ids } => node_ids.len() + 2,
+            _ => 2,
+        };
+        let (sender, receiver) = mpsc::channel(capacity);
         self.inner.pending.lock().await.insert(id, sender);
 
         let written = {
@@ -381,11 +409,7 @@ impl Client {
             return Err(error);
         }
 
-        // The reader resolves every outstanding request with Io when the connection closes.
-        match receiver.await {
-            Ok(result) => result,
-            Err(_) => Err(closed_error()),
-        }
+        Ok(Replies(receiver))
     }
 
     /// Stream subscribed events. Broadcast consumers can lag independently.
@@ -435,19 +459,30 @@ impl ClientInner {
             guard.drain().map(|(_, sender)| sender).collect()
         };
         for sender in waiters {
-            let _ = sender.send(Err(error.clone()));
+            let _ = sender.try_send(Err(error.clone()));
         }
     }
 
     async fn settle(&self, id: RequestId, outcome: Outcome) {
-        let waiter = self.pending.lock().await.remove(&id);
+        let waiter = {
+            let mut pending = self.pending.lock().await;
+            match &outcome {
+                Outcome::Ok {
+                    response: Response::Accepted | Response::Probe { .. },
+                } => pending.get(&id).cloned(),
+                _ => pending.remove(&id),
+            }
+        };
         let result = match outcome {
             Outcome::Ok { response } => Ok(response),
             Outcome::Error { error } => Err(error),
         };
         match waiter {
             Some(sender) => {
-                let _ = sender.send(result);
+                if let Err(mpsc::error::TrySendError::Full(_)) = sender.try_send(result) {
+                    self.fail_pending(internal("Too many replies for request"))
+                        .await;
+                }
             }
             None => {
                 // An unmatched response ID invalidates the connection's request mapping. Fail all

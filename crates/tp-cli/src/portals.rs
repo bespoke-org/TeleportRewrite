@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use tp_contract::error::{bad_request, conflict, not_found, ErrorBody};
 use tp_contract::model::{
     timestamp_ms, Capability, ConnectionView, NodeId, NodeSource, NodeView, ProbeResult, Stage,
-    SubscriptionView, Topic,
+    SubscriptionView,
 };
 use tp_contract::protocol::{Request, Response};
 use tp_ipc::Client;
@@ -82,7 +82,7 @@ pub(super) async fn run(opts: &Options, command: PortalCommand) -> Result<(), Er
                     "Specify at least one portal. Run `tp portal list` to see available portals.",
                 ));
             }
-            client = opts.open(Some(Capability::Probe), &[Topic::Probe]).await?;
+            client = opts.open(Some(Capability::Probe), &[]).await?;
             probe::run(&client, opts, portals, ids).await?;
         }
         PortalCommand::Delete { id } => {

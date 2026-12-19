@@ -1,16 +1,14 @@
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::broadcast;
 use tp_contract::error::{conflict, internal, ErrorBody, ErrorCode};
 use tp_contract::model::{
-    timestamp_ms, Capability, ConnectionView, NodeId, NodeView, NoticeSeverity, RunMode, Stage,
-    Topic,
+    timestamp_ms, Capability, ConnectionView, NodeId, NodeView, RunMode, Stage,
 };
-use tp_contract::protocol::{Event, Request};
+use tp_contract::protocol::{Request, Response};
 use tp_ipc::Client;
 
 use crate::{
-    ipc::{status, submit},
+    ipc::{status, unexpected},
     output, portals, print_json, settings, Options, LABEL_TIMEOUT,
 };
 
@@ -68,9 +66,7 @@ pub(super) async fn start(
     portal: Option<String>,
     id: Option<String>,
 ) -> Result<(), ErrorBody> {
-    let client = opts
-        .open(Some(Capability::TunMode), &[Topic::State, Topic::Notice])
-        .await?;
+    let client = opts.open(Some(Capability::TunMode), &[]).await?;
     let mut nodes = Vec::new();
     let node_id = if let Some(portal) = portal {
         nodes = portals::list(&client).await?;
@@ -98,7 +94,7 @@ pub(super) async fn start(
 }
 
 pub(super) async fn disconnect(opts: &Options) -> Result<(), ErrorBody> {
-    let client = opts.open(None, &[Topic::State, Topic::Notice]).await?;
+    let client = opts.open(None, &[]).await?;
     // Read the current state first to avoid issuing a disconnect when already disconnected.
     let current = status(&client).await?;
     if current.stage == Stage::Disconnected {
@@ -116,7 +112,6 @@ pub(super) async fn disconnect(opts: &Options) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-/// Acceptance starts the deadline. The daemon reports completion on the shared event stream.
 async fn change_connection(
     client: &Client,
     request: Request,
@@ -128,72 +123,28 @@ async fn change_connection(
         Request::Disconnect => ("disconnect", None),
         _ => return Err(internal("Expected a connection command")),
     };
-    // Connect is accepted while still idle. Switch requires an existing session.
-    let mut started = matches!(request, Request::SwitchNode { .. });
-    let mut events = submit(client, request, what).await?;
-    let waiting = async {
-        loop {
-            match events.recv().await {
-                Ok(Event::State { mut view }) => {
-                    if view.stage == Stage::Connecting && view.node_id == target {
-                        started = true;
-                    }
-                    // An idle event can already be queued when the command is accepted.
-                    if target.is_some()
-                        && view.stage == Stage::Disconnected
-                        && view.last_error.is_none()
-                    {
-                        if !started {
-                            continue;
-                        }
-                        view = status(client).await?;
-                    }
-                    match (&target, view.stage) {
-                        (None, Stage::Disconnected) => return Ok(view),
-                        (Some(_), Stage::Connected) if view.node_id == target => {
-                            if view.mode != Some(CONNECT_MODE) {
-                                return Err(conflict("The destination is connected without a VPN"));
-                            }
-                            return Ok(view);
-                        }
-                        (Some(_), Stage::Disconnected) => {
-                            return Err(view.last_error.unwrap_or_else(|| {
-                                conflict(format!("Disconnected before {what} completed"))
-                            }))
-                        }
-                        _ => continue,
-                    }
-                }
-                Ok(Event::Notice { notice }) if notice.severity == NoticeSeverity::Error => {
-                    return Err(ErrorBody::new(
-                        notice.code,
-                        format!("Daemon reported failure (notice): {}", notice.message),
-                    ));
-                }
-                Ok(_) => continue,
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err(ErrorBody::new(
-                        ErrorCode::Io,
-                        format!(
-                            "Event stream closed while waiting for {what}: daemon disconnected"
-                        ),
-                    ));
-                }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    return Err(internal(format!("Event stream skipped {skipped} events while waiting for {what}; final state unknown")));
-                }
-            }
-        }
-    };
-
-    tokio::time::timeout(Duration::from_millis(timeout_ms), waiting)
+    let mut replies = client.submit(request).await?;
+    let response = tokio::time::timeout(Duration::from_millis(timeout_ms), replies.next_reply())
         .await
-        .map_err(|_| {
-            ErrorBody::new(
-                ErrorCode::Io,
-                format!("Timed out waiting for {what} after {timeout_ms}ms: the daemon reported neither success nor failure"),
-            )
-        })?
+        .map_err(|_| ErrorBody::new(ErrorCode::Io,
+            format!("Timed out waiting for {what} after {timeout_ms}ms. Check `tp status` before retrying.")))??;
+    let Response::Status(view) = response else {
+        return Err(unexpected(what));
+    };
+    match (&target, view.stage) {
+        (None, Stage::Disconnected) => Ok(view),
+        (Some(_), Stage::Connected) if view.node_id == target => {
+            if view.mode != Some(CONNECT_MODE) {
+                return Err(conflict("The destination is connected without a VPN"));
+            }
+            Ok(view)
+        }
+        (Some(_), Stage::WaitingForNetwork | Stage::Reconnecting) if view.node_id == target => Err(
+            conflict("Recovery target saved. The VPN is not connected yet. Check `tp status`.")
+                .with_detail(serde_json::json!({"stage":view.stage, "node_id":view.node_id})),
+        ),
+        _ => Err(unexpected(what)),
+    }
 }
 
 async fn print_view(

@@ -2,12 +2,11 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
-use tokio::sync::broadcast;
 #[cfg(target_os = "macos")]
 use tp_contract::error::ErrorCode;
 use tp_contract::error::{internal, ErrorBody};
 use tp_contract::model::{Capability, ConnectionView, Topic};
-use tp_contract::protocol::{Event, Request, Response};
+use tp_contract::protocol::{Request, Response};
 use tp_ipc::Client;
 
 use crate::CLIENT_VERSION;
@@ -16,19 +15,6 @@ pub(super) async fn status(client: &Client) -> Result<ConnectionView, ErrorBody>
     match client.request(Request::Status).await? {
         Response::Status(view) => Ok(view),
         _ => Err(unexpected("status")),
-    }
-}
-
-// Subscribe before submission so an immediate completion event cannot be missed.
-pub(super) async fn submit(
-    client: &Client,
-    request: Request,
-    action: &str,
-) -> Result<broadcast::Receiver<Event>, ErrorBody> {
-    let events = client.events();
-    match client.request(request).await? {
-        Response::Accepted => Ok(events),
-        _ => Err(unexpected(action)),
     }
 }
 
@@ -79,7 +65,7 @@ impl Handshake<'_> {
     }
 }
 
-/// Accept only synchronous `Ok`. An `Accepted` response requires a later event.
+/// Accept only synchronous `Ok`. An `Accepted` response requires a terminal reply.
 pub(super) async fn request_ok(client: &Client, request: Request) -> Result<(), ErrorBody> {
     match client.request(request).await? {
         Response::Ok => Ok(()),

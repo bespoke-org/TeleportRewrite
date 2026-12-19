@@ -6,9 +6,8 @@ import Testing
 struct DaemonProtocolTests {
     @Test func requestFramesMatchTheWireProtocol() throws {
         let requests: [(DaemonRequest, UInt64, [String: Any])] = [
-            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 8]),
+            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 9]),
             (.subscribe, 2, ["op": "subscribe", "topics": ["state", "notice"]]),
-            (.subscribeProbes, 19, ["op": "subscribe", "topics": ["probe"]]),
             (.probeNodes(["a", "b"]), 20, ["op": "probe_nodes", "node_ids": ["a", "b"]]),
             (.cachedProbes(["a"]), 17, ["op": "cached_probes", "node_ids": ["a"]]),
             (.status, 3, ["op": "status"]),
@@ -184,8 +183,8 @@ struct DaemonProtocolTests {
 
     @Test func invalidHandshake() throws {
         for body in [
-            #"{"result":"hello","protocol_version":7,"capabilities":[]}"#,
-            #"{"result":"hello","protocol_version":9,"capabilities":[]}"#,
+            #"{"result":"hello","protocol_version":8,"capabilities":[]}"#,
+            #"{"result":"hello","protocol_version":10,"capabilities":[]}"#,
             #"{"result":"subscribed","topics":["log"]}"#,
         ] {
             let frame = #"{"kind":"response","id":1,"outcome":{"status":"ok","response":\#(body)}}"#

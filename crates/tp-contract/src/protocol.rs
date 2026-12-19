@@ -3,8 +3,8 @@
 //! Protocol design choices documented in the architecture:
 //!
 //! Local clients use length-prefixed JSON, which is readily inspectable in logs and with socket tools. At
-//! this scale the extra bytes cost little. A connect request returns [`Response::Accepted`]; the final
-//! state arrives as [`Event::State`], avoiding polling. Incrementing event sequence numbers let clients
+//! this scale the extra bytes cost little. Connection changes and probes return [`Response::Accepted`].
+//! Later replies on that request ID report the outcome. Incrementing event sequence numbers let clients
 //! detect missing frames.
 
 use serde::{Deserialize, Serialize};
@@ -52,7 +52,7 @@ pub enum Request {
         topics: Vec<Topic>,
     },
     Status,
-    /// Accept a connection intent. The result arrives in `Event::State`.
+    /// The final reply contains the confirmed connection state or an error.
     Connect {
         node_id: NodeId,
         mode: RunMode,
@@ -67,7 +67,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<NodeSource>,
     },
-    /// Start probes and deliver each result as `Event::Probe`.
+    /// Stream a Probe reply per portal followed by Ok.
     ProbeNodes {
         node_ids: Vec<NodeId>,
     },
@@ -148,9 +148,13 @@ pub enum Response {
     SubscriptionAdded {
         id: SubscriptionId,
     },
-    /// Intent accepted. A later event reports success or failure.
+    /// One manual measurement. Background measurements are events only.
+    Probe {
+        sample: ProbeResult,
+    },
+    /// The request remains open for further replies under this ID.
     Accepted,
-    /// Synchronous success without a return value.
+    /// Terminal success without a return value.
     Ok,
 }
 

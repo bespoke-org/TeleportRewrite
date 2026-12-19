@@ -91,13 +91,6 @@ async fn unsupported_commands_stop_after_handshake_and_exit_with_two() {
         let cli = fixture.cli(args);
         let handshake = async {
             let mut conn = fixture.handshake(vec![]).await;
-            match *args {
-                ["connect" | "switch", ..] => {
-                    subscribe(&mut conn, &[Topic::State, Topic::Notice]).await
-                }
-                ["portal", "test", ..] => subscribe(&mut conn, &[Topic::Probe]).await,
-                _ => {}
-            }
             assert!(
                 conn.next_frame().await.is_err(),
                 "unexpected command {args:?}"

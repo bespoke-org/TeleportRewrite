@@ -69,14 +69,6 @@ impl Drop for TestDaemon {
     }
 }
 
-async fn subscribe(conn: &mut tp_ipc::Connection, topics: &[Topic]) {
-    let topics = topics.to_vec();
-    let request = Request::Subscribe {
-        topics: topics.clone(),
-    };
-    reply(conn, request, Response::Subscribed { topics }).await;
-}
-
 fn portal(id: &str, name: &str) -> NodeView {
     NodeView {
         id: NodeId::new(id),
@@ -94,7 +86,7 @@ async fn reply_nodes(conn: &mut tp_ipc::Connection, nodes: Vec<NodeView>) {
     reply(conn, request, Response::Nodes { nodes }).await;
 }
 
-async fn reply(conn: &mut tp_ipc::Connection, expected: Request, response: Response) {
+async fn reply(conn: &mut tp_ipc::Connection, expected: Request, response: Response) -> u64 {
     use tp_contract::protocol::{Frame, Outcome};
     let Frame::Request { id, request } = conn.next_frame().await.unwrap() else {
         panic!("expected request")
@@ -103,4 +95,5 @@ async fn reply(conn: &mut tp_ipc::Connection, expected: Request, response: Respo
     conn.send(Frame::response(id, Outcome::ok(response)))
         .await
         .unwrap();
+    id
 }

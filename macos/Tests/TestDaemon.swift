@@ -14,6 +14,7 @@ final class TestDaemon {
     private(set) var statusReads = 0
     private let settings = AsyncStream<String>.makeStream()
     private let acknowledgements = AsyncStream<Void>.makeStream()
+    private var completion: AsyncStream<String>.Continuation?
     private var server: Task<Void, Never>?
     private(set) var commands: [String] = []
     var dropNextHello = false
@@ -68,28 +69,24 @@ final class TestDaemon {
                     if await self?.shouldDropHello() == true { return }
                     let capabilities = await self?.capabilities ?? ""
                     payload =
-                        #"{"result":"hello","protocol_version":8,"capabilities":[\#(capabilities)]}"#
+                        #"{"result":"hello","protocol_version":9,"capabilities":[\#(capabilities)]}"#
                 case "cached_probes":
                     payload = #"{"result":"probes","results":\#(await self?.cachedProbes ?? "[]")}"#
-                case "subscribe" where id == DaemonRequest.subscribeProbes.id:
-                    payload = #"{"result":"subscribed","topics":["probe"]}"#
                 case "probe_nodes":
                     await self?.record(op)
-                    func event(_ result: String) -> Data {
-                        wireFrame(
-                            #"{"kind":"event","event":{"event":"probe","result":\#(result)}}"#)
-                    }
-                    try await connection.send(event(#"{"node_id":"oslo","ttfb_ms":999}"#))
                     try await reply(
                         id, outcome: #"{"status":"ok","response":{"result":"accepted"}}"#)
                     guard await waitForAcknowledgement() else { return }
                     let interval = await self?.probeEventInterval ?? .zero
                     for result in await self?.probeEvents ?? [] {
                         if interval > .zero { try await Task.sleep(for: interval) }
-                        try await connection.send(event(result))
+                        try await reply(
+                            id,
+                            outcome:
+                                #"{"status":"ok","response":{"result":"probe","sample":\#(result)}}"#
+                        )
                     }
-                    try await connection.send(Data(), endOfStream: true)
-                    return
+                    payload = #"{"result":"ok"}"#
                 case "subscribe": payload = #"{"result":"subscribed","topics":["state","notice"]}"#
                 case "status":
                     guard let (status, stream) = await self?.beginObservation() else { return }
@@ -123,7 +120,7 @@ final class TestDaemon {
                     payload = #"{"result":"ok"}"#
                 case "patch_settings": payload = #"{"result":"ok"}"#
                 case "disconnect", "connect", "switch_node":
-                    await self?.record(op)
+                    guard let outcomes = await self?.beginChange(op) else { return }
                     if reject {
                         try await reply(
                             id,
@@ -136,7 +133,13 @@ final class TestDaemon {
                         return
                     }
                     guard await waitForAcknowledgement() else { return }
-                    payload = #"{"result":"accepted"}"#
+                    try await reply(
+                        id, outcome: #"{"status":"ok","response":{"result":"accepted"}}"#)
+                    for await outcome in outcomes {
+                        try await reply(id, outcome: outcome)
+                        return
+                    }
+                    return
                 default:
                     Issue.record("Unexpected request: \(op)")
                     return
@@ -148,6 +151,20 @@ final class TestDaemon {
                 }
             }
         }
+    }
+
+    private func beginChange(_ op: String) -> AsyncStream<String> {
+        completion?.finish()
+        let (stream, continuation) = AsyncStream<String>.makeStream()
+        completion = continuation
+        record(op)
+        return stream
+    }
+
+    func finishChange(_ outcome: String) {
+        completion?.yield(outcome)
+        completion?.finish()
+        completion = nil
     }
 
     private func shouldDropHello() -> Bool {
@@ -168,7 +185,7 @@ final class TestDaemon {
         statusPayload = #"{"result":"status",\#(snapshot)}"#
     }
 
-    func emit(_ event: String) {
+    func emit(_ event: String, completesChange: Bool = true) {
         if let frame = try? JSONSerialization.jsonObject(with: Data(event.utf8)) as? [String: Any],
             var view = frame["view"] as? [String: Any]
         {
@@ -176,6 +193,12 @@ final class TestDaemon {
             do {
                 statusPayload = String(
                     decoding: try JSONSerialization.data(withJSONObject: view), as: UTF8.self)
+                if completesChange, let stage = view["stage"] as? String,
+                    ["connected", "disconnected", "reconnecting", "waiting_for_network"].contains(
+                        stage)
+                {
+                    finishChange(#"{"status":"ok","response":\#(statusPayload)}"#)
+                }
             } catch {
                 Issue.record(error)
             }
@@ -194,6 +217,7 @@ final class TestDaemon {
     private func record(_ command: String) { commands.append(command) }
 
     isolated deinit {
+        completion?.finish()
         events?.finish()
         settings.continuation.finish()
         acknowledgements.continuation.finish()

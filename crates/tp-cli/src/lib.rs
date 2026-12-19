@@ -2,11 +2,8 @@
 //!
 //! The CLI uses [`tp_ipc::Client`] to speak the same protocol as the Swift app (docs/ipc.md).
 //!
-//! ## Event-driven completion (I1)
-//!
-//! `connect`, `disconnect` and `switch` send intents. An event supplies the final state. `--timeout-ms`
-//! bounds the wait. A timeout returns an `ErrorBody` and a nonzero exit status. A lagged stream also
-//! returns an error because the missing frames may include the final state.
+//! Connection changes and probes wait for replies on the original request ID.
+//! A timeout leaves the outcome unknown. Never replay the command automatically.
 
 use std::time::Duration;
 

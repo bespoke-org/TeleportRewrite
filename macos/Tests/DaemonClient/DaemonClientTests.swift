@@ -43,16 +43,17 @@ struct DaemonClientTests {
         }
     }
 
-    @Test func queuedProbeWaitsWhileOtherBatchesMakeProgress() async throws {
+    @Test func probeDeadlineResetsForEachPrivateResult() async throws {
         let daemon = TestDaemon()
         daemon.probeEventInterval = .milliseconds(300)
-        daemon.probeEvents = ["a", "b", "c", "d", "oslo"].map {
+        let ids = ["a", "b", "c", "d", "oslo"]
+        daemon.probeEvents = ids.map {
             #"{"node_id":"\#($0)","ttfb_ms":17}"#
         }
         try await daemon.start(snapshot: #""stage":"disconnected""#)
-        try await confirmation("Queued result delivered once") { received in
-            try await daemon.client.probe(["oslo"], idleTimeout: .seconds(1)) { result in
-                #expect(result.nodeID == "oslo")
+        try await confirmation("Each result delivered once", expectedCount: ids.count) { received in
+            try await daemon.client.probe(ids, idleTimeout: .seconds(1)) { result in
+                #expect(ids.contains(result.nodeID))
                 #expect(result.milliseconds == 17)
                 received()
             }
@@ -112,7 +113,7 @@ struct DaemonClientTests {
         var replies = [
             (
                 1, "hello",
-                #"{"result":"hello","protocol_version":8,"capabilities":["subscriptions"]}"#
+                #"{"result":"hello","protocol_version":9,"capabilities":["subscriptions"]}"#
             )
         ]
         if catalogOnly {

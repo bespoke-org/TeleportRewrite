@@ -530,6 +530,44 @@ fn select_node(id: &NodeId) -> Request {
     }
 }
 
+#[tokio::test]
+async fn overlapping_probes_are_private_to_the_request_and_socket() {
+    let harness = ControlHarness::start("overlap", None).await;
+    let other = tp_ipc::Client::connect_with_topics(&harness.dir.join("daemon.sock"), "other", &[])
+        .await
+        .unwrap();
+    // Missing IDs return immediately without contacting a provider. Both sockets
+    // start at the same request ID and all three requests share one portal.
+    let check = async |client: &tp_ipc::Client, suffix: &str| {
+        let node_ids = vec![NodeId::new("shared"), NodeId::new(suffix)];
+        let mut replies = client
+            .submit(Request::ProbeNodes {
+                node_ids: node_ids.clone(),
+            })
+            .await
+            .unwrap();
+        for id in node_ids {
+            let Response::Probe { sample } = replies.next_reply().await.unwrap() else {
+                panic!("missing result")
+            };
+            assert_eq!(sample.node_id, id);
+            assert_eq!(sample.error.unwrap().code, ErrorCode::NotFound);
+        }
+        assert_eq!(replies.next_reply().await.unwrap(), Response::Ok);
+    };
+    tokio::time::timeout(STOP_DEADLINE, async {
+        tokio::join!(
+            check(&harness.client, "one"),
+            check(&other, "two"),
+            check(&harness.client, "three")
+        );
+    })
+    .await
+    .unwrap();
+    other.close().await;
+    harness.shutdown().await;
+}
+
 /// A stale switch must not select a node or start a proxy after the tunnel has stopped.
 #[tokio::test]
 async fn disconnected_switch_is_rejected() {

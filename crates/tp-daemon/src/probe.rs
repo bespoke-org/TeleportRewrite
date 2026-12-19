@@ -3,9 +3,10 @@ use crate::{now_ms, Shared};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::{NodeId, ProbeResult, Stage};
-use tp_contract::protocol::Event;
+use tp_contract::protocol::{Event, Frame, Outcome, RequestId, Response};
 use tp_xray::probe::{ProbePlan, ProbeTarget, Prober};
 use tp_xrayconf::OutboundSpec;
 
@@ -62,41 +63,72 @@ impl Shared {
             tokio::select! {
                 biased;
                 _ = connection.wait_for(|v| v.stage != session.stage || v.datapath.pid != session.datapath.pid) => continue,
-                _ = self.probe_flow(&ids) => {}
+                _ = self.probe_flow(&ids, None) => {}
             }
         }
     }
 
-    pub(super) fn start_probe(self: &Arc<Self>, node_ids: Vec<NodeId>) {
-        let shared = Arc::clone(self);
-        tokio::spawn(async move {
-            for ids in node_ids.chunks(BATCH) {
-                let _probe = shared.probe_lock.lock().await;
-                shared.probe_flow(ids).await;
-            }
-        });
+    pub(super) async fn manual_probes(
+        self: Arc<Self>,
+        node_ids: Vec<NodeId>,
+        id: RequestId,
+        replies: mpsc::Sender<Frame>,
+    ) {
+        for ids in node_ids.chunks(BATCH) {
+            // One full batch fits even if a slow reader stalls forwarding. Never
+            // hold the shared probe lock waiting for the socket.
+            let (tx, mut rx) = mpsc::channel(BATCH);
+            let measure = async {
+                let _probe = self.probe_lock.lock().await;
+                self.probe_flow(ids, Some(&tx)).await;
+                drop(tx);
+            };
+            let forward = async {
+                while let Some(sample) = rx.recv().await {
+                    let frame = Frame::response(id, Outcome::ok(Response::Probe { sample }));
+                    if replies.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::join!(measure, forward);
+        }
+        let _ = replies
+            .send(Frame::response(id, Outcome::ok(Response::Ok)))
+            .await;
     }
 
-    async fn probe_flow(&self, ids: &[NodeId]) {
+    fn publish_probe(&self, result: ProbeResult, replies: Option<&mpsc::Sender<ProbeResult>>) {
+        if let Some(tx) = replies {
+            let _ = tx.try_send(result.clone());
+        }
+        self.bus.publish(Event::Probe { result });
+    }
+
+    async fn probe_flow(&self, ids: &[NodeId], replies: Option<&mpsc::Sender<ProbeResult>>) {
         let mut specs = Vec::new();
         for id in ids {
             match self.outbound_spec(id).await {
                 // Each group owns its observer and tag namespace.
-                Ok(spec) if spec.is_group() => self.run_probes(&[spec]).await,
+                Ok(spec) if spec.is_group() => self.run_probes(&[spec], replies).await,
                 Ok(spec) => specs.push(spec),
                 Err(error) => {
                     let result = ProbeResult::failed(id.clone(), error, now_ms());
-                    self.bus.publish(Event::Probe { result });
+                    self.publish_probe(result, replies);
                 }
             }
         }
         if !specs.is_empty() {
-            self.run_probes(&specs).await;
+            self.run_probes(&specs, replies).await;
         }
     }
 
-    async fn run_probes(&self, specs: &[OutboundSpec]) {
-        let Err(error) = self.probe_batch(specs).await else {
+    async fn run_probes(
+        &self,
+        specs: &[OutboundSpec],
+        replies: Option<&mpsc::Sender<ProbeResult>>,
+    ) {
+        let Err(error) = self.probe_batch(specs, replies).await else {
             return;
         };
         // A rejected configuration can contain one invalid outbound. Check its neighbors
@@ -108,7 +140,7 @@ impl Shared {
             );
         for spec in specs {
             let code = if retry {
-                match self.probe_batch(std::slice::from_ref(spec)).await {
+                match self.probe_batch(std::slice::from_ref(spec), replies).await {
                     Ok(()) => continue,
                     Err(error) => error.code,
                 }
@@ -119,12 +151,18 @@ impl Shared {
             self.report_probe(
                 spec,
                 ProbeResult::failed(spec.node_id.clone(), failure, now_ms()),
+                replies,
             )
             .await;
         }
     }
 
-    async fn report_probe(&self, spec: &OutboundSpec, mut result: ProbeResult) {
+    async fn report_probe(
+        &self,
+        spec: &OutboundSpec,
+        mut result: ProbeResult,
+        replies: Option<&mpsc::Sender<ProbeResult>>,
+    ) {
         // Report local failures to the CLI without caching them.
         let unavailable = result
             .error
@@ -137,10 +175,14 @@ impl Shared {
                 now_ms(),
             );
         }
-        self.bus.publish(Event::Probe { result });
+        self.publish_probe(result, replies);
     }
 
-    async fn probe_batch(&self, specs: &[OutboundSpec]) -> Result<(), ErrorBody> {
+    async fn probe_batch(
+        &self,
+        specs: &[OutboundSpec],
+        replies: Option<&mpsc::Sender<ProbeResult>>,
+    ) -> Result<(), ErrorBody> {
         let base = (21000..22000)
             .step_by(BATCH)
             .find(|base| {
@@ -193,7 +235,7 @@ impl Shared {
                     result
                 };
                 if let Some(spec) = specs.iter().find(|s| s.node_id == result.node_id) {
-                    self.report_probe(spec, result).await;
+                    self.report_probe(spec, result, replies).await;
                 }
             })
             .await

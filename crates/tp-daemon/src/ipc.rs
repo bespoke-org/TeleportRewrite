@@ -5,10 +5,12 @@ use crate::{
     Shared,
 };
 use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tp_bus::EventStream;
-use tp_contract::error::{bad_request, ErrorBody};
-use tp_contract::model::{Capability, DaemonDiagnostics, DaemonHello};
-use tp_contract::protocol::{Event, Frame, Outcome, PortalTarget, Request, Response};
+use tp_contract::error::{bad_request, conflict, ErrorBody};
+use tp_contract::model::{Capability, ConnectionView, DaemonDiagnostics, DaemonHello};
+use tp_contract::protocol::{Event, Frame, Outcome, PortalTarget, Request, RequestId, Response};
 use tp_ipc::Connection;
 
 impl Shared {
@@ -71,6 +73,23 @@ async fn diagnose(
     }
 }
 
+/// Reserve the terminal reply before accepting a change. The session owner must never
+/// wait for a client to read its socket, including during rollback.
+pub(super) struct Completion {
+    id: RequestId,
+    permit: mpsc::OwnedPermit<Frame>,
+}
+
+impl Completion {
+    pub(super) fn finish(self, result: Result<ConnectionView, ErrorBody>) {
+        let outcome = match result {
+            Ok(view) => Outcome::ok(Response::Status(view)),
+            Err(error) => Outcome::error(error),
+        };
+        self.permit.send(Frame::response(self.id, outcome));
+    }
+}
+
 /// Handle incoming requests and forward subscribed events on one connection.
 /// Prioritize requests in select so a busy event stream cannot starve client responses.
 pub(super) async fn handle_connection(shared: Arc<Shared>, session: Handle, mut conn: Connection) {
@@ -106,16 +125,25 @@ pub(super) async fn handle_connection(shared: Arc<Shared>, session: Handle, mut 
         return;
     }
 
+    // Closing a socket cancels its manual probes. Session changes keep running.
+    let mut probes = JoinSet::new();
+    let (replies, mut ready) = mpsc::channel(tp_ipc::EVENT_BACKLOG);
     let mut events: Option<EventStream> = None;
     let mut seq: u64 = 0;
 
     loop {
         tokio::select! {
             biased;
+            Some(result) = probes.join_next(), if !probes.is_empty() => {
+                if result.is_err() { break; }
+            }
+            Some(reply) = ready.recv() => {
+                if conn.send(reply).await.is_err() { break; }
+            }
             frame = conn.next_frame() => {
                 match frame {
                     Ok(Frame::Request { id, request }) => {
-                        let outcome = match dispatch(&shared, &session, &mut events, request).await {
+                        let outcome = match dispatch(&shared, &session, &mut events, id, request, &replies, &mut probes).await {
                             Ok(response) => Outcome::ok(response),
                             Err(error) => Outcome::error(error),
                         };
@@ -164,8 +192,18 @@ async fn dispatch(
     shared: &Arc<Shared>,
     session: &Handle,
     events: &mut Option<EventStream>,
+    id: RequestId,
     request: Request,
+    replies: &mpsc::Sender<Frame>,
+    probes: &mut JoinSet<()>,
 ) -> Result<Response, ErrorBody> {
+    let completion = || {
+        replies
+            .clone()
+            .try_reserve_owned()
+            .map(|permit| Completion { id, permit })
+            .map_err(|_| conflict("Too many pending replies on this connection"))
+    };
     Ok(match request {
         Request::Hello { .. } => return Err(bad_request("hello may only be sent once")),
         Request::Subscribe { topics } => {
@@ -177,19 +215,26 @@ async fn dispatch(
             nodes: shared.catalog.lock().await.list(source.as_ref()),
         },
         Request::Connect { node_id, mode } => {
-            session.start(node_id, Intent::Connect(mode)).await?;
+            session
+                .start(node_id, Intent::Connect(mode), completion()?)
+                .await?;
             Response::Accepted
         }
         Request::Disconnect => {
-            session.disconnect().await?;
+            session.disconnect(completion()?).await?;
             Response::Accepted
         }
         Request::SwitchNode { node_id } => {
-            session.start(node_id, Intent::Switch).await?;
+            session
+                .start(node_id, Intent::Switch, completion()?)
+                .await?;
             Response::Accepted
         }
         Request::ProbeNodes { node_ids } => {
-            shared.start_probe(node_ids);
+            if probes.len() >= 16 {
+                return Err(conflict("Too many pending probes on this connection"));
+            }
+            probes.spawn(shared.clone().manual_probes(node_ids, id, replies.clone()));
             Response::Accepted
         }
         Request::CachedProbes { node_ids } => {
