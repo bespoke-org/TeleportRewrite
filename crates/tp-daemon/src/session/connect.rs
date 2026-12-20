@@ -1,6 +1,6 @@
 //! Prepare the selected mode, launch one core and publish readiness after the last required step.
 
-use super::{Core, Session};
+use super::{doh, Core, Session};
 use crate::network::Uplink;
 use crate::protection::Pins;
 use crate::{helper::HelperClient, logs, now_ms};
@@ -264,8 +264,8 @@ impl Session {
         let pid = core.process.pid();
         self.advance(Signal::CoreStarted { pid })?;
         let core = self.core_mut()?;
-        core.process.wait_ready().await?;
-        if let Some(dns) = &core.dns {
+        doh::during_startup(&mut core.dns, core.process.wait_ready()).await?;
+        if let Some(dns) = &mut core.dns {
             core.process.during_startup(dns.wait_ready()).await??;
         }
         let ready_at_ms = now_ms();
@@ -277,9 +277,8 @@ impl Session {
                 Duration::from_secs(20),
                 tunnel.helper.commit_routes(&tunnel.session),
             );
-            self.core_mut()?
-                .process
-                .during_startup(commit)
+            let core = self.core_mut()?;
+            doh::during_startup(&mut core.dns, core.process.during_startup(commit))
                 .await?
                 .map_err(|_| {
                     ErrorBody::new(
@@ -446,16 +445,23 @@ impl Session {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
-        let warmup = tokio::time::timeout(STATS_WARMUP_DEADLINE, warmup);
+        let shared = Arc::clone(&self.shared);
+        let warmup = async {
+            let client = tokio::time::timeout(STATS_WARMUP_DEADLINE, warmup)
+                .await
+                .ok();
+            if client.is_none() {
+                shared.emit_notice(
+                    NoticeSeverity::Warning,
+                    ErrorCode::DatapathUnavailable,
+                    "Statistics service timed out during startup. Traffic statistics are unavailable."
+                ).await;
+            }
+            client
+        };
         let core = self.core_mut()?;
-        match core.process.during_startup(warmup).await? {
-            Ok(client) => core.stats = Some(client),
-            Err(_) => self.shared.emit_notice(
-                NoticeSeverity::Warning,
-                ErrorCode::DatapathUnavailable,
-                "Statistics service timed out during startup. Traffic statistics are unavailable."
-            ).await,
-        }
+        core.stats =
+            doh::during_startup(&mut core.dns, core.process.during_startup(warmup)).await?;
         Ok(())
     }
 }

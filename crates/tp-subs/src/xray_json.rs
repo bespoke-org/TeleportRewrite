@@ -1059,6 +1059,7 @@ mod tests {
             json!({"servers":["https://secret.test/","localhost"]}),
             json!({"servers":[{"address":"https://secret.test/","domains":["test"]}]}),
             json!({"servers":["https://secret.test/"],"queryStrategy":"UseIPv6"}),
+            json!({"servers":["https://secret.test/"],"queryStrategy":{"UseIP":null}}),
             json!({"servers":["https://secret.test/"],"hosts":{"secret.test":"127.0.0.1"}}),
             json!({"servers":[]}),
         ] {

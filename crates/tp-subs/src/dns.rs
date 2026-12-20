@@ -44,10 +44,22 @@ impl DnsPolicy {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 enum QueryStrategy {
     #[default]
     #[serde(rename = "UseIP")]
     UseIp,
+}
+
+impl TryFrom<String> for QueryStrategy {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "UseIP" => Ok(Self::UseIp),
+            _ => Err("Expected queryStrategy UseIP"),
+        }
+    }
 }
 
 fn servers<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<Url>, D::Error> {

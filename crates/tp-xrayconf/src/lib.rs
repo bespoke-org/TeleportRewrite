@@ -234,7 +234,7 @@ fn finish_session(
     if let Some(tun) = tun {
         direct["streamSettings"]["sockopt"]["interface"] = json!(tun.physical_interface);
         let server = tun.dns_server_addr;
-        let (handler, relay) = dns_tags(&selected.outbound, &outbounds)?;
+        let tags = dns_tags(&selected.outbound, &outbounds)?;
 
         let intercept = |network: &str, tag: &str| {
             json!({
@@ -243,12 +243,16 @@ fn finish_session(
             })
         };
         if let Some(profile) = profile {
+            let (udp_handler, tcp_handler) = tags;
             let ports = profile
                 .relay
                 .as_ref()
                 .filter(|p| p.udp != 0 && p.tcp != 0 && p.udp != p.tcp)
                 .ok_or_else(|| bad_request("Missing profile DNS relay"))?;
-            for (network, tag, port) in [("udp", handler, ports.udp), ("tcp", relay, ports.tcp)] {
+            for (network, tag, port) in [
+                ("udp", udp_handler, ports.udp),
+                ("tcp", tcp_handler, ports.tcp),
+            ] {
                 rules.push(intercept(network, &tag));
                 outbounds.push(
                     json!({"tag":tag, "protocol":"dns", "sendThrough":"127.0.0.1",
@@ -257,6 +261,7 @@ fn finish_session(
                 );
             }
         } else {
+            let (handler, relay) = tags;
             rules.push(intercept("tcp,udp", &handler));
             let mut outbound = json!({"tag":handler, "protocol":"dns", "settings":{
                 "rules":[{"qType":"1,28","action":"hijack"},{"action":"direct"}]

@@ -507,8 +507,8 @@ impl Session {
             validate_pinned_routes(&spec, network, &pins).await?;
             // Refresh may have changed the target while DNS was in flight.
             let catalog = self.shared.catalog.lock().await;
-            let (_, current) = catalog.connection_entry(node)?;
-            if current.outbound != spec.outbound || current.dns.is_some() != profile_dns {
+            let current = catalog.tunnel_selection(node, profile_dns)?;
+            if current.outbound != spec.outbound {
                 return Err(conflict("Portal changed during switch. Try again."));
             }
             let previous = self.tun.protection.replace_pins(pins)?;
@@ -596,11 +596,8 @@ impl Shared {
         let profile_dns = mode == RunMode::Tun && self.check_tun_dns(node).await?;
         // A rejected switch must leave both the old core and saved selection alone.
         let catalog = self.catalog.lock().await;
-        let (_, selected) = catalog.connection_entry(node)?;
         if mode == RunMode::Tun {
-            if selected.dns.is_some() != profile_dns {
-                return Err(conflict("Portal changed during selection. Try again."));
-            }
+            let selected = catalog.tunnel_selection(node, profile_dns)?;
             if let Some(pins) = pins {
                 // A recovery switch must use only previously known addresses.
                 validate_pinned_routes(&crate::catalog::Catalog::outbound(selected), network, pins)
@@ -612,6 +609,8 @@ impl Shared {
                     .collect();
                 connect::select_dns_upstream(network.has_ipv4_gateway(), &bypass)?;
             }
+        } else {
+            catalog.connection_entry(node)?;
         }
         self.save_selection(node).await
     }

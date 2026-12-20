@@ -133,27 +133,8 @@ impl Forwarder {
         })
     }
 
-    pub(super) async fn wait_ready(&self) -> Result<(), ErrorBody> {
-        // Connecting to dokodemo-door would open a stream to the resolver.
-        // Xray creates these paths in our fresh directory when binding.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            for dest in &self.config.destinations {
-                while !dest
-                    .socket
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_socket())
-                {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }
-        })
-        .await
-        .map_err(|_| {
-            ErrorBody::new(
-                ErrorCode::DatapathUnavailable,
-                "Xray did not open the profile DNS sockets",
-            )
-        })
+    pub(super) async fn wait_ready(&mut self) -> Result<(), ErrorBody> {
+        while_running(&mut self.task, wait_for_sockets(&self.config)).await
     }
 
     pub async fn stop(mut self) {
@@ -163,6 +144,62 @@ impl Forwarder {
     pub async fn stopped(&mut self) {
         self.task.join_next().await;
     }
+}
+
+// Fail before polling a ready commit if a listener has already exited.
+async fn while_running<T>(
+    task: &mut JoinSet<()>,
+    operation: impl std::future::Future<Output = Result<T, ErrorBody>>,
+) -> Result<T, ErrorBody> {
+    let stopped = || {
+        ErrorBody::new(
+            ErrorCode::DatapathUnavailable,
+            "Profile DNS stopped unexpectedly",
+        )
+    };
+    tokio::select! {
+        biased;
+        _ = task.join_next() => Err(stopped()),
+        result = operation => {
+            if task.try_join_next().is_some() {
+                return Err(stopped());
+            }
+            result
+        }
+    }
+}
+
+pub(super) async fn during_startup<T>(
+    dns: &mut Option<Forwarder>,
+    operation: impl std::future::Future<Output = Result<T, ErrorBody>>,
+) -> Result<T, ErrorBody> {
+    match dns {
+        Some(dns) => while_running(&mut dns.task, operation).await,
+        None => operation.await,
+    }
+}
+
+async fn wait_for_sockets(config: &ProfileDns) -> Result<(), ErrorBody> {
+    // Connecting to dokodemo-door would open a stream to the resolver.
+    // Xray creates these paths in our fresh directory when binding.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for dest in &config.destinations {
+            while !dest
+                .socket
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_socket())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        ErrorBody::new(
+            ErrorCode::DatapathUnavailable,
+            "Xray did not open the profile DNS sockets",
+        )
+    })
 }
 
 struct Resolver {
@@ -373,8 +410,26 @@ async fn request(query: &Message<[u8]>, url: &Url, client: &Client) -> Option<Ve
     {
         return None;
     }
-    // A well-framed record can still have malformed data, e.g. a three-byte A.
     let (_, mut answers, mut authority, mut additional) = reply.sections().ok()?;
+    // Xray collects every address in the answer section, even for an
+    // unrelated owner. Follow aliases before handing it an address reply.
+    let question = query.sole_question().ok()?;
+    if matches!(question.qtype(), Rtype::A | Rtype::AAAA) {
+        let owner = reply.canonical_name()?;
+        for item in answers {
+            let record = item.ok()?;
+            if matches!(record.rtype(), Rtype::A | Rtype::AAAA | Rtype::CNAME)
+                && record.class() != question.qclass()
+            {
+                return None;
+            }
+            if matches!(record.rtype(), Rtype::A | Rtype::AAAA)
+                && (record.rtype() != question.qtype() || record.owner() != owner)
+            {
+                return None;
+            }
+        }
+    }
     for (records, mut allow_opt) in [
         (&mut answers, false),
         (&mut authority, false),
@@ -389,6 +444,7 @@ async fn request(query: &Message<[u8]>, url: &Url, client: &Client) -> Option<Ve
                 }
                 allow_opt = false;
             }
+            // A well-framed record can still have malformed data, e.g. a three-byte A.
             record.into_any_record::<AllRecordData<_, _>>().ok()?;
         }
     }

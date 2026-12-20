@@ -167,6 +167,19 @@ impl Catalog {
         Ok(entry)
     }
 
+    /// A refresh may have changed the DNS requirements while checking Xray or resolving pins.
+    pub(crate) fn tunnel_selection(
+        &self,
+        id: &NodeId,
+        profile_dns: bool,
+    ) -> Result<&ParsedNode, ErrorBody> {
+        let (_, selected) = self.connection_entry(id)?;
+        if selected.dns.is_some() != profile_dns {
+            return Err(conflict("Portal changed during selection. Try again."));
+        }
+        Ok(selected)
+    }
+
     /// Filter by source before deduplicating IDs so shared portals remain manageable.
     pub(crate) fn list(&self, filter: Option<&NodeSource>) -> Vec<NodeView> {
         // Replace the redundant source with the smaller sharing hint so a list that

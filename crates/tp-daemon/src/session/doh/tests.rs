@@ -40,7 +40,11 @@ async fn respond(
     let host = connect[0].split_whitespace().nth(1).unwrap();
     if matches!(
         host,
-        "route.test:443" | "service.test:443" | "192.0.2.7:443" | "fail.test:443"
+        "route.test:443"
+            | "service.test:443"
+            | "192.0.2.7:443"
+            | "fail.test:443"
+            | "unrelated.test:443"
     ) {
         seen.send(format!("CONNECT {host}")).unwrap();
         stream
@@ -115,7 +119,12 @@ async fn respond(
         && !(name == "service.test" && q.qtype() == Rtype::AAAA)
     {
         let large = [vec![224u8], vec![b'a'; 224]].concat().repeat(4);
-        let data: &[u8] = match q.qtype() {
+        let kind = if first && name == "family.test" {
+            Rtype::AAAA
+        } else {
+            q.qtype()
+        };
+        let data: &[u8] = match kind {
             Rtype::A if first && name.starts_with("malformed.") => &[192, 0, 2],
             Rtype::A => &[192, 0, 2, 7],
             Rtype::AAAA => &[0x20; 16],
@@ -125,9 +134,22 @@ async fn respond(
             _ => panic!("unexpected type"),
         };
         response[7] = 1;
-        response.extend([0xc0, 12]);
-        response.extend(q.qtype().to_int().to_be_bytes());
-        response.extend([0, 1, 0, 0, 0, 60]);
+        let alias = b"\x05alias\x04test\0";
+        if name == "chain.test" {
+            response[7] = 2;
+            response.extend([0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, alias.len() as u8]);
+            response.extend(alias);
+        }
+        if name == "chain.test"
+            || (first && matches!(name.as_str(), "owner.test" | "unrelated.test"))
+        {
+            response.extend(alias);
+        } else {
+            response.extend([0xc0, 12]);
+        }
+        response.extend(kind.to_int().to_be_bytes());
+        let class = if first && name == "class.test" { 3 } else { 1 };
+        response.extend([0, class, 0, 0, 0, 60]);
         response.extend((data.len() as u16).to_be_bytes());
         response.extend(data);
     }
@@ -304,6 +326,10 @@ async fn loopback() {
         ("empty", Rtype::HTTPS, Rcode::NOERROR, 0, false),
         ("mismatch", Rtype::TXT, Rcode::NOERROR, 1, true),
         ("malformed", Rtype::A, Rcode::NOERROR, 1, true),
+        ("owner", Rtype::A, Rcode::NOERROR, 1, true),
+        ("family", Rtype::A, Rcode::NOERROR, 1, true),
+        ("class", Rtype::AAAA, Rcode::NOERROR, 1, true),
+        ("chain", Rtype::A, Rcode::NOERROR, 2, false),
         ("trailing", Rtype::A, Rcode::NOERROR, 1, true),
         ("opt", Rtype::A, Rcode::NOERROR, 1, true),
         ("truncated", Rtype::HTTPS, Rcode::NOERROR, 1, true),
@@ -490,16 +516,16 @@ async fn readiness_requires_each_private_listener_without_dialing_the_portal() {
     let policy =
         serde_json::from_value(json!({"servers":["https://one.test/a","https://two.test/b"]}))
             .unwrap();
-    let dns = Forwarder::bind(policy, None, &[], Client::builder)
+    let mut dns = Forwarder::bind(policy, None, &[], Client::builder)
         .await
         .unwrap();
     let first = UnixListener::bind(&dns.config.destinations[0].socket).unwrap();
-    let path = &dns.config.destinations[1].socket;
-    std::fs::write(path, b"").unwrap();
+    let path = dns.config.destinations[1].socket.clone();
+    std::fs::write(&path, b"").unwrap();
     assert!(timeout(Duration::from_millis(60), dns.wait_ready())
         .await
         .is_err());
-    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(&path).unwrap();
     let second = UnixListener::bind(path).unwrap();
     dns.wait_ready().await.unwrap();
     for socket in [first, second] {
@@ -509,6 +535,37 @@ async fn readiness_requires_each_private_listener_without_dialing_the_portal() {
             io::ErrorKind::WouldBlock
         );
     }
+}
+
+#[tokio::test]
+async fn listener_exit_interrupts_readiness_and_route_commit() {
+    let policy = serde_json::from_value(json!({"servers":["https://one.test/a"]})).unwrap();
+    let mut dns = Forwarder::bind(policy, Some(&Pins::new()), &[], Client::builder)
+        .await
+        .unwrap();
+    let _socket =
+        std::os::unix::net::UnixListener::bind(&dns.config.destinations[0].socket).unwrap();
+    let listener = dns.task.spawn(async {});
+    while !listener.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        dns.wait_ready().await.unwrap_err().code,
+        ErrorCode::DatapathUnavailable
+    );
+
+    let (exit, wait) = tokio::sync::oneshot::channel::<()>();
+    dns.task.spawn(async move { wait.await.unwrap() });
+    let mut dns = Some(dns);
+    let commit = async {
+        exit.send(()).unwrap();
+        std::future::pending::<Result<(), ErrorBody>>().await
+    };
+    let error = timeout(Duration::from_secs(1), during_startup(&mut dns, commit))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::DatapathUnavailable);
 }
 
 #[tokio::test]
@@ -743,11 +800,14 @@ async fn switch_profiles() {
         event = calls.try_recv().unwrap();
     }
     assert_eq!(event, "CONNECT 192.0.2.7:443");
-    // A failed ForceIP lookup must never become CONNECT fail.test:443.
-    assert!(socks_request(&socks, "fail.test").await.is_err());
-    assert_eq!(calls.try_recv().unwrap(), "192.0.2.53:443 fail.test");
-    while let Ok(event) = calls.try_recv() {
-        assert_eq!(event, "192.0.2.53:443 fail.test");
+    // Neither SERVFAIL nor an unrelated address should produce a CONNECT.
+    for name in ["unrelated.test", "fail.test"] {
+        assert!(socks_request(&socks, name).await.is_err());
+        let expected = format!("192.0.2.53:443 {name}");
+        assert_eq!(calls.try_recv().unwrap(), expected);
+        while let Ok(event) = calls.try_recv() {
+            assert_eq!(event, expected);
+        }
     }
     assert_eq!(
         complete(Request::Disconnect).await.stage,
