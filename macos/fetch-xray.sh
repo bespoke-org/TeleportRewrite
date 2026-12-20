@@ -2,10 +2,9 @@
 set -eu
 cd "$(dirname "$0")"
 
-arch=$1
 version=$(plutil -extract version raw xray-release.json)
-asset=$(plutil -extract "$arch.archive" raw xray-release.json)
-sha256=$(plutil -extract "$arch.sha256" raw xray-release.json)
+asset=Xray-core-${version#v}.zip
+sha256=$(plutil -extract sha256 raw xray-release.json)
 cache=".build/xray/$version"
 mkdir -p "$cache"
 archive="$cache/$asset"
@@ -18,7 +17,7 @@ if [ -f "$archive" ]; then
 else
     tmp=$(mktemp "$archive.XXXXXX")
     trap 'rm "$tmp"' EXIT
-    curl -fsSL --retry 3 -o "$tmp" "https://github.com/XTLS/Xray-core/releases/download/$version/$asset"
+    curl -fsSL --retry 3 -o "$tmp" "https://codeload.github.com/XTLS/Xray-core/zip/refs/tags/$version"
     verify "$tmp"
     mv "$tmp" "$archive"
     trap - EXIT

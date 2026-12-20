@@ -1321,6 +1321,9 @@ async fn rejected_protected_switch_preserves_the_tunnel_and_selection() {
             "dns":{"servers":["https://one.test/dns-query"]}
         });
         let mut legacy = tp_subs::parse(profile.to_string()).unwrap().nodes;
+        let valid = tp_subs::parse(profile.to_string().replace("443", "445")).unwrap().nodes;
+        let needs_patch = valid[0].id.clone();
+        legacy.extend(valid);
         legacy[0].outbound["targetStrategy"] = serde_json::json!("ForceIP");
         crate::storage::write_json(&config.imported_nodes_path(), &legacy).unwrap();
         let mut f = Fixture::start_config(config, "127.0.0.1", true).await;
@@ -1337,6 +1340,13 @@ async fn rejected_protected_switch_preserves_the_tunnel_and_selection() {
             .await
             .unwrap_err();
         assert!(error.message.contains("targetStrategy"));
+        let error = f.client.request(Request::SwitchNode {
+            mode: RunMode::Tun,
+            node_id: needs_patch,
+        }).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::DatapathUnavailable);
+        assert!(error.message.contains("bundled"));
+        assert_eq!(f.status().await.stage, Stage::Connected);
         assert_eq!(std::fs::read(&file).unwrap(), saved);
         let Response::NodesImported { ids, .. } = f
             .client
@@ -1530,4 +1540,123 @@ async fn protected_recovery_can_switch_back_to_a_pinned_hostname_during_commit()
     })
     .await
     .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires the packaged Xray, run just test-xray"]
+async fn bundled_tun_isolates_dns_on_reused_udp_ports() {
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, UdpSocket, UnixDatagram};
+    use tp_contract::model::LogLevel;
+    use tp_xrayconf::{
+        DohDestination, OutboundSpec, ProfileDns, RelayPorts, SessionDns, TunConfigInputs,
+    };
+
+    // Darwin utun address family, IPv4 and UDP. The same client sends every packet.
+    fn packet(host: u8, port: u16, data: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0, 0, 0, 2, 0x45, 0];
+        bytes.extend((28 + data.len() as u16).to_be_bytes());
+        bytes.extend([0, 1, 0, 0, 64, 17, 0, 0, 198, 18, 0, 1, 192, 0, 2, host]);
+        bytes.extend(50101u16.to_be_bytes());
+        bytes.extend(port.to_be_bytes());
+        bytes.extend((8 + data.len() as u16).to_be_bytes());
+        bytes.extend([0, 0]);
+        bytes.extend(data);
+        bytes
+    }
+
+    let xray_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../macos/.build/Teleport.app/Contents/MacOS/xray");
+    super::connect::require_tun_dns(&tp_xray::read_version(&xray_bin).await.unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let portal = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let api = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let config = tp_xrayconf::generate_tun(&TunConfigInputs {
+        api_listen: api,
+        selected: OutboundSpec {
+            node_id: NodeId::new("loopback"),
+            sniffing: None,
+            outbound: json!({"protocol":"socks","settings":{"servers":[
+                {"address":"127.0.0.1","port":socks.local_addr().unwrap().port()}
+            ]}}),
+        },
+        dns: SessionDns {
+            profile: Some(ProfileDns {
+                internal_tcp_port: 1,
+                relay: Some(RelayPorts {
+                    udp: dns.local_addr().unwrap().port(),
+                    tcp: 2,
+                }),
+                destinations: vec![DohDestination {
+                    socket: dir.path().join("dns.sock"),
+                    host: "one.test".into(),
+                    port: 443,
+                }],
+            }),
+            ..Default::default()
+        },
+        log_level: LogLevel::Info,
+        addresses: vec!["198.18.0.1/15".into()],
+        gateway: "198.18.0.1".into(),
+        mtu: 1420,
+        dns_server_addr: "192.0.2.53".parse().unwrap(),
+        dns_upstream: "127.0.0.1".parse().unwrap(),
+        physical_interface: "lo0".into(),
+    })
+    .unwrap();
+    let mut config: serde_json::Value = serde_json::from_str(&config).unwrap();
+    // An inherited datagram socket replaces utun. No physical uplink is involved.
+    config["inbounds"][0]["settings"]["autoOutboundsInterface"] = json!("");
+    let (tun, child) = UnixDatagram::pair().unwrap();
+    let config_path = dir.path().join("xray.json");
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    let mut process = tp_xray::start(&tp_xray::DatapathSpec {
+        xray_bin,
+        config_path,
+        socks_addr: api,
+        required_addrs: vec![],
+        log_level: LogLevel::Info,
+        tun_fd: Some(child.as_fd()),
+    })
+    .await
+    .unwrap();
+    process.wait_ready().await.unwrap();
+    timeout(DEADLINE, async {
+        tun.send(&packet(99, 9001, b"before")).await.unwrap();
+        // SOCKS5 no-auth handshake and UDP ASSOCIATE.
+        let (mut control, _) = socks.accept().await.unwrap();
+        control.read_exact(&mut [0; 3]).await.unwrap();
+        control.write_all(&[5, 0]).await.unwrap();
+        control.read_exact(&mut [0; 10]).await.unwrap();
+        control
+            .write_all(&[5, 0, 0, 1, 127, 0, 0, 1])
+            .await
+            .unwrap();
+        control
+            .write_u16(portal.local_addr().unwrap().port())
+            .await
+            .unwrap();
+        let mut buf = [0; 512];
+        let n = portal.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[10..n], b"before");
+
+        let query = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x03abc\x04test\0\0\x01\0\x01";
+        tun.send(&packet(53, 53, query)).await.unwrap();
+        let n = dns.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], query);
+
+        tun.send(&packet(99, 9001, b"after")).await.unwrap();
+        let n = portal.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[10..n], b"after");
+    })
+    .await
+    .unwrap();
+    process.stop().await.unwrap();
 }

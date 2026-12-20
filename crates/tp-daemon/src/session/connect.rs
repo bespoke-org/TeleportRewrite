@@ -157,6 +157,20 @@ fn session_dns(pins: Pins, forwarder: Option<&super::doh::Forwarder>) -> Session
     }
 }
 
+pub(super) fn require_tun_dns(version: &str) -> Result<(), ErrorBody> {
+    // Stock Xray can send DNS over a prior UDP flow on the same source port.
+    if !version
+        .split_whitespace()
+        .any(|part| part == "teleport-dns1")
+    {
+        return Err(ErrorBody::new(
+            ErrorCode::DatapathUnavailable,
+            "Tunnel profile DNS requires the Xray build bundled with Teleport",
+        ));
+    }
+    Ok(())
+}
+
 struct Tunnel {
     helper: HelperClient,
     session: SessionRef,
@@ -243,6 +257,10 @@ impl Session {
             stats: None,
             sample: None,
         });
+        // Recovery can start without a fresh selection.
+        if tunnel.is_some() && core.dns.is_some() {
+            require_tun_dns(core.process.version())?;
+        }
         let pid = core.process.pid();
         self.advance(Signal::CoreStarted { pid })?;
         let core = self.core_mut()?;

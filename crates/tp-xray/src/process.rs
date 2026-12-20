@@ -115,7 +115,8 @@ pub async fn start(spec: &DatapathSpec<'_>) -> Result<RunningDatapath, ErrorBody
     cmd.arg("run").arg("-c").arg(&spec.config_path);
     if let Some(tunnel) = spec.tun_fd {
         let fd = tunnel.as_raw_fd();
-        cmd.env("XRAY_TUN_FD", fd.to_string());
+        cmd.env_remove("xray.tun.fd")
+            .env("XRAY_TUN_FD", fd.to_string());
         // Keep CLOEXEC in the daemon. A concurrent probe or fetch must never inherit this fd.
         // SAFETY: The borrow keeps fd valid through spawn. The child only calls fcntl and
         // reads errno between fork and exec. Neither operation allocates or takes a lock.
@@ -607,7 +608,7 @@ fn execution_error(binary: &Path, error: std::io::Error) -> ErrorBody {
 }
 
 /// Read the first line of xray version or return an error if none was observed.
-async fn read_version(xray_bin: &Path) -> Result<String, ErrorBody> {
+pub async fn read_version(xray_bin: &Path) -> Result<String, ErrorBody> {
     let probe = Command::new(xray_bin)
         .arg("version")
         .stdin(Stdio::null())

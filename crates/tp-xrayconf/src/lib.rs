@@ -73,7 +73,7 @@ pub struct SessionDns {
 /// Session-local sockets. Only the daemon needs the private DoH paths and query strings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileDns {
-    pub port: u16,
+    pub internal_tcp_port: u16,
     pub relay: Option<RelayPorts>,
     pub destinations: Vec<DohDestination>,
 }
@@ -188,13 +188,13 @@ fn finish_session(
     let mut sources = vec![tag];
     let mut dns = json!({});
     if let Some(profile) = profile {
-        if profile.port == 0 || profile.destinations.is_empty() {
+        if profile.internal_tcp_port == 0 || profile.destinations.is_empty() {
             return Err(bad_request("Missing profile DNS sockets"));
         }
         // tcp+local can only reach the daemon. Each HTTPS client uses its own
         // fixed-destination Unix socket so even a hostname needs no local lookup.
         // Xray otherwise caches a transient SERVFAIL for five minutes.
-        dns = json!({"servers":[format!("tcp+local://127.0.0.1:{}",profile.port)],
+        dns = json!({"servers":[format!("tcp+local://127.0.0.1:{}",profile.internal_tcp_port)],
             "queryStrategy":"UseIP", "disableCache":true});
         let inbounds = root["inbounds"].as_array_mut().unwrap();
         for (i, dest) in profile.destinations.iter().enumerate() {
@@ -780,7 +780,7 @@ mod tests {
         };
         assert_eq!(strategy(&input), "UseIP");
         input.dns.profile = Some(ProfileDns {
-            port: 10300,
+            internal_tcp_port: 10300,
             relay: None,
             destinations: vec![DohDestination {
                 socket: "/tmp/example.sock".into(),

@@ -487,6 +487,7 @@ impl Session {
             ));
         }
         if matches!(intent, Intent::Switch(_)) && self.tun.protection.state.requires_release() {
+            let profile_dns = self.shared.check_tun_dns(node).await?;
             // Resolve a new target over the old VPN before any teardown. Never open
             // general outbound DNS while a protected session is between tunnels.
             let spec = {
@@ -507,7 +508,7 @@ impl Session {
             // Refresh may have changed the target while DNS was in flight.
             let catalog = self.shared.catalog.lock().await;
             let (_, current) = catalog.connection_entry(node)?;
-            if current.outbound != spec.outbound {
+            if current.outbound != spec.outbound || current.dns.is_some() != profile_dns {
                 return Err(conflict("Portal changed during switch. Try again."));
             }
             let previous = self.tun.protection.replace_pins(pins)?;
@@ -570,6 +571,21 @@ async fn validate_pinned_routes(
 }
 
 impl Shared {
+    // Check the next binary before changing the selection or stopping a working VPN.
+    // Release the catalog lock while running the version command.
+    async fn check_tun_dns(&self, node: &NodeId) -> Result<bool, ErrorBody> {
+        let profile_dns = {
+            let catalog = self.catalog.lock().await;
+            let (_, selected) = catalog.connection_entry(node)?;
+            selected.dns.is_some()
+        };
+        if profile_dns {
+            let version = tp_xray::read_version(&self.config.resolve_xray_bin()?).await?;
+            connect::require_tun_dns(&version)?;
+        }
+        Ok(profile_dns)
+    }
+
     async fn select_node(
         &self,
         node: &NodeId,
@@ -577,10 +593,14 @@ impl Shared {
         network: &Network,
         pins: Option<&crate::protection::Pins>,
     ) -> Result<(), ErrorBody> {
+        let profile_dns = mode == RunMode::Tun && self.check_tun_dns(node).await?;
         // A rejected switch must leave both the old core and saved selection alone.
         let catalog = self.catalog.lock().await;
         let (_, selected) = catalog.connection_entry(node)?;
         if mode == RunMode::Tun {
+            if selected.dns.is_some() != profile_dns {
+                return Err(conflict("Portal changed during selection. Try again."));
+            }
             if let Some(pins) = pins {
                 // A recovery switch must use only previously known addresses.
                 validate_pinned_routes(&crate::catalog::Catalog::outbound(selected), network, pins)

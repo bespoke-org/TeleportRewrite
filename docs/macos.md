@@ -4,7 +4,7 @@
 
 [build.sh](../macos/build.sh) builds the Swift executable, `tp`, `tp-daemon` and `tp-helperd`. It signs the daemon first and embeds its designated requirement in the helper. Keep the whole bundle together when updating, especially with ad-hoc signatures.
 
-[fetch-xray.sh](../macos/fetch-xray.sh) downloads the official Xray archive for the daemon’s architecture and caches it under `macos/.build/xray`. Every build verifies the archive’s SHA-256 and checks that the extracted Xray supports the daemon’s architecture before signing it. To upgrade, update the version and both archive hashes in [xray-release.json](../macos/xray-release.json), then run the [checks](../.github/CONTRIBUTING.md). The build uses this version for the source link in the bundled third-party notices.
+[fetch-xray.sh](../macos/fetch-xray.sh) caches the upstream Xray source archive under `macos/.build/xray`. Each build verifies its SHA-256, applies the [UDP routing patch](../macos/xray-dns.patch) and compiles Xray with Go 1.27+ for the daemon’s architecture. To upgrade, update the version and source hash in [xray-release.json](../macos/xray-release.json), review the patch against the new TUN implementation and run the [checks](../.github/CONTRIBUTING.md).
 
 - `just build` creates `macos/.build/Teleport.app`. `just run` opens that development bundle.
 - `just install` installs and opens `/Applications/Teleport.app`. It refuses to overwrite an existing app.
@@ -168,6 +168,8 @@ If two sources give the same portal ID different DNS settings, Teleport refuses 
 ```
 
 The [daemon](../crates/tp-daemon/src/session/doh.rs) starts a DNS forwarder for the active profile in proxy and tunnel modes. Proxy mode leaves system DNS alone. Xray uses the forwarder for internal lookups, including routing decisions. In tunnel mode the same forwarder also handles system queries, including TXT and HTTPS records. The address shown in Wi-Fi settings is the destination Xray intercepts. The profile chooses the upstream resolvers.
+
+Upstream Xray shares a UDP flow across destinations when the source address and port match. The bundled build handles port 53 separately for each destination so a DNS query cannot inherit an earlier packet’s route. Tunnel mode with profile DNS requires this build (`teleport-dns1` in `xray version`). When running a standalone daemon, point `TP_XRAY_BIN` at the bundled executable to use this combination.
 
 Both proxy and tunnel modes pin the endpoints of proxies that use profile DNS. During import and refresh, Teleport checks every group member, including the fallback, against the [tunnel endpoint requirements](#tunnel-setup-and-recovery). If no usable profiles remain, refresh keeps the previous subscription.
 

@@ -104,7 +104,7 @@ impl Forwarder {
             .map_err(io::Error::other)?
             .unwrap_or_default();
         let resolver = Arc::new(Resolver { servers, pins });
-        let port = listen(&mut task, &resolver, reserved).await?;
+        let internal_tcp_port = listen(&mut task, &resolver, reserved).await?;
         // A shared datagram socket per original transport bounds work by
         // outstanding questions instead of the number of idle Xray flows.
         let relay = if tunnel_pins.is_some() {
@@ -122,7 +122,7 @@ impl Forwarder {
             None
         };
         let config = ProfileDns {
-            port,
+            internal_tcp_port,
             relay,
             destinations,
         };
@@ -374,11 +374,25 @@ async fn request(query: &Message<[u8]>, url: &Url, client: &Client) -> Option<Ve
         return None;
     }
     // A well-framed record can still have malformed data, e.g. a three-byte A.
-    for item in reply.iter() {
-        let (record, _) = item.ok()?;
-        record.into_any_record::<AllRecordData<_, _>>().ok()?;
+    let (_, mut answers, mut authority, mut additional) = reply.sections().ok()?;
+    for (records, mut allow_opt) in [
+        (&mut answers, false),
+        (&mut authority, false),
+        (&mut additional, true),
+    ] {
+        for item in records {
+            let record = item.ok()?;
+            if record.rtype() == Rtype::OPT {
+                // RFC 6891 permits just one root-owned OPT in the additional section.
+                if !allow_opt || !record.owner().is_root() {
+                    return None;
+                }
+                allow_opt = false;
+            }
+            record.into_any_record::<AllRecordData<_, _>>().ok()?;
+        }
     }
-    Some(body)
+    (additional.pos() == body.len()).then_some(body)
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@ If Teleport is already installed, disconnect first and follow the [reinstall ins
 
 ## Quick start
 
-To build from source, you need macOS 26+, Xcode 26+ with Swift 6.2+, Rust 1.89+ with Cargo, and [just](https://just.systems/).
+To build from source, you need macOS 26+, Xcode 26+ with Swift 6.2+, Rust 1.89+ with Cargo, Go 1.27+, and [just](https://just.systems/).
 
 ```sh
 just build
@@ -26,7 +26,7 @@ just build
 
 This creates `macos/.build/Teleport.app` without launching it or registering background services. Use `just run` to open the development build.
 
-The build downloads and verifies [Xray-core](https://github.com/XTLS/Xray-core) and includes it in the app. To test a connection, [allow background activity](docs/macos.md#service-ownership) if prompted. Add a share link or subscription URL in **Settings → Portals**, then choose a destination and click the power button in the menu bar.
+The build verifies the pinned [Xray-core](https://github.com/XTLS/Xray-core) source archive, applies the [UDP DNS routing patch](macos/xray-dns.patch) and bundles the resulting executable. To test a connection, [allow background activity](docs/macos.md#service-ownership) if prompted. Add a share link or subscription URL in **Settings → Portals**, then choose a destination and click the power button in the menu bar.
 
 Quitting the app leaves the tunnel open. Use the power button to disconnect.
 

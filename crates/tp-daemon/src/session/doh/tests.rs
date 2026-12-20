@@ -38,7 +38,10 @@ async fn respond(
     let mut stream = BufReader::new(stream);
     let connect = headers(&mut stream).await;
     let host = connect[0].split_whitespace().nth(1).unwrap();
-    if matches!(host, "service.test:443" | "192.0.2.7:443" | "fail.test:443") {
+    if matches!(
+        host,
+        "route.test:443" | "service.test:443" | "192.0.2.7:443" | "fail.test:443"
+    ) {
         seen.send(format!("CONNECT {host}")).unwrap();
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nok")
@@ -127,6 +130,16 @@ async fn respond(
         response.extend([0, 1, 0, 0, 0, 60]);
         response.extend((data.len() as u16).to_be_bytes());
         response.extend(data);
+    }
+    if first && name.starts_with("trailing.") {
+        response.extend_from_slice(b"trailing-data");
+    }
+    if name.starts_with("opt.") {
+        // Only the second resolver returns a single valid OPT.
+        response[11] = if first { 2 } else { 1 };
+        for _ in 0..response[11] {
+            response.extend([0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+        }
     }
     let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: {MEDIA}\r\nContent-Length: {}\r\n\r\n",response.len());
     stream.write_all(head.as_bytes()).await.unwrap();
@@ -250,7 +263,7 @@ async fn loopback() {
         .unwrap()
         .insert(0, json!({"tag":"deny","protocol":"blackhole"}));
     // No tag-only route matches this inbound. IPIfNonMatch must ask the
-    // profile resolver before the synthetic IP rule can discard its traffic.
+    // profile resolver to select the member instead of the default deny outbound.
     config["inbounds"].as_array_mut().unwrap().push(json!({
         "tag":"route-test","listen":"127.0.0.1","port":route.port(),"protocol":"dokodemo-door",
         "settings":{"address":"route.test","port":443,"network":"tcp"}
@@ -259,7 +272,7 @@ async fn loopback() {
         .as_array_mut()
         .unwrap()
         .push(json!({
-            "type":"field","inboundTag":["route-test"],"ip":["192.0.2.7"],"outboundTag":"deny"
+            "type":"field","inboundTag":["route-test"],"ip":["192.0.2.7"],"outboundTag":"member"
         }));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("xray.json");
@@ -291,6 +304,8 @@ async fn loopback() {
         ("empty", Rtype::HTTPS, Rcode::NOERROR, 0, false),
         ("mismatch", Rtype::TXT, Rcode::NOERROR, 1, true),
         ("malformed", Rtype::A, Rcode::NOERROR, 1, true),
+        ("trailing", Rtype::A, Rcode::NOERROR, 1, true),
+        ("opt", Rtype::A, Rcode::NOERROR, 1, true),
         ("truncated", Rtype::HTTPS, Rcode::NOERROR, 1, true),
         ("redirect", Rtype::HTTPS, Rcode::NOERROR, 1, true),
     ] {
@@ -432,7 +447,7 @@ async fn loopback() {
     let mut idle = Vec::new();
     for _ in 0..QUERY_LIMIT {
         idle.push(
-            TcpStream::connect(("127.0.0.1", dns.config.port))
+            TcpStream::connect(("127.0.0.1", dns.config.internal_tcp_port))
                 .await
                 .unwrap(),
         );
@@ -446,6 +461,9 @@ async fn loopback() {
             .unwrap(),
         "one.test:443 route.test"
     );
+    let mut reply = [0; 2];
+    routed.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"ok");
     process.stop().await.unwrap();
 }
 
@@ -506,7 +524,7 @@ async fn untrusted_resolver_cannot_supply_an_answer() {
         assert!(tls.accept(stream).await.is_err());
     };
     let lookup = async {
-        let mut stream = TcpStream::connect(("127.0.0.1", dns.config.port))
+        let mut stream = TcpStream::connect(("127.0.0.1", dns.config.internal_tcp_port))
             .await
             .unwrap();
         let reply = tcp_query(&mut stream, "untrusted", Rtype::A).await;
