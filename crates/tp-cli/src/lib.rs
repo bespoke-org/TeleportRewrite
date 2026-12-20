@@ -47,6 +47,11 @@ impl Options {
             .connect(self.socket.as_deref())
             .await?;
         if let Some(capability) = required.filter(|&cap| !client.supports(cap)) {
+            if capability == Capability::TunMode && client.supports(Capability::ProxyMode) {
+                return Err(unsupported(
+                    "VPN mode is unavailable. Use --proxy for a local SOCKS5 and HTTP proxy.",
+                ));
+            }
             return Err(unsupported(format!(
                 "The daemon does not support {}",
                 ipc::capability_str(capability)
@@ -132,8 +137,8 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
     let ms = cli.options.timeout_ms;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
     let message = match &cli.command {
-        CliCommand::Connect { .. } | CliCommand::Switch(_) | CliCommand::Disconnect => {
-            "Timed out waiting for the connection change. Check `tp status` before retrying."
+        CliCommand::Connect { .. } | CliCommand::Switch { .. } | CliCommand::Disconnect => {
+            "Timed out waiting for the connection change. Check the connection status before retrying."
         }
         CliCommand::Portal(PortalCommand::Test { .. }) => "Timed out testing portals.",
         _ => return dispatch(cli, deadline).await,
@@ -145,16 +150,18 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
 }
 
 async fn dispatch(cli: Cli, deadline: tokio::time::Instant) -> Result<i32, ErrorBody> {
+    use connection::Action;
     let opts = cli.options;
     match cli.command {
         CliCommand::Completion(command) => return completion::run(command).await,
         CliCommand::Doctor => return doctor::run(&opts).await,
         CliCommand::Status { quiet } => return connection::show_status(&opts, quiet).await,
-        CliCommand::Connect { portal, id } => {
-            connection::start(&opts, connection::Action::Connect, portal, id, deadline).await?
+        CliCommand::Connect { portal, id, proxy } => {
+            let target = PortalTarget { portal, id };
+            connection::start(&opts, Action::Connect, proxy, target, deadline).await?
         }
-        CliCommand::Switch(PortalTarget { portal, id }) => {
-            connection::start(&opts, connection::Action::Switch, portal, id, deadline).await?
+        CliCommand::Switch { target, proxy } => {
+            connection::start(&opts, Action::Switch, proxy, target, deadline).await?
         }
         CliCommand::Disconnect => connection::disconnect(&opts, deadline).await?,
         CliCommand::Portal(command) => portals::run(&opts, command, deadline).await?,

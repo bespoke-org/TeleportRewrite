@@ -10,18 +10,14 @@ const DEFAULT_TIMEOUT_MS: u64 = 30_000;
     name = "tp",
     version,
     about = "Teleport CLI for humans and agents",
-    after_help = "Examples:
+    after_help = "macOS service:
   tp portal add - < portals.txt
   tp subscription add - < subscription-url.txt
   tp portal search Berlin
-  tp portal show Berlin
   tp connect Berlin
-  tp switch \"New York\"
-  tp status
-  tp disconnect
-  tp doctor
 
-Run tp <command> --help for details."
+Standalone proxy (Linux or macOS):
+  tp --socket PATH connect --proxy Berlin"
 )]
 pub struct Cli {
     #[command(flatten)]
@@ -90,17 +86,18 @@ pub enum CliCommand {
     ///
     /// Use --verbose for cached latency and connection details. This never starts a test.
     Status {
-        /// Print nothing. Exit 0 if connected, 1 otherwise, or 2 if status is unavailable.
+        /// Print nothing. Exit 0 for an active VPN or proxy, 1 otherwise, or 2 if status is unavailable.
         #[arg(short, long)]
         quiet: bool,
     },
     /// Connect to a portal or use the saved selection.
     ///
-    /// Changes system routing. Omit the portal to use the one saved in settings.
-    #[command(
-        after_help = "Examples:\n  tp connect\n  tp connect \"New York\"\n  tp connect --id <id>"
-    )]
+    /// The default VPN mode changes system routing and requires macOS.
+    #[command(after_help = "macOS examples:\n  tp connect\n  tp connect --proxy \"New York\"")]
     Connect {
+        /// Start a local SOCKS5 and HTTP proxy for apps configured to use it. Leaves system routes unchanged.
+        #[arg(long)]
+        proxy: bool,
         /// Exact name or ID from tp portal list --verbose.
         #[arg(conflicts_with = "id", add = Live::Portal)]
         portal: Option<String>,
@@ -108,14 +105,20 @@ pub enum CliCommand {
         #[arg(long, value_parser = parse_id, add = Live::PortalId)]
         id: Option<String>,
     },
-    /// Switch the active VPN to another portal.
+    /// Switch the active connection to another portal.
     ///
-    /// This interrupts the current tunnel. A failed switch can leave you disconnected.
-    #[command(after_help = "Examples:\n  tp switch Berlin\n  tp switch --id <id>")]
-    Switch(PortalTarget),
-    /// Disconnect the VPN and stop automatic reconnection.
+    /// Use --proxy for a proxy session. Disconnect first to change modes. A failed switch can leave you disconnected.
+    #[command(after_help = "macOS examples:\n  tp switch --id <id>\n  tp switch --proxy Paris")]
+    Switch {
+        /// Switch the active local proxy to another portal.
+        #[arg(long)]
+        proxy: bool,
+        #[command(flatten)]
+        target: PortalTarget,
+    },
+    /// Disconnect and stop automatic reconnection.
     Disconnect,
-    /// Check local VPN components without connecting or contacting providers.
+    /// Check local components without connecting or contacting providers.
     Doctor,
     /// Find, inspect, add, test or delete portals.
     #[command(subcommand)]

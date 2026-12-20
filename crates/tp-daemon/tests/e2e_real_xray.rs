@@ -591,21 +591,44 @@ async fn overlapping_probes_are_private_to_the_request_and_socket() {
     harness.shutdown().await;
 }
 
-/// A stale switch must not select a node or start a proxy after the tunnel has stopped.
 #[tokio::test]
-async fn disconnected_switch_is_rejected() {
+async fn rejected_connection_requests_preserve_the_saved_portal() {
     let source = format!("vless://{UUID_1}@127.0.0.1:443?encryption=none#Test");
     let harness = ControlHarness::start("idle-switch", Some(&source)).await;
-    let nodes = list_nodes(&harness.client).await;
+    let client = &harness.client;
+    let node_id = list_nodes(client).await[0].id.clone();
+    assert!(client.supports(Capability::ProxyMode));
+    assert_eq!(
+        client.supports(Capability::TunMode),
+        cfg!(target_os = "macos")
+    );
+    if !cfg!(target_os = "macos") {
+        let mode = RunMode::Tun;
+        for request in [
+            Request::Connect {
+                node_id: node_id.clone(),
+                mode,
+            },
+            Request::SwitchNode {
+                node_id: node_id.clone(),
+                mode,
+            },
+        ] {
+            assert_eq!(
+                client.request(request).await.unwrap_err().code,
+                ErrorCode::Unsupported
+            );
+        }
+    }
+    // A stale switch must not start a proxy after disconnect.
     let switch = Request::SwitchNode {
-        mode: RunMode::Tun,
-        node_id: nodes[0].id.clone(),
+        mode: RunMode::Proxy,
+        node_id,
     };
-    let error = harness.client.request(switch).await.unwrap_err();
+    let error = client.request(switch).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Conflict);
-    assert!(error.message.contains("tp connect <portal>"));
-    let Response::Settings(settings) = harness.client.request(Request::GetSettings).await.unwrap()
-    else {
+    assert!(error.message.contains("Not connected"));
+    let Response::Settings(settings) = client.request(Request::GetSettings).await.unwrap() else {
         panic!("expected settings")
     };
     assert_eq!(settings.selected_node, None);
@@ -625,7 +648,7 @@ async fn failed_destination_save_keeps_the_previous_selection() {
         select_node(&id),
         Request::Connect {
             node_id: id,
-            mode: RunMode::Tun,
+            mode: RunMode::Proxy,
         },
     ] {
         assert_eq!(
@@ -940,13 +963,7 @@ async fn real_xray_end_to_end() {
         "[e2e] daemon {} pid={} capabilities={:?}",
         hello.daemon_version, hello.pid, hello.capabilities
     );
-    // The UI uses capabilities to expose remote subscription downloads and manual import. T2
-    // enabled the TUN entry point on 2026-10-01. Its presence does not verify real-Mac
-    // authorization, utun, routes or DNS. The remote_subscription_* tests below exercise
-    // subscription fetches against a local HTTP server.
     for expected in [
-        Capability::ProxyMode,
-        Capability::TunMode,
         Capability::Stats,
         Capability::Probe,
         Capability::ProbeCache,
@@ -1089,7 +1106,14 @@ async fn real_xray_end_to_end() {
         })
         .await
         .unwrap_err();
-    assert_eq!(rejected.code, ErrorCode::Conflict);
+    assert_eq!(
+        rejected.code,
+        if cfg!(target_os = "macos") {
+            ErrorCode::Conflict
+        } else {
+            ErrorCode::Unsupported
+        }
+    );
     assert!(
         matches!(client.request(Request::GetSettings).await.unwrap(),
         Response::Settings(settings) if settings.selected_node.as_ref() == Some(&node1))
@@ -1162,6 +1186,11 @@ async fn real_xray_end_to_end() {
         logs.iter().any(|line| line.target.starts_with("xray.")),
         "TailLogs must contain actual core output ({} lines returned)",
         logs.len()
+    );
+    let destination = origin_addr.to_string();
+    assert!(
+        !logs.iter().any(|line| line.message.contains(&destination)),
+        "Default proxy logs must omit traffic destinations"
     );
     eprintln!(
         "[e2e] TailLogs returned {} lines including core output",
@@ -1594,16 +1623,6 @@ async fn advanced_vless_subscription() {
                     .await
                     .is_err()
             );
-            let Response::Logs { logs } = client
-                .request(Request::TailLogs { lines: 200 })
-                .await
-                .unwrap()
-            else {
-                panic!()
-            };
-            assert!(logs
-                .iter()
-                .any(|l| l.message.contains("XUDP rejected UDP/443")));
         } else if node.name == "Allow" {
             tokio::time::timeout(CONNECT_DEADLINE, udp_round_trip_to(socks, &udp, 443))
                 .await

@@ -114,17 +114,13 @@ impl std::fmt::Display for SubscriptionId {
     }
 }
 
-/// Two inbound modes share one control plane. TUN requires the privileged helper; proxy mode runs
-/// unprivileged.
-///
-/// As decided on 2026-10-16, the app and CLI expose only TUN. Retain Proxy for headless debugging and the
-/// real SOCKS data path used by CI, which cannot install the privileged helper.
+/// Clients request a specific mode. A failed VPN request must never fall back to a local proxy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunMode {
-    /// Unprivileged local SOCKS inbound for end-to-end tests.
+    /// Unprivileged loopback SOCKS5 and HTTP proxy.
     Proxy,
-    /// macOS utun inbound using the privileged helper. The user-facing mode.
+    /// macOS utun inbound using the privileged helper.
     Tun,
 }
 
@@ -395,9 +391,7 @@ pub struct SubscriptionView {
 pub struct SettingsView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kill_switch: bool,
-    /// Loopback listen address. The historical field name originally described the SOCKS inbound. Since the
-    /// 2026-10-16 TUN-only decision it supplies the base address for Xray's local stats and control API.
-    /// Label it “Local API” in the UI (see the upstream Settings.tsx).
+    /// Loopback proxy address. Xray's local API uses the next port in both modes.
     pub socks_listen: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_node: Option<NodeId>,
@@ -452,12 +446,6 @@ pub struct DaemonDiagnostics {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
-    /// The daemon retains the SOCKS data path (`RunMode::Proxy`) for end-to-end verification and headless
-    /// debugging.
-    ///
-    /// The contract requires Unsupported for unadvertised capabilities. CI uses proxy mode to verify actual
-    /// traffic, so the daemon must advertise it. Both product clients request TUN; see the CLI's
-    /// CONNECT_MODE.
     ProxyMode,
     TunMode,
     Stats,

@@ -613,7 +613,13 @@ async fn incompatible_tunnel_target_preserves_active_and_recovering_sessions() {
             node_id: node_id.clone(),
         };
         assert_rejected(f, switch.clone(), ErrorCode::InvalidRequest).await;
+        let proxy_switch = Request::SwitchNode {
+            mode: RunMode::Proxy,
+            node_id: f.nodes[1].clone(),
+        };
+        assert_rejected(f, proxy_switch.clone(), ErrorCode::Conflict).await;
         f.offline().await;
+        assert_rejected(f, proxy_switch, ErrorCode::Conflict).await;
         assert_rejected(f, switch, ErrorCode::InvalidRequest).await;
         f.disconnect(old).await;
         assert_rejected(
@@ -1416,6 +1422,14 @@ async fn protected_switch_crash_retry_and_explicit_release() {
         assert_eq!(
             f.wait_for(Stage::Disconnected).await.kill_switch,
             KillSwitch::Armed
+        );
+        let proxy = Request::Connect {
+            node_id: f.nodes[0].clone(),
+            mode: RunMode::Proxy,
+        };
+        assert_eq!(
+            f.client.request(proxy).await.unwrap_err().code,
+            ErrorCode::Conflict
         );
         let retry = Request::Connect {
             node_id: f.nodes[1].clone(),

@@ -10,15 +10,8 @@ use tp_ipc::Client;
 
 use crate::{
     ipc::{status, unexpected},
-    output, portals, print_json, settings, Options, LABEL_TIMEOUT,
+    output, portals, print_json, settings, Options, PortalTarget, LABEL_TIMEOUT,
 };
-
-/// The mode requested by `connect`.
-///
-/// As decided on 2026-10-16, the product exposes only TUN. The daemon retains its SOCKS data path for CI
-/// and headless debugging. Like the app, the CLI requests TUN and reports `helper_unavailable` when the
-/// helper is missing.
-const CONNECT_MODE: RunMode = RunMode::Tun;
 
 pub(super) async fn show_status(opts: &Options, quiet: bool) -> Result<i32, ErrorBody> {
     let client = opts.open(None, &[]).await?;
@@ -64,11 +57,16 @@ pub(super) enum Action {
 pub(super) async fn start(
     opts: &Options,
     action: Action,
-    portal: Option<String>,
-    id: Option<String>,
+    proxy: bool,
+    PortalTarget { portal, id }: PortalTarget,
     deadline: Instant,
 ) -> Result<(), ErrorBody> {
-    let client = opts.open(Some(Capability::TunMode), &[]).await?;
+    let (mode, capability) = if proxy {
+        (RunMode::Proxy, Capability::ProxyMode)
+    } else {
+        (RunMode::Tun, Capability::TunMode)
+    };
+    let client = opts.open(Some(capability), &[]).await?;
     let mut nodes = Vec::new();
     let node_id = if let Some(portal) = portal {
         nodes = portals::list(&client).await?;
@@ -76,19 +74,20 @@ pub(super) async fn start(
     } else if let Some(id) = id {
         NodeId::new(id)
     } else {
-        settings::get(&client).await?.selected_node.ok_or_else(|| {
-            conflict("No portal selected. Run `tp portal list`, then `tp connect <portal>`.")
-        })?
+        settings::get(&client)
+            .await?
+            .selected_node
+            .ok_or_else(|| conflict("No portal selected. Specify a portal name or ID."))?
     };
 
     let request = match action {
         Action::Connect => Request::Connect {
             node_id: node_id.clone(),
-            mode: CONNECT_MODE,
+            mode,
         },
         Action::Switch => Request::SwitchNode {
             node_id: node_id.clone(),
-            mode: CONNECT_MODE,
+            mode,
         },
     };
     let view = change_connection(&client, request, deadline).await?;
@@ -96,8 +95,12 @@ pub(super) async fn start(
         return Err(unexpected("connection target"));
     }
     match view.stage {
-        Stage::Connected if view.mode == Some(CONNECT_MODE) => {}
-        Stage::Connected => return Err(conflict("The destination is connected without a VPN")),
+        Stage::Connected if view.mode == Some(mode) => {}
+        Stage::Connected => {
+            return Err(conflict(
+                "The active connection mode differs from the requested mode",
+            ))
+        }
         Stage::WaitingForNetwork | Stage::Reconnecting => {
             return Err(conflict(
                 "Recovery target saved. The VPN is not connected yet. Check `tp status`.",

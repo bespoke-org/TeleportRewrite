@@ -9,42 +9,33 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tp_bus::EventStream;
 use tp_contract::error::{bad_request, conflict, ErrorBody};
-use tp_contract::model::{Capability, ConnectionView, DaemonDiagnostics, DaemonHello};
+use tp_contract::model::{Capability, ConnectionView, DaemonDiagnostics, DaemonHello, RunMode};
 use tp_contract::protocol::{Event, Frame, Outcome, PortalTarget, Request, RequestId, Response};
 use tp_ipc::Connection;
+
+const CAPABILITIES: &[Capability] = &[
+    Capability::ProxyMode,
+    // Session unit tests supply a simulated helper on every platform.
+    #[cfg(any(target_os = "macos", test))]
+    Capability::TunMode,
+    #[cfg(target_os = "macos")]
+    Capability::KillSwitch,
+    Capability::Stats,
+    Capability::Probe,
+    Capability::ProbeCache,
+    Capability::Subscriptions,
+    Capability::NodeImport,
+    Capability::SubscriptionFetch,
+    Capability::PortalDeletion,
+    Capability::PortalSharing,
+];
 
 impl Shared {
     fn hello(&self) -> DaemonHello {
         DaemonHello {
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: tp_contract::PROTOCOL_VERSION,
-            // Advertise only implemented capabilities. Clients use this list to decide which
-            // actions to show.
-            // T2 enabled the TUN entry point on 2026-10-01. Real-Mac acceptance of helper
-            // installation and rollback, utun, routes and DNS remains outstanding.
-            // SubscriptionFetch uses /usr/bin/curl and has local HTTP end-to-end coverage in
-            // tests/e2e_real_xray.rs.
-            capabilities: vec![
-                // ProxyMode remains available internally for real-Xray SOCKS traffic tests in
-                // unprivileged CI. The 2026-10-16 product decision limits UI and CLI connect
-                // operations to TUN.
-                Capability::ProxyMode,
-                Capability::TunMode,
-                #[cfg(target_os = "macos")]
-                Capability::KillSwitch,
-                Capability::Stats,
-                Capability::Probe,
-                Capability::ProbeCache,
-                Capability::Subscriptions,
-                // Advertise offline manual import so the UI can show its paste action even with an
-                // empty catalog.
-                Capability::NodeImport,
-                // Advertise curl-based remote fetching separately from local NodeImport; they have
-                // different network requirements.
-                Capability::SubscriptionFetch,
-                Capability::PortalDeletion,
-                Capability::PortalSharing,
-            ],
+            capabilities: CAPABILITIES.to_vec(),
             pid: std::process::id(),
             started_at_ms: self.started_at_ms,
             diagnostics: None,
@@ -216,6 +207,11 @@ async fn dispatch(
         Request::ListNodes { source } => Response::Nodes {
             nodes: shared.catalog.lock().await.list(source.as_ref()),
         },
+        Request::Connect { mode, .. } | Request::SwitchNode { mode, .. }
+            if mode == RunMode::Tun && !CAPABILITIES.contains(&Capability::TunMode) =>
+        {
+            return Err(tp_contract::error::unsupported("VPN mode requires macOS"));
+        }
         Request::Connect { node_id, mode } => {
             session
                 .start(node_id, Intent::Connect(mode), completion()?)
