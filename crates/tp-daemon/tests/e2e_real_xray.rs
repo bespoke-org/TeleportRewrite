@@ -772,13 +772,76 @@ async fn start_server(
     server
 }
 
-async fn start_proxy(dir: &Path, origin: SocketAddr) -> (ControlHarness, SocketAddr) {
+fn write_proxy_settings(dir: &Path) -> SocketAddr {
     let socks: SocketAddr = ([127, 0, 0, 1], free_port_pair()).into();
     std::fs::write(
         dir.join("settings.json"),
         json!({"socks_listen":socks,"log_level":"info"}).to_string(),
     )
     .unwrap();
+    socks
+}
+
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn daemon_crash_releases_proxy_port() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_dir("crash");
+    let state = dir.join("state");
+    std::fs::create_dir(&state)?;
+    let socks = write_proxy_settings(&state);
+    std::fs::write(
+        state.join("subscription.txt"),
+        profile("test", UUID_1, 1).to_string(),
+    )?;
+    let socket = dir.join("d.sock");
+    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_tp-daemon"))
+        .current_dir(&dir)
+        .args(["--state-dir", "state", "--probe-url", "http://127.0.0.1:1/"])
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--xray")
+        .arg(which::which(xray_bin())?)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(daemon.stdout.take().unwrap()).lines();
+    tokio::time::timeout(CONNECT_DEADLINE, async {
+        while let Some(line) = lines.next_line().await? {
+            if line.starts_with("tp-daemon: listening") {
+                break;
+            }
+        }
+        let client = tp_ipc::Client::connect_with_topics(&socket, "crash-test", &[]).await?;
+        let node_id = list_nodes(&client).await[0].id.clone();
+        let request = Request::Connect {
+            node_id: node_id.clone(),
+            mode: RunMode::Proxy,
+        };
+        let mut replies = client.submit(request).await?;
+        let Response::Status(view) = replies.next_reply().await? else {
+            panic!("expected terminal status");
+        };
+        assert_eq!(view.stage, Stage::Connected);
+        assert_eq!(view.mode, Some(RunMode::Proxy));
+        assert_eq!(view.node_id, Some(node_id));
+        drop(socks_session(socks).await);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await??;
+    daemon.kill().await?;
+    tokio::time::timeout(STOP_DEADLINE, async {
+        while std::net::TcpListener::bind(socks).is_err() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("proxy port still occupied after daemon exit");
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+async fn start_proxy(dir: &Path, origin: SocketAddr) -> (ControlHarness, SocketAddr) {
+    let socks = write_proxy_settings(dir);
     let harness = ControlHarness::start_with_core(
         dir.to_owned(),
         xray_bin(),
