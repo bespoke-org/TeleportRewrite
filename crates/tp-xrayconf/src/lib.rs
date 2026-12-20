@@ -171,7 +171,7 @@ fn finish_session(
         inbound["sniffing"] = sniffing.clone();
     }
     let mut root = Map::new();
-    root.insert("log".into(), log_section(log_level, uses_xray_dns));
+    root.insert("log".into(), log_section(log_level));
     root.insert("api".into(), api_section());
     root.insert("stats".into(), json!({}));
     root.insert("policy".into(), policy_section());
@@ -481,7 +481,7 @@ pub fn generate_probe(
     rendered.push(json!({ "tag": DIRECT_TAG, "protocol": "freedom", "settings": {} }));
 
     // Only TTFB is needed during probes; suppress extra logging.
-    root.insert("log".into(), log_section(LogLevel::Warn, false));
+    root.insert("log".into(), log_section(LogLevel::Warn));
     root.insert("inbounds".into(), Value::Array(inbounds));
     root.insert("outbounds".into(), Value::Array(rendered));
     root.entry("routing").or_insert_with(|| json!({}))["rules"] = Value::Array(rules);
@@ -610,16 +610,13 @@ fn outbound_with_tag(spec: &OutboundSpec) -> Result<Value, ErrorBody> {
     Ok(Value::Object(object))
 }
 
-fn log_section(level: LogLevel, uses_xray_dns: bool) -> Value {
+fn log_section(level: LogLevel) -> Value {
     // Xray logs DNS questions and answers at Info even with dnsLog disabled.
     // Access logs are independent of loglevel and can also contain destinations.
-    let (level, access) = match (uses_xray_dns, level) {
-        (_, LogLevel::Debug) => ("debug", ""),
-        (true, LogLevel::Error) => ("error", "none"),
-        (true, LogLevel::Info | LogLevel::Warn) => ("warning", "none"),
-        (false, LogLevel::Error) => ("error", ""),
-        (false, LogLevel::Warn) => ("warning", ""),
-        (false, LogLevel::Info) => ("info", ""),
+    let (level, access) = match level {
+        LogLevel::Debug => ("debug", ""),
+        LogLevel::Error => ("error", "none"),
+        LogLevel::Info | LogLevel::Warn => ("warning", "none"),
     };
     json!({ "loglevel": level, "access": access, "error": "" })
 }
@@ -878,7 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_query_and_access_logs_require_debug() {
+    fn query_and_access_logs_require_debug() {
         let mut input = tun_inputs(spec("a", "vless"));
         for (level, expected, access) in [
             (LogLevel::Info, "warning", "none"),
@@ -888,6 +885,10 @@ mod tests {
         ] {
             input.log_level = level;
             let log = &tun_config(&input)["log"];
+            let mut proxy = inputs(spec("a", "vless"));
+            proxy.log_level = level;
+            let config: Value = serde_json::from_str(&generate(&proxy).unwrap()).unwrap();
+            assert_eq!(config["log"], *log);
             assert_eq!(log["loglevel"], expected);
             assert_eq!(log["access"], access);
         }

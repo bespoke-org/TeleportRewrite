@@ -9,30 +9,33 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tp_bus::EventStream;
 use tp_contract::error::{bad_request, conflict, ErrorBody};
-use tp_contract::model::{Capability, ConnectionView, DaemonDiagnostics, DaemonHello};
+use tp_contract::model::{Capability, ConnectionView, DaemonDiagnostics, DaemonHello, RunMode};
 use tp_contract::protocol::{Event, Frame, Outcome, PortalTarget, Request, RequestId, Response};
 use tp_ipc::Connection;
+
+const CAPABILITIES: &[Capability] = &[
+    Capability::ProxyMode,
+    // Session unit tests supply a simulated helper on every platform.
+    #[cfg(any(target_os = "macos", test))]
+    Capability::TunMode,
+    #[cfg(target_os = "macos")]
+    Capability::KillSwitch,
+    Capability::Stats,
+    Capability::Probe,
+    Capability::ProbeCache,
+    Capability::Subscriptions,
+    Capability::NodeImport,
+    Capability::SubscriptionFetch,
+    Capability::PortalDeletion,
+    Capability::PortalSharing,
+];
 
 impl Shared {
     fn hello(&self) -> DaemonHello {
         DaemonHello {
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: tp_contract::PROTOCOL_VERSION,
-            capabilities: vec![
-                Capability::ProxyMode,
-                #[cfg(any(target_os = "macos", test))]
-                Capability::TunMode,
-                #[cfg(target_os = "macos")]
-                Capability::KillSwitch,
-                Capability::Stats,
-                Capability::Probe,
-                Capability::ProbeCache,
-                Capability::Subscriptions,
-                Capability::NodeImport,
-                Capability::SubscriptionFetch,
-                Capability::PortalDeletion,
-                Capability::PortalSharing,
-            ],
+            capabilities: CAPABILITIES.to_vec(),
             pid: std::process::id(),
             started_at_ms: self.started_at_ms,
             diagnostics: None,
@@ -204,16 +207,9 @@ async fn dispatch(
         Request::ListNodes { source } => Response::Nodes {
             nodes: shared.catalog.lock().await.list(source.as_ref()),
         },
-        // Session unit tests supply a simulated helper on every platform.
-        #[cfg(not(any(target_os = "macos", test)))]
-        Request::Connect {
-            mode: tp_contract::model::RunMode::Tun,
-            ..
-        }
-        | Request::SwitchNode {
-            mode: tp_contract::model::RunMode::Tun,
-            ..
-        } => {
+        Request::Connect { mode, .. } | Request::SwitchNode { mode, .. }
+            if mode == RunMode::Tun && !CAPABILITIES.contains(&Capability::TunMode) =>
+        {
             return Err(tp_contract::error::unsupported("VPN mode requires macOS"));
         }
         Request::Connect { node_id, mode } => {

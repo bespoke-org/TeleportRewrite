@@ -138,7 +138,7 @@ async fn execute(cli: Cli) -> Result<i32, ErrorBody> {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
     let message = match &cli.command {
         CliCommand::Connect { .. } | CliCommand::Switch { .. } | CliCommand::Disconnect => {
-            "Timed out waiting for the connection change. Check `tp status` before retrying."
+            "Timed out waiting for the connection change. Check the connection status before retrying."
         }
         CliCommand::Portal(PortalCommand::Test { .. }) => "Timed out testing portals.",
         _ => return dispatch(cli, deadline).await,
@@ -157,12 +157,12 @@ async fn dispatch(cli: Cli, deadline: tokio::time::Instant) -> Result<i32, Error
         CliCommand::Doctor => return doctor::run(&opts).await,
         CliCommand::Status { quiet } => return connection::show_status(&opts, quiet).await,
         CliCommand::Connect { portal, id, proxy } => {
-            connection::start(&opts, Action::Connect, proxy, portal, id, deadline).await?
+            let target = PortalTarget { portal, id };
+            connection::start(&opts, Action::Connect, proxy, target, deadline).await?
         }
-        CliCommand::Switch {
-            target: PortalTarget { portal, id },
-            proxy,
-        } => connection::start(&opts, Action::Switch, proxy, portal, id, deadline).await?,
+        CliCommand::Switch { target, proxy } => {
+            connection::start(&opts, Action::Switch, proxy, target, deadline).await?
+        }
         CliCommand::Disconnect => connection::disconnect(&opts, deadline).await?,
         CliCommand::Portal(command) => portals::run(&opts, command, deadline).await?,
         CliCommand::Subscription(command) => subscriptions::run(&opts, command).await?,

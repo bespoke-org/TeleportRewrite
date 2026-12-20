@@ -10,7 +10,7 @@ use tp_ipc::Client;
 
 use crate::{
     ipc::{status, unexpected},
-    output, portals, print_json, settings, Options, LABEL_TIMEOUT,
+    output, portals, print_json, settings, Options, PortalTarget, LABEL_TIMEOUT,
 };
 
 pub(super) async fn show_status(opts: &Options, quiet: bool) -> Result<i32, ErrorBody> {
@@ -58,8 +58,7 @@ pub(super) async fn start(
     opts: &Options,
     action: Action,
     proxy: bool,
-    portal: Option<String>,
-    id: Option<String>,
+    PortalTarget { portal, id }: PortalTarget,
     deadline: Instant,
 ) -> Result<(), ErrorBody> {
     let (mode, capability) = if proxy {
@@ -75,9 +74,10 @@ pub(super) async fn start(
     } else if let Some(id) = id {
         NodeId::new(id)
     } else {
-        settings::get(&client).await?.selected_node.ok_or_else(|| {
-            conflict("No portal selected. Run `tp portal list` and specify a portal.")
-        })?
+        settings::get(&client)
+            .await?
+            .selected_node
+            .ok_or_else(|| conflict("No portal selected. Specify a portal name or ID."))?
     };
 
     let request = match action {

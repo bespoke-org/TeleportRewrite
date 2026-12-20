@@ -96,18 +96,20 @@ fn status_separates_saved_portals_from_sessions_and_recovery() {
 #[tokio::test]
 async fn quiet_status_only_reads_the_stage_and_distinguishes_unavailable() {
     let fixture = TestDaemon::new("quiet").await;
-    for (stage, expected) in [
-        (Stage::Connected, 0),
-        (Stage::Connecting, 1),
-        (Stage::Disconnecting, 1),
-        (Stage::Disconnected, 1),
-        (Stage::Reconnecting, 1),
-        (Stage::WaitingForNetwork, 1),
+    for (stage, mode, expected) in [
+        (Stage::Connected, Some(RunMode::Tun), 0),
+        (Stage::Connected, Some(RunMode::Proxy), 0),
+        (Stage::Connecting, None, 1),
+        (Stage::Disconnecting, None, 1),
+        (Stage::Disconnected, None, 1),
+        (Stage::Reconnecting, None, 1),
+        (Stage::WaitingForNetwork, None, 1),
     ] {
         let daemon = async {
             let mut conn = fixture.handshake(vec![Capability::ProbeCache]).await;
             let view = ConnectionView {
                 stage,
+                mode,
                 node_id: Some(NodeId::new("abc")),
                 ..Default::default()
             };

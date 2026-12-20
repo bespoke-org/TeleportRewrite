@@ -75,6 +75,7 @@ pub struct DatapathSpec<'fd> {
 /// A session has a version, a readiness timestamp and a public log stream.
 pub struct RunningDatapath {
     process: XrayProcess,
+    _proxy_guard: Option<Child>,
     version: String,
     ready_at_ms: Option<u64>,
     log_tx: broadcast::Sender<LogLine>,
@@ -113,7 +114,7 @@ pub async fn start(spec: &DatapathSpec<'_>) -> Result<RunningDatapath, ErrorBody
 
     let mut cmd = Command::new(&spec.xray_bin);
     cmd.arg("run").arg("-c").arg(&spec.config_path);
-    if let Some(tunnel) = spec.tun_fd {
+    let proxy_guard = if let Some(tunnel) = spec.tun_fd {
         let fd = tunnel.as_raw_fd();
         cmd.env("XRAY_TUN_FD", fd.to_string());
         // Keep CLOEXEC in the daemon. A concurrent probe or fetch must never inherit this fd.
@@ -122,7 +123,21 @@ pub async fn start(spec: &DatapathSpec<'_>) -> Result<RunningDatapath, ErrorBody
         unsafe {
             cmd.pre_exec(move || clear_cloexec(fd));
         }
-    }
+        None
+    } else {
+        // kill_on_drop cannot run if the daemon crashes. Start the group leader first so
+        // even a crash during Xray startup closes its stdin and kills only this proxy group.
+        let guard = Command::new("/bin/sh")
+            .env_clear()
+            .args(["-c", "read -r line; kill -KILL -$$"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .map_err(|e| execution_error(Path::new("/bin/sh"), e))?;
+        cmd.process_group(guard.id().expect("new child has a PID") as i32);
+        Some(guard)
+    };
     cmd.stdin(Stdio::null());
     // Use the configuration directory as Xray's working directory so it can find relative assets
     // such as geoip.dat and geosite.dat.
@@ -136,6 +151,7 @@ pub async fn start(spec: &DatapathSpec<'_>) -> Result<RunningDatapath, ErrorBody
     let process = launch(cmd, ready_addrs, Some((log_tx.clone(), spec.log_level)))?;
     Ok(RunningDatapath {
         process,
+        _proxy_guard: proxy_guard,
         version,
         ready_at_ms: None,
         log_tx,
@@ -789,8 +805,9 @@ signal.pause()
         assert!(addr_is_connectable(api).await);
         assert!(addr_is_connectable(socks).await);
 
-        // A previously ready child can die while the helper is committing routes.
-        dp.process.child.start_kill().unwrap();
+        // Simulate the daemon disappearing. Closing the pipe must interrupt startup
+        // even when the core is idle and never writes to stdout or stderr.
+        drop(dp._proxy_guard.as_mut().unwrap().stdin.take());
         let stalled_commit = std::future::pending::<()>();
         let error = tokio::time::timeout(Duration::from_secs(2), dp.during_startup(stalled_commit))
             .await

@@ -105,35 +105,37 @@ async fn connect_and_switch_resolve_before_sending_an_intent() {
 }
 
 #[tokio::test]
-async fn only_the_request_outcome_can_confirm_a_vpn_connection() {
+async fn only_the_request_outcome_can_confirm_the_requested_mode() {
     use tp_contract::model::{Notice, NoticeSeverity};
+    use ErrorCode::{Conflict, CoreExitedEarly};
+    use RunMode::{Proxy, Tun};
+    use Stage::{Connected, Disconnected, WaitingForNetwork};
+
     let fixture = TestDaemon::new("change").await;
-    for (stage, mode, error) in [
-        (Stage::Connected, RunMode::Tun, None),
-        (Stage::Connected, RunMode::Proxy, Some(ErrorCode::Conflict)),
-        (
-            Stage::WaitingForNetwork,
-            RunMode::Tun,
-            Some(ErrorCode::Conflict),
-        ),
-        (
-            Stage::Disconnected,
-            RunMode::Tun,
-            Some(ErrorCode::CoreExitedEarly),
-        ),
+    for (action, requested, stage, mode, error) in [
+        ("connect", Tun, Connected, Tun, None),
+        ("connect", Tun, Connected, Proxy, Some(Conflict)),
+        ("switch", Tun, WaitingForNetwork, Tun, Some(Conflict)),
+        ("connect", Tun, Disconnected, Tun, Some(CoreExitedEarly)),
+        ("connect", Proxy, Connected, Proxy, None),
+        ("switch", Proxy, Connected, Proxy, None),
+        ("connect", Proxy, Connected, Tun, Some(Conflict)),
+        ("switch", Proxy, Connected, Tun, Some(Conflict)),
     ] {
-        let action = if stage == Stage::WaitingForNetwork {
-            "switch"
+        let mut args = vec!["--json", action, "--id", "b", "--timeout-ms", "1000"];
+        let capability = if requested == Proxy {
+            args.push("--proxy");
+            Capability::ProxyMode
         } else {
-            "connect"
+            Capability::TunMode
         };
-        let cli = fixture.cli(&["--json", action, "--id", "b", "--timeout-ms", "1000"]);
+        let cli = fixture.cli(&args);
         let daemon = async {
-            let mut conn = fixture.handshake(vec![Capability::TunMode]).await;
+            let mut conn = fixture.handshake(vec![capability]).await;
             let node_id = NodeId::new("b");
             let rid = reply(
                 &mut conn,
-                intent(action, node_id.clone(), RunMode::Tun),
+                intent(action, node_id.clone(), requested),
                 Response::Accepted,
             )
             .await;
@@ -205,13 +207,14 @@ async fn disconnect_releases_a_block_even_when_the_tunnel_is_down() {
 #[tokio::test]
 async fn proxy_requires_explicit_consent_and_the_matching_capability() {
     let fixture = TestDaemon::new("proxy-cap").await;
-    for (args, capability) in [
-        ("connect Berlin", Capability::ProxyMode),
-        ("switch Berlin", Capability::ProxyMode),
-        ("connect --proxy Berlin", Capability::TunMode),
-        ("switch --proxy Berlin", Capability::TunMode),
-    ] {
-        let cli = fixture.cli(&args.split_whitespace().collect::<Vec<_>>());
+    let cases: &[(&[&str], Capability)] = &[
+        (&["connect", "Berlin"], Capability::ProxyMode),
+        (&["switch", "Berlin"], Capability::ProxyMode),
+        (&["connect", "--proxy", "Berlin"], Capability::TunMode),
+        (&["switch", "--proxy", "Berlin"], Capability::TunMode),
+    ];
+    for &(args, capability) in cases {
+        let cli = fixture.cli(args);
         let daemon = async {
             let mut conn = fixture.handshake(vec![capability]).await;
             assert!(conn.next_frame().await.is_err());
@@ -221,37 +224,6 @@ async fn proxy_requires_explicit_consent_and_the_matching_capability() {
         assert_eq!(error.code, ErrorCode::Unsupported);
         if capability == Capability::ProxyMode {
             assert!(error.message.contains("--proxy"));
-        }
-    }
-}
-
-#[tokio::test]
-async fn proxy_connect_and_switch_require_proxy_confirmation() {
-    let fixture = TestDaemon::new("proxy").await;
-    for action in ["connect", "switch"] {
-        for mode in [RunMode::Proxy, RunMode::Tun] {
-            let cli = fixture.cli(&[action, "--proxy", "--id", "a", "--json"]);
-            let daemon = async {
-                let mut conn = fixture.handshake(vec![Capability::ProxyMode]).await;
-                let node_id = NodeId::new("a");
-                let request = intent(action, node_id.clone(), RunMode::Proxy);
-                let rid = reply(&mut conn, request, Response::Accepted).await;
-                let view = ConnectionView {
-                    stage: Stage::Connected,
-                    node_id: Some(node_id),
-                    mode: Some(mode),
-                    ..Default::default()
-                };
-                conn.send(Frame::response(rid, Outcome::ok(Response::Status(view))))
-                    .await
-                    .unwrap();
-            };
-            let (result, ()) = tokio::join!(execute(cli), daemon);
-            if mode == RunMode::Proxy {
-                assert_eq!(result.unwrap(), 0);
-            } else {
-                assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
-            }
         }
     }
 }

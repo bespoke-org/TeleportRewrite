@@ -1423,6 +1423,14 @@ async fn protected_switch_crash_retry_and_explicit_release() {
             f.wait_for(Stage::Disconnected).await.kill_switch,
             KillSwitch::Armed
         );
+        let proxy = Request::Connect {
+            node_id: f.nodes[0].clone(),
+            mode: RunMode::Proxy,
+        };
+        assert_eq!(
+            f.client.request(proxy).await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
         let retry = Request::Connect {
             node_id: f.nodes[1].clone(),
             mode: RunMode::Tun,

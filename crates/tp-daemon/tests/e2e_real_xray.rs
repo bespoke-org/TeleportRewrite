@@ -591,52 +591,44 @@ async fn overlapping_probes_are_private_to_the_request_and_socket() {
     harness.shutdown().await;
 }
 
-#[cfg(not(target_os = "macos"))]
 #[tokio::test]
-async fn proxy_only_daemon_rejects_vpn_requests_before_saving_a_portal() {
-    let source = format!("vless://{UUID_1}@127.0.0.1:443?encryption=none#Test");
-    let harness = ControlHarness::start("proxy-only", Some(&source)).await;
-    let client = &harness.client;
-    assert!(client.supports(Capability::ProxyMode));
-    assert!(!client.supports(Capability::TunMode));
-    let node_id = list_nodes(client).await[0].id.clone();
-    for request in [
-        Request::Connect {
-            node_id: node_id.clone(),
-            mode: RunMode::Tun,
-        },
-        Request::SwitchNode {
-            node_id,
-            mode: RunMode::Tun,
-        },
-    ] {
-        assert_eq!(
-            client.request(request).await.unwrap_err().code,
-            ErrorCode::Unsupported
-        );
-    }
-    assert!(
-        matches!(client.request(Request::GetSettings).await.unwrap(),
-        Response::Settings(settings) if settings.selected_node.is_none())
-    );
-    harness.shutdown().await;
-}
-
-/// A stale switch must not select a node or start a proxy after the tunnel has stopped.
-#[tokio::test]
-async fn disconnected_switch_is_rejected() {
+async fn rejected_connection_requests_preserve_the_saved_portal() {
     let source = format!("vless://{UUID_1}@127.0.0.1:443?encryption=none#Test");
     let harness = ControlHarness::start("idle-switch", Some(&source)).await;
-    let nodes = list_nodes(&harness.client).await;
+    let client = &harness.client;
+    let node_id = list_nodes(client).await[0].id.clone();
+    assert!(client.supports(Capability::ProxyMode));
+    assert_eq!(
+        client.supports(Capability::TunMode),
+        cfg!(target_os = "macos")
+    );
+    if !cfg!(target_os = "macos") {
+        let mode = RunMode::Tun;
+        for request in [
+            Request::Connect {
+                node_id: node_id.clone(),
+                mode,
+            },
+            Request::SwitchNode {
+                node_id: node_id.clone(),
+                mode,
+            },
+        ] {
+            assert_eq!(
+                client.request(request).await.unwrap_err().code,
+                ErrorCode::Unsupported
+            );
+        }
+    }
+    // A stale switch must not start a proxy after disconnect.
     let switch = Request::SwitchNode {
         mode: RunMode::Proxy,
-        node_id: nodes[0].id.clone(),
+        node_id,
     };
-    let error = harness.client.request(switch).await.unwrap_err();
+    let error = client.request(switch).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Conflict);
     assert!(error.message.contains("Not connected"));
-    let Response::Settings(settings) = harness.client.request(Request::GetSettings).await.unwrap()
-    else {
+    let Response::Settings(settings) = client.request(Request::GetSettings).await.unwrap() else {
         panic!("expected settings")
     };
     assert_eq!(settings.selected_node, None);
@@ -803,13 +795,81 @@ async fn start_server(
     server
 }
 
-async fn start_proxy(dir: &Path, origin: SocketAddr) -> (ControlHarness, SocketAddr) {
+fn write_proxy_settings(dir: &Path, log_level: LogLevel) -> SocketAddr {
     let socks: SocketAddr = ([127, 0, 0, 1], free_port_pair()).into();
     std::fs::write(
         dir.join("settings.json"),
-        json!({"socks_listen":socks,"log_level":"info"}).to_string(),
+        json!({"socks_listen":socks,"log_level":log_level}).to_string(),
     )
     .unwrap();
+    socks
+}
+
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn daemon_crash_releases_proxy_port() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_dir("crash");
+    let state = dir.join("state");
+    std::fs::create_dir(&state)?;
+    let socks = write_proxy_settings(&state, LogLevel::Info);
+    std::fs::write(
+        state.join("subscription.txt"),
+        profile("test", UUID_1, 1).to_string(),
+    )?;
+    let socket = dir.join("d.sock");
+    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_tp-daemon"))
+        .current_dir(&dir)
+        .args(["--state-dir", "state", "--probe-url", "http://127.0.0.1:1/"])
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--xray")
+        .arg(which::which(xray_bin())?)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(daemon.stdout.take().unwrap()).lines();
+    tokio::time::timeout(CONNECT_DEADLINE, async {
+        loop {
+            let line = lines
+                .next_line()
+                .await?
+                .ok_or("daemon exited before listening")?;
+            if line.starts_with("tp-daemon: listening") {
+                break;
+            }
+        }
+        let client = tp_ipc::Client::connect(&socket, "crash-test").await?;
+        let mut events = client.events();
+        let node_id = list_nodes(&client).await[0].id.clone();
+        client
+            .request(Request::Connect {
+                node_id,
+                mode: RunMode::Proxy,
+            })
+            .await?;
+        wait_for_stage(&mut events, Stage::Connected, CONNECT_DEADLINE).await;
+        drop(socks_session(socks).await);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await??;
+    daemon.kill().await?;
+    tokio::time::timeout(STOP_DEADLINE, async {
+        while std::net::TcpListener::bind(socks).is_err() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("proxy port still occupied after daemon exit");
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+async fn start_proxy(
+    dir: &Path,
+    origin: SocketAddr,
+    log_level: LogLevel,
+) -> (ControlHarness, SocketAddr) {
+    let socks = write_proxy_settings(dir, log_level);
     let harness = ControlHarness::start_with_core(
         dir.to_owned(),
         xray_bin(),
@@ -901,7 +961,7 @@ async fn real_xray_end_to_end() {
     let subscription_path = dir.join("subscription.txt");
     std::fs::write(&subscription_path, subscription).expect("write subscription body");
 
-    let (harness, socks_addr) = start_proxy(&dir, origin_addr).await;
+    let (harness, socks_addr) = start_proxy(&dir, origin_addr, LogLevel::Info).await;
     let client = &harness.client;
     let hello = client.hello();
     eprintln!(
@@ -1134,6 +1194,11 @@ async fn real_xray_end_to_end() {
         logs.iter().any(|line| line.target.starts_with("xray.")),
         "TailLogs must contain actual core output ({} lines returned)",
         logs.len()
+    );
+    let destination = origin_addr.to_string();
+    assert!(
+        !logs.iter().any(|line| line.message.contains(&destination)),
+        "Default proxy logs must omit traffic destinations"
     );
     eprintln!(
         "[e2e] TailLogs returned {} lines including core output",
@@ -1508,7 +1573,8 @@ async fn advanced_vless_subscription() {
     .unwrap();
     initial.shutdown().await;
 
-    let (harness, socks) = start_proxy(&dir, origin).await;
+    // Xray only reports the reason for rejecting UDP/443 with detailed logging.
+    let (harness, socks) = start_proxy(&dir, origin, LogLevel::Debug).await;
     let client = &harness.client;
     let mut events = client.events();
     let saved = list_nodes(client).await;

@@ -47,11 +47,11 @@ tp switch --proxy Paris
 tp disconnect
 ```
 
-The menu shows **Proxy only**. The app and CLI share one session. Disconnect before changing modes. Plain `tp connect` and `tp switch` still request a VPN. A switch in the wrong mode leaves the current session and saved portal unchanged.
+The menu shows **Proxy only**. The app and CLI share one session and one saved portal. A portal selected with `--proxy` also becomes the default for the next VPN connection, including on launch. Disconnect before changing modes. Plain `tp connect` and `tp switch` still request a VPN. A switch in the wrong mode leaves the current session and saved portal unchanged.
 
 ### Linux
 
-Run the daemon and CLI as your regular user. You need Rust 1.89+ with Cargo, a Linux [Xray-core](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) executable named `xray` on your PATH, and `/usr/bin/curl` for remote subscriptions. Build from the repository root and leave the daemon running in the foreground. If `XDG_RUNTIME_DIR` is unset, substitute the same private directory in both terminals.
+Run the daemon and CLI as your regular user. You need Rust 1.89+ with Cargo, `/bin/sh` for proxy cleanup, a Linux [Xray-core](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) executable named `xray` on your PATH, and `/usr/bin/curl` for remote subscriptions. Build from the repository root and leave the daemon running in the foreground. If `XDG_RUNTIME_DIR` is unset, substitute the same private directory in both terminals.
 
 ```sh
 cargo build --locked -p tp-daemon -p tp-cli

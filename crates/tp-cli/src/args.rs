@@ -5,29 +5,39 @@ use crate::completion::{self, CompletionCommand, Live};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
+macro_rules! examples {
+    ($($command:literal),+ $(,)?) => {
+        if cfg!(target_os = "macos") {
+            concat!("Examples:", $("\n  tp ", $command),+)
+        } else {
+            concat!("Examples:", $("\n  tp --socket PATH ", $command),+)
+        }
+    };
+}
+
 #[cfg(not(target_os = "macos"))]
-const EXAMPLES: &str = "Examples:
-  tp --socket PATH portal add - < portals.txt
-  tp --socket PATH connect --proxy Berlin
-  tp --socket PATH switch --proxy Paris
-  tp --socket PATH status
-  tp --socket PATH disconnect";
+const EXAMPLES: &str = examples!(
+    "portal add - < portals.txt",
+    "connect --proxy Berlin",
+    "switch --proxy Paris",
+    "status",
+    "disconnect",
+);
 
 #[cfg(target_os = "macos")]
-const EXAMPLES: &str = "Examples:
-  tp portal add - < portals.txt
-  tp subscription add - < subscription-url.txt
-  tp portal search Berlin
-  tp portal show Berlin
-  tp connect Berlin
-  tp switch \"New York\"
-  tp status
-  tp disconnect
-  tp connect --proxy Berlin
-  tp switch --proxy Paris
-  tp doctor
-
-Run tp <command> --help for details.";
+const EXAMPLES: &str = examples!(
+    "portal add - < portals.txt",
+    "subscription add - < subscription-url.txt",
+    "portal search Berlin",
+    "portal show Berlin",
+    "connect Berlin",
+    "switch \"New York\"",
+    "status",
+    "disconnect",
+    "connect --proxy Berlin",
+    "switch --proxy Paris",
+    "doctor",
+);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -110,12 +120,11 @@ pub enum CliCommand {
     /// Connect to a portal or use the saved selection.
     ///
     /// The default VPN mode changes system routing and requires macOS.
-    #[cfg_attr(
-        target_os = "macos",
-        command(
-            after_help = "Examples:\n  tp connect\n  tp connect \"New York\"\n  tp connect --id <id>\n  tp connect --proxy Berlin"
-        )
-    )]
+    #[command(after_help = if cfg!(target_os = "macos") {
+        examples!("connect", "connect \"New York\"", "connect --id <id>", "connect --proxy Berlin")
+    } else {
+        examples!("connect --proxy Berlin", "connect --proxy --id <id>")
+    })]
     Connect {
         /// Start a local SOCKS5 and HTTP proxy for apps configured to use it. Leaves system routes unchanged.
         #[arg(long)]
@@ -130,12 +139,11 @@ pub enum CliCommand {
     /// Switch the active connection to another portal.
     ///
     /// Use --proxy for a proxy session. Disconnect first to change modes. A failed switch can leave you disconnected.
-    #[cfg_attr(
-        target_os = "macos",
-        command(
-            after_help = "Examples:\n  tp switch Berlin\n  tp switch --id <id>\n  tp switch --proxy Paris"
-        )
-    )]
+    #[command(after_help = if cfg!(target_os = "macos") {
+        examples!("switch Berlin", "switch --id <id>", "switch --proxy Paris")
+    } else {
+        examples!("switch --proxy Paris", "switch --proxy --id <id>")
+    })]
     Switch {
         /// Switch the active local proxy to another portal.
         #[arg(long)]
@@ -193,9 +201,7 @@ pub enum PortalCommand {
     /// List portals and cached latency. Use --verbose for IDs and endpoints.
     List(PortalFilters),
     /// Find portals by part of a name or source, ignoring case.
-    #[command(
-        after_help = "Examples:\n  tp portal search berlin\n  tp portal search vpn --sort latency --limit 5"
-    )]
+    #[command(after_help = examples!("portal search berlin", "portal search vpn --sort latency --limit 5"))]
     Search {
         /// Text or emoji to find.
         #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
@@ -206,7 +212,7 @@ pub enum PortalCommand {
     /// Show a portal, its endpoint, connection state and last cached test.
     Show(PortalTarget),
     /// Add standalone portals from links or a configuration.
-    #[command(after_help = "Example:\n  tp portal add - < portals.txt")]
+    #[command(after_help = examples!("portal add - < portals.txt"))]
     Add {
         /// Links or configuration text. Use - for stdin to keep secrets out of shell history.
         // A pasted YAML document can start with the --- marker.
@@ -217,9 +223,7 @@ pub enum PortalCommand {
     ///
     /// Contacts each distinct portal directly, even with the VPN active. Providers can see your
     /// network's public IP. Use tp portal list for cached measurements.
-    #[command(
-        after_help = "Examples:\n  tp portal test Berlin \"New York\"\n  tp portal test --id <id> <id>"
-    )]
+    #[command(after_help = examples!("portal test Berlin \"New York\"", "portal test --id <id> <id>"))]
     Test {
         /// Exact names or IDs from tp portal list --verbose.
         #[arg(conflicts_with = "ids", value_name = "PORTAL", add = Live::Portal)]
@@ -279,15 +283,13 @@ pub enum SubscriptionCommand {
     /// Show a subscription, including usage and expiration when supplied.
     Show(SubscriptionTarget),
     /// Fetch and save a subscription.
-    #[command(after_help = "Example:\n  tp subscription add - < subscription-url.txt")]
+    #[command(after_help = examples!("subscription add - < subscription-url.txt"))]
     Add {
         /// HTTP or HTTPS URL. Use - for stdin to keep secrets out of shell history.
         url: String,
     },
     /// Fetch a subscription again and replace its cached portals.
-    #[command(
-        after_help = "Examples:\n  tp subscription refresh Personal\n  tp subscription refresh --id <id>"
-    )]
+    #[command(after_help = examples!("subscription refresh Personal", "subscription refresh --id <id>"))]
     Refresh(SubscriptionTarget),
     /// Delete one remote subscription and its cached portals.
     Delete(SubscriptionTarget),
@@ -298,9 +300,7 @@ pub enum SettingsCommand {
     /// Show the saved portal, listener and log level.
     Get,
     /// Save settings for the next connection.
-    #[command(
-        after_help = "Examples:\n  tp settings set --portal \"New York\"\n  tp settings set --log-level info"
-    )]
+    #[command(after_help = examples!("settings set --portal \"New York\"", "settings set --log-level info"))]
     Set {
         /// Save an exact portal name or ID for tp connect. Leaves the current tunnel alone.
         #[arg(long, conflicts_with = "selected_node", add = Live::Portal)]
