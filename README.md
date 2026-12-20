@@ -30,7 +30,35 @@ The build downloads and verifies [Xray-core](https://github.com/XTLS/Xray-core) 
 
 Quitting the app leaves the tunnel open. Use the power button to disconnect.
 
+## Linux local proxy
+
+Run the daemon and CLI as your regular user. You need Rust 1.89+ with Cargo, a Linux [Xray-core](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) executable named `xray` on your PATH, and `/usr/bin/curl` for remote subscriptions. Build from the repository root and leave the daemon running in the foreground. If `XDG_RUNTIME_DIR` is unset, substitute the same private directory in both terminals.
+
+```sh
+cargo build --locked -p tp-daemon -p tp-cli
+target/debug/tp-daemon --socket "${XDG_RUNTIME_DIR:?}/teleport.sock"
+```
+
+Once the daemon reports that it’s listening, open a second terminal in the repository root. Import your portals and substitute their names for Berlin and Paris.
+
+```sh
+export PATH="$PWD/target/debug:$PATH"
+export TP_SOCKET="${XDG_RUNTIME_DIR:?}/teleport.sock"
+tp --socket "$TP_SOCKET" portal add - < portals.txt
+tp --socket "$TP_SOCKET" connect --proxy Berlin
+tp --socket "$TP_SOCKET" status
+tp --socket "$TP_SOCKET" switch --proxy Paris
+```
+
+Configure each app to use SOCKS5 or HTTP at `127.0.0.1:1080`. Both protocols share one unauthenticated loopback port. Other local users can access it too. Use `tp --socket "$TP_SOCKET" settings get` to check the configured address. Changes apply on the next connection.
+
+Linux requires `--proxy` for both connect and switch. Omit the portal name on connect to reuse the saved selection. Only apps configured for the proxy send traffic through it. System routes and DNS stay unchanged. There’s no VPN or kill switch on Linux. For scripts, `status -q` reports a connected proxy as a success. Check `mode` in `status --json` to distinguish a proxy from a VPN.
+
+When you’re done, run `tp --socket "$TP_SOCKET" disconnect` and press Ctrl-C in the first terminal to stop the daemon.
+
 ## Command line
+
+The examples below use the macOS service. On Linux, pass `--socket` with each command and add `--proxy` to connect and switch as shown [above](#linux-local-proxy).
 
 After [installing `tp`](docs/macos.md#command-line-tool), use `tp portal list` to see portal names, protocols, sources and cached latency. A dot marks the connected portal. Listing portals never starts a latency test.
 
@@ -92,7 +120,7 @@ Press Tab after `tp connect `, `tp subscription show ` or `tp portal list --sour
 
 ## Development
 
-Teleport currently targets macOS. We plan to support Linux with a dedicated desktop app and the same CLI.
+The desktop app and system VPN require macOS. The Linux daemon and CLI support a [local proxy](#linux-local-proxy).
 
 Run `just` to list commands. See [Contributing](.github/CONTRIBUTING.md) for checks and isolated testing.
 

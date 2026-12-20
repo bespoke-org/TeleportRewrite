@@ -116,7 +116,7 @@ pub fn begin_switch(state: &State, node_id: NodeId) -> Result<State, ErrorBody> 
             ready_at_ms: None,
         }),
         State::Disconnected { .. } => Err(conflict(
-            "Not connected. Run `tp connect <portal>` to start the VPN.",
+            "Not connected. Start a connection before switching portals.",
         )),
         other => Err(conflict(format!(
             "Cannot switch nodes during stage {}",

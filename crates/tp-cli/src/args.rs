@@ -5,12 +5,16 @@ use crate::completion::{self, CompletionCommand, Live};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "tp",
-    version,
-    about = "Teleport CLI for humans and agents",
-    after_help = "Examples:
+#[cfg(target_os = "linux")]
+const EXAMPLES: &str = "Examples:
+  tp --socket PATH portal add - < portals.txt
+  tp --socket PATH connect --proxy Berlin
+  tp --socket PATH switch --proxy Paris
+  tp --socket PATH status
+  tp --socket PATH disconnect";
+
+#[cfg(not(target_os = "linux"))]
+const EXAMPLES: &str = "Examples:
   tp portal add - < portals.txt
   tp subscription add - < subscription-url.txt
   tp portal search Berlin
@@ -21,7 +25,14 @@ const DEFAULT_TIMEOUT_MS: u64 = 30_000;
   tp disconnect
   tp doctor
 
-Run tp <command> --help for details."
+Run tp <command> --help for details.";
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "tp",
+    version,
+    about = "Teleport CLI for humans and agents",
+    after_help = EXAMPLES
 )]
 pub struct Cli {
     #[command(flatten)]
@@ -96,11 +107,18 @@ pub enum CliCommand {
     },
     /// Connect to a portal or use the saved selection.
     ///
-    /// Changes system routing. Omit the portal to use the one saved in settings.
-    #[command(
-        after_help = "Examples:\n  tp connect\n  tp connect \"New York\"\n  tp connect --id <id>"
+    /// The default VPN mode changes system routing and requires macOS.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        command(
+            after_help = "Examples:\n  tp connect\n  tp connect \"New York\"\n  tp connect --id <id>"
+        )
     )]
     Connect {
+        /// Start a local SOCKS5 and HTTP proxy for apps configured to use it. Leaves system routes unchanged.
+        #[cfg_attr(target_os = "linux", arg(long))]
+        #[cfg_attr(not(target_os = "linux"), arg(skip))]
+        proxy: bool,
         /// Exact name or ID from tp portal list --verbose.
         #[arg(conflicts_with = "id", add = Live::Portal)]
         portal: Option<String>,
@@ -108,14 +126,24 @@ pub enum CliCommand {
         #[arg(long, value_parser = parse_id, add = Live::PortalId)]
         id: Option<String>,
     },
-    /// Switch the active VPN to another portal.
+    /// Switch the active connection to another portal.
     ///
-    /// This interrupts the current tunnel. A failed switch can leave you disconnected.
-    #[command(after_help = "Examples:\n  tp switch Berlin\n  tp switch --id <id>")]
-    Switch(PortalTarget),
-    /// Disconnect the VPN and stop automatic reconnection.
+    /// This interrupts the current connection. A failed switch can leave you disconnected.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        command(after_help = "Examples:\n  tp switch Berlin\n  tp switch --id <id>")
+    )]
+    Switch {
+        /// Switch the active local proxy to another portal.
+        #[cfg_attr(target_os = "linux", arg(long))]
+        #[cfg_attr(not(target_os = "linux"), arg(skip))]
+        proxy: bool,
+        #[command(flatten)]
+        target: PortalTarget,
+    },
+    /// Disconnect and stop automatic reconnection.
     Disconnect,
-    /// Check local VPN components without connecting or contacting providers.
+    /// Check local components without connecting or contacting providers.
     Doctor,
     /// Find, inspect, add, test or delete portals.
     #[command(subcommand)]

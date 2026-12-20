@@ -2,16 +2,10 @@ use super::*;
 use tp_contract::model::{ConnectionView, RunMode, Stage};
 use tp_contract::protocol::{Event, Frame, Outcome};
 
-fn intent(action: &str, node_id: NodeId) -> Request {
+fn intent(action: &str, node_id: NodeId, mode: RunMode) -> Request {
     match action {
-        "connect" => Request::Connect {
-            node_id,
-            mode: RunMode::Tun,
-        },
-        "switch" => Request::SwitchNode {
-            mode: RunMode::Tun,
-            node_id,
-        },
+        "connect" => Request::Connect { node_id, mode },
+        "switch" => Request::SwitchNode { node_id, mode },
         _ => panic!("unexpected action {action}"),
     }
 }
@@ -77,7 +71,7 @@ async fn connect_and_switch_resolve_before_sending_an_intent() {
                 assert!(conn.next_frame().await.is_err());
                 return;
             };
-            let request = intent(args[0], NodeId::new(id));
+            let request = intent(args[0], NodeId::new(id), RunMode::Tun);
             let rid = reply(&mut conn, request, Response::Accepted).await;
             let view = ConnectionView {
                 stage: Stage::Connected,
@@ -137,7 +131,7 @@ async fn only_the_request_outcome_can_confirm_a_vpn_connection() {
             let node_id = NodeId::new("b");
             let rid = reply(
                 &mut conn,
-                intent(action, node_id.clone()),
+                intent(action, node_id.clone(), RunMode::Tun),
                 Response::Accepted,
             )
             .await;
@@ -204,4 +198,68 @@ async fn disconnect_releases_a_block_even_when_the_tunnel_is_down() {
     };
     let (result, ()) = tokio::join!(execute(cli), daemon);
     result.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn proxy_requires_explicit_consent_and_the_matching_capability() {
+    let fixture = TestDaemon::new("proxy-cap").await;
+    for (args, capability) in [
+        ("connect Berlin", Capability::ProxyMode),
+        ("switch Berlin", Capability::ProxyMode),
+        ("connect --proxy Berlin", Capability::TunMode),
+        ("switch --proxy Berlin", Capability::TunMode),
+    ] {
+        let cli = fixture.cli(&args.split_whitespace().collect::<Vec<_>>());
+        let daemon = async {
+            let mut conn = fixture.handshake(vec![capability]).await;
+            assert!(conn.next_frame().await.is_err());
+        };
+        let (result, ()) = tokio::join!(execute(cli), daemon);
+        let error = result.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        if capability == Capability::ProxyMode {
+            assert!(error.message.contains("--proxy"));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn proxy_connect_and_switch_require_proxy_confirmation() {
+    let fixture = TestDaemon::new("proxy").await;
+    for action in ["connect", "switch"] {
+        for mode in [RunMode::Proxy, RunMode::Tun] {
+            let cli = fixture.cli(&[action, "--proxy", "--id", "a", "--json"]);
+            let daemon = async {
+                let mut conn = fixture.handshake(vec![Capability::ProxyMode]).await;
+                let node_id = NodeId::new("a");
+                let request = intent(action, node_id.clone(), RunMode::Proxy);
+                let rid = reply(&mut conn, request, Response::Accepted).await;
+                let view = ConnectionView {
+                    stage: Stage::Connected,
+                    node_id: Some(node_id),
+                    mode: Some(mode),
+                    ..Default::default()
+                };
+                conn.send(Frame::response(rid, Outcome::ok(Response::Status(view))))
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(execute(cli), daemon);
+            if mode == RunMode::Proxy {
+                assert_eq!(result.unwrap(), 0);
+            } else {
+                assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_keeps_vpn_only_commands() {
+    for action in ["connect", "switch"] {
+        assert!(Cli::try_parse_from(["tp", action, "--proxy", "Berlin"]).is_err());
+    }
 }

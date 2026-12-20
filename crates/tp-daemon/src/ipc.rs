@@ -18,17 +18,9 @@ impl Shared {
         DaemonHello {
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: tp_contract::PROTOCOL_VERSION,
-            // Advertise only implemented capabilities. Clients use this list to decide which
-            // actions to show.
-            // T2 enabled the TUN entry point on 2026-10-01. Real-Mac acceptance of helper
-            // installation and rollback, utun, routes and DNS remains outstanding.
-            // SubscriptionFetch uses /usr/bin/curl and has local HTTP end-to-end coverage in
-            // tests/e2e_real_xray.rs.
             capabilities: vec![
-                // ProxyMode remains available internally for real-Xray SOCKS traffic tests in
-                // unprivileged CI. The 2026-10-16 product decision limits UI and CLI connect
-                // operations to TUN.
                 Capability::ProxyMode,
+                #[cfg(any(target_os = "macos", test))]
                 Capability::TunMode,
                 #[cfg(target_os = "macos")]
                 Capability::KillSwitch,
@@ -36,11 +28,7 @@ impl Shared {
                 Capability::Probe,
                 Capability::ProbeCache,
                 Capability::Subscriptions,
-                // Advertise offline manual import so the UI can show its paste action even with an
-                // empty catalog.
                 Capability::NodeImport,
-                // Advertise curl-based remote fetching separately from local NodeImport; they have
-                // different network requirements.
                 Capability::SubscriptionFetch,
                 Capability::PortalDeletion,
                 Capability::PortalSharing,
@@ -216,6 +204,18 @@ async fn dispatch(
         Request::ListNodes { source } => Response::Nodes {
             nodes: shared.catalog.lock().await.list(source.as_ref()),
         },
+        // Session unit tests supply a simulated helper on every platform.
+        #[cfg(not(any(target_os = "macos", test)))]
+        Request::Connect {
+            mode: tp_contract::model::RunMode::Tun,
+            ..
+        }
+        | Request::SwitchNode {
+            mode: tp_contract::model::RunMode::Tun,
+            ..
+        } => {
+            return Err(tp_contract::error::unsupported("VPN mode requires macOS"));
+        }
         Request::Connect { node_id, mode } => {
             session
                 .start(node_id, Intent::Connect(mode), completion()?)

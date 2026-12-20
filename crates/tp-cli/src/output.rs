@@ -239,7 +239,11 @@ pub(super) fn confirmation(view: &ConnectionView, nodes: &[NodeView], verbose: b
             .as_ref()
             .map(|id| label(nodes, id))
             .unwrap_or_else(|| "unknown portal".into());
-        writeln!(text, "Connected to {target}").unwrap();
+        if view.mode == Some(RunMode::Proxy) {
+            writeln!(text, "Local proxy connected to {target}").unwrap();
+        } else {
+            writeln!(text, "Connected to {target}").unwrap();
+        }
         if verbose {
             if let Some(node) = nodes.iter().find(|n| Some(&n.id) == view.node_id.as_ref()) {
                 writeln!(

@@ -591,6 +591,37 @@ async fn overlapping_probes_are_private_to_the_request_and_socket() {
     harness.shutdown().await;
 }
 
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn proxy_only_daemon_rejects_vpn_requests_before_saving_a_portal() {
+    let source = format!("vless://{UUID_1}@127.0.0.1:443?encryption=none#Test");
+    let harness = ControlHarness::start("proxy-only", Some(&source)).await;
+    let client = &harness.client;
+    assert!(client.supports(Capability::ProxyMode));
+    assert!(!client.supports(Capability::TunMode));
+    let node_id = list_nodes(client).await[0].id.clone();
+    for request in [
+        Request::Connect {
+            node_id: node_id.clone(),
+            mode: RunMode::Tun,
+        },
+        Request::SwitchNode {
+            node_id,
+            mode: RunMode::Tun,
+        },
+    ] {
+        assert_eq!(
+            client.request(request).await.unwrap_err().code,
+            ErrorCode::Unsupported
+        );
+    }
+    assert!(
+        matches!(client.request(Request::GetSettings).await.unwrap(),
+        Response::Settings(settings) if settings.selected_node.is_none())
+    );
+    harness.shutdown().await;
+}
+
 /// A stale switch must not select a node or start a proxy after the tunnel has stopped.
 #[tokio::test]
 async fn disconnected_switch_is_rejected() {
@@ -598,12 +629,12 @@ async fn disconnected_switch_is_rejected() {
     let harness = ControlHarness::start("idle-switch", Some(&source)).await;
     let nodes = list_nodes(&harness.client).await;
     let switch = Request::SwitchNode {
-        mode: RunMode::Tun,
+        mode: RunMode::Proxy,
         node_id: nodes[0].id.clone(),
     };
     let error = harness.client.request(switch).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Conflict);
-    assert!(error.message.contains("tp connect <portal>"));
+    assert!(error.message.contains("Not connected"));
     let Response::Settings(settings) = harness.client.request(Request::GetSettings).await.unwrap()
     else {
         panic!("expected settings")
@@ -625,7 +656,7 @@ async fn failed_destination_save_keeps_the_previous_selection() {
         select_node(&id),
         Request::Connect {
             node_id: id,
-            mode: RunMode::Tun,
+            mode: RunMode::Proxy,
         },
     ] {
         assert_eq!(
@@ -877,12 +908,9 @@ async fn real_xray_end_to_end() {
         "[e2e] daemon {} pid={} capabilities={:?}",
         hello.daemon_version, hello.pid, hello.capabilities
     );
-    // The UI uses capabilities to expose remote subscription downloads and manual import. T2
-    // enabled the TUN entry point on 2026-10-01. Its presence does not verify real-Mac
-    // authorization, utun, routes or DNS. The remote_subscription_* tests below exercise
-    // subscription fetches against a local HTTP server.
     for expected in [
         Capability::ProxyMode,
+        #[cfg(target_os = "macos")]
         Capability::TunMode,
         Capability::Stats,
         Capability::Probe,
@@ -1026,7 +1054,14 @@ async fn real_xray_end_to_end() {
         })
         .await
         .unwrap_err();
-    assert_eq!(rejected.code, ErrorCode::Conflict);
+    assert_eq!(
+        rejected.code,
+        if cfg!(target_os = "macos") {
+            ErrorCode::Conflict
+        } else {
+            ErrorCode::Unsupported
+        }
+    );
     assert!(
         matches!(client.request(Request::GetSettings).await.unwrap(),
         Response::Settings(settings) if settings.selected_node.as_ref() == Some(&node1))
