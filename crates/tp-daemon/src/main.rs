@@ -123,14 +123,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
     #[cfg(not(target_os = "macos"))]
     let socket_path = cli.socket;
-    // Xray changes its working directory to the directory containing its config.
-    let state_dir = std::path::absolute(cli.state_dir)?;
     let subscription_file = cli
         .subscription_file
-        .unwrap_or_else(|| state_dir.join("subscription.txt"));
+        .unwrap_or_else(|| cli.state_dir.join("subscription.txt"));
     let config = DaemonConfig {
         socket_path,
-        state_dir,
+        state_dir: cli.state_dir,
         xray_bin,
         log_level: level,
         subscription_file,

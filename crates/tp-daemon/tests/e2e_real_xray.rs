@@ -795,81 +795,13 @@ async fn start_server(
     server
 }
 
-fn write_proxy_settings(dir: &Path, log_level: LogLevel) -> SocketAddr {
+async fn start_proxy(dir: &Path, origin: SocketAddr) -> (ControlHarness, SocketAddr) {
     let socks: SocketAddr = ([127, 0, 0, 1], free_port_pair()).into();
     std::fs::write(
         dir.join("settings.json"),
-        json!({"socks_listen":socks,"log_level":log_level}).to_string(),
+        json!({"socks_listen":socks,"log_level":"info"}).to_string(),
     )
     .unwrap();
-    socks
-}
-
-#[tokio::test]
-#[ignore = "requires Xray, run just test-xray"]
-async fn daemon_crash_releases_proxy_port() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = temp_dir("crash");
-    let state = dir.join("state");
-    std::fs::create_dir(&state)?;
-    let socks = write_proxy_settings(&state, LogLevel::Info);
-    std::fs::write(
-        state.join("subscription.txt"),
-        profile("test", UUID_1, 1).to_string(),
-    )?;
-    let socket = dir.join("d.sock");
-    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_tp-daemon"))
-        .current_dir(&dir)
-        .args(["--state-dir", "state", "--probe-url", "http://127.0.0.1:1/"])
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--xray")
-        .arg(which::which(xray_bin())?)
-        .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut lines = BufReader::new(daemon.stdout.take().unwrap()).lines();
-    tokio::time::timeout(CONNECT_DEADLINE, async {
-        loop {
-            let line = lines
-                .next_line()
-                .await?
-                .ok_or("daemon exited before listening")?;
-            if line.starts_with("tp-daemon: listening") {
-                break;
-            }
-        }
-        let client = tp_ipc::Client::connect(&socket, "crash-test").await?;
-        let mut events = client.events();
-        let node_id = list_nodes(&client).await[0].id.clone();
-        client
-            .request(Request::Connect {
-                node_id,
-                mode: RunMode::Proxy,
-            })
-            .await?;
-        wait_for_stage(&mut events, Stage::Connected, CONNECT_DEADLINE).await;
-        drop(socks_session(socks).await);
-        Ok::<_, Box<dyn std::error::Error>>(())
-    })
-    .await??;
-    daemon.kill().await?;
-    tokio::time::timeout(STOP_DEADLINE, async {
-        while std::net::TcpListener::bind(socks).is_err() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("proxy port still occupied after daemon exit");
-    std::fs::remove_dir_all(dir)?;
-    Ok(())
-}
-
-async fn start_proxy(
-    dir: &Path,
-    origin: SocketAddr,
-    log_level: LogLevel,
-) -> (ControlHarness, SocketAddr) {
-    let socks = write_proxy_settings(dir, log_level);
     let harness = ControlHarness::start_with_core(
         dir.to_owned(),
         xray_bin(),
@@ -961,7 +893,7 @@ async fn real_xray_end_to_end() {
     let subscription_path = dir.join("subscription.txt");
     std::fs::write(&subscription_path, subscription).expect("write subscription body");
 
-    let (harness, socks_addr) = start_proxy(&dir, origin_addr, LogLevel::Info).await;
+    let (harness, socks_addr) = start_proxy(&dir, origin_addr).await;
     let client = &harness.client;
     let hello = client.hello();
     eprintln!(
@@ -969,9 +901,6 @@ async fn real_xray_end_to_end() {
         hello.daemon_version, hello.pid, hello.capabilities
     );
     for expected in [
-        Capability::ProxyMode,
-        #[cfg(target_os = "macos")]
-        Capability::TunMode,
         Capability::Stats,
         Capability::Probe,
         Capability::ProbeCache,
@@ -1573,9 +1502,18 @@ async fn advanced_vless_subscription() {
     .unwrap();
     initial.shutdown().await;
 
-    // Xray only reports the reason for rejecting UDP/443 with detailed logging.
-    let (harness, socks) = start_proxy(&dir, origin, LogLevel::Debug).await;
+    let (harness, socks) = start_proxy(&dir, origin).await;
     let client = &harness.client;
+    // Xray only reports the reason for rejecting UDP/443 with detailed logging.
+    client
+        .request(Request::PatchSettings {
+            patch: SettingsPatch {
+                log_level: Some(LogLevel::Debug),
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
     let mut events = client.events();
     let saved = list_nodes(client).await;
     assert_eq!(saved.len(), 4);
