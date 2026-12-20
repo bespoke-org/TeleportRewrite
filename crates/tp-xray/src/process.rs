@@ -75,7 +75,6 @@ pub struct DatapathSpec<'fd> {
 /// A session has a version, a readiness timestamp and a public log stream.
 pub struct RunningDatapath {
     process: XrayProcess,
-    _proxy_guard: Option<Child>,
     version: String,
     ready_at_ms: Option<u64>,
     log_tx: broadcast::Sender<LogLine>,
@@ -84,6 +83,7 @@ pub struct RunningDatapath {
 /// Own the child and both readers together, including when a probe is cancelled.
 pub(super) struct XrayProcess {
     child: Child,
+    _proxy_guard: Option<Child>,
     pid: u32,
     ready_addrs: Vec<SocketAddr>,
     recent: Arc<Mutex<VecDeque<String>>>,
@@ -114,30 +114,6 @@ pub async fn start(spec: &DatapathSpec<'_>) -> Result<RunningDatapath, ErrorBody
 
     let mut cmd = Command::new(&spec.xray_bin);
     cmd.arg("run").arg("-c").arg(&spec.config_path);
-    let proxy_guard = if let Some(tunnel) = spec.tun_fd {
-        let fd = tunnel.as_raw_fd();
-        cmd.env("XRAY_TUN_FD", fd.to_string());
-        // Keep CLOEXEC in the daemon. A concurrent probe or fetch must never inherit this fd.
-        // SAFETY: The borrow keeps fd valid through spawn. The child only calls fcntl and
-        // reads errno between fork and exec. Neither operation allocates or takes a lock.
-        unsafe {
-            cmd.pre_exec(move || clear_cloexec(fd));
-        }
-        None
-    } else {
-        // kill_on_drop cannot run if the daemon crashes. Start the group leader first so
-        // even a crash during Xray startup closes its stdin and kills only this proxy group.
-        let guard = Command::new("/bin/sh")
-            .env_clear()
-            .args(["-c", "read -r line; kill -KILL -$$"])
-            .process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .map_err(|e| execution_error(Path::new("/bin/sh"), e))?;
-        cmd.process_group(guard.id().expect("new child has a PID") as i32);
-        Some(guard)
-    };
     cmd.stdin(Stdio::null());
     // Use the configuration directory as Xray's working directory so it can find relative assets
     // such as geoip.dat and geosite.dat.
@@ -148,10 +124,10 @@ pub async fn start(spec: &DatapathSpec<'_>) -> Result<RunningDatapath, ErrorBody
     }
 
     let (log_tx, _) = broadcast::channel(LOG_CHANNEL_CAPACITY);
-    let process = launch(cmd, ready_addrs, Some((log_tx.clone(), spec.log_level)))?;
+    let logs = (log_tx.clone(), spec.log_level);
+    let process = launch(cmd, ready_addrs, spec.tun_fd, Some(logs))?;
     Ok(RunningDatapath {
         process,
-        _proxy_guard: proxy_guard,
         version,
         ready_at_ms: None,
         log_tx,
@@ -171,7 +147,7 @@ pub(super) async fn start_probe(
     cmd.args(["run", "-format", "json", "-c", "stdin:"])
         .current_dir(dir)
         .stdin(Stdio::piped());
-    let mut process = launch(cmd, listeners, None)?;
+    let mut process = launch(cmd, listeners, None, None)?;
     if let Err(mut error) = process.wait_for_startup(Some(config), timeout).await {
         process.kill().await;
         // A local child wait failure must not replace cached measurements for the batch.
@@ -188,6 +164,7 @@ type SessionLogs = (broadcast::Sender<LogLine>, LogLevel);
 fn launch(
     mut cmd: Command,
     ready_addrs: Vec<SocketAddr>,
+    tun_fd: Option<BorrowedFd<'_>>,
     logs: Option<SessionLogs>,
 ) -> Result<XrayProcess, ErrorBody> {
     if ready_addrs.is_empty() {
@@ -202,6 +179,36 @@ fn launch(
             )
         })?;
     }
+
+    let proxy_guard = if let Some(tunnel) = tun_fd {
+        let fd = tunnel.as_raw_fd();
+        cmd.env("XRAY_TUN_FD", fd.to_string());
+        // Keep CLOEXEC in the daemon. A concurrent probe or fetch must never inherit this fd.
+        // SAFETY: The borrow keeps fd valid through spawn. The child only calls fcntl and
+        // reads errno between fork and exec. Neither operation allocates or takes a lock.
+        unsafe {
+            cmd.pre_exec(move || clear_cloexec(fd));
+        }
+        None
+    } else {
+        // kill_on_drop cannot run if the daemon crashes. Start the group leader first so
+        // even a crash during startup closes its stdin and kills only this proxy or probe.
+        let guard = Command::new("/bin/sh")
+            .env_clear()
+            .args(["-c", "read -r line; kill -KILL -$$"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                ErrorBody::new(
+                    ErrorCode::DatapathUnavailable,
+                    format!("Could not start /bin/sh for Xray cleanup: {e}"),
+                )
+            })?;
+        cmd.process_group(guard.id().expect("new child has a PID") as i32);
+        Some(guard)
+    };
 
     let mut child = cmd
         .stdout(Stdio::piped())
@@ -234,6 +241,7 @@ fn launch(
 
     Ok(XrayProcess {
         child,
+        _proxy_guard: proxy_guard,
         pid,
         ready_addrs,
         recent,
@@ -807,7 +815,7 @@ signal.pause()
 
         // Simulate the daemon disappearing. Closing the pipe must interrupt startup
         // even when the core is idle and never writes to stdout or stderr.
-        drop(dp._proxy_guard.as_mut().unwrap().stdin.take());
+        drop(dp.process._proxy_guard.as_mut().unwrap().stdin.take());
         let stalled_commit = std::future::pending::<()>();
         let error = tokio::time::timeout(Duration::from_secs(2), dp.during_startup(stalled_commit))
             .await
@@ -892,6 +900,24 @@ signal.pause()
     }
 
     #[tokio::test]
+    async fn probe_releases_its_listener_when_the_daemon_pipe_closes() {
+        let dir = temp_dir("probe-crash");
+        let addr = free_addr();
+        let (bin, _serial) = silent_core(&dir, &[addr]);
+        let mut core = start_probe(&bin, &dir, "{}", vec![addr], Duration::from_secs(5))
+            .await
+            .unwrap();
+        // Keep the process handle alive so kill_on_drop cannot mask a missing guard.
+        drop(core._proxy_guard.as_mut().unwrap().stdin.take());
+        tokio::time::timeout(Duration::from_secs(2), core.wait_exit())
+            .await
+            .expect("probe survived the daemon")
+            .unwrap();
+        assert!(!addr_is_connectable(addr).await);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn probe_deadline_covers_stalled_input_and_missing_listeners() {
         let dir = temp_dir("probe-timeout");
         let (bin, _serial) = fake_core(&dir, "fake-xray", "exec sleep 60");
@@ -922,7 +948,7 @@ signal.pause()
         let _serial = serialize_process_spawning();
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "echo 'malformed config' >&2; exit 23"]);
-        let mut core = launch(cmd, vec![free_addr()], None).unwrap();
+        let mut core = launch(cmd, vec![free_addr()], None, None).unwrap();
         assert_eq!(core.wait_exit().await.unwrap(), Some(23));
         while core.readers.join_next().await.is_some() {}
         // Stand in for a descendant holding an output pipe open after Xray exits.
@@ -1232,6 +1258,7 @@ signal.pause()
         let mut spec = spec(bin, cfg, free_addr());
         spec.tun_fd = Some(tunnel.as_fd());
         let mut core = start(&spec).await.unwrap();
+        assert!(core.process._proxy_guard.is_none());
         assert_eq!(core.wait_exit().await.unwrap(), Some(0));
         // SAFETY: F_GETFD only reads descriptor flags. The parent still owns the socket.
         let flags = unsafe { libc::fcntl(tunnel.as_raw_fd(), libc::F_GETFD) };
