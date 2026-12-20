@@ -132,7 +132,20 @@ impl Forwarder {
     }
 
     pub(super) async fn wait_ready(&mut self) -> Result<(), ErrorBody> {
-        while_running(&mut self.task, wait_for_sockets(&self.config)).await
+        // Connecting to a socket would open a stream to the resolver.
+        let sockets = &self.config.destinations;
+        let ready = async {
+            while !sockets.iter().all(|dest| {
+                dest.socket
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_socket())
+            }) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), while_running(&mut self.task, ready))
+            .await
+            .map_err(|_| unavailable("Xray did not open the profile DNS sockets"))?
     }
 
     pub async fn stop(mut self) {
@@ -144,18 +157,18 @@ impl Forwarder {
     }
 }
 
-// Fail before polling a ready commit if a listener has already exited.
 async fn while_running<T>(
     task: &mut JoinSet<()>,
-    operation: impl std::future::Future<Output = Result<T, ErrorBody>>,
+    operation: impl std::future::Future<Output = T>,
 ) -> Result<T, ErrorBody> {
+    // Don't start a commit if a listener died, even when both futures are ready.
     let stopped = || unavailable("Profile DNS stopped unexpectedly");
     tokio::select! {
         biased;
         _ = task.join_next() => Err(stopped()),
         result = operation => match task.try_join_next() {
             Some(_) => Err(stopped()),
-            None => result,
+            None => Ok(result),
         }
     }
 }
@@ -165,27 +178,9 @@ pub(super) async fn during_startup<T>(
     operation: impl std::future::Future<Output = Result<T, ErrorBody>>,
 ) -> Result<T, ErrorBody> {
     match dns {
-        Some(dns) => while_running(&mut dns.task, operation).await,
+        Some(dns) => while_running(&mut dns.task, operation).await?,
         None => operation.await,
     }
-}
-
-async fn wait_for_sockets(config: &ProfileDns) -> Result<(), ErrorBody> {
-    // Connecting to dokodemo-door would open a stream to the resolver.
-    // Xray creates these paths in our fresh directory when binding.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        for dest in &config.destinations {
-            while !dest
-                .socket
-                .symlink_metadata()
-                .is_ok_and(|m| m.file_type().is_socket())
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        }
-    })
-    .await
-    .map_err(|_| unavailable("Xray did not open the profile DNS sockets"))
 }
 
 struct Resolver {

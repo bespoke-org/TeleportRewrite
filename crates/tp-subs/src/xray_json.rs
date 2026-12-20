@@ -14,52 +14,34 @@ use tp_contract::model::PeerTransport;
 
 use crate::{endpoint_of, node_id, DnsPolicy, ParsedNode};
 
-// Decode DNS before converting the rest of the profile to Value. A JSON map
-// would silently replace repeated fields, including a resolver list with {}.
+// Keep the raw DNS object until we can check repeated keys, including
+// Xray's case-insensitive spellings. Serde rejects duplicate aliases.
+#[derive(serde::Deserialize)]
 struct Profile {
+    #[serde(flatten)]
     object: Value,
+    #[serde(
+        default,
+        alias = "Dns",
+        alias = "dNs",
+        alias = "dnS",
+        alias = "DNs",
+        alias = "DnS",
+        alias = "dNS",
+        alias = "DNS",
+        deserialize_with = "decode_dns"
+    )]
     dns: Option<DnsPolicy>,
 }
 
-impl<'de> serde::Deserialize<'de> for Profile {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        use serde::de::{Error, MapAccess, Visitor};
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Profile;
-            fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
-                out.write_str("an Xray profile")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Profile, M::Error> {
-                let mut fields = serde_json::Map::new();
-                let mut dns = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("dns") {
-                        if dns.is_some() {
-                            return Err(M::Error::duplicate_field("dns"));
-                        }
-                        dns = Some(map.next_value::<&RawValue>()?.get());
-                    } else {
-                        fields.insert(key, map.next_value()?);
-                    }
-                }
-                let dns = match dns {
-                    None | Some("null") => None,
-                    Some(raw) if raw.strip_prefix('{').is_some_and(|s| s.trim_start() == "}") => {
-                        None
-                    }
-                    Some(raw) if raw.starts_with('{') => {
-                        Some(serde_json::from_str(raw).map_err(M::Error::custom)?)
-                    }
-                    _ => return Err(M::Error::custom("expected a DNS object")),
-                };
-                Ok(Profile {
-                    object: Value::Object(fields),
-                    dns,
-                })
-            }
-        }
-        decoder.deserialize_map(Fields)
+fn decode_dns<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<DnsPolicy>, D::Error> {
+    use serde::{de::Error, Deserialize};
+    let raw = <&RawValue>::deserialize(decoder)?.get();
+    match raw {
+        "null" => Ok(None),
+        s if s.strip_prefix('{').is_some_and(|s| s.trim_start() == "}") => Ok(None),
+        s if s.starts_with('{') => serde_json::from_str(s).map(Some).map_err(D::Error::custom),
+        _ => Err(D::Error::custom("expected a DNS object")),
     }
 }
 
@@ -1033,6 +1015,7 @@ mod tests {
             json!({"servers":[{"address":"https://secret.test/","domains":["test"]}]}),
             json!({"servers":["https://secret.test/"],"queryStrategy":"UseIPv6"}),
             json!({"servers":["https://secret.test/"],"queryStrategy":{"UseIP":null}}),
+            json!({"servers":["https://secret.test/"],"queryStrategy":0}),
             json!({"servers":["https://secret.test/"],"hosts":{"secret.test":"127.0.0.1"}}),
             json!({"servers":[]}),
         ] {

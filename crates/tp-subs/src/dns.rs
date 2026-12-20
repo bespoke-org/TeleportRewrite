@@ -8,8 +8,8 @@ use url::Url;
 pub struct DnsPolicy {
     #[serde(deserialize_with = "servers")]
     servers: Vec<Url>,
-    #[serde(default)]
-    query_strategy: QueryStrategy,
+    #[serde(default = "use_ip", deserialize_with = "query_strategy")]
+    query_strategy: String,
 }
 
 impl DnsPolicy {
@@ -39,23 +39,16 @@ impl DnsPolicy {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-enum QueryStrategy {
-    #[default]
-    #[serde(rename = "UseIP")]
-    UseIp,
+fn use_ip() -> String {
+    "UseIP".into()
 }
 
-impl TryFrom<String> for QueryStrategy {
-    type Error = &'static str;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        match value.as_str() {
-            "UseIP" => Ok(Self::UseIp),
-            _ => Err("Expected queryStrategy UseIP"),
-        }
+fn query_strategy<'de, D: Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let strategy = String::deserialize(de)?;
+    if strategy != "UseIP" {
+        return Err(serde::de::Error::custom("Expected queryStrategy UseIP"));
     }
+    Ok(strategy)
 }
 
 fn servers<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<Url>, D::Error> {

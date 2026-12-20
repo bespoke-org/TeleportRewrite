@@ -273,7 +273,11 @@ impl Session {
             }
             self.advance(Signal::RoutesCommitted)?;
         } else {
-            self.warm_up_stats(api_addr).await?;
+            let shared = Arc::clone(&self.shared);
+            let core = self.core_mut()?;
+            let warmup = warm_up_stats(&shared, api_addr);
+            core.stats =
+                doh::during_startup(&mut core.dns, core.process.during_startup(warmup)).await?;
             self.advance(signal)?;
         }
         self.shared
@@ -415,37 +419,30 @@ impl Session {
         *self.shared.probe_interface.lock().await = Some(physical_interface);
         Ok((Tunnel { helper, session }, fd, dns))
     }
+}
 
-    async fn warm_up_stats(&mut self, api_addr: SocketAddr) -> Result<(), ErrorBody> {
-        let warmup = async {
-            loop {
-                if let Ok(client) = StatsClient::connect(api_addr).await {
-                    if client.sample().await.is_ok() {
-                        return client;
-                    }
+async fn warm_up_stats(shared: &crate::Shared, api_addr: SocketAddr) -> Option<StatsClient> {
+    let warmup = async {
+        loop {
+            if let Ok(client) = StatsClient::connect(api_addr).await {
+                if client.sample().await.is_ok() {
+                    return client;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-        };
-        let shared = Arc::clone(&self.shared);
-        let warmup = async {
-            let client = tokio::time::timeout(STATS_WARMUP_DEADLINE, warmup)
-                .await
-                .ok();
-            if client.is_none() {
-                shared.emit_notice(
-                    NoticeSeverity::Warning,
-                    ErrorCode::DatapathUnavailable,
-                    "Statistics service timed out during startup. Traffic statistics are unavailable."
-                ).await;
-            }
-            client
-        };
-        let core = self.core_mut()?;
-        core.stats =
-            doh::during_startup(&mut core.dns, core.process.during_startup(warmup)).await?;
-        Ok(())
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    if let Ok(client) = tokio::time::timeout(STATS_WARMUP_DEADLINE, warmup).await {
+        return Some(client);
     }
+    shared
+        .emit_notice(
+            NoticeSeverity::Warning,
+            ErrorCode::DatapathUnavailable,
+            "Statistics service timed out during startup. Traffic statistics are unavailable.",
+        )
+        .await;
+    None
 }
 
 /// Parse host:port and allow only loopback listeners. This daemon serves local clients.
