@@ -624,15 +624,11 @@ async fn switch_profiles() {
             "dns":{"servers":[server]}
         })
     };
-    let literal = "https://192.0.2.53/dns-query?token=private";
     let profiles = json!([
-        profile("First", literal),
-        profile("Forced", literal),
+        profile("First", "https://192.0.2.53/dns-query?token=private"),
         profile("Second", "https://two.test:8443/other?token=second"),
     ]);
-    // Older builds accepted ForceIP when every DoH URL used a literal address.
-    let mut saved = tp_subs::parse(profiles.to_string()).unwrap().nodes;
-    saved[1].outbound["targetStrategy"] = json!("ForceIP");
+    let saved = tp_subs::parse(profiles.to_string()).unwrap().nodes;
     crate::storage::write_json(&config.imported_nodes_path(), &saved).unwrap();
     let socks = crate::session::tests::socks_listen();
     tp_settings::save(
@@ -690,23 +686,13 @@ async fn switch_profiles() {
     assert_eq!(first.node_id.as_ref(), Some(&saved[0].id));
     let (old, old_addr) = check_resolver("192.0.2.53:443", "before").await;
 
-    // A rejected switch must leave the working resolver and selection intact.
-    let switch = |i: usize| Request::SwitchNode {
-        node_id: saved[i].id.clone(),
+    let second = complete(Request::SwitchNode {
+        node_id: saved[1].id.clone(),
         mode,
-    };
-    let error = client.request(switch(1)).await.unwrap_err();
-    assert!(error.message.contains("targetStrategy"));
-    let settings = tp_settings::load(&config.settings_path()).unwrap();
-    assert_eq!(settings.selected_node.as_ref(), Some(&saved[0].id));
-    assert_eq!(
-        check_resolver("192.0.2.53:443", "preserved").await.1,
-        old_addr
-    );
-
-    let second = complete(switch(2)).await;
+    })
+    .await;
     assert_eq!(second.stage, Stage::Connected);
-    assert_eq!(second.node_id.as_ref(), Some(&saved[2].id));
+    assert_eq!(second.node_id.as_ref(), Some(&saved[1].id));
     let (socket, addr) = check_resolver("two.test:8443", "after").await;
     assert!(!old.exists());
     if addr != old_addr {

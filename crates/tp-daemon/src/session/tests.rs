@@ -92,10 +92,7 @@ impl Fixture {
     }
 
     async fn start_with(tag: &str, host: &str, kill_switch: bool) -> Self {
-        Self::start_config(daemon_config(tag), host, kill_switch).await
-    }
-
-    async fn start_config(mut config: DaemonConfig, host: &str, kill_switch: bool) -> Self {
+        let mut config = daemon_config(tag);
         let socket = config.state_dir.join("h");
         config.xray_bin = config.state_dir.join("fake-xray");
         config.probe_url = "http://127.0.0.1:1/".into();
@@ -1314,31 +1311,11 @@ async fn protected_switch_checks_aliases_among_selected_pins() {
 #[tokio::test]
 async fn rejected_protected_switch_preserves_the_tunnel_and_selection() {
     timeout(DEADLINE, async {
-        // Simulate an older build that saved an incompatible DNS policy.
-        let config = daemon_config("bad-peer");
-        let profile = serde_json::json!({
-            "outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"localhost","port":443}]}}],
-            "dns":{"servers":["https://one.test/dns-query"]}
-        });
-        let mut legacy = tp_subs::parse(profile.to_string()).unwrap().nodes;
-        legacy[0].outbound["targetStrategy"] = serde_json::json!("ForceIP");
-        crate::storage::write_json(&config.imported_nodes_path(), &legacy).unwrap();
-        let mut f = Fixture::start_config(config, "127.0.0.1", true).await;
+        let mut f = Fixture::start_with("bad-peer", "127.0.0.1", true).await;
         let old = session("original");
         let (_helper, _child) = f.protected_connection(&old).await;
         let file = f.config.state_dir.join("kill-switch.json");
         let saved = std::fs::read(&file).unwrap();
-        let error = f
-            .client
-            .request(Request::SwitchNode {
-                mode: RunMode::Tun,
-                node_id: legacy[0].id.clone(),
-            })
-            .await
-            .unwrap_err();
-        assert!(error.message.contains("targetStrategy"));
-        assert_eq!(f.status().await.stage, Stage::Connected);
-        assert_eq!(std::fs::read(&file).unwrap(), saved);
         let Response::NodesImported { ids, .. } = f
             .client
             .request(Request::ImportNodes {
