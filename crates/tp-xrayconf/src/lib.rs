@@ -289,21 +289,31 @@ fn finish_session(
 }
 
 fn pinned_hosts(pins: &BTreeMap<String, Vec<IpAddr>>) -> Result<Value, ErrorBody> {
-    // Xray strips the final dot and folds case before looking up static hosts.
-    // A missed pin would ask the tunnel to resolve its own endpoint.
+    let hosts = normalized_pins(pins)?
+        .into_iter()
+        .map(|(name, ips)| (format!("full:{name}"), json!(ips)))
+        .collect();
+    Ok(Value::Object(hosts))
+}
+
+/// Xray strips the final dot and folds case before looking up static hosts.
+/// Preflight and the forwarder must reject the same conflicting aliases.
+pub fn normalized_pins(
+    pins: &BTreeMap<String, Vec<IpAddr>>,
+) -> Result<BTreeMap<String, Vec<IpAddr>>, ErrorBody> {
     let mut hosts = BTreeMap::new();
     for (host, ips) in pins {
         let name = host.strip_suffix('.').unwrap_or(host).to_lowercase();
         if hosts
-            .insert(format!("full:{name}"), ips)
-            .is_some_and(|old| old != ips)
+            .insert(name, ips.clone())
+            .is_some_and(|old| old != *ips)
         {
             return Err(bad_request(
                 "Conflicting addresses for the same proxy hostname",
             ));
         }
     }
-    Ok(json!(hosts))
+    Ok(hosts)
 }
 
 // A balancer or health check can select any outbound by prefix. Pick an initial

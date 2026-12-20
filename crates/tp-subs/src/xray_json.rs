@@ -72,9 +72,6 @@ fn decode_profile(body: &str) -> Result<Profile, ErrorBody> {
         ))
     })?;
     fields(&profile.object).map_err(bad_request)?;
-    if let Some(policy) = &profile.dns {
-        policy.validate_endpoints()?;
-    }
     Ok(profile)
 }
 
@@ -94,6 +91,7 @@ pub(crate) fn parse(body: &str) -> Result<(Vec<ParsedNode>, Option<String>), Err
     if has_balancer(&profile.object) {
         let node = group(&profile.object, profile.dns)
             .ok_or_else(|| bad_request("Unsupported Xray balancer profile"))?;
+        node.validate_dns()?;
         Ok((vec![node], None))
     } else {
         Ok((parse_object(&profile.object, profile.dns)?, None))
@@ -109,7 +107,11 @@ fn parse_array(
     let mut first_by_id = HashMap::new();
     let mut skipped = Vec::new();
     for (index, profile) in profiles.iter().enumerate() {
-        let Some(node) = decode_profile(profile.get()).ok().and_then(parse_profile) else {
+        let Some(node) = decode_profile(profile.get())
+            .ok()
+            .and_then(parse_profile)
+            .filter(|node| node.validate_dns().is_ok())
+        else {
             skipped.push(index + 1);
             continue;
         };
@@ -505,7 +507,7 @@ fn proxy_members(outbound: &Value) -> Result<&[Value], ErrorBody> {
 }
 
 impl ParsedNode {
-    /// Check before accepting a switch and again at startup after any catalog refresh.
+    /// Check imports before saving and recheck saved records before connecting or switching.
     pub fn validate_dns(&self) -> Result<(), ErrorBody> {
         let Some(policy) = &self.dns else {
             return Ok(());
@@ -649,6 +651,7 @@ fn parse_object(
             }
             node.sniffing = sniffing.clone();
             node.dns = dns.clone();
+            node.validate_dns()?;
             nodes.push(node);
         }
     }
@@ -936,6 +939,25 @@ mod tests {
         let error = crate::parse(profile.to_string()).unwrap_err();
         assert!(error.message.contains("Combined"));
         assert!(!format!("{error:?}").contains("private"));
+    }
+
+    #[test]
+    fn incompatible_dns_is_rejected_before_saving_or_skipped_in_a_mixed_array() {
+        let valid = json!({"remarks":"valid", "dns":{"servers":["https://192.0.2.53/dns-query"]},
+            "outbounds":[{"protocol":"trojan","targetStrategy":"ForceIP",
+                "settings":{"servers":[{"address":"portal.test","port":443}]}}]});
+        let mut recursive = valid.clone();
+        recursive["dns"]["servers"][0] = json!("https://one.test/dns-query");
+        let mut fallback = valid.clone();
+        fallback["outbounds"][0]["targetStrategy"] = json!("UseIP");
+        for invalid in [&recursive, &fallback] {
+            let error = crate::parse(invalid.to_string()).unwrap_err();
+            assert!(error.message.contains("targetStrategy"));
+            assert!(crate::parse(json!([invalid]).to_string()).is_err());
+        }
+        let mixed = crate::parse(json!([recursive, valid, fallback]).to_string()).unwrap();
+        assert_eq!(mixed.nodes.len(), 1);
+        assert!(mixed.warning.unwrap().contains("[1, 3]"));
     }
 
     #[test]

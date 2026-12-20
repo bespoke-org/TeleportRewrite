@@ -564,6 +564,7 @@ async fn validate_pinned_routes(
     pins: &crate::protection::Pins,
 ) -> Result<(), ErrorBody> {
     let (_, routes) = connect::proxy_routes(spec, KillSwitch::Armed, Some(pins)).await?;
+    tp_xrayconf::normalized_pins(&routes.dns)?;
     connect::select_dns_upstream(network.has_ipv4_gateway(), &routes.bypass)?;
     Ok(())
 }

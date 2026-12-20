@@ -92,7 +92,10 @@ impl Fixture {
     }
 
     async fn start_with(tag: &str, host: &str, kill_switch: bool) -> Self {
-        let mut config = daemon_config(tag);
+        Self::start_config(daemon_config(tag), host, kill_switch).await
+    }
+
+    async fn start_config(mut config: DaemonConfig, host: &str, kill_switch: bool) -> Self {
         let socket = config.state_dir.join("h");
         config.xray_bin = config.state_dir.join("fake-xray");
         config.probe_url = "http://127.0.0.1:1/".into();
@@ -1281,32 +1284,55 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn protected_switch_checks_aliases_among_selected_pins() {
+    use serde_json::json;
+    let member = |host: &str| {
+        json!({"protocol":"trojan",
+        "settings":{"servers":[{"address":host,"port":443}]}})
+    };
+    let mut spec = tp_xrayconf::OutboundSpec {
+        node_id: NodeId::new("group"),
+        sniffing: None,
+        outbound: json!({"outbounds":[member("portal.test"), member("portal.test.")]}),
+    };
+    let pins = crate::protection::Pins::from([
+        ("portal.test".into(), vec!["192.0.2.1".parse().unwrap()]),
+        ("portal.test.".into(), vec!["192.0.2.2".parse().unwrap()]),
+    ]);
+    let network = Network::default();
+    let error = super::validate_pinned_routes(&spec, &network, &pins)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("Conflicting addresses"));
+    // A pin retained only for rolling back to the old portal must not block a switch.
+    spec.outbound = member("portal.test");
+    super::validate_pinned_routes(&spec, &network, &pins)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn rejected_protected_switch_preserves_the_tunnel_and_selection() {
     timeout(DEADLINE, async {
-        let mut f = Fixture::start_with("bad-peer", "127.0.0.1", true).await;
+        // Simulate an older build that saved an incompatible DNS policy.
+        let config = daemon_config("bad-peer");
+        let profile = serde_json::json!({
+            "outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"localhost","port":443}]}}],
+            "dns":{"servers":["https://one.test/dns-query"]}
+        });
+        let mut legacy = tp_subs::parse(profile.to_string()).unwrap().nodes;
+        legacy[0].outbound["targetStrategy"] = serde_json::json!("ForceIP");
+        crate::storage::write_json(&config.imported_nodes_path(), &legacy).unwrap();
+        let mut f = Fixture::start_config(config, "127.0.0.1", true).await;
         let old = session("original");
         let (_helper, _child) = f.protected_connection(&old).await;
         let file = f.config.state_dir.join("kill-switch.json");
         let saved = std::fs::read(&file).unwrap();
-        let Response::NodesImported { ids: recursive, .. } = f
-            .client
-            .request(Request::ImportNodes {
-                payload:
-                    serde_json::json!({"outbounds":[{"protocol":"trojan","targetStrategy":"ForceIP",
-                "settings":{"servers":[{"address":"localhost","port":443}]}}],
-                "dns":{"servers":["https://one.test/dns-query"]}})
-                    .to_string(),
-            })
-            .await
-            .unwrap()
-        else {
-            panic!("missing imported portal")
-        };
         let error = f
             .client
             .request(Request::SwitchNode {
                 mode: RunMode::Tun,
-                node_id: recursive[0].clone(),
+                node_id: legacy[0].id.clone(),
             })
             .await
             .unwrap_err();

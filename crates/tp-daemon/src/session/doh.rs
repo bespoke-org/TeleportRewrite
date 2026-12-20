@@ -99,24 +99,19 @@ impl Forwarder {
         }
         let mut task = JoinSet::new();
         let pins = tunnel_pins
-            .into_iter()
-            .flatten()
-            .map(|(name, ips)| {
-                (
-                    name.strip_suffix('.').unwrap_or(name).to_lowercase(),
-                    ips.clone(),
-                )
-            })
-            .collect();
-        let servers = Arc::new(Resolver { servers, pins });
-        let port = listen(&mut task, &servers, reserved).await?;
+            .map(tp_xrayconf::normalized_pins)
+            .transpose()
+            .map_err(io::Error::other)?
+            .unwrap_or_default();
+        let resolver = Arc::new(Resolver { servers, pins });
+        let port = listen(&mut task, &resolver, reserved).await?;
         // A shared datagram socket per original transport bounds work by
         // outstanding questions instead of the number of idle Xray flows.
         let relay = if tunnel_pins.is_some() {
             let mut bind = async |transport| -> io::Result<u16> {
                 let socket = UdpSocket::bind(("127.0.0.1", 0)).await?;
                 let port = socket.local_addr()?.port();
-                task.spawn(relay(Arc::new(socket), servers.clone(), transport));
+                task.spawn(relay(Arc::new(socket), resolver.clone(), transport));
                 Ok(port)
             };
             Some(RelayPorts {
@@ -183,7 +178,7 @@ enum Transport {
 
 async fn listen(
     task: &mut JoinSet<()>,
-    servers: &Arc<Resolver>,
+    resolver: &Arc<Resolver>,
     reserved: &[u16],
 ) -> io::Result<u16> {
     // Xray binds SOCKS and API only after we write its configuration.
@@ -196,17 +191,17 @@ async fn listen(
         skipped.push(socket);
     };
     let port = listener.local_addr()?.port();
-    task.spawn(serve(listener, servers.clone()));
+    task.spawn(serve(listener, resolver.clone()));
     Ok(port)
 }
 
-async fn serve(listener: TcpListener, servers: Arc<Resolver>) {
+async fn serve(listener: TcpListener, resolver: Arc<Resolver>) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             result = listener.accept(), if connections.len() < QUERY_LIMIT => {
                 match result {
-                    Ok((stream, _)) => { connections.spawn(handle(stream, servers.clone())); }
+                    Ok((stream, _)) => { connections.spawn(handle(stream, resolver.clone())); }
                     Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionAborted
                         | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted) => continue,
                     Err(_) => return,
@@ -218,7 +213,7 @@ async fn serve(listener: TcpListener, servers: Arc<Resolver>) {
 }
 
 // Xray opens one tcp+local connection per internal lookup.
-async fn handle(mut stream: TcpStream, servers: Arc<Resolver>) -> Option<()> {
+async fn handle(mut stream: TcpStream, resolver: Arc<Resolver>) -> Option<()> {
     let packet = tokio::time::timeout(Duration::from_secs(1), async {
         let len = stream.read_u16().await.ok()? as usize;
         if len > MAX_PACKET {
@@ -230,12 +225,12 @@ async fn handle(mut stream: TcpStream, servers: Arc<Resolver>) -> Option<()> {
     })
     .await
     .ok()??;
-    let answer = resolve(&packet, &servers, Transport::Tcp).await?;
+    let answer = resolve(&packet, &resolver, Transport::Tcp).await?;
     stream.write_u16(answer.len() as u16).await.ok()?;
     stream.write_all(&answer).await.ok()
 }
 
-async fn relay(socket: Arc<UdpSocket>, servers: Arc<Resolver>, transport: Transport) {
+async fn relay(socket: Arc<UdpSocket>, resolver: Arc<Resolver>, transport: Transport) {
     let mut tasks = JoinSet::new();
     let mut buf = [0; MAX_PACKET + 1];
     loop {
@@ -249,9 +244,9 @@ async fn relay(socket: Arc<UdpSocket>, servers: Arc<Resolver>, transport: Transp
                 };
                 let packet = buf[..n].to_vec();
                 let socket = socket.clone();
-                let servers = servers.clone();
+                let resolver = resolver.clone();
                 tasks.spawn(async move {
-                    if let Some(answer) = resolve(&packet, &servers, transport).await {
+                    if let Some(answer) = resolve(&packet, &resolver, transport).await {
                         let _ = socket.send_to(&answer, peer).await;
                     }
                 });

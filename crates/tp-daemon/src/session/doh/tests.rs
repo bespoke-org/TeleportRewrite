@@ -7,11 +7,12 @@ use tokio::time::timeout;
 use tokio_rustls::{rustls, TlsAcceptor};
 use tp_contract::model::{LogLevel, NodeId, RunMode};
 
-fn question(name: &str, kind: u8) -> Vec<u8> {
+fn question(name: &str, kind: Rtype) -> Vec<u8> {
     let mut q = vec![1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, name.len() as u8];
     q.extend_from_slice(name.as_bytes());
     q.extend_from_slice(b"\x04test\0");
-    q.extend([0, kind, 0, 1]);
+    q.extend(kind.to_int().to_be_bytes());
+    q.extend([0, 1]);
     q
 }
 
@@ -89,17 +90,14 @@ async fn respond(
         "200 OK"
     };
     let code = match name.split('.').next().unwrap() {
-        "fail" => 2,
-        "recover" if attempts.fetch_add(1, Ordering::Relaxed) < 2 => 2,
-        "retry" if first => 2,
-        "absent" => 3,
-        _ => 0,
+        "fail" => Rcode::SERVFAIL,
+        "recover" if attempts.fetch_add(1, Ordering::Relaxed) < 2 => Rcode::SERVFAIL,
+        "retry" if first => Rcode::SERVFAIL,
+        "absent" => Rcode::NXDOMAIN,
+        _ => Rcode::NOERROR,
     };
     let mut response = MessageBuilder::new_vec()
-        .start_answer(
-            Message::from_slice(&packet).unwrap(),
-            Rcode::masked_from_int(code),
-        )
+        .start_answer(Message::from_slice(&packet).unwrap(), code)
         .unwrap()
         .finish();
     response[3] |= 0x80;
@@ -109,18 +107,18 @@ async fn respond(
     if first && name.starts_with("mismatch.") {
         response[0] ^= 1;
     }
-    if code == 0
+    if code == Rcode::NOERROR
         && !name.starts_with("empty.")
-        && !(name == "service.test" && q.qtype().to_int() == 28)
+        && !(name == "service.test" && q.qtype() == Rtype::AAAA)
     {
         let large = [vec![224u8], vec![b'a'; 224]].concat().repeat(4);
-        let data: &[u8] = match q.qtype().to_int() {
-            1 if first && name.starts_with("malformed.") => &[192, 0, 2],
-            1 => &[192, 0, 2, 7],
-            28 => &[0x20; 16],
-            16 if name == "large.test" => &large,
-            16 => b"\x02ok",
-            65 => &[0, 1, 0],
+        let data: &[u8] = match q.qtype() {
+            Rtype::A if first && name.starts_with("malformed.") => &[192, 0, 2],
+            Rtype::A => &[192, 0, 2, 7],
+            Rtype::AAAA => &[0x20; 16],
+            Rtype::TXT if name == "large.test" => &large,
+            Rtype::TXT => b"\x02ok",
+            Rtype::HTTPS => &[0, 1, 0],
             _ => panic!("unexpected type"),
         };
         response[7] = 1;
@@ -280,21 +278,21 @@ async fn loopback() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     socket.connect(listen).await.unwrap();
     for (name, kind, rcode, count, retry) in [
-        ("portal", 1, 0, 1, false),
-        ("ipv4", 1, 0, 1, false),
-        ("ipv6", 28, 0, 1, false),
-        ("txt", 16, 0, 1, false),
-        ("https", 65, 0, 1, false),
-        ("retry", 1, 0, 1, true),
-        ("fail", 16, 2, 0, true),
-        ("recover", 1, 2, 0, true),
-        ("recover", 1, 0, 1, false),
-        ("absent", 16, 3, 0, false),
-        ("empty", 65, 0, 0, false),
-        ("mismatch", 16, 0, 1, true),
-        ("malformed", 1, 0, 1, true),
-        ("truncated", 65, 0, 1, true),
-        ("redirect", 65, 0, 1, true),
+        ("portal", Rtype::A, Rcode::NOERROR, 1, false),
+        ("ipv4", Rtype::A, Rcode::NOERROR, 1, false),
+        ("ipv6", Rtype::AAAA, Rcode::NOERROR, 1, false),
+        ("txt", Rtype::TXT, Rcode::NOERROR, 1, false),
+        ("https", Rtype::HTTPS, Rcode::NOERROR, 1, false),
+        ("retry", Rtype::A, Rcode::NOERROR, 1, true),
+        ("fail", Rtype::TXT, Rcode::SERVFAIL, 0, true),
+        ("recover", Rtype::A, Rcode::SERVFAIL, 0, true),
+        ("recover", Rtype::A, Rcode::NOERROR, 1, false),
+        ("absent", Rtype::TXT, Rcode::NXDOMAIN, 0, false),
+        ("empty", Rtype::HTTPS, Rcode::NOERROR, 0, false),
+        ("mismatch", Rtype::TXT, Rcode::NOERROR, 1, true),
+        ("malformed", Rtype::A, Rcode::NOERROR, 1, true),
+        ("truncated", Rtype::HTTPS, Rcode::NOERROR, 1, true),
+        ("redirect", Rtype::HTTPS, Rcode::NOERROR, 1, true),
     ] {
         let query = question(name, kind);
         socket.send(&query).await.unwrap();
@@ -306,10 +304,7 @@ async fn loopback() {
         let reply = Message::from_slice(&buf[..n]).unwrap();
         assert!(reply.is_answer(Message::from_slice(&query).unwrap()));
         assert_eq!(
-            (
-                reply.header().rcode().to_int(),
-                reply.header_counts().ancount()
-            ),
+            (reply.header().rcode(), reply.header_counts().ancount()),
             (rcode, count),
             "{name}"
         );
@@ -329,10 +324,10 @@ async fn loopback() {
     }
     // One flow can carry overlapping questions. A slow primary must not
     // block a different question or mix up its answer with the retry.
-    let slow = question("timeout", 1);
+    let slow = question("timeout", Rtype::A);
     socket.send(&slow).await.unwrap();
     assert_eq!(calls.recv().await.unwrap(), "one.test:443 timeout.test");
-    let mut fast = question("fast", 16);
+    let mut fast = question("fast", Rtype::TXT);
     fast[1] += 1;
     socket.send(&fast).await.unwrap();
     for (q, expected) in [
@@ -348,7 +343,7 @@ async fn loopback() {
     }
 
     let mut tcp = TcpStream::connect(listen).await.unwrap();
-    for (name, kind, count) in [("large", 16, 1), ("MaNy", 28, 20)] {
+    for (name, kind, count) in [("large", Rtype::TXT, 1), ("MaNy", Rtype::AAAA, 20)] {
         for (limit, truncated) in [(None, true), (Some(530u16), true), (Some(1232), false)] {
             let mut query = question(name, kind);
             if let Some(size) = limit {
@@ -363,7 +358,7 @@ async fn loopback() {
             let reply = Message::from_slice(&buf[..n]).unwrap();
             assert!(reply.is_answer(Message::from_slice(&query).unwrap()));
             assert_eq!(reply.header().tc(), truncated);
-            if kind == 28 || truncated {
+            if kind == Rtype::AAAA || truncated {
                 assert_eq!(reply.opt().map(|opt| opt.dnssec_ok()), limit.map(|_| true));
             }
             assert_eq!(
@@ -376,11 +371,11 @@ async fn loopback() {
                 let reply = Message::from_slice(&full).unwrap();
                 assert!(!reply.header().tc());
                 assert_eq!(reply.header_counts().ancount(), count);
-                if kind == 16 {
+                if kind == Rtype::TXT {
                     assert_eq!(full.len(), 940);
                 }
             }
-            if kind == 16 {
+            if kind == Rtype::TXT {
                 for _ in 0..=usize::from(truncated) {
                     assert_eq!(calls.try_recv().unwrap(), "one.test:443 large.test");
                 }
@@ -391,7 +386,11 @@ async fn loopback() {
             );
         }
     }
-    for (name, kind) in [("address", 1), ("text", 16), ("service", 65)] {
+    for (name, kind) in [
+        ("address", Rtype::A),
+        ("text", Rtype::TXT),
+        ("service", Rtype::HTTPS),
+    ] {
         let answer = tcp_query(&mut tcp, name, kind).await;
         assert_eq!(
             Message::from_slice(&answer)
@@ -412,7 +411,7 @@ async fn loopback() {
         let flow = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         flow.connect(listen).await.unwrap();
         let name = format!("flow{i}");
-        let query = question(&name, 65);
+        let query = question(&name, Rtype::HTTPS);
         flow.send(&query).await.unwrap();
         let mut buf = [0; 512];
         let n = timeout(Duration::from_secs(3), flow.recv(&mut buf))
@@ -510,7 +509,7 @@ async fn untrusted_resolver_cannot_supply_an_answer() {
         let mut stream = TcpStream::connect(("127.0.0.1", dns.config.port))
             .await
             .unwrap();
-        let reply = tcp_query(&mut stream, "untrusted", 1).await;
+        let reply = tcp_query(&mut stream, "untrusted", Rtype::A).await;
         assert_eq!(
             Message::from_slice(&reply).unwrap().header().rcode(),
             Rcode::SERVFAIL
@@ -523,7 +522,7 @@ async fn untrusted_resolver_cannot_supply_an_answer() {
     .unwrap();
 }
 
-async fn tcp_query(stream: &mut TcpStream, name: &str, kind: u8) -> Vec<u8> {
+async fn tcp_query(stream: &mut TcpStream, name: &str, kind: Rtype) -> Vec<u8> {
     let q = question(name, kind);
     stream.write_u16(q.len() as u16).await.unwrap();
     stream.write_all(&q).await.unwrap();
@@ -590,7 +589,7 @@ async fn switch_profiles() {
         profile(
             "Recursive",
             "https://one.test/dns-query?token=private",
-            "ForceIP"
+            "AsIs"
         ),
         profile("Second", "https://two.test:8443/other?token=second", "AsIs"),
         profile(
@@ -601,10 +600,14 @@ async fn switch_profiles() {
         profile(
             "Fallback",
             "https://192.0.2.53/dns-query?token=private",
-            "UseIP"
+            "AsIs"
         )
     ]);
-    std::fs::write(&config.subscription_file, profiles.to_string()).unwrap();
+    // Older builds saved combinations that new imports reject.
+    let mut saved = tp_subs::parse(profiles.to_string()).unwrap().nodes;
+    saved[1].outbound["targetStrategy"] = json!("ForceIP");
+    saved[4].outbound["targetStrategy"] = json!("UseIP");
+    crate::storage::write_json(&config.imported_nodes_path(), &saved).unwrap();
     let socks = crate::session::tests::socks_listen();
     tp_settings::save(
         &config.settings_path(),
@@ -664,7 +667,7 @@ async fn switch_profiles() {
     let mut check_resolver = async |host: &str, name: &str| {
         let (socket, addr) = sockets();
         let mut stream = TcpStream::connect(addr).await.unwrap();
-        let reply = tcp_query(&mut stream, name, 1).await;
+        let reply = tcp_query(&mut stream, name, Rtype::A).await;
         assert_eq!(
             Message::from_slice(&reply)
                 .unwrap()

@@ -1742,6 +1742,10 @@ async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
         let body = match index {
             0 => serde_json::json!([first, unsupported, second]),
             1 => serde_json::json!([second, first, unsupported]),
+            2 => {
+                second["outbounds"][1]["targetStrategy"] = json!("ForceIP");
+                json!([second])
+            }
             _ => serde_json::json!([unsupported]),
         };
         format!("200 OK\r\n\r\n{body}")
@@ -1811,9 +1815,15 @@ async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
             .any(|l| l.level == LogLevel::Warn && l.message.contains(pos)));
     }
     assert!(!format!("{logs:?}").contains("secret"));
-    let error = client.request(refresh()).await.unwrap_err();
-    assert!(!format!("{error:?}").contains("secret"));
-    assert_eq!(list_nodes(client).await, refreshed);
+    let path = harness.dir.join("subscriptions.json");
+    let saved = std::fs::read(&path).unwrap();
+    // Reject both an incompatible fallback member and an unsupported profile.
+    for _ in 0..2 {
+        let error = client.request(refresh()).await.unwrap_err();
+        assert!(!format!("{error:?}").contains("secret"));
+        assert_eq!(list_nodes(client).await, refreshed);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
     let expected_dns =
         json!({"servers":["https://two.test/b","https://one.test/a"],"queryStrategy":"UseIP"});
     assert_eq!(saved_dns(&harness.dir), expected_dns);

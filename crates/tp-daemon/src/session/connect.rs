@@ -15,7 +15,7 @@ use tp_contract::protocol::PortalTarget;
 use tp_helperproto::{SessionRef, TunUpArgs};
 use tp_state::{Signal, State};
 use tp_xray::{DatapathSpec, StatsClient};
-use tp_xrayconf::OutboundSpec;
+use tp_xrayconf::{OutboundSpec, SessionDns};
 
 /// Maximum wait for the statistics service at startup.
 /// After TCP becomes ready, give the gRPC service a short window to respond. If it cannot, leave
@@ -150,6 +150,13 @@ pub(super) async fn proxy_routes(
     Ok((selected, routes))
 }
 
+fn session_dns(pins: Pins, forwarder: Option<&super::doh::Forwarder>) -> SessionDns {
+    SessionDns {
+        pins,
+        profile: forwarder.map(|dns| dns.config.clone()),
+    }
+}
+
 struct Tunnel {
     helper: HelperClient,
     session: SessionRef,
@@ -196,10 +203,7 @@ impl Session {
                     .start_profile_dns(policy, None, &[socks_addr.port(), api_addr.port()])
                     .await?;
                 let json = tp_xrayconf::generate(&tp_xrayconf::ConfigInputs {
-                    dns: tp_xrayconf::SessionDns {
-                        profile: dns.as_ref().map(|d| d.config.clone()),
-                        pins: proxy_dns,
-                    },
+                    dns: session_dns(proxy_dns, dns.as_ref()),
                     listen_socks: socks_addr,
                     api_listen: api_addr,
                     selected,
@@ -367,10 +371,7 @@ impl Session {
             .start_profile_dns(policy, Some(&proxy.dns), &[api_addr.port()])
             .await?;
         let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
-            dns: tp_xrayconf::SessionDns {
-                profile: dns.as_ref().map(|d| d.config.clone()),
-                pins: proxy.dns,
-            },
+            dns: session_dns(proxy.dns, dns.as_ref()),
             api_listen: api_addr,
             selected,
             log_level,
