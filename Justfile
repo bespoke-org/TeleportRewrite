@@ -60,7 +60,6 @@ test-xray:
     if [ "{{os()}}" = macos ] && [ -z "${TP_XRAY_BIN:-${XRAY_BIN:-}}" ]; then
         just build
         cargo test --locked -p tp-daemon --bin tp-daemon -- --include-ignored
-        cargo test --locked -p tp-daemon --lib bundled_tun_isolates_dns -- --ignored
         export TP_XRAY_BIN="$PWD/macos/.build/Teleport.app/Contents/MacOS/xray"
     fi
     cargo test --locked -p tp-xrayconf --test xray_accepts_generated_config -- --ignored

@@ -4,7 +4,7 @@ pub mod probe;
 mod process;
 mod stats;
 
-pub use process::{read_version, start, validate_config, DatapathSpec, RunningDatapath};
+pub use process::{start, validate_config, DatapathSpec, RunningDatapath};
 pub use stats::StatsClient;
 
 fn now_ms() -> u64 {

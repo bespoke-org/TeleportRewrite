@@ -25,38 +25,28 @@ swift build -c release --product TeleportMenuBar
 swift_bin=$(swift build -c release --show-bin-path)
 
 arch=$(lipo -archs "$rust_target/release/tp-daemon")
-case "$arch" in
-    arm64) goarch=arm64 ;;
-    x86_64) goarch=amd64 ;;
-    *) echo "Unsupported daemon architecture: $arch" >&2; exit 1 ;;
-esac
-archive=$(./fetch-xray.sh)
-xray_version=$(plutil -extract version raw xray-release.json)
+archive=$(./fetch-xray.sh "$arch")
 
 mkdir -p "$contents/Resources" "$contents/MacOS" \
     "$contents/Library/LaunchAgents" "$contents/Library/LaunchDaemons"
 xray="$contents/MacOS/xray"
-work=$(mktemp -d "$PWD/.build/xray/build.XXXXXXXX")
-trap 'rm -rf "$work"; rm -f "$xray.new"' EXIT
-unzip -q "$archive" -d "$work"
-source_dir="$work/Xray-core-${xray_version#v}"
-patch -s -d "$source_dir" -p1 < xray-dns.patch
-(
-    cd "$source_dir"
-    CGO_ENABLED=0 GOARCH="$goarch" GOWORK=off go build -mod=readonly -trimpath -buildvcs=false \
-        -ldflags="-s -w -buildid= -X github.com/xtls/xray-core/core.build=teleport-dns1" \
-        -o "$xray.new" ./main
-)
-lipo -verify_arch "$arch" "$xray.new"
+trap 'rm "$xray.new"' EXIT
+unzip -p "$archive" xray > "$xray.new"
+lipo -verify_arch "$arch" "$xray.new" || {
+    echo "The Xray executable in $archive does not support $arch." >&2
+    exit 1
+}
+chmod 755 "$xray.new"
 sign_staged "$xray" dev.bespoke.teleport.xray
-cp "$source_dir/LICENSE" "$contents/Resources/Xray-LICENSE"
-cp "$source_dir/proxy/tun/udp_fullcone.go" xray-dns.patch "$contents/Resources/"
+trap - EXIT
+unzip -p "$archive" LICENSE > "$contents/Resources/Xray-LICENSE"
 
 cp Resources/dev.bespoke.teleport.daemon.plist "$contents/Library/LaunchAgents/"
 cp Resources/dev.bespoke.teleport.helper.plist "$contents/Library/LaunchDaemons/"
 cp ../LICENSE ../THIRD-PARTY.md "$contents/Resources/"
 cargo metadata --locked --format-version 1 --filter-platform "$(rustc --print host-tuple)" |
     swift Resources/RustNotices.swift > "$contents/Resources/Rust-Notices.txt"
+xray_version=$(plutil -extract version raw xray-release.json)
 printf '\n[Xray-core %s source](https://github.com/XTLS/Xray-core/tree/%s)\n' \
     "$xray_version" "$xray_version" >> "$contents/Resources/THIRD-PARTY.md"
 cp -R Resources/Icons "$contents/Resources/"
