@@ -28,7 +28,7 @@
 
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
 use tp_contract::model::{SubscriptionId, SubscriptionUsage, SubscriptionView};
-use tp_subs::ParsedNode;
+use tp_subs::{ParsedNode, MAX_BODY_BYTES};
 
 /// Full on-disk subscription record.
 /// The URL may contain tokens. Keep it within the state file, memory and SubscriptionView. Use
@@ -70,8 +70,6 @@ impl SubscriptionRecord {
 const CURL_BIN: &str = "/usr/bin/curl";
 /// Maximum time for one curl fetch (--max-time).
 const FETCH_TIMEOUT_SECS: u64 = 20;
-/// Subscription text size limit. 5 MiB leaves room for large provider lists.
-const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 /// Identify the client to subscription providers.
 const USER_AGENT: &str = concat!("Teleport/", env!("CARGO_PKG_VERSION"));
 

@@ -65,12 +65,22 @@ impl Protection {
 
     // A restart after saving the selection must be able to retry either portal
     // without direct DNS. arm() replaces these pins with the new portal alone.
-    pub fn remember_switch(&mut self, pins: Pins) -> Result<(), ErrorBody> {
-        if pins.is_empty() {
-            return Ok(());
+    pub fn switch_pins(&self, pins: Pins) -> Pins {
+        let mut merged = self.record.pins.clone();
+        merged.extend(pins);
+        merged
+    }
+
+    pub fn replace_pins(&mut self, pins: Pins) -> Result<Pins, ErrorBody> {
+        if pins == self.record.pins {
+            return Ok(pins);
         }
-        self.record.pins.extend(pins);
-        storage::write_json(&self.file, &self.record)
+        let next = Record {
+            owner: self.record.owner.clone(),
+            pins,
+        };
+        storage::write_json(&self.file, &next)?;
+        Ok(std::mem::replace(&mut self.record, next).pins)
     }
 
     pub async fn arm(
@@ -173,7 +183,7 @@ mod tests {
         assert!(file.exists());
         let listener = UnixListener::bind(&socket).unwrap();
         let next = Pins::from([("next.test".into(), vec!["192.0.2.2".parse().unwrap()])]);
-        guard.remember_switch(next.clone()).unwrap();
+        guard.replace_pins(guard.switch_pins(next.clone())).unwrap();
         record.pins.extend(next);
         let mut guard = Protection::new(dir);
         for active in [true, false] {

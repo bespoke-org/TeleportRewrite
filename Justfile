@@ -63,6 +63,7 @@ test-xray:
         export TP_XRAY_BIN="$PWD/macos/.build/Teleport.app/Contents/MacOS/xray"
     fi
     cargo test --locked -p tp-xrayconf --test xray_accepts_generated_config -- --ignored
+    cargo test --locked -p tp-daemon --lib session::doh -- --ignored
     # Both daemons select probe ports from the same loopback range.
     cargo test --locked -p tp-daemon --test e2e_real_xray -- --ignored --test-threads=1
 

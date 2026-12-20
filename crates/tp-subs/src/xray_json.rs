@@ -6,41 +6,85 @@
 //! Skip freedom, blackhole and dns infrastructure outbounds; they cannot be selected as servers. Reject
 //! an unsupported profile as a unit so the picker never exposes individual balancer members.
 
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tp_contract::error::{bad_request, ErrorBody};
 use tp_contract::model::PeerTransport;
 
-use crate::{endpoint_of, node_id, ParsedNode};
+use crate::{endpoint_of, node_id, DnsPolicy, ParsedNode};
 
-pub(crate) fn parse(body: &str) -> Result<(Vec<ParsedNode>, Option<String>), ErrorBody> {
-    let document: Value = serde_json::from_str(body).map_err(|err| {
-        bad_request(format!(
-            "Invalid Xray JSON at line {}, column {}",
-            err.line(),
-            err.column()
-        ))
-    })?;
-    match document {
-        Value::Array(profiles) => parse_array(&profiles),
-        object if has_balancer(&object) => {
-            let node =
-                group(&object).ok_or_else(|| bad_request("Unsupported Xray balancer profile"))?;
-            Ok((vec![node], None))
-        }
-        object => Ok((parse_object(&object)?, None)),
+// Keep the raw DNS object until we can check repeated keys, including
+// Xray's case-insensitive spellings. Serde rejects duplicate aliases.
+#[derive(serde::Deserialize)]
+struct Profile {
+    #[serde(flatten)]
+    object: Value,
+    #[serde(
+        default,
+        alias = "Dns",
+        alias = "dNs",
+        alias = "dnS",
+        alias = "DNs",
+        alias = "DnS",
+        alias = "dNS",
+        alias = "DNS",
+        deserialize_with = "decode_dns"
+    )]
+    dns: Option<DnsPolicy>,
+}
+
+fn decode_dns<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<DnsPolicy>, D::Error> {
+    use serde::{de::Error, Deserialize};
+    let raw = <&RawValue>::deserialize(decoder)?.get();
+    match raw {
+        "null" => Ok(None),
+        s if s.strip_prefix('{').is_some_and(|s| s.trim_start() == "}") => Ok(None),
+        s if s.starts_with('{') => serde_json::from_str(s).map(Some).map_err(D::Error::custom),
+        _ => Err(D::Error::custom("expected a DNS object")),
     }
 }
 
-fn parse_array(profiles: &[Value]) -> Result<(Vec<ParsedNode>, Option<String>), ErrorBody> {
+// A serde error can contain a private resolver URL. Report only the location.
+fn invalid_json(what: &str, err: serde_json::Error) -> ErrorBody {
+    bad_request(format!(
+        "Invalid {what} at line {}, column {}",
+        err.line(),
+        err.column()
+    ))
+}
+
+fn decode_profile(body: &str) -> Result<Profile, ErrorBody> {
+    let profile: Profile = serde_json::from_str(body)
+        .map_err(|err| invalid_json("Xray profile or DNS settings", err))?;
+    fields(&profile.object).map_err(bad_request)?;
+    Ok(profile)
+}
+
+pub(crate) fn parse(body: &str) -> Result<(Vec<ParsedNode>, Option<String>), ErrorBody> {
+    if body.trim_start().starts_with('[') {
+        let profiles: Vec<&RawValue> =
+            serde_json::from_str(body).map_err(|err| invalid_json("Xray JSON", err))?;
+        return parse_array(&profiles);
+    }
+    let profile = decode_profile(body)?;
+    if has_balancer(&profile.object) {
+        let node = group(&profile.object)
+            .ok_or_else(|| bad_request("Unsupported Xray balancer profile"))?;
+        Ok((vec![node.with_dns(profile.dns)?], None))
+    } else {
+        Ok((parse_object(&profile.object, profile.dns)?, None))
+    }
+}
+
+fn parse_array(profiles: &[&RawValue]) -> Result<(Vec<ParsedNode>, Option<String>), ErrorBody> {
     // A later conflict invalidates the first occurrence too. Resolve IDs before emitting nodes
     // so reordering a subscription can never change which of two conflicting proxies is selected.
     let mut candidates: Vec<(usize, ParsedNode)> = Vec::new();
     let mut first_by_id = HashMap::new();
     let mut skipped = Vec::new();
     for (index, profile) in profiles.iter().enumerate() {
-        let Some(node) = parse_profile(profile) else {
+        let Some(node) = parse_profile(profile.get()) else {
             skipped.push(index + 1);
             continue;
         };
@@ -133,10 +177,18 @@ fn sniffing(profile: &Value) -> Option<Value> {
     }))
 }
 
-fn parse_profile(profile: &Value) -> Option<ParsedNode> {
-    if has_balancer(profile) {
-        return group(profile);
-    }
+// An array entry represents one selectable portal, even if it is a group.
+fn parse_profile(body: &str) -> Option<ParsedNode> {
+    let Profile { object, dns } = decode_profile(body).ok()?;
+    let node = if has_balancer(&object) {
+        group(&object)?
+    } else {
+        single_proxy(&object)?
+    };
+    node.with_dns(dns).ok()
+}
+
+fn single_proxy(profile: &Value) -> Option<ParsedNode> {
     let remarks = display_name(profile.get("remarks"));
     let mut proxy = None;
     for outbound in profile.get("outbounds")?.as_array()? {
@@ -307,6 +359,7 @@ fn group(profile: &Value) -> Option<ParsedNode> {
         },
         outbound,
         sniffing: sniffing(profile),
+        dns: None,
         original_link: None,
     })
 }
@@ -365,7 +418,7 @@ fn dial_endpoint<'a>(
 ) -> Result<(&'a str, u16), &'static str> {
     let settings = &member["settings"];
     let [server] = servers(member, protocol).map_err(|_| "Invalid proxy server settings")? else {
-        return Err("Tunnel mode requires one server per proxy");
+        return Err("Endpoint pinning requires one server per proxy");
     };
     if !canonical_keys(member, &["tag", "protocol", "settings"])
         || !canonical_keys(settings, &["address", "port", "vnext", "servers"])
@@ -377,7 +430,7 @@ fn dial_endpoint<'a>(
     if !field(member, "proxySettings")?.is_null()
         || !text_field(field(stream, "sockopt")?, "dialerProxy")?.is_empty()
     {
-        return Err("Tunnel mode cannot use chained proxies");
+        return Err("Endpoint pinning does not support chained proxies");
     }
     let network = transport(stream)?;
     if network.eq_ignore_ascii_case("xhttp") || network.eq_ignore_ascii_case("splithttp") {
@@ -385,7 +438,9 @@ fn dial_endpoint<'a>(
             let options = field(stream, key)?;
             for source in [options, field(options, "extra")?] {
                 if !field(source, "downloadSettings")?.is_null() {
-                    return Err("Tunnel mode cannot use a separate XHTTP download connection");
+                    return Err(
+                        "Endpoint pinning does not support a separate XHTTP download connection",
+                    );
                 }
             }
         }
@@ -417,18 +472,50 @@ pub fn tunnel_hosts(outbound: &Value) -> Result<BTreeSet<String>, ErrorBody> {
         .collect())
 }
 
-/// Return each member's dial target in profile order, including shared hosts.
-pub fn tunnel_endpoints(outbound: &Value) -> Result<Vec<(String, u16, PeerTransport)>, ErrorBody> {
-    let members = if outbound.get("protocol").is_some() {
-        std::slice::from_ref(outbound)
+fn proxy_members(outbound: &Value) -> Result<&[Value], ErrorBody> {
+    if outbound.get("protocol").is_some() {
+        Ok(std::slice::from_ref(outbound))
     } else {
         outbound["outbounds"]
             .as_array()
             .filter(|members| !members.is_empty())
-            .ok_or_else(|| bad_request("Missing balancer members"))?
-            .as_slice()
-    };
-    members
+            .map(Vec::as_slice)
+            .ok_or_else(|| bad_request("Missing balancer members"))
+    }
+}
+
+impl ParsedNode {
+    fn with_dns(mut self, dns: Option<DnsPolicy>) -> Result<Self, ErrorBody> {
+        self.dns = dns;
+        self.validate_dns()?;
+        Ok(self)
+    }
+
+    /// Check imports before saving and recheck saved records before connecting or switching.
+    pub fn validate_dns(&self) -> Result<(), ErrorBody> {
+        let Some(policy) = &self.dns else {
+            return Ok(());
+        };
+        policy.validate_endpoints()?;
+        for member in proxy_members(&self.outbound)? {
+            // Profile DNS needs a pinnable proxy endpoint in both modes.
+            member_endpoint(member).map_err(bad_request)?;
+            let strategy = text_field(member, "targetStrategy").map_err(bad_request)?;
+            // Resolving targets locally can recurse on the DoH host or skip
+            // profile DNS when Xray reuses a SOCKS UDP association.
+            if !strategy.is_empty() && !strategy.eq_ignore_ascii_case("AsIs") {
+                return Err(bad_request(
+                    "Profile DNS requires targetStrategy AsIs on every proxy",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Return each member's dial target in profile order, including shared hosts.
+pub fn tunnel_endpoints(outbound: &Value) -> Result<Vec<(String, u16, PeerTransport)>, ErrorBody> {
+    proxy_members(outbound)?
         .iter()
         .map(member_endpoint)
         .collect::<Result<_, _>>()
@@ -440,7 +527,7 @@ pub fn member_host(member: &Value) -> Result<String, &'static str> {
     member_endpoint(member).map(|(host, ..)| host)
 }
 
-/// Use exactly the dial endpoint validated for TUN configuration.
+/// Identify the dial endpoint for tunnel and profile DNS bootstrap.
 fn member_endpoint(member: &Value) -> Result<(String, u16, PeerTransport), &'static str> {
     let protocol = member["protocol"]
         .as_str()
@@ -460,14 +547,14 @@ fn member_endpoint(member: &Value) -> Result<(String, u16, PeerTransport), &'sta
     // XDrive dials storage service endpoints instead of the advertised server.
     let network = transport(stream)?.to_ascii_lowercase();
     if network == "xdrive" {
-        return Err("Tunnel mode cannot pin XDrive storage endpoints");
+        return Err("Cannot pin XDrive storage endpoints");
     }
     // These UDP masks contact their own resolvers or coordination servers.
     if let Some(masks) = field(field(stream, "finalmask")?, "udp")?.as_array() {
         for mask in masks {
             let kind = text_field(mask, "type")?;
             if kind.eq_ignore_ascii_case("xdns") || kind.eq_ignore_ascii_case("realm") {
-                return Err("Tunnel mode cannot pin the extra servers used by XDNS or Realm");
+                return Err("Cannot pin the extra servers used by XDNS or Realm");
             }
         }
     }
@@ -476,12 +563,12 @@ fn member_endpoint(member: &Value) -> Result<(String, u16, PeerTransport), &'sta
         && !strategy.eq_ignore_ascii_case("none")
         && host.parse::<std::net::IpAddr>().is_err()
     {
-        return Err("Tunnel mode cannot use TXT or SRV overrides for a proxy hostname");
+        return Err("Endpoint pinning does not support TXT or SRV overrides for a proxy hostname");
     }
     if text_field(stream, "security")?.eq_ignore_ascii_case("tls")
         && text_field(field(stream, "tlsSettings")?, "echConfigList")?.contains("://")
     {
-        return Err("Tunnel mode requires static ECH settings");
+        return Err("Endpoint pinning requires static ECH settings");
     }
     // Fold case only for lookup. Keep the final dot for the system resolver
     // and leave the original outbound spelling intact for TLS.
@@ -501,7 +588,7 @@ fn valid_label(text: &str) -> bool {
     !text.is_empty() && text.len() <= 512 && !text.chars().any(char::is_control)
 }
 
-fn parse_object(document: &Value) -> Result<Vec<ParsedNode>, ErrorBody> {
+fn parse_object(document: &Value, dns: Option<DnsPolicy>) -> Result<Vec<ParsedNode>, ErrorBody> {
     let outbounds = document
         .get("outbounds")
         .and_then(Value::as_array)
@@ -513,6 +600,7 @@ fn parse_object(document: &Value) -> Result<Vec<ParsedNode>, ErrorBody> {
     }
 
     let sniffing = sniffing(document);
+    let url_bytes = dns.as_ref().map_or(0, DnsPolicy::url_bytes);
     let mut nodes = Vec::new();
     for (index, outbound) in outbounds.iter().enumerate() {
         let name = outbound
@@ -524,8 +612,15 @@ fn parse_object(document: &Value) -> Result<Vec<ParsedNode>, ErrorBody> {
             bad_request(format!("Failed to parse entry {}: {reason}", index + 1))
                 .with_detail(serde_json::json!({"index": index + 1, "reason": reason}))
         })? {
+            // One profile may expand into thousands of saved nodes. Bound the
+            // combined size of their copied resolver URLs to one subscription.
+            if url_bytes * (nodes.len() + 1) > crate::MAX_BODY_BYTES {
+                return Err(bad_request(
+                    "Combined DoH URLs exceed the subscription size limit",
+                ));
+            }
             node.sniffing = sniffing.clone();
-            nodes.push(node);
+            nodes.push(node.with_dns(dns.clone())?);
         }
     }
 
@@ -573,6 +668,7 @@ fn convert(outbound: &Value, name: &str) -> Result<Option<ParsedNode>, String> {
         endpoint: endpoint_of(address, port),
         outbound: content,
         sniffing: None,
+        dns: None,
         original_link: None,
     }))
 }
@@ -750,6 +846,185 @@ mod tests {
         let mut other = proxy;
         other["settings"]["servers"][0]["addreſs"] = json!("other.test");
         assert!(member_host(&other).is_err());
+    }
+
+    fn dns_profile(dns: Value) -> Value {
+        json!({"outbounds":[{"protocol":"trojan","settings":{
+            "servers":[{"address":"portal.test","port":443}]
+        }}], "dns":dns})
+    }
+
+    fn parse_node(profile: &Value) -> ParsedNode {
+        let mut nodes = crate::parse(profile.to_string()).unwrap().nodes;
+        assert_eq!(nodes.len(), 1);
+        nodes.pop().unwrap()
+    }
+
+    #[test]
+    fn dns_stays_private_and_distinguishes_otherwise_identical_profiles() {
+        let mut profile = dns_profile(json!({
+            "servers":["https://one.test/a",{"address":"https://[2001:db8::1]:8443/b"}],
+            "queryStrategy":"UseIP"
+        }));
+        let node = parse_node(&profile);
+        let saved = serde_json::to_value(&node).unwrap();
+        assert_eq!(
+            saved["dns"],
+            json!({"servers":["https://one.test/a","https://[2001:db8::1]:8443/b"],"queryStrategy":"UseIP"})
+        );
+        assert_eq!(serde_json::from_value::<ParsedNode>(saved).unwrap(), node);
+        let other = profile.clone();
+        profile["dns"]["servers"] = json!(["https://three.test/c"]);
+        assert!(crate::parse(json!([profile, other]).to_string()).is_err());
+        profile.as_object_mut().unwrap().remove("dns");
+        let plain = parse_node(&profile);
+        assert!(plain.dns.is_none());
+        assert_eq!(plain.id, node.id);
+        let legacy = serde_json::to_value(&plain).unwrap();
+        assert!(legacy.get("dns").is_none());
+        assert_eq!(serde_json::from_value::<ParsedNode>(legacy).unwrap(), plain);
+    }
+
+    #[test]
+    fn doh_hostnames_must_be_valid_tls_names_at_import_and_on_reload() {
+        let profile = |len| {
+            dns_profile(json!({"servers":[format!("https://{}.test/dns-query","a".repeat(len))]}))
+        };
+        let mut node = parse_node(&profile(63));
+        node.validate_dns().unwrap();
+        let invalid = profile(64);
+        assert!(crate::parse(invalid.to_string()).is_err());
+        node.dns = serde_json::from_value(invalid["dns"].clone()).unwrap();
+        assert!(node.validate_dns().is_err());
+    }
+
+    #[test]
+    fn limits_doh_urls_before_copying_them_to_each_outbound() {
+        let mut profile = dns_profile(
+            json!({"servers":[format!("https://one.test/private/{}", "a".repeat(8192))]}),
+        );
+        let error = crate::parse(profile.to_string()).unwrap_err();
+        assert!(error.message.contains("8192"));
+        assert!(!format!("{error:?}").contains("private"));
+        let policy: DnsPolicy = serde_json::from_value(profile["dns"].clone()).unwrap();
+        assert!(policy.validate_endpoints().is_err());
+
+        profile["dns"]["servers"][0] =
+            json!(format!("https://one.test/private/{}", "a".repeat(8000)));
+        profile["outbounds"] = json!(vec![profile["outbounds"][0].clone(); 660]);
+        let error = crate::parse(profile.to_string()).unwrap_err();
+        assert!(error.message.contains("Combined"));
+        assert!(!format!("{error:?}").contains("private"));
+    }
+
+    #[test]
+    fn incompatible_dns_is_rejected_before_saving_or_skipped_in_a_mixed_array() {
+        let profile = |strategy: &str| {
+            let mut profile = dns_profile(
+                json!({"servers":["https://192.0.2.53/dns-query"],"queryStrategy":"UseIP"}),
+            );
+            profile["outbounds"][0]["targetStrategy"] = json!(strategy);
+            profile
+        };
+        let [forced, valid, fallback] = ["ForceIP", "AsIs", "UseIP"].map(profile);
+        for invalid in [&forced, &fallback] {
+            let error = crate::parse(invalid.to_string()).unwrap_err();
+            assert!(error.message.contains("targetStrategy"));
+            assert!(crate::parse(json!([invalid]).to_string()).is_err());
+        }
+        let mixed = crate::parse(json!([forced, valid, fallback]).to_string()).unwrap();
+        assert_eq!(mixed.nodes.len(), 1);
+        assert!(mixed.warning.unwrap().contains("[1, 3]"));
+    }
+
+    #[test]
+    fn only_profile_dns_requires_pinnable_endpoints_at_import() {
+        let mut profile = json!({"outbounds":[{"protocol":"http","settings":{"servers":[
+            {"address":"127.0.0.1","port":8080}, {"address":"127.0.0.1","port":8081}
+        ]}}]});
+        let mut saved = parse_node(&profile);
+        assert!(saved.validate_dns().is_ok());
+        profile["dns"] = json!({"servers":["https://one.test/dns-query"]});
+        saved.dns = serde_json::from_value(profile["dns"].clone()).unwrap();
+        let error = crate::parse(profile.to_string()).unwrap_err();
+        assert!(error.message.contains("one server per proxy"));
+        assert_eq!(saved.validate_dns().unwrap_err(), error);
+        let mut valid = profile.clone();
+        valid["outbounds"][0]["settings"]["servers"] = json!([{"address":"127.0.0.1","port":8080}]);
+        let mixed = crate::parse(json!([valid, profile]).to_string()).unwrap();
+        assert_eq!(mixed.nodes.len(), 1);
+        assert!(mixed.warning.unwrap().contains("[2]"));
+    }
+
+    #[test]
+    fn profile_dns_requires_asis_on_every_member() {
+        let profile = dns_profile(
+            json!({"servers":["https://192.0.2.1/dns-query","https://two.test/dns-query"]}),
+        );
+        let mut node = parse_node(&profile);
+        node.outbound["TargetStrategy"] = json!("ForceIP");
+        assert!(node.validate_dns().is_err());
+        node.outbound = json!({"outbounds":[profile["outbounds"][0], node.outbound]});
+        assert!(node.validate_dns().is_err());
+        node.outbound["outbounds"][1]["TargetStrategy"] = json!("AsIs");
+        assert!(node.validate_dns().is_ok());
+        node.outbound["outbounds"][1]["targetStrategy"] = json!("UseIP");
+        assert!(node.validate_dns().is_err());
+        node.outbound["outbounds"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("TargetStrategy");
+        assert!(node.validate_dns().is_err());
+        node.dns = Some(
+            serde_json::from_value(json!({"servers":["https://[2001:db8::1]/dns-query"]})).unwrap(),
+        );
+        for strategy in ["UseIP", "UseIPv6", "ForceIP", "forceipv4", "ForceIPv6v4"] {
+            node.outbound["outbounds"][1]["targetStrategy"] = json!(strategy);
+            assert!(node.validate_dns().is_err());
+        }
+        node.dns = None;
+        assert!(node.validate_dns().is_ok());
+    }
+
+    #[test]
+    fn duplicate_dns_keys_are_rejected_before_json_can_replace_them() {
+        let proxy = r#""outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"portal.test","port":443}]}}]"#;
+        for fields in [
+            r#""dns":{"servers":["https://private.test"]},"dns":{}"#,
+            r#""dns":null,"DNS":{"servers":["https://private.test"]}"#,
+            r#""dns":{"servers":[],"servers":["https://private.test"]}"#,
+            r#""dns":{"servers":[{"address":"https://private.test","address":"https://other.test"}]}"#,
+            r#""dns":[]"#,
+        ] {
+            let bad = format!("{{{proxy},{fields}}}");
+            let error = crate::parse(&bad).unwrap_err();
+            assert!(!format!("{error:?}").contains("private"));
+            let parsed = crate::parse(format!("[{bad},{{{proxy}}}]")).unwrap();
+            assert_eq!(parsed.nodes.len(), 1);
+            assert!(parsed.warning.unwrap().contains("[1]"));
+        }
+    }
+
+    #[test]
+    fn unsupported_dns_never_silently_uses_the_default_or_reports_urls() {
+        for dns in [
+            json!({"servers":["http://secret.test/"]}),
+            json!({"servers":["https+local://secret.test/"]}),
+            json!({"servers":["https://secret@resolver.test/"]}),
+            json!({"servers":["https://secret.test/","localhost"]}),
+            json!({"servers":[{"address":"https://secret.test/","domains":["test"]}]}),
+            json!({"servers":["https://secret.test/"],"queryStrategy":"UseIPv6"}),
+            json!({"servers":["https://secret.test/"],"queryStrategy":{"UseIP":null}}),
+            json!({"servers":["https://secret.test/"],"queryStrategy":0}),
+            json!({"servers":["https://secret.test/"],"hosts":{"secret.test":"127.0.0.1"}}),
+            json!({"servers":[]}),
+        ] {
+            let profile = dns_profile(dns);
+            for document in [profile.clone(), json!([profile])] {
+                let error = crate::parse(document.to_string()).unwrap_err();
+                assert!(!format!("{error:?}").contains("secret"));
+            }
+        }
     }
 
     #[test]

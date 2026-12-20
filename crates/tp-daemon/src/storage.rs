@@ -57,17 +57,27 @@ pub(crate) fn lock_directory(path: &Path) -> Result<File, ErrorBody> {
 pub(crate) fn merge_imported(
     mut existing: Vec<ParsedNode>,
     parsed: Vec<ParsedNode>,
-) -> (Vec<ParsedNode>, Vec<NodeId>) {
-    let mut seen: std::collections::HashSet<_> =
-        existing.iter().map(|node| node.id.clone()).collect();
+) -> Result<(Vec<ParsedNode>, Vec<NodeId>), ErrorBody> {
+    let mut seen: std::collections::HashMap<_, _> = existing
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.id.clone(), index))
+        .collect();
     let mut ids = Vec::new();
     for node in parsed {
-        if seen.insert(node.id.clone()) {
+        if let Some(&index) = seen.get(&node.id) {
+            if existing[index].dns != node.dns {
+                return Err(tp_contract::error::conflict(
+                    "A saved portal has different DNS settings. Remove it before importing the replacement. No portals were added.",
+                ));
+            }
+        } else {
+            seen.insert(node.id.clone(), existing.len());
             ids.push(node.id.clone());
             existing.push(node);
         }
     }
-    (existing, ids)
+    Ok((existing, ids))
 }
 
 pub(super) async fn read_records<T: serde::de::DeserializeOwned>(
@@ -141,19 +151,46 @@ mod tests {
     #[test]
     fn merge_imported_keeps_existing_and_dedupes_by_id() {
         let node = parsed("new.example.com");
-        let (merged, added) = merge_imported(vec![parsed("keep.example.com")], vec![node.clone()]);
+        let (merged, added) =
+            merge_imported(vec![parsed("keep.example.com")], vec![node.clone()]).unwrap();
         assert_eq!(added, std::slice::from_ref(&node.id));
         assert_eq!(merged.len(), 2, "previous imports must survive");
 
         // Importing an existing ID again does not duplicate it or count as an addition.
-        let (again, added_again) = merge_imported(merged, vec![node.clone()]);
+        let (again, added_again) = merge_imported(merged, vec![node.clone()]).unwrap();
         assert!(added_again.is_empty());
         assert_eq!(again.len(), 2);
         assert!(again.iter().any(|n| n.id == node.id));
         let one = parsed("one.example");
         let two = parsed("two.example");
-        let (_, batch) = merge_imported(again, vec![two.clone(), node, one.clone(), two.clone()]);
+        let (_, batch) =
+            merge_imported(again, vec![two.clone(), node, one.clone(), two.clone()]).unwrap();
         assert_eq!(batch, [two.id, one.id]);
+    }
+
+    #[test]
+    fn manual_import_rejects_dns_changes_including_legacy_records() {
+        let old = parsed("portal.test");
+        let mut new = old.clone();
+        new.dns = Some(
+            serde_json::from_value(serde_json::json!({
+                "servers":["https://one.test/private","https://two.test/b"]
+            }))
+            .unwrap(),
+        );
+        for (saved, incoming) in [(&old, &new), (&new, &old)] {
+            let error = merge_imported(
+                vec![saved.clone()],
+                vec![parsed("other.test"), incoming.clone()],
+            )
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert!(!format!("{error:?}").contains("private"));
+        }
+        assert!(merge_imported(vec![new.clone()], vec![new])
+            .unwrap()
+            .1
+            .is_empty());
     }
 
     #[test]

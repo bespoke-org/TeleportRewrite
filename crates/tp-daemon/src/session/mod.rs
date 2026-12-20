@@ -3,6 +3,7 @@
 
 mod cleanup;
 mod connect;
+mod doh;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -128,6 +129,7 @@ struct Core {
     // Preserve the actual origin even if a refresh changes the catalog while connected.
     source: PortalTarget,
     process: RunningDatapath,
+    dns: Option<doh::Forwarder>,
     helper: Option<crate::helper::HelperClient>,
     logs: JoinHandle<()>,
     stats: Option<StatsClient>,
@@ -487,19 +489,37 @@ impl Session {
         if matches!(intent, Intent::Switch(_)) && self.tun.protection.state.requires_release() {
             // Resolve a new target over the old VPN before any teardown. Never open
             // general outbound DNS while a protected session is between tunnels.
-            let spec = self.shared.outbound_spec(node).await?;
+            let spec = {
+                let catalog = self.shared.catalog.lock().await;
+                let (_, selected) = catalog.connection_entry(node)?;
+                crate::catalog::Catalog::outbound(selected)
+            };
             let (_, routes) = tokio::time::timeout(
                 Duration::from_secs(5),
                 connect::proxy_routes(&spec, self.tun.protection.state, None),
             )
             .await
             .map_err(|_| conflict("Could not resolve the new destination through the VPN"))??;
-            connect::select_dns_upstream(network.has_ipv4_gateway(), &routes.bypass)?;
-            self.tun.protection.remember_switch(routes.dns)?;
+            // Startup can also reuse an old pin for an unreachable group member.
+            // Check the same set of peers and bypass routes before persisting it.
+            let pins = self.tun.protection.switch_pins(routes.dns);
+            validate_pinned_routes(&spec, network, &pins).await?;
+            // Refresh may have changed the target while DNS was in flight.
+            let catalog = self.shared.catalog.lock().await;
+            let (_, current) = catalog.connection_entry(node)?;
+            if current.outbound != spec.outbound {
+                return Err(conflict("Portal changed during switch. Try again."));
+            }
+            let previous = self.tun.protection.replace_pins(pins)?;
+            if let Err(error) = self.shared.save_selection(node).await {
+                self.tun.protection.replace_pins(previous)?;
+                return Err(error);
+            }
+        } else {
+            self.shared
+                .select_node(node, mode, network, self.tun.protection.pins())
+                .await?;
         }
-        self.shared
-            .select_node(node, mode, network, self.tun.protection.pins())
-            .await?;
         Ok(next)
     }
 
@@ -538,6 +558,17 @@ impl Session {
     }
 }
 
+async fn validate_pinned_routes(
+    spec: &tp_xrayconf::OutboundSpec,
+    network: &Network,
+    pins: &crate::protection::Pins,
+) -> Result<(), ErrorBody> {
+    let (_, routes) = connect::proxy_routes(spec, KillSwitch::Armed, Some(pins)).await?;
+    tp_xrayconf::normalized_pins(&routes.dns)?;
+    connect::select_dns_upstream(network.has_ipv4_gateway(), &routes.bypass)?;
+    Ok(())
+}
+
 impl Shared {
     async fn select_node(
         &self,
@@ -548,24 +579,24 @@ impl Shared {
     ) -> Result<(), ErrorBody> {
         // A rejected switch must leave both the old core and saved selection alone.
         let catalog = self.catalog.lock().await;
-        let selected = catalog
-            .outbound_spec(node)
-            .map_err(|_| tp_contract::error::not_found("Portal not found"))?;
+        let (_, selected) = catalog.connection_entry(node)?;
         if mode == RunMode::Tun {
-            let bypass = if let Some(pins) = pins {
-                // A recovery switch can replace an in-flight attempt. Validate the
-                // current catalog entry using only known addresses before accepting it.
-                let (_, routes) =
-                    connect::proxy_routes(&selected, KillSwitch::Armed, Some(pins)).await?;
-                routes.bypass
+            if let Some(pins) = pins {
+                // A recovery switch must use only previously known addresses.
+                validate_pinned_routes(&crate::catalog::Catalog::outbound(selected), network, pins)
+                    .await?;
             } else {
-                tp_subs::tunnel_hosts(&selected.outbound)?
+                let bypass = tp_subs::tunnel_hosts(&selected.outbound)?
                     .into_iter()
                     .filter_map(|host| host.parse().ok())
-                    .collect()
-            };
-            connect::select_dns_upstream(network.has_ipv4_gateway(), &bypass)?;
+                    .collect();
+                connect::select_dns_upstream(network.has_ipv4_gateway(), &bypass)?;
+            }
         }
+        self.save_selection(node).await
+    }
+
+    async fn save_selection(&self, node: &NodeId) -> Result<(), ErrorBody> {
         self.save_settings_patch(&SettingsPatch {
             selected_node: Some(node.clone()),
             ..Default::default()
@@ -732,6 +763,12 @@ async fn wait_for_exit(core: &mut Option<Core>) -> ErrorBody {
                 Ok(code) => cleanup::interrupted(code),
                 Err(error) => error,
             },
+            _ = async {
+                match &mut core.dns {
+                    Some(dns) => dns.stopped().await,
+                    None => std::future::pending().await,
+                }
+            } => conflict("Profile DNS stopped unexpectedly"),
             // A restarted helper removes all peer and utun exceptions even if
             // Xray is still running. The original socket's EOF invalidates readiness.
             _ = async {

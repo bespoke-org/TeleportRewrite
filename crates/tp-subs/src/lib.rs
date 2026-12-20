@@ -24,12 +24,14 @@
 //! passwords, and remains stable across refreshes when its fields are unchanged.
 
 mod clash;
+mod dns;
 mod hysteria;
 mod stream;
 mod uri;
 mod vless;
 mod xray_json;
 
+pub use dns::DnsPolicy;
 pub use xray_json::{member_host, tunnel_endpoints, tunnel_hosts};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -37,6 +39,9 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tp_contract::error::{bad_request, ErrorBody};
 use tp_contract::model::{NodeId, SubscriptionUsage};
+
+/// Size budget for a subscription download and for resolver URLs copied across its nodes.
+pub const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 
 /// Detected source format. Detection selects a parser without changing its output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -61,6 +66,8 @@ pub struct ParsedNode {
     pub outbound: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sniffing: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub original_link: Option<String>,
 }
@@ -371,6 +378,7 @@ pub(crate) fn assemble(
         protocol: protocol.to_string(),
         endpoint: endpoint_of(host, port),
         sniffing: None,
+        dns: None,
         original_link: None,
         outbound: serde_json::json!({
             "protocol": protocol,
