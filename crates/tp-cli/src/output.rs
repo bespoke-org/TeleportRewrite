@@ -159,7 +159,7 @@ pub(super) fn status(
         let step = match phase {
             ConnectPhase::PreparingConfig => "Preparing configuration",
             ConnectPhase::StartingCore => "Starting Xray",
-            ConnectPhase::AwaitingReady => "Waiting for the tunnel",
+            ConnectPhase::AwaitingReady => "Waiting for Xray",
             ConnectPhase::CommittingRoutes => "Configuring network routes",
         };
         writeln!(text, "  {step}…").unwrap();

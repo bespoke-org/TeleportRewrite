@@ -73,6 +73,8 @@ async fn unsupported_commands_stop_after_handshake_and_exit_with_two() {
     let commands: &[&[&str]] = &[
         &["connect", "a"],
         &["switch", "b"],
+        &["connect", "--proxy", "a"],
+        &["switch", "--proxy", "b"],
         &["portal", "test", "a"],
         &["subscription", "list"],
         &["subscription", "add", "https://example.com/sub"],
@@ -81,10 +83,16 @@ async fn unsupported_commands_stop_after_handshake_and_exit_with_two() {
         &["portal", "delete", "a"],
         &["subscription", "delete", "--id", "sub-1"],
     ];
-    for args in commands {
+    for &args in commands {
         let cli = fixture.cli(args);
         let handshake = async {
-            let mut conn = fixture.handshake(vec![]).await;
+            // Offering only the other mode must never trigger a fallback.
+            let capabilities = match args {
+                ["connect" | "switch", "--proxy", ..] => vec![Capability::TunMode],
+                ["connect" | "switch", ..] => vec![Capability::ProxyMode],
+                _ => vec![],
+            };
+            let mut conn = fixture.handshake(capabilities).await;
             assert!(
                 conn.next_frame().await.is_err(),
                 "unexpected command {args:?}"

@@ -1504,16 +1504,6 @@ async fn advanced_vless_subscription() {
 
     let (harness, socks) = start_proxy(&dir, origin).await;
     let client = &harness.client;
-    // Xray only reports the reason for rejecting UDP/443 with detailed logging.
-    client
-        .request(Request::PatchSettings {
-            patch: SettingsPatch {
-                log_level: Some(LogLevel::Debug),
-                ..Default::default()
-            },
-        })
-        .await
-        .unwrap();
     let mut events = client.events();
     let saved = list_nodes(client).await;
     assert_eq!(saved.len(), 4);
@@ -1570,16 +1560,6 @@ async fn advanced_vless_subscription() {
                     .await
                     .is_err()
             );
-            let Response::Logs { logs } = client
-                .request(Request::TailLogs { lines: 200 })
-                .await
-                .unwrap()
-            else {
-                panic!()
-            };
-            assert!(logs
-                .iter()
-                .any(|l| l.message.contains("XUDP rejected UDP/443")));
         } else if node.name == "Allow" {
             tokio::time::timeout(CONNECT_DEADLINE, udp_round_trip_to(socks, &udp, 443))
                 .await

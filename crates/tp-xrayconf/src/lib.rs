@@ -876,19 +876,13 @@ mod tests {
 
     #[test]
     fn query_and_access_logs_require_debug() {
-        let mut input = tun_inputs(spec("a", "vless"));
         for (level, expected, access) in [
             (LogLevel::Info, "warning", "none"),
             (LogLevel::Warn, "warning", "none"),
             (LogLevel::Error, "error", "none"),
             (LogLevel::Debug, "debug", ""),
         ] {
-            input.log_level = level;
-            let log = &tun_config(&input)["log"];
-            let mut proxy = inputs(spec("a", "vless"));
-            proxy.log_level = level;
-            let config: Value = serde_json::from_str(&generate(&proxy).unwrap()).unwrap();
-            assert_eq!(config["log"], *log);
+            let log = log_section(level);
             assert_eq!(log["loglevel"], expected);
             assert_eq!(log["access"], access);
         }

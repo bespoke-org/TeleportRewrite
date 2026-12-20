@@ -11,14 +11,13 @@ const DEFAULT_TIMEOUT_MS: u64 = 30_000;
     version,
     about = "Teleport CLI for humans and agents",
     after_help = "macOS service:
+  tp portal add - < portals.txt
+  tp subscription add - < subscription-url.txt
+  tp portal search Berlin
   tp connect Berlin
-  tp switch \"New York\"
-  tp disconnect
 
 Standalone proxy (Linux or macOS):
-  tp --socket PATH connect --proxy Berlin
-  tp --socket PATH switch --proxy Paris
-  tp --socket PATH disconnect"
+  tp --socket PATH connect --proxy Berlin"
 )]
 pub struct Cli {
     #[command(flatten)]
@@ -64,7 +63,7 @@ fn parse_id(text: &str) -> Result<String, &'static str> {
 
 #[derive(clap::Args, Debug)]
 pub struct Options {
-    /// Daemon socket. Required on Linux, e.g. tp --socket PATH status.
+    /// Daemon socket (required outside macOS).
     #[arg(long, global = true, display_order = 100, value_name = "PATH")]
     pub socket: Option<PathBuf>,
 
@@ -94,9 +93,7 @@ pub enum CliCommand {
     /// Connect to a portal or use the saved selection.
     ///
     /// The default VPN mode changes system routing and requires macOS.
-    #[command(
-        after_help = "macOS service:\n  tp connect \"New York\"\n  tp connect --proxy Berlin\n\nStandalone proxy:\n  tp --socket PATH connect --proxy Berlin"
-    )]
+    #[command(after_help = "macOS examples:\n  tp connect\n  tp connect --proxy \"New York\"")]
     Connect {
         /// Start a local SOCKS5 and HTTP proxy for apps configured to use it. Leaves system routes unchanged.
         #[arg(long)]
@@ -111,9 +108,7 @@ pub enum CliCommand {
     /// Switch the active connection to another portal.
     ///
     /// Use --proxy for a proxy session. Disconnect first to change modes. A failed switch can leave you disconnected.
-    #[command(
-        after_help = "macOS service:\n  tp switch --id <id>\n  tp switch --proxy Paris\n\nStandalone proxy:\n  tp --socket PATH switch --proxy Paris"
-    )]
+    #[command(after_help = "macOS examples:\n  tp switch --id <id>\n  tp switch --proxy Paris")]
     Switch {
         /// Switch the active local proxy to another portal.
         #[arg(long)]

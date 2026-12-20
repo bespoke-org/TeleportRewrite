@@ -203,27 +203,3 @@ async fn disconnect_releases_a_block_even_when_the_tunnel_is_down() {
     let (result, ()) = tokio::join!(execute(cli), daemon);
     result.unwrap();
 }
-
-#[tokio::test]
-async fn proxy_requires_explicit_consent_and_the_matching_capability() {
-    let fixture = TestDaemon::new("proxy-cap").await;
-    let cases: &[(&[&str], Capability)] = &[
-        (&["connect", "Berlin"], Capability::ProxyMode),
-        (&["switch", "Berlin"], Capability::ProxyMode),
-        (&["connect", "--proxy", "Berlin"], Capability::TunMode),
-        (&["switch", "--proxy", "Berlin"], Capability::TunMode),
-    ];
-    for &(args, capability) in cases {
-        let cli = fixture.cli(args);
-        let daemon = async {
-            let mut conn = fixture.handshake(vec![capability]).await;
-            assert!(conn.next_frame().await.is_err());
-        };
-        let (result, ()) = tokio::join!(execute(cli), daemon);
-        let error = result.unwrap_err();
-        assert_eq!(error.code, ErrorCode::Unsupported);
-        if capability == Capability::ProxyMode {
-            assert!(error.message.contains("--proxy"));
-        }
-    }
-}

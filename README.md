@@ -36,18 +36,7 @@ Use `--proxy` to start a local SOCKS5 and HTTP proxy. Only apps configured to us
 
 Configure your apps to use `127.0.0.1:1080`. Both protocols share one unauthenticated loopback port that other local users can also access. Check the configured address with `tp settings get`. Changes apply on the next connection.
 
-### macOS
-
-With [`tp` installed](docs/macos.md#command-line-tool), run these commands using your own portal names.
-
-```sh
-tp connect --proxy Berlin
-tp status
-tp switch --proxy Paris
-tp disconnect
-```
-
-The menu shows **Proxy only**. The app and CLI share one session and one saved portal. A portal selected with `--proxy` also becomes the default for the next VPN connection, including on launch. Disconnect before changing modes. Plain `tp connect` and `tp switch` still request a VPN. A switch in the wrong mode leaves the current session and saved portal unchanged.
+On macOS, use `tp connect --proxy Berlin` and `tp switch --proxy Paris`. The menu shows **Proxy only**. The app and CLI share one session and one saved portal, so your choice also becomes the default for the next VPN connection, including on launch. Plain `tp connect` and `tp switch` still request a VPN. Disconnect before changing modes. A switch in the wrong mode leaves the current session and saved portal unchanged.
 
 ### Linux
 
