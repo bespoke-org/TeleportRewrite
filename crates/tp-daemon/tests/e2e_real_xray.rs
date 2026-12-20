@@ -1733,6 +1733,7 @@ async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
     let (origin, _) = subscription_responses(|index| {
         let first = profile("First", UUID_1, 443);
         let mut second = balanced_profile(8443, 443, "127.0.0.1:80".parse().unwrap());
+        second["outbounds"][1]["settings"]["vnext"][0]["address"] = json!("localhost");
         second["dns"] = json!({"servers": if index==0 {
             ["https://one.test/a","https://two.test/b"]
         } else {
@@ -1744,6 +1745,11 @@ async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
             1 => serde_json::json!([second, first, unsupported]),
             2 => {
                 second["outbounds"][1]["targetStrategy"] = json!("ForceIP");
+                json!([second])
+            }
+            3 => {
+                second["outbounds"][1]["streamSettings"] =
+                    json!({"sockopt":{"addressPortStrategy":"SrvPortOnly"}});
                 json!([second])
             }
             _ => serde_json::json!([unsupported]),
@@ -1817,8 +1823,8 @@ async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
     assert!(!format!("{logs:?}").contains("secret"));
     let path = harness.dir.join("subscriptions.json");
     let saved = std::fs::read(&path).unwrap();
-    // Reject both an incompatible fallback member and an unsupported profile.
-    for _ in 0..2 {
+    // Reject recursive DNS, an unpinnable fallback and an unsupported protocol.
+    for _ in 0..3 {
         let error = client.request(refresh()).await.unwrap_err();
         assert!(!format!("{error:?}").contains("secret"));
         assert_eq!(list_nodes(client).await, refreshed);

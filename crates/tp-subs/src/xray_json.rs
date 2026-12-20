@@ -515,6 +515,8 @@ impl ParsedNode {
         policy.validate_endpoints()?;
         let needs_hostname = policy.needs_hostname();
         for member in proxy_members(&self.outbound)? {
+            // Profile DNS needs a pinnable proxy endpoint in both modes.
+            member_endpoint(member).map_err(bad_request)?;
             let strategy = text_field(member, "targetStrategy").map_err(bad_request)?;
             if strategy.is_empty() || strategy.eq_ignore_ascii_case("AsIs") {
                 continue;
@@ -554,7 +556,7 @@ pub fn member_host(member: &Value) -> Result<String, &'static str> {
     member_endpoint(member).map(|(host, ..)| host)
 }
 
-/// Use exactly the dial endpoint validated for TUN configuration.
+/// Identify the dial endpoint for tunnel and profile DNS bootstrap.
 fn member_endpoint(member: &Value) -> Result<(String, u16, PeerTransport), &'static str> {
     let protocol = member["protocol"]
         .as_str()
@@ -958,6 +960,25 @@ mod tests {
         let mixed = crate::parse(json!([recursive, valid, fallback]).to_string()).unwrap();
         assert_eq!(mixed.nodes.len(), 1);
         assert!(mixed.warning.unwrap().contains("[1, 3]"));
+    }
+
+    #[test]
+    fn only_profile_dns_requires_pinnable_endpoints_at_import() {
+        let mut profile = json!({"outbounds":[{"protocol":"http","settings":{"servers":[
+            {"address":"127.0.0.1","port":8080}, {"address":"127.0.0.1","port":8081}
+        ]}}]});
+        let mut saved = crate::parse(profile.to_string()).unwrap().nodes.remove(0);
+        assert!(saved.validate_dns().is_ok());
+        profile["dns"] = json!({"servers":["https://one.test/dns-query"]});
+        saved.dns = serde_json::from_value(profile["dns"].clone()).unwrap();
+        let error = crate::parse(profile.to_string()).unwrap_err();
+        assert!(error.message.contains("one server per proxy"));
+        assert_eq!(saved.validate_dns().unwrap_err(), error);
+        let mut valid = profile.clone();
+        valid["outbounds"][0]["settings"]["servers"] = json!([{"address":"127.0.0.1","port":8080}]);
+        let mixed = crate::parse(json!([valid, profile]).to_string()).unwrap();
+        assert_eq!(mixed.nodes.len(), 1);
+        assert!(mixed.warning.unwrap().contains("[2]"));
     }
 
     #[test]

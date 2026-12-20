@@ -592,9 +592,6 @@ impl Shared {
                     .collect();
                 connect::select_dns_upstream(network.has_ipv4_gateway(), &bypass)?;
             }
-        } else if selected.dns.is_some() {
-            // Profile DoH uses the same pinned bootstrap in proxy mode.
-            tp_subs::tunnel_hosts(&selected.outbound)?;
         }
         self.save_selection(node).await
     }
