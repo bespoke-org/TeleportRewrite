@@ -74,10 +74,8 @@ async fn respond(
         .unwrap();
     let mut packet = vec![0; n];
     stream.read_exact(&mut packet).await.unwrap();
-    let q = Message::from_slice(&packet)
-        .unwrap()
-        .sole_question()
-        .unwrap();
+    let query = Message::from_slice(&packet).unwrap();
+    let q = query.sole_question().unwrap();
     let name = q.qname().to_string();
     seen.send(format!("{host} {name}")).unwrap();
     if first && name.starts_with("timeout.") {
@@ -97,7 +95,7 @@ async fn respond(
         _ => Rcode::NOERROR,
     };
     let mut response = MessageBuilder::new_vec()
-        .start_answer(Message::from_slice(&packet).unwrap(), code)
+        .start_answer(query, code)
         .unwrap()
         .finish();
     response[3] |= 0x80;
@@ -300,6 +298,7 @@ async fn loopback() {
     process.wait_ready().await.unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     socket.connect(listen).await.unwrap();
+    let primary = |name: &str| format!("one.test:443 {name}.test");
     for (name, kind, rcode, count, retry) in [
         ("portal", Rtype::A, Rcode::NOERROR, 1, false),
         ("ipv4", Rtype::A, Rcode::NOERROR, 1, false),
@@ -325,28 +324,17 @@ async fn loopback() {
     ] {
         let query = question(name, kind);
         socket.send(&query).await.unwrap();
-        let mut buf = [0; 512];
-        let n = timeout(Duration::from_secs(6), socket.recv(&mut buf))
-            .await
-            .unwrap_or_else(|_| panic!("missing reply for {name}"))
-            .unwrap();
-        let reply = Message::from_slice(&buf[..n]).unwrap();
-        assert!(reply.is_answer(Message::from_slice(&query).unwrap()));
+        let reply = udp_reply(&socket, &query, 6).await;
         assert_eq!(
             (reply.header().rcode(), reply.header_counts().ancount()),
             (rcode, count),
             "{name}"
         );
         if name != "portal" {
-            assert_eq!(
-                calls.try_recv().unwrap(),
-                format!("one.test:443 {name}.test")
-            );
+            assert_eq!(calls.try_recv().unwrap(), primary(name));
             if retry {
-                assert_eq!(
-                    calls.try_recv().unwrap(),
-                    format!("two.test:8443 {name}.test")
-                );
+                let second = format!("two.test:8443 {name}.test");
+                assert_eq!(calls.try_recv().unwrap(), second);
             }
         }
         assert!(calls.try_recv().is_err());
@@ -363,10 +351,7 @@ async fn loopback() {
         (&fast, "one.test:443 fast.test"),
         (&slow, "two.test:8443 timeout.test"),
     ] {
-        let mut buf = [0; 512];
-        let n = socket.recv(&mut buf).await.unwrap();
-        let reply = Message::from_slice(&buf[..n]).unwrap();
-        assert!(reply.is_answer(Message::from_slice(q).unwrap()));
+        let reply = udp_reply(&socket, q, 6).await;
         assert_eq!(reply.header_counts().ancount(), 1);
         assert_eq!(calls.try_recv().unwrap(), expected);
     }
@@ -382,10 +367,7 @@ async fn loopback() {
                 query.extend([0, 0, 0x80, 0, 0, 0]); // EDNS DNSSEC OK
             }
             socket.send(&query).await.unwrap();
-            let mut buf = [0; 2048];
-            let n = socket.recv(&mut buf).await.unwrap();
-            let reply = Message::from_slice(&buf[..n]).unwrap();
-            assert!(reply.is_answer(Message::from_slice(&query).unwrap()));
+            let reply = udp_reply(&socket, &query, 6).await;
             assert_eq!(reply.header().tc(), truncated);
             if kind == Rtype::AAAA || truncated {
                 assert_eq!(reply.opt().map(|opt| opt.dnssec_ok()), limit.map(|_| true));
@@ -394,14 +376,13 @@ async fn loopback() {
                 reply.header_counts().ancount(),
                 if truncated { 0 } else { count }
             );
-            assert!(n <= usize::from(limit.unwrap_or(512)));
+            assert!(reply.as_slice().len() <= usize::from(limit.unwrap_or(512)));
             if truncated {
-                let full = tcp_query(&mut tcp, name, kind).await;
-                let reply = Message::from_slice(&full).unwrap();
+                let reply = tcp_query(&mut tcp, name, kind).await;
                 assert!(!reply.header().tc());
                 assert_eq!(reply.header_counts().ancount(), count);
                 if kind == Rtype::TXT {
-                    assert_eq!(full.len(), 940);
+                    assert_eq!(reply.as_slice().len(), 940);
                 }
             }
             if kind == Rtype::TXT {
@@ -421,17 +402,8 @@ async fn loopback() {
         ("service", Rtype::HTTPS),
     ] {
         let answer = tcp_query(&mut tcp, name, kind).await;
-        assert_eq!(
-            Message::from_slice(&answer)
-                .unwrap()
-                .header_counts()
-                .ancount(),
-            1
-        );
-        assert_eq!(
-            calls.try_recv().unwrap(),
-            format!("one.test:443 {name}.test")
-        );
+        assert_eq!(answer.header_counts().ancount(), 1);
+        assert_eq!(calls.try_recv().unwrap(), primary(name));
     }
     // Each new UDP source port creates a distinct long-lived flow in Xray.
     // Previously flow 65 stalled until one of the first 64 expired.
@@ -442,18 +414,8 @@ async fn loopback() {
         let name = format!("flow{i}");
         let query = question(&name, Rtype::HTTPS);
         flow.send(&query).await.unwrap();
-        let mut buf = [0; 512];
-        let n = timeout(Duration::from_secs(3), flow.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(Message::from_slice(&buf[..n])
-            .unwrap()
-            .is_answer(Message::from_slice(&query).unwrap()));
-        assert_eq!(
-            calls.try_recv().unwrap(),
-            format!("one.test:443 {name}.test")
-        );
+        udp_reply(&flow, &query, 3).await;
+        assert_eq!(calls.try_recv().unwrap(), primary(&name));
         flows.push(flow);
     }
     drop(flows);
@@ -573,10 +535,7 @@ async fn untrusted_resolver_cannot_supply_an_answer() {
             .await
             .unwrap();
         let reply = tcp_query(&mut stream, "untrusted", Rtype::A).await;
-        assert_eq!(
-            Message::from_slice(&reply).unwrap().header().rcode(),
-            Rcode::SERVFAIL
-        );
+        assert_eq!(reply.header().rcode(), Rcode::SERVFAIL);
     };
     timeout(Duration::from_secs(5), async {
         tokio::join!(reject, lookup);
@@ -585,23 +544,41 @@ async fn untrusted_resolver_cannot_supply_an_answer() {
     .unwrap();
 }
 
-async fn tcp_query(stream: &mut TcpStream, name: &str, kind: Rtype) -> Vec<u8> {
+fn checked_reply(query: &[u8], packet: Vec<u8>) -> Message<Vec<u8>> {
+    let reply = Message::from_octets(packet).unwrap();
+    assert!(reply.is_answer(Message::from_slice(query).unwrap()));
+    reply
+}
+
+async fn udp_reply(socket: &UdpSocket, query: &[u8], seconds: u64) -> Message<Vec<u8>> {
+    let mut packet = vec![0; 2048];
+    let n = timeout(Duration::from_secs(seconds), socket.recv(&mut packet))
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "missing reply for {:?}",
+                Message::from_slice(query).unwrap().sole_question().unwrap()
+            )
+        })
+        .unwrap();
+    packet.truncate(n);
+    checked_reply(query, packet)
+}
+
+async fn tcp_query(stream: &mut TcpStream, name: &str, kind: Rtype) -> Message<Vec<u8>> {
     let q = question(name, kind);
     stream.write_u16(q.len() as u16).await.unwrap();
     stream.write_all(&q).await.unwrap();
     let mut reply = vec![0; stream.read_u16().await.unwrap() as usize];
     stream.read_exact(&mut reply).await.unwrap();
-    assert!(Message::from_slice(&reply)
-        .unwrap()
-        .is_answer(Message::from_slice(&q).unwrap()));
-    reply
+    checked_reply(&q, reply)
 }
 
 async fn socks_request(addr: &str, host: &str) -> io::Result<[u8; 2]> {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(&[5, 1, 0]).await.unwrap();
+    let mut stream = TcpStream::connect(addr).await?;
+    stream.write_all(&[5, 1, 0]).await?;
     let mut greeting = [0; 2];
-    stream.read_exact(&mut greeting).await.unwrap();
+    stream.read_exact(&mut greeting).await?;
     assert_eq!(greeting, [5, 0]);
     let mut request = vec![5, 1, 0, 3, host.len() as u8];
     request.extend_from_slice(host.as_bytes());
@@ -671,14 +648,6 @@ async fn switch_profiles() {
             .await
             .unwrap();
     Arc::get_mut(&mut daemon.shared).unwrap().doh_test_root = Some(root);
-    let ids = daemon
-        .shared
-        .catalog
-        .lock()
-        .await
-        .unique_nodes()
-        .map(|n| n.id.clone())
-        .collect::<Vec<_>>();
     let bound = daemon.bind().await.unwrap();
     let (stop, shutdown) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(bound.serve(shutdown));
@@ -687,19 +656,14 @@ async fn switch_profiles() {
         .unwrap();
     let mode = RunMode::Proxy;
     let complete = async |request: Request| {
-        let reply = client
-            .submit(request)
-            .await
-            .unwrap()
-            .next_reply()
-            .await
-            .unwrap();
+        let mut replies = client.submit(request).await.unwrap();
+        let reply = replies.next_reply().await.unwrap();
         let Response::Status(status) = reply else {
             panic!("expected status")
         };
         status
     };
-    let sockets = || {
+    let mut check_resolver = async |host: &str, name: &str| {
         let data: Value =
             serde_json::from_slice(&std::fs::read(config.active_config_path()).unwrap()).unwrap();
         let socket = std::path::PathBuf::from(data["inbounds"][2]["listen"].as_str().unwrap());
@@ -711,40 +675,30 @@ async fn switch_profiles() {
             .unwrap()
             .parse()
             .unwrap();
-        (socket, addr)
-    };
-    let mut check_resolver = async |host: &str, name: &str| {
-        let (socket, addr) = sockets();
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let reply = tcp_query(&mut stream, name, Rtype::A).await;
-        assert_eq!(
-            Message::from_slice(&reply)
-                .unwrap()
-                .header_counts()
-                .ancount(),
-            1
-        );
+        assert_eq!(reply.header_counts().ancount(), 1);
         assert_eq!(calls.try_recv().unwrap(), format!("{host} {name}.test"));
         (socket, addr)
     };
     let first = complete(Request::Connect {
-        node_id: ids[0].clone(),
+        node_id: saved[0].id.clone(),
         mode,
     })
     .await;
     assert_eq!(first.stage, Stage::Connected);
-    assert_eq!(first.node_id.as_ref(), Some(&ids[0]));
+    assert_eq!(first.node_id.as_ref(), Some(&saved[0].id));
     let (old, old_addr) = check_resolver("192.0.2.53:443", "before").await;
 
     // A rejected switch must leave the working resolver and selection intact.
     let switch = |i: usize| Request::SwitchNode {
-        node_id: ids[i].clone(),
+        node_id: saved[i].id.clone(),
         mode,
     };
     let error = client.request(switch(1)).await.unwrap_err();
     assert!(error.message.contains("targetStrategy"));
-    let saved = tp_settings::load(&config.settings_path()).unwrap();
-    assert_eq!(saved.selected_node.as_ref(), Some(&ids[0]));
+    let settings = tp_settings::load(&config.settings_path()).unwrap();
+    assert_eq!(settings.selected_node.as_ref(), Some(&saved[0].id));
     assert_eq!(
         check_resolver("192.0.2.53:443", "preserved").await.1,
         old_addr
@@ -752,7 +706,7 @@ async fn switch_profiles() {
 
     let second = complete(switch(2)).await;
     assert_eq!(second.stage, Stage::Connected);
-    assert_eq!(second.node_id.as_ref(), Some(&ids[2]));
+    assert_eq!(second.node_id.as_ref(), Some(&saved[2].id));
     let (socket, addr) = check_resolver("two.test:8443", "after").await;
     assert!(!old.exists());
     if addr != old_addr {

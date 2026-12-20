@@ -6,19 +6,19 @@
 //! Skip freedom, blackhole and dns infrastructure outbounds; they cannot be selected as servers. Reject
 //! an unsupported profile as a unit so the picker never exposes individual balancer members.
 
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tp_contract::error::{bad_request, ErrorBody};
 use tp_contract::model::PeerTransport;
 
-use crate::{endpoint_of, node_id, ParsedNode};
+use crate::{endpoint_of, node_id, DnsPolicy, ParsedNode};
 
 // Decode DNS before converting the rest of the profile to Value. A JSON map
 // would silently replace repeated fields, including a resolver list with {}.
 struct Profile {
     object: Value,
-    dns: Option<crate::DnsPolicy>,
+    dns: Option<DnsPolicy>,
 }
 
 impl<'de> serde::Deserialize<'de> for Profile {
@@ -38,7 +38,7 @@ impl<'de> serde::Deserialize<'de> for Profile {
                         if dns.is_some() {
                             return Err(M::Error::duplicate_field("dns"));
                         }
-                        dns = Some(map.next_value::<&serde_json::value::RawValue>()?.get());
+                        dns = Some(map.next_value::<&RawValue>()?.get());
                     } else {
                         fields.insert(key, map.next_value()?);
                     }
@@ -63,55 +63,46 @@ impl<'de> serde::Deserialize<'de> for Profile {
     }
 }
 
+// A serde error can contain a private resolver URL. Report only the location.
+fn invalid_json(what: &str, err: serde_json::Error) -> ErrorBody {
+    bad_request(format!(
+        "Invalid {what} at line {}, column {}",
+        err.line(),
+        err.column()
+    ))
+}
+
 fn decode_profile(body: &str) -> Result<Profile, ErrorBody> {
-    let profile: Profile = serde_json::from_str(body).map_err(|err| {
-        bad_request(format!(
-            "Invalid Xray profile or DNS settings at line {}, column {}",
-            err.line(),
-            err.column()
-        ))
-    })?;
+    let profile: Profile = serde_json::from_str(body)
+        .map_err(|err| invalid_json("Xray profile or DNS settings", err))?;
     fields(&profile.object).map_err(bad_request)?;
     Ok(profile)
 }
 
 pub(crate) fn parse(body: &str) -> Result<(Vec<ParsedNode>, Option<String>), ErrorBody> {
     if body.trim_start().starts_with('[') {
-        let profiles: Vec<&serde_json::value::RawValue> =
-            serde_json::from_str(body).map_err(|err| {
-                bad_request(format!(
-                    "Invalid Xray JSON at line {}, column {}",
-                    err.line(),
-                    err.column()
-                ))
-            })?;
+        let profiles: Vec<&RawValue> =
+            serde_json::from_str(body).map_err(|err| invalid_json("Xray JSON", err))?;
         return parse_array(&profiles);
     }
     let profile = decode_profile(body)?;
     if has_balancer(&profile.object) {
-        let node = group(&profile.object, profile.dns)
+        let node = group(&profile.object)
             .ok_or_else(|| bad_request("Unsupported Xray balancer profile"))?;
-        node.validate_dns()?;
-        Ok((vec![node], None))
+        Ok((vec![node.with_dns(profile.dns)?], None))
     } else {
         Ok((parse_object(&profile.object, profile.dns)?, None))
     }
 }
 
-fn parse_array(
-    profiles: &[&serde_json::value::RawValue],
-) -> Result<(Vec<ParsedNode>, Option<String>), ErrorBody> {
+fn parse_array(profiles: &[&RawValue]) -> Result<(Vec<ParsedNode>, Option<String>), ErrorBody> {
     // A later conflict invalidates the first occurrence too. Resolve IDs before emitting nodes
     // so reordering a subscription can never change which of two conflicting proxies is selected.
     let mut candidates: Vec<(usize, ParsedNode)> = Vec::new();
     let mut first_by_id = HashMap::new();
     let mut skipped = Vec::new();
     for (index, profile) in profiles.iter().enumerate() {
-        let Some(node) = decode_profile(profile.get())
-            .ok()
-            .and_then(parse_profile)
-            .filter(|node| node.validate_dns().is_ok())
-        else {
+        let Some(node) = parse_profile(profile.get()) else {
             skipped.push(index + 1);
             continue;
         };
@@ -204,11 +195,18 @@ fn sniffing(profile: &Value) -> Option<Value> {
     }))
 }
 
-fn parse_profile(input: Profile) -> Option<ParsedNode> {
-    let profile = &input.object;
-    if has_balancer(profile) {
-        return group(profile, input.dns);
-    }
+// An array entry represents one selectable portal, even if it is a group.
+fn parse_profile(body: &str) -> Option<ParsedNode> {
+    let Profile { object, dns } = decode_profile(body).ok()?;
+    let node = if has_balancer(&object) {
+        group(&object)?
+    } else {
+        single_proxy(&object)?
+    };
+    node.with_dns(dns).ok()
+}
+
+fn single_proxy(profile: &Value) -> Option<ParsedNode> {
     let remarks = display_name(profile.get("remarks"));
     let mut proxy = None;
     for outbound in profile.get("outbounds")?.as_array()? {
@@ -223,9 +221,7 @@ fn parse_profile(input: Profile) -> Option<ParsedNode> {
             proxy = Some(node);
         }
     }
-    let mut node = proxy?;
-    node.dns = input.dns;
-    Some(node)
+    proxy
 }
 
 fn prefixes(value: &Value) -> Option<Vec<&str>> {
@@ -284,7 +280,7 @@ fn canonical_keys(value: &Value, names: &[&str]) -> bool {
     })
 }
 
-fn group(profile: &Value, dns: Option<crate::DnsPolicy>) -> Option<ParsedNode> {
+fn group(profile: &Value) -> Option<ParsedNode> {
     let routing = &profile["routing"];
     let [balancer] = routing["balancers"].as_array()?.as_slice() else {
         return None;
@@ -381,7 +377,7 @@ fn group(profile: &Value, dns: Option<crate::DnsPolicy>) -> Option<ParsedNode> {
         },
         outbound,
         sniffing: sniffing(profile),
-        dns,
+        dns: None,
         original_link: None,
     })
 }
@@ -507,6 +503,12 @@ fn proxy_members(outbound: &Value) -> Result<&[Value], ErrorBody> {
 }
 
 impl ParsedNode {
+    fn with_dns(mut self, dns: Option<DnsPolicy>) -> Result<Self, ErrorBody> {
+        self.dns = dns;
+        self.validate_dns()?;
+        Ok(self)
+    }
+
     /// Check imports before saving and recheck saved records before connecting or switching.
     pub fn validate_dns(&self) -> Result<(), ErrorBody> {
         let Some(policy) = &self.dns else {
@@ -604,10 +606,7 @@ fn valid_label(text: &str) -> bool {
     !text.is_empty() && text.len() <= 512 && !text.chars().any(char::is_control)
 }
 
-fn parse_object(
-    document: &Value,
-    dns: Option<crate::DnsPolicy>,
-) -> Result<Vec<ParsedNode>, ErrorBody> {
+fn parse_object(document: &Value, dns: Option<DnsPolicy>) -> Result<Vec<ParsedNode>, ErrorBody> {
     let outbounds = document
         .get("outbounds")
         .and_then(Value::as_array)
@@ -619,7 +618,7 @@ fn parse_object(
     }
 
     let sniffing = sniffing(document);
-    let url_bytes = dns.as_ref().map_or(0, crate::DnsPolicy::url_bytes);
+    let url_bytes = dns.as_ref().map_or(0, DnsPolicy::url_bytes);
     let mut nodes = Vec::new();
     for (index, outbound) in outbounds.iter().enumerate() {
         let name = outbound
@@ -639,9 +638,7 @@ fn parse_object(
                 ));
             }
             node.sniffing = sniffing.clone();
-            node.dns = dns.clone();
-            node.validate_dns()?;
-            nodes.push(node);
+            nodes.push(node.with_dns(dns.clone())?);
         }
     }
 
@@ -869,14 +866,25 @@ mod tests {
         assert!(member_host(&other).is_err());
     }
 
+    fn dns_profile(dns: Value) -> Value {
+        json!({"outbounds":[{"protocol":"trojan","settings":{
+            "servers":[{"address":"portal.test","port":443}]
+        }}], "dns":dns})
+    }
+
+    fn parse_node(profile: &Value) -> ParsedNode {
+        let mut nodes = crate::parse(profile.to_string()).unwrap().nodes;
+        assert_eq!(nodes.len(), 1);
+        nodes.pop().unwrap()
+    }
+
     #[test]
     fn dns_stays_private_and_distinguishes_otherwise_identical_profiles() {
-        let proxy = json!({"protocol":"trojan","settings":{"servers":[{"address":"portal.test","port":443}]}});
-        let mut profile = json!({"outbounds":[proxy],"dns":{
+        let mut profile = dns_profile(json!({
             "servers":["https://one.test/a",{"address":"https://[2001:db8::1]:8443/b"}],
             "queryStrategy":"UseIP"
-        }});
-        let node = crate::parse(profile.to_string()).unwrap().nodes.remove(0);
+        }));
+        let node = parse_node(&profile);
         let saved = serde_json::to_value(&node).unwrap();
         assert_eq!(
             saved["dns"],
@@ -887,7 +895,7 @@ mod tests {
         profile["dns"]["servers"] = json!(["https://three.test/c"]);
         assert!(crate::parse(json!([profile, other]).to_string()).is_err());
         profile.as_object_mut().unwrap().remove("dns");
-        let plain = crate::parse(profile.to_string()).unwrap().nodes.remove(0);
+        let plain = parse_node(&profile);
         assert!(plain.dns.is_none());
         assert_eq!(plain.id, node.id);
         let legacy = serde_json::to_value(&plain).unwrap();
@@ -898,13 +906,9 @@ mod tests {
     #[test]
     fn doh_hostnames_must_be_valid_tls_names_at_import_and_on_reload() {
         let profile = |len| {
-            json!({"outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"portal.test","port":443}]}}],
-            "dns":{"servers":[format!("https://{}.test/dns-query","a".repeat(len))]}})
+            dns_profile(json!({"servers":[format!("https://{}.test/dns-query","a".repeat(len))]}))
         };
-        let mut node = crate::parse(profile(63).to_string())
-            .unwrap()
-            .nodes
-            .remove(0);
+        let mut node = parse_node(&profile(63));
         node.validate_dns().unwrap();
         let invalid = profile(64);
         assert!(crate::parse(invalid.to_string()).is_err());
@@ -914,17 +918,18 @@ mod tests {
 
     #[test]
     fn limits_doh_urls_before_copying_them_to_each_outbound() {
-        let proxy = json!({"protocol":"trojan","settings":{"servers":[{"address":"portal.test","port":443}]}});
-        let mut profile = json!({"outbounds":[proxy],"dns":{"servers":[format!("https://one.test/private/{}", "a".repeat(8192))]}});
+        let mut profile = dns_profile(
+            json!({"servers":[format!("https://one.test/private/{}", "a".repeat(8192))]}),
+        );
         let error = crate::parse(profile.to_string()).unwrap_err();
         assert!(error.message.contains("8192"));
         assert!(!format!("{error:?}").contains("private"));
-        let policy: crate::DnsPolicy = serde_json::from_value(profile["dns"].clone()).unwrap();
+        let policy: DnsPolicy = serde_json::from_value(profile["dns"].clone()).unwrap();
         assert!(policy.validate_endpoints().is_err());
 
         profile["dns"]["servers"][0] =
             json!(format!("https://one.test/private/{}", "a".repeat(8000)));
-        profile["outbounds"] = json!(vec![proxy; 660]);
+        profile["outbounds"] = json!(vec![profile["outbounds"][0].clone(); 660]);
         let error = crate::parse(profile.to_string()).unwrap_err();
         assert!(error.message.contains("Combined"));
         assert!(!format!("{error:?}").contains("private"));
@@ -932,14 +937,14 @@ mod tests {
 
     #[test]
     fn incompatible_dns_is_rejected_before_saving_or_skipped_in_a_mixed_array() {
-        let valid = json!({"remarks":"valid",
-            "dns":{"servers":["https://192.0.2.53/dns-query"],"queryStrategy":"UseIP"},
-            "outbounds":[{"protocol":"trojan","targetStrategy":"AsIs",
-                "settings":{"servers":[{"address":"portal.test","port":443}]}}]});
-        let mut forced = valid.clone();
-        forced["outbounds"][0]["targetStrategy"] = json!("ForceIP");
-        let mut fallback = valid.clone();
-        fallback["outbounds"][0]["targetStrategy"] = json!("UseIP");
+        let profile = |strategy: &str| {
+            let mut profile = dns_profile(
+                json!({"servers":["https://192.0.2.53/dns-query"],"queryStrategy":"UseIP"}),
+            );
+            profile["outbounds"][0]["targetStrategy"] = json!(strategy);
+            profile
+        };
+        let [forced, valid, fallback] = ["ForceIP", "AsIs", "UseIP"].map(profile);
         for invalid in [&forced, &fallback] {
             let error = crate::parse(invalid.to_string()).unwrap_err();
             assert!(error.message.contains("targetStrategy"));
@@ -955,7 +960,7 @@ mod tests {
         let mut profile = json!({"outbounds":[{"protocol":"http","settings":{"servers":[
             {"address":"127.0.0.1","port":8080}, {"address":"127.0.0.1","port":8081}
         ]}}]});
-        let mut saved = crate::parse(profile.to_string()).unwrap().nodes.remove(0);
+        let mut saved = parse_node(&profile);
         assert!(saved.validate_dns().is_ok());
         profile["dns"] = json!({"servers":["https://one.test/dns-query"]});
         saved.dns = serde_json::from_value(profile["dns"].clone()).unwrap();
@@ -971,22 +976,15 @@ mod tests {
 
     #[test]
     fn profile_dns_requires_asis_on_every_member() {
-        let proxy = json!({"protocol":"trojan","settings":{"servers":[{"address":"portal.test","port":443}]}});
-        let mut node = crate::parse(
-            json!({"outbounds":[proxy], "dns":{"servers":[
-                "https://192.0.2.1/dns-query","https://two.test/dns-query"
-            ]}})
-            .to_string(),
-        )
-        .unwrap()
-        .nodes
-        .remove(0);
+        let profile = dns_profile(
+            json!({"servers":["https://192.0.2.1/dns-query","https://two.test/dns-query"]}),
+        );
+        let mut node = parse_node(&profile);
         node.outbound["TargetStrategy"] = json!("ForceIP");
         assert!(node.validate_dns().is_err());
-        node.outbound = json!({"outbounds":[proxy, node.outbound]});
+        node.outbound = json!({"outbounds":[profile["outbounds"][0], node.outbound]});
         assert!(node.validate_dns().is_err());
-        let target = &mut node.outbound["outbounds"][1];
-        target["TargetStrategy"] = json!("AsIs");
+        node.outbound["outbounds"][1]["TargetStrategy"] = json!("AsIs");
         assert!(node.validate_dns().is_ok());
         node.outbound["outbounds"][1]["targetStrategy"] = json!("UseIP");
         assert!(node.validate_dns().is_err());
@@ -1027,7 +1025,6 @@ mod tests {
 
     #[test]
     fn unsupported_dns_never_silently_uses_the_default_or_reports_urls() {
-        let proxy = json!({"protocol":"trojan","settings":{"servers":[{"address":"portal.test","port":443}]}});
         for dns in [
             json!({"servers":["http://secret.test/"]}),
             json!({"servers":["https+local://secret.test/"]}),
@@ -1039,7 +1036,7 @@ mod tests {
             json!({"servers":["https://secret.test/"],"hosts":{"secret.test":"127.0.0.1"}}),
             json!({"servers":[]}),
         ] {
-            let profile = json!({"outbounds":[proxy],"dns":dns});
+            let profile = dns_profile(dns);
             for document in [profile.clone(), json!([profile])] {
                 let error = crate::parse(document.to_string()).unwrap_err();
                 assert!(!format!("{error:?}").contains("secret"));

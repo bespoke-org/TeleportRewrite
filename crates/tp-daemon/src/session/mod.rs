@@ -19,7 +19,9 @@ use tp_contract::protocol::{Event, PortalTarget};
 use tp_state::{apply, begin_connect, begin_switch, Signal, State};
 use tp_xray::{RunningDatapath, StatsClient};
 
-use crate::{helper::TunCleanup, ipc::Completion, network::Network, now_ms, Shared};
+use crate::{
+    catalog::Catalog, helper::TunCleanup, ipc::Completion, network::Network, now_ms, Shared,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum Intent {
@@ -487,14 +489,15 @@ impl Session {
             ));
         }
         if matches!(intent, Intent::Switch(_)) && self.tun.protection.state.requires_release() {
-            let profile_dns = self.shared.check_tun_dns(node).await?;
-            // Resolve a new target over the old VPN before any teardown. Never open
-            // general outbound DNS while a protected session is between tunnels.
-            let spec = {
+            let (spec, profile_dns) = {
                 let catalog = self.shared.catalog.lock().await;
                 let (_, selected) = catalog.connection_entry(node)?;
-                crate::catalog::Catalog::outbound(selected)
+                (Catalog::outbound(selected), selected.dns.is_some())
             };
+            if profile_dns {
+                self.shared.check_tun_dns().await?;
+            }
+            // Resolve over the old VPN before teardown, while direct DNS is blocked.
             let (_, routes) = tokio::time::timeout(
                 Duration::from_secs(5),
                 connect::proxy_routes(&spec, self.tun.protection.state, None),
@@ -571,19 +574,10 @@ async fn validate_pinned_routes(
 }
 
 impl Shared {
-    // Check the next binary before changing the selection or stopping a working VPN.
-    // Release the catalog lock while running the version command.
-    async fn check_tun_dns(&self, node: &NodeId) -> Result<bool, ErrorBody> {
-        let profile_dns = {
-            let catalog = self.catalog.lock().await;
-            let (_, selected) = catalog.connection_entry(node)?;
-            selected.dns.is_some()
-        };
-        if profile_dns {
-            let version = tp_xray::read_version(&self.config.resolve_xray_bin()?).await?;
-            connect::require_tun_dns(&version)?;
-        }
-        Ok(profile_dns)
+    // Check the binary before changing the selection or stopping a working VPN.
+    async fn check_tun_dns(&self) -> Result<(), ErrorBody> {
+        let version = tp_xray::read_version(&self.config.resolve_xray_bin()?).await?;
+        connect::require_tun_dns(&version)
     }
 
     async fn select_node(
@@ -593,15 +587,19 @@ impl Shared {
         network: &Network,
         pins: Option<&crate::protection::Pins>,
     ) -> Result<(), ErrorBody> {
-        let profile_dns = mode == RunMode::Tun && self.check_tun_dns(node).await?;
-        // A rejected switch must leave both the old core and saved selection alone.
-        let catalog = self.catalog.lock().await;
+        let mut catalog = self.catalog.lock().await;
+        let (_, mut selected) = catalog.connection_entry(node)?;
         if mode == RunMode::Tun {
-            let selected = catalog.tunnel_selection(node, profile_dns)?;
+            if selected.dns.is_some() {
+                // A refresh can run while the version command is in flight.
+                drop(catalog);
+                self.check_tun_dns().await?;
+                catalog = self.catalog.lock().await;
+                selected = catalog.tunnel_selection(node, true)?;
+            }
             if let Some(pins) = pins {
                 // A recovery switch must use only previously known addresses.
-                validate_pinned_routes(&crate::catalog::Catalog::outbound(selected), network, pins)
-                    .await?;
+                validate_pinned_routes(&Catalog::outbound(selected), network, pins).await?;
             } else {
                 let bypass = tp_subs::tunnel_hosts(&selected.outbound)?
                     .into_iter()
@@ -609,8 +607,6 @@ impl Shared {
                     .collect();
                 connect::select_dns_upstream(network.has_ipv4_gateway(), &bypass)?;
             }
-        } else {
-            catalog.connection_entry(node)?;
         }
         self.save_selection(node).await
     }

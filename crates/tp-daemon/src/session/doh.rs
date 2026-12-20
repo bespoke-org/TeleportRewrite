@@ -33,6 +33,10 @@ pub(super) struct Forwarder {
     _dir: tempfile::TempDir,
 }
 
+fn unavailable(message: &str) -> ErrorBody {
+    ErrorBody::new(ErrorCode::DatapathUnavailable, message)
+}
+
 impl crate::Shared {
     pub(super) async fn start_profile_dns(
         &self,
@@ -52,12 +56,7 @@ impl crate::Shared {
         })
         .await
         .map(Some)
-        .map_err(|_| {
-            ErrorBody::new(
-                ErrorCode::DatapathUnavailable,
-                "Could not start profile DNS",
-            )
-        })
+        .map_err(|_| unavailable("Could not start profile DNS"))
     }
 }
 
@@ -84,13 +83,10 @@ impl Forwarder {
                 .timeout(ATTEMPT)
                 .build()
                 .map_err(io::Error::other)?;
+            let host = url.host_str().ok_or(io::ErrorKind::InvalidInput)?;
             destinations.push(DohDestination {
                 socket,
-                host: url
-                    .host_str()
-                    .ok_or(io::ErrorKind::InvalidInput)?
-                    .trim_matches(['[', ']'])
-                    .to_owned(),
+                host: host.trim_matches(['[', ']']).to_owned(),
                 port: url
                     .port_or_known_default()
                     .ok_or(io::ErrorKind::InvalidInput)?,
@@ -104,7 +100,9 @@ impl Forwarder {
             .map_err(io::Error::other)?
             .unwrap_or_default();
         let resolver = Arc::new(Resolver { servers, pins });
-        let internal_tcp_port = listen(&mut task, &resolver, reserved).await?;
+        let listener = listen(reserved).await?;
+        let internal_tcp_port = listener.local_addr()?.port();
+        task.spawn(serve(listener, resolver.clone()));
         // A shared datagram socket per original transport bounds work by
         // outstanding questions instead of the number of idle Xray flows.
         let relay = if tunnel_pins.is_some() {
@@ -151,20 +149,13 @@ async fn while_running<T>(
     task: &mut JoinSet<()>,
     operation: impl std::future::Future<Output = Result<T, ErrorBody>>,
 ) -> Result<T, ErrorBody> {
-    let stopped = || {
-        ErrorBody::new(
-            ErrorCode::DatapathUnavailable,
-            "Profile DNS stopped unexpectedly",
-        )
-    };
+    let stopped = || unavailable("Profile DNS stopped unexpectedly");
     tokio::select! {
         biased;
         _ = task.join_next() => Err(stopped()),
-        result = operation => {
-            if task.try_join_next().is_some() {
-                return Err(stopped());
-            }
-            result
+        result = operation => match task.try_join_next() {
+            Some(_) => Err(stopped()),
+            None => result,
         }
     }
 }
@@ -194,12 +185,7 @@ async fn wait_for_sockets(config: &ProfileDns) -> Result<(), ErrorBody> {
         }
     })
     .await
-    .map_err(|_| {
-        ErrorBody::new(
-            ErrorCode::DatapathUnavailable,
-            "Xray did not open the profile DNS sockets",
-        )
-    })
+    .map_err(|_| unavailable("Xray did not open the profile DNS sockets"))
 }
 
 struct Resolver {
@@ -213,23 +199,16 @@ enum Transport {
     Tcp,
 }
 
-async fn listen(
-    task: &mut JoinSet<()>,
-    resolver: &Arc<Resolver>,
-    reserved: &[u16],
-) -> io::Result<u16> {
-    // Xray binds SOCKS and API only after we write its configuration.
+async fn listen(reserved: &[u16]) -> io::Result<TcpListener> {
+    // Keep rejected ports bound until we find one outside Xray's SOCKS and API ports.
     let mut skipped = Vec::new();
-    let listener = loop {
+    loop {
         let socket = TcpListener::bind(("127.0.0.1", 0)).await?;
         if !reserved.contains(&socket.local_addr()?.port()) {
-            break socket;
+            return Ok(socket);
         }
         skipped.push(socket);
-    };
-    let port = listener.local_addr()?.port();
-    task.spawn(serve(listener, resolver.clone()));
-    Ok(port)
+    }
 }
 
 async fn serve(listener: TcpListener, resolver: Arc<Resolver>) {
@@ -385,13 +364,8 @@ async fn request(query: &Message<[u8]>, url: &Url, client: &Client) -> Option<Ve
         .send()
         .await
         .ok()?;
-    let media = response
-        .headers()
-        .get("content-type")?
-        .to_str()
-        .ok()?
-        .split(';')
-        .next()?;
+    let content_type = response.headers().get("content-type")?.to_str().ok()?;
+    let media = content_type.split(';').next()?;
     if !response.status().is_success() || !media.trim().eq_ignore_ascii_case(MEDIA) {
         return None;
     }
@@ -402,7 +376,12 @@ async fn request(query: &Message<[u8]>, url: &Url, client: &Client) -> Option<Ve
         }
         body.extend_from_slice(&chunk);
     }
-    let reply = Message::from_slice(&body).ok()?;
+    validate_reply(query, &body)?;
+    Some(body)
+}
+
+fn validate_reply(query: &Message<[u8]>, body: &[u8]) -> Option<()> {
+    let reply = Message::from_slice(body).ok()?;
     if !reply.is_answer(query)
         || reply.header().opcode() != Opcode::QUERY
         || reply.header().rcode() == Rcode::SERVFAIL
@@ -448,7 +427,7 @@ async fn request(query: &Message<[u8]>, url: &Url, client: &Client) -> Option<Ve
             record.into_any_record::<AllRecordData<_, _>>().ok()?;
         }
     }
-    (additional.pos() == body.len()).then_some(body)
+    (additional.pos() == body.len()).then_some(())
 }
 
 #[cfg(test)]
