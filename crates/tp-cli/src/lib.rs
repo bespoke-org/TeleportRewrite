@@ -47,7 +47,6 @@ impl Options {
             .connect(self.socket.as_deref())
             .await?;
         if let Some(capability) = required.filter(|&cap| !client.supports(cap)) {
-            #[cfg(target_os = "linux")]
             if capability == Capability::TunMode && client.supports(Capability::ProxyMode) {
                 return Err(unsupported(
                     "VPN mode is unavailable. Use --proxy for a local SOCKS5 and HTTP proxy.",

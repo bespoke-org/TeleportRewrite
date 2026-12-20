@@ -5,7 +5,7 @@ use crate::completion::{self, CompletionCommand, Live};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 const EXAMPLES: &str = "Examples:
   tp --socket PATH portal add - < portals.txt
   tp --socket PATH connect --proxy Berlin
@@ -13,7 +13,7 @@ const EXAMPLES: &str = "Examples:
   tp --socket PATH status
   tp --socket PATH disconnect";
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 const EXAMPLES: &str = "Examples:
   tp portal add - < portals.txt
   tp subscription add - < subscription-url.txt
@@ -23,6 +23,8 @@ const EXAMPLES: &str = "Examples:
   tp switch \"New York\"
   tp status
   tp disconnect
+  tp connect --proxy Berlin
+  tp switch --proxy Paris
   tp doctor
 
 Run tp <command> --help for details.";
@@ -101,7 +103,7 @@ pub enum CliCommand {
     ///
     /// Use --verbose for cached latency and connection details. This never starts a test.
     Status {
-        /// Print nothing. Exit 0 if connected, 1 otherwise, or 2 if status is unavailable.
+        /// Print nothing. Exit 0 for an active VPN or proxy, 1 otherwise, or 2 if status is unavailable.
         #[arg(short, long)]
         quiet: bool,
     },
@@ -109,15 +111,14 @@ pub enum CliCommand {
     ///
     /// The default VPN mode changes system routing and requires macOS.
     #[cfg_attr(
-        not(target_os = "linux"),
+        target_os = "macos",
         command(
-            after_help = "Examples:\n  tp connect\n  tp connect \"New York\"\n  tp connect --id <id>"
+            after_help = "Examples:\n  tp connect\n  tp connect \"New York\"\n  tp connect --id <id>\n  tp connect --proxy Berlin"
         )
     )]
     Connect {
         /// Start a local SOCKS5 and HTTP proxy for apps configured to use it. Leaves system routes unchanged.
-        #[cfg_attr(target_os = "linux", arg(long))]
-        #[cfg_attr(not(target_os = "linux"), arg(skip))]
+        #[arg(long)]
         proxy: bool,
         /// Exact name or ID from tp portal list --verbose.
         #[arg(conflicts_with = "id", add = Live::Portal)]
@@ -128,15 +129,16 @@ pub enum CliCommand {
     },
     /// Switch the active connection to another portal.
     ///
-    /// This interrupts the current connection. A failed switch can leave you disconnected.
+    /// Use --proxy for a proxy session. Disconnect first to change modes. A failed switch can leave you disconnected.
     #[cfg_attr(
-        not(target_os = "linux"),
-        command(after_help = "Examples:\n  tp switch Berlin\n  tp switch --id <id>")
+        target_os = "macos",
+        command(
+            after_help = "Examples:\n  tp switch Berlin\n  tp switch --id <id>\n  tp switch --proxy Paris"
+        )
     )]
     Switch {
         /// Switch the active local proxy to another portal.
-        #[cfg_attr(target_os = "linux", arg(long))]
-        #[cfg_attr(not(target_os = "linux"), arg(skip))]
+        #[arg(long)]
         proxy: bool,
         #[command(flatten)]
         target: PortalTarget,

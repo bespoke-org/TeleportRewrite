@@ -30,7 +30,26 @@ The build downloads and verifies [Xray-core](https://github.com/XTLS/Xray-core) 
 
 Quitting the app leaves the tunnel open. Use the power button to disconnect.
 
-## Linux local proxy
+## Local proxy on macOS and Linux
+
+Use `--proxy` to start a local SOCKS5 and HTTP proxy. Only apps configured to use it send traffic through Teleport. System routes and DNS stay unchanged, and the proxy doesn’t arm the VPN kill switch.
+
+Configure your apps to use `127.0.0.1:1080`. Both protocols share one unauthenticated loopback port that other local users can also access. Check the configured address with `tp settings get`. Changes apply on the next connection.
+
+### macOS
+
+With [`tp` installed](docs/macos.md#command-line-tool), run these commands using your own portal names.
+
+```sh
+tp connect --proxy Berlin
+tp status
+tp switch --proxy Paris
+tp disconnect
+```
+
+The menu shows **Proxy only**. The app and CLI share one session. Disconnect before changing modes. Plain `tp connect` and `tp switch` still request a VPN. A switch in the wrong mode leaves the current session and saved portal unchanged.
+
+### Linux
 
 Run the daemon and CLI as your regular user. You need Rust 1.89+ with Cargo, a Linux [Xray-core](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) executable named `xray` on your PATH, and `/usr/bin/curl` for remote subscriptions. Build from the repository root and leave the daemon running in the foreground. If `XDG_RUNTIME_DIR` is unset, substitute the same private directory in both terminals.
 
@@ -50,15 +69,13 @@ tp --socket "$TP_SOCKET" status
 tp --socket "$TP_SOCKET" switch --proxy Paris
 ```
 
-Configure each app to use SOCKS5 or HTTP at `127.0.0.1:1080`. Both protocols share one unauthenticated loopback port. Other local users can access it too. Use `tp --socket "$TP_SOCKET" settings get` to check the configured address. Changes apply on the next connection.
-
-Linux requires `--proxy` for both connect and switch. Omit the portal name on connect to reuse the saved selection. Only apps configured for the proxy send traffic through it. System routes and DNS stay unchanged. There’s no VPN or kill switch on Linux. For scripts, `status -q` reports a connected proxy as a success. Check `mode` in `status --json` to distinguish a proxy from a VPN.
+Linux requires `--socket` on each command and `--proxy` on both connect and switch. Omit the portal name on connect to reuse the saved selection. There’s no VPN or kill switch on Linux.
 
 When you’re done, run `tp --socket "$TP_SOCKET" disconnect` and press Ctrl-C in the first terminal to stop the daemon.
 
 ## Command line
 
-The examples below use the macOS service. On Linux, pass `--socket` with each command and add `--proxy` to connect and switch as shown [above](#linux-local-proxy).
+The examples below use the macOS service. On Linux, pass `--socket` with each command and add `--proxy` to connect and switch as shown [above](#linux).
 
 After [installing `tp`](docs/macos.md#command-line-tool), use `tp portal list` to see portal names, protocols, sources and cached latency. A dot marks the connected portal. Listing portals never starts a latency test.
 
@@ -79,11 +96,11 @@ If an import or refresh skips invalid Xray profiles, Teleport saves the usable o
 
 Search matches part of a portal name or source, ignoring case. Use `--source Personal`, `--protocol vless`, `--sort name|latency` and `--limit 5` with either `portal list` or `portal search`. Use `tp portal show Berlin` to see the full endpoint, connection state and age of the last test.
 
-Use the exact name shown by the CLI for commands that select a portal. Mac app nicknames are local to the app. If names repeat, use `tp portal list --verbose` to find the ID, then `tp connect --id <id>`. Run `tp connect` alone to use the saved selection from `tp settings get`. Use `tp settings set --portal Berlin` to save a destination without switching the current tunnel. A failed `tp switch` can leave you disconnected. If a local proxy is running, `tp switch` leaves it and the saved selection unchanged.
+Use the exact name shown by the CLI for commands that select a portal. Mac app nicknames are local to the app. If names repeat, use `tp portal list --verbose` to find the ID, then `tp connect --id <id>`. Run `tp connect` alone to use the saved selection from `tp settings get`. Use `tp settings set --portal Berlin` to save a destination without switching the current tunnel. A failed `tp switch` can leave you disconnected. Use `tp switch --proxy` to switch an active local proxy.
 
 When [updating scripts](docs/ipc.md#cli-command-changes), use `tp connect --id "$id"` and `tp switch --id "$id"`. A positional argument also matches names, so an outdated ID could select a different portal.
 
-Use `tp status -v` for cached latency, endpoint and technical details. When disconnected, `tp status` shows where `tp connect` will go if a saved portal is available. For scripts, `tp status -q` prints nothing and exits with 0 when connected, 1 when disconnected or in transition, and 2 when the status is unavailable.
+Use `tp status -v` for cached latency, endpoint and technical details. When disconnected, `tp status` shows where `tp connect` will go if a saved portal is available. For scripts, `tp status -q` prints nothing and exits with 0 for an active VPN or proxy, 1 when disconnected or in transition, and 2 when the status is unavailable. Scripts that require a VPN should check for both `"stage": "connected"` and `"mode": "tun"` in `tp status --json`.
 
 `tp portal test Berlin` starts a [new latency check](docs/ipc.md#portal-latency). It contacts the portal directly, even with the VPN connected.
 
@@ -120,7 +137,7 @@ Press Tab after `tp connect `, `tp subscription show ` or `tp portal list --sour
 
 ## Development
 
-The desktop app and system VPN require macOS. The Linux daemon and CLI support a [local proxy](#linux-local-proxy).
+The desktop app and system VPN require macOS. The Linux daemon and CLI support a [local proxy](#linux).
 
 Run `just` to list commands. See [Contributing](.github/CONTRIBUTING.md) for checks and isolated testing.
 

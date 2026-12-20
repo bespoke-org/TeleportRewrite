@@ -43,7 +43,7 @@ The [catalog](../crates/tp-daemon/src/catalog/nodes.rs) owns each subscription's
 
 ## Connection rules
 
-- The Mac app and CLI request TUN. The Linux CLI requires `--proxy` for a local SOCKS5 and HTTP connection. A failed TUN connection must never silently start a proxy or select a different node.
+- The Mac app requests TUN. The CLI requests TUN by default and a local SOCKS5 and HTTP proxy with `--proxy`. Linux supports only the proxy. A failed TUN connection must never silently start a proxy or select a different node.
 - The menu shows Connected only for an established TUN. Switching requires a connected or recovering VPN and stops the previous tunnel if it is still running. During a manual switch the picker follows the daemon directly from the old node in `disconnecting` to the new node in `connecting`.
 - Disconnect during a switch cancels the replacement. The daemon finishes any teardown already in progress. If startup has begun, the daemon interrupts it and releases any resources it acquired.
 - The menu waits for the terminal reply on the command socket while a separate socket reports live state. During startup the power button becomes Cancel Connection. Cancelling while waiting for helper approval only stops the local request. Cancelling a startup or switch in progress sends Disconnect to the daemon.

@@ -94,7 +94,7 @@ impl Handle {
 
     pub(super) async fn status(&self) -> ConnectionView {
         let view = self.view.borrow().clone();
-        // Only the internal proxy mode has a stats client. All other views are ready to read.
+        // Only proxy mode has a stats client. All other views are ready to read.
         if view.stage != Stage::Connected || view.mode != Some(RunMode::Proxy) {
             return view;
         }

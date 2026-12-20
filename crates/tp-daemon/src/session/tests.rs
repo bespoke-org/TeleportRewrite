@@ -613,7 +613,13 @@ async fn incompatible_tunnel_target_preserves_active_and_recovering_sessions() {
             node_id: node_id.clone(),
         };
         assert_rejected(f, switch.clone(), ErrorCode::InvalidRequest).await;
+        let proxy_switch = Request::SwitchNode {
+            mode: RunMode::Proxy,
+            node_id: f.nodes[1].clone(),
+        };
+        assert_rejected(f, proxy_switch.clone(), ErrorCode::Conflict).await;
         f.offline().await;
+        assert_rejected(f, proxy_switch, ErrorCode::Conflict).await;
         assert_rejected(f, switch, ErrorCode::InvalidRequest).await;
         f.disconnect(old).await;
         assert_rejected(

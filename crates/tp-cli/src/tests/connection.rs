@@ -52,7 +52,9 @@ async fn connect_and_switch_resolve_before_sending_an_intent() {
     for &(args, expected) in cases {
         let cli = fixture.cli(args);
         let daemon = async {
-            let mut conn = fixture.handshake(vec![Capability::TunMode]).await;
+            let mut conn = fixture
+                .handshake(vec![Capability::TunMode, Capability::ProxyMode])
+                .await;
             if args.len() == 1 {
                 let settings = SettingsView {
                     selected_node: expected.map(NodeId::new),
@@ -200,7 +202,6 @@ async fn disconnect_releases_a_block_even_when_the_tunnel_is_down() {
     result.unwrap();
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn proxy_requires_explicit_consent_and_the_matching_capability() {
     let fixture = TestDaemon::new("proxy-cap").await;
@@ -224,7 +225,6 @@ async fn proxy_requires_explicit_consent_and_the_matching_capability() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn proxy_connect_and_switch_require_proxy_confirmation() {
     let fixture = TestDaemon::new("proxy").await;
@@ -253,13 +253,5 @@ async fn proxy_connect_and_switch_require_proxy_confirmation() {
                 assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
             }
         }
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn macos_keeps_vpn_only_commands() {
-    for action in ["connect", "switch"] {
-        assert!(Cli::try_parse_from(["tp", action, "--proxy", "Berlin"]).is_err());
     }
 }
