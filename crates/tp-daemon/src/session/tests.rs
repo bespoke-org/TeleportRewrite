@@ -22,6 +22,25 @@ use crate::helper::tests::{
 use crate::network::{update, Network, Path, Uplink};
 use crate::{Daemon, DaemonConfig};
 
+// A switch reopens both listeners. Keep their ports outside the default
+// ephemeral range so other loopback connections cannot take them mid-switch.
+pub(super) fn socks_listen() -> String {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    for _ in 0..100 {
+        let pair = (std::process::id() + u32::from(NEXT.fetch_add(1, Ordering::Relaxed))) % 5000;
+        let port = 20000 + 2 * pair as u16;
+        let addr = ("127.0.0.1", port);
+        if std::net::TcpListener::bind(addr).is_ok()
+            && std::net::UdpSocket::bind(addr).is_ok()
+            && std::net::TcpListener::bind((addr.0, port + 1)).is_ok()
+        {
+            return format!("127.0.0.1:{port}");
+        }
+    }
+    panic!("No free SOCKS and API port pair");
+}
+
 fn wifi() -> Uplink {
     Uplink {
         interface: "en0".into(),
@@ -101,16 +120,11 @@ sys.exit(1)
         )
         .unwrap();
         std::fs::set_permissions(&config.xray_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         tp_settings::save(
             &config.settings_path(),
             &tp_settings::Settings {
                 kill_switch,
-                socks_listen: format!("127.0.0.1:{}", port - 1),
+                socks_listen: socks_listen(),
                 ..Default::default()
             },
         )
@@ -1267,21 +1281,72 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn protected_switch_checks_aliases_among_selected_pins() {
+    use serde_json::json;
+    let member = |host: &str| {
+        json!({"protocol":"trojan",
+        "settings":{"servers":[{"address":host,"port":443}]}})
+    };
+    let mut spec = tp_xrayconf::OutboundSpec {
+        node_id: NodeId::new("group"),
+        sniffing: None,
+        outbound: json!({"outbounds":[member("portal.test"), member("portal.test.")]}),
+    };
+    let pins = crate::protection::Pins::from([
+        ("portal.test".into(), vec!["192.0.2.1".parse().unwrap()]),
+        ("portal.test.".into(), vec!["192.0.2.2".parse().unwrap()]),
+    ]);
+    let network = Network::default();
+    let error = super::validate_pinned_routes(&spec, &network, &pins)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("Conflicting addresses"));
+    // A pin retained only for rolling back to the old portal must not block a switch.
+    spec.outbound = member("portal.test");
+    super::validate_pinned_routes(&spec, &network, &pins)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn rejected_protected_switch_preserves_the_tunnel_and_selection() {
     timeout(DEADLINE, async {
-        let mut f = Fixture::start_with("bad-peer", "localhost", true).await;
+        let mut f = Fixture::start_with("bad-peer", "127.0.0.1", true).await;
         let old = session("original");
         let (_helper, _child) = f.protected_connection(&old).await;
+        let file = f.config.state_dir.join("kill-switch.json");
+        let saved = std::fs::read(&file).unwrap();
         let Response::NodesImported { ids, .. } = f
             .client
             .request(Request::ImportNodes {
-                payload: "trojan://test@127.0.0.1:53#unsupported".into(),
+                payload:
+                    "trojan://test@127.0.0.1:53#unsupported\ntrojan://test@localhost:444#valid"
+                        .into(),
             })
             .await
             .unwrap()
         else {
             panic!("missing imported portal")
         };
+        // A valid switch that cannot save its selection must roll back the
+        // new localhost pin before the old tunnel continues.
+        let settings = f.config.settings_path();
+        let backup = settings.with_extension("backup");
+        std::fs::rename(&settings, &backup).unwrap();
+        std::fs::create_dir(&settings).unwrap();
+        let error = f
+            .client
+            .request(Request::SwitchNode {
+                mode: RunMode::Tun,
+                node_id: ids[1].clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Io);
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        std::fs::remove_dir(&settings).unwrap();
+        std::fs::rename(backup, settings).unwrap();
+
         for offline in [false, true] {
             let before = if offline {
                 f.offline().await

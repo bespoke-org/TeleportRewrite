@@ -63,10 +63,41 @@ impl OutboundSpec {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionDns {
+    /// Proxy hostnames resolved before changing routes.
+    pub pins: BTreeMap<String, Vec<IpAddr>>,
+    pub profile: Option<ProfileDns>,
+}
+
+/// Session-local sockets. Only the daemon needs the private DoH paths and query strings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfileDns {
+    pub internal_tcp_port: u16,
+    pub relay: Option<RelayPorts>,
+    pub destinations: Vec<DohDestination>,
+}
+
+/// Xray sends both transports over loopback UDP. The destination port
+/// tells the forwarder whether to apply the original client's UDP limit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelayPorts {
+    pub udp: u16,
+    pub tcp: u16,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DohDestination {
+    pub socket: std::path::PathBuf,
+    pub host: String,
+    pub port: u16,
+}
+
 /// All inputs for generate. The daemon derives api_listen as the SOCKS port plus one, so users cannot
 /// accidentally configure inconsistent ports.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConfigInputs {
+    pub dns: SessionDns,
     pub listen_socks: SocketAddr,
     pub api_listen: SocketAddr,
     pub selected: OutboundSpec,
@@ -79,11 +110,10 @@ pub struct ConfigInputs {
 /// belongs in a portable configuration file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TunConfigInputs {
+    pub dns: SessionDns,
     /// Loopback address for the API inbound used by StatsService.
     pub api_listen: SocketAddr,
     pub selected: OutboundSpec,
-    /// Session-local DNS answers for proxy hostnames, resolved before changing routes.
-    pub proxy_dns: BTreeMap<String, Vec<IpAddr>>,
     pub log_level: LogLevel,
     /// TUN addresses such as ["198.18.0.1/15"], written to Xray's gateway field.
     pub addresses: Vec<String>,
@@ -108,7 +138,14 @@ pub fn generate(input: &ConfigInputs) -> Result<String, ErrorBody> {
         "protocol": "socks", "listen": socks.ip(), "port": socks.port(),
         "settings": { "auth": "noauth", "udp": true, "userLevel": 0 }
     });
-    finish_session(inbound, api, &input.selected, input.log_level, None)
+    finish_session(
+        inbound,
+        api,
+        &input.selected,
+        input.log_level,
+        &input.dns,
+        None,
+    )
 }
 
 fn finish_session(
@@ -116,6 +153,7 @@ fn finish_session(
     api: SocketAddr,
     selected: &OutboundSpec,
     log_level: LogLevel,
+    session_dns: &SessionDns,
     tun: Option<&TunConfigInputs>,
 ) -> Result<String, ErrorBody> {
     if !api.ip().is_loopback() {
@@ -124,17 +162,16 @@ fn finish_session(
                 .with_detail(json!({ "api_listen": api })),
         );
     }
-    let (tag, sources): (_, &[&str]) = if tun.is_some() {
-        (TUN_TAG, &[TUN_TAG, DNS_UPSTREAM])
-    } else {
-        (SOCKS_TAG, &[SOCKS_TAG])
-    };
+    let pins = &session_dns.pins;
+    let profile = session_dns.profile.as_ref();
+    let uses_xray_dns = tun.is_some() || profile.is_some();
+    let tag = if tun.is_some() { TUN_TAG } else { SOCKS_TAG };
     inbound["tag"] = json!(tag);
     if let Some(sniffing) = &selected.sniffing {
         inbound["sniffing"] = sniffing.clone();
     }
     let mut root = Map::new();
-    root.insert("log".into(), log_section(log_level, tun.is_some()));
+    root.insert("log".into(), log_section(log_level, uses_xray_dns));
     root.insert("api".into(), api_section());
     root.insert("stats".into(), json!({}));
     root.insert("policy".into(), policy_section());
@@ -148,62 +185,105 @@ fn finish_session(
     let mut outbounds = Vec::new();
     let api_rule = json!({"type":"field", "inboundTag":[API_TAG], "outboundTag":API_TAG});
     let mut rules = vec![api_rule];
-    let route = add_portal(&mut root, &mut outbounds, selected, sources)?;
-    let mut direct = json!({"tag":DIRECT_TAG, "protocol":"freedom", "settings":{}});
-    if let Some(tun) = tun {
-        direct["streamSettings"]["sockopt"]["interface"] = json!(tun.physical_interface);
-        let server = tun.dns_server_addr;
-        // Xray's UDP resolver can turn a second truncated reply into an empty
-        // answer. Use TCP for address lookups regardless of the app's transport.
+    let mut sources = vec![tag];
+    let mut dns = json!({});
+    if let Some(profile) = profile {
+        if profile.internal_tcp_port == 0 || profile.destinations.is_empty() {
+            return Err(bad_request("Missing profile DNS sockets"));
+        }
+        // tcp+local can only reach the daemon. Each HTTPS client uses its own
+        // fixed-destination Unix socket so even a hostname needs no local lookup.
+        // Xray otherwise caches a transient SERVFAIL for five minutes.
+        dns = json!({"servers":[format!("tcp+local://127.0.0.1:{}",profile.internal_tcp_port)],
+            "queryStrategy":"UseIP", "disableCache":true});
+        let inbounds = root["inbounds"].as_array_mut().unwrap();
+        for (i, dest) in profile.destinations.iter().enumerate() {
+            let tag = match i {
+                0 => "doh-0",
+                1 => "doh-1",
+                _ => return Err(bad_request("Too many DoH servers")),
+            };
+            sources.push(tag);
+            inbounds.push(
+                json!({"tag":tag, "listen":dest.socket, "protocol":"dokodemo-door",
+                "settings":{"address":dest.host,"port":dest.port,"network":"tcp"}}),
+            );
+        }
+    } else if let Some(tun) = tun {
+        sources.push(DNS_UPSTREAM);
         let upstream = SocketAddr::new(tun.dns_upstream, 53);
-        let mut dns = json!({"servers":[format!("tcp://{upstream}")], "tag":DNS_UPSTREAM});
-        let mut dns_settings =
-            json!({"rules":[{"qType":"1,28","action":"hijack"},{"action":"direct"}]});
-        // Forward non-address records to the same resolver as A and AAAA queries.
-        if server != tun.dns_upstream {
-            dns_settings["rewriteAddress"] = json!(tun.dns_upstream);
-        }
-        // Other record types keep their transport unless a possible proxy
-        // requires TCP or would need to resolve a separate SOCKS UDP relay.
-        if outbounds.iter().any(|o| {
-            o["protocol"]
-                .as_str()
-                .is_some_and(|p| p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("socks"))
-        }) {
-            dns_settings["rewriteNetwork"] = json!("tcp");
-        }
-        let pin_hosts = !tun.proxy_dns.is_empty();
-        if pin_hosts {
-            dns["hosts"] = pinned_hosts(&tun.proxy_dns)?;
+        dns = json!({"servers":[format!("tcp://{upstream}")], "tag":DNS_UPSTREAM});
+    }
+    let route = add_portal(&mut root, &mut outbounds, selected, &sources)?;
+    if uses_xray_dns {
+        if !pins.is_empty() {
+            dns["hosts"] = pinned_hosts(pins)?;
         }
         for proxy in &mut outbounds {
-            // Preflight rejects TXT/SRV overrides on names. Xray ignores them
-            // on IPs, so omit them without enumerating Xray's strategies.
+            // Keep the hostname for TLS while bootstrapping from the session's static pins.
             set_socket_option(proxy, "addressPortStrategy", None)?;
-            if pin_hosts {
+            // Even a literal SOCKS server can return a hostname for its UDP relay.
+            // Never let an unsuccessful profile lookup fall through to the OS.
+            if profile.is_some() || !pins.is_empty() {
                 set_socket_option(proxy, "domainStrategy", Some("ForceIP"))?;
             }
         }
         root.insert("dns".into(), dns);
-        let (handler, relay) = dns_tags(&selected.outbound, &outbounds)?;
+    }
+    let mut direct = json!({"tag":DIRECT_TAG, "protocol":"freedom", "settings":{}});
+    if let Some(tun) = tun {
+        direct["streamSettings"]["sockopt"]["interface"] = json!(tun.physical_interface);
+        let server = tun.dns_server_addr;
+        let tags = dns_tags(&selected.outbound, &outbounds)?;
 
-        // Match only the resolver installed by the helper. Xray's own queries and relayed
-        // records enter under a different tag and share the portal's node or balancer.
-        rules.push(json!({
-            "type":"field", "inboundTag":[TUN_TAG], "ip":[server], "port":53,
-            "network":"tcp,udp", "outboundTag":handler
-        }));
-
-        // Xray's DNS outbound returns empty answers for non-address records by default.
-        // Its "direct" action forwards the original query via the dialer, so send that
-        // dialer back through routing instead of opening a socket on the physical uplink.
-        outbounds.push(json!({
-            "tag":handler, "protocol":"dns", "settings":dns_settings,
-            "streamSettings":{"sockopt":{"dialerProxy":relay}}
-        }));
-        outbounds.push(json!({
-            "tag":relay, "protocol":"loopback", "settings":{"inboundTag":DNS_UPSTREAM}
-        }));
+        let intercept = |network: &str, tag: &str| {
+            json!({
+                "type":"field","inboundTag":[TUN_TAG],"ip":[server],"port":53,
+                "network":network,"outboundTag":tag
+            })
+        };
+        if let Some(profile) = profile {
+            let (udp_handler, tcp_handler) = tags;
+            let ports = profile
+                .relay
+                .as_ref()
+                .filter(|p| p.udp != 0 && p.tcp != 0 && p.udp != p.tcp)
+                .ok_or_else(|| bad_request("Missing profile DNS relay"))?;
+            for (network, tag, port) in [
+                ("udp", udp_handler, ports.udp),
+                ("tcp", tcp_handler, ports.tcp),
+            ] {
+                rules.push(intercept(network, &tag));
+                outbounds.push(
+                    json!({"tag":tag, "protocol":"dns", "sendThrough":"127.0.0.1",
+                    "settings":{"rules":[{"action":"direct"}],"rewriteAddress":"127.0.0.1",
+                        "rewritePort":port,"rewriteNetwork":"udp"}}),
+                );
+            }
+        } else {
+            let (handler, relay) = tags;
+            rules.push(intercept("tcp,udp", &handler));
+            let mut outbound = json!({"tag":handler, "protocol":"dns", "settings":{
+                "rules":[{"qType":"1,28","action":"hijack"},{"action":"direct"}]
+            }});
+            let settings = &mut outbound["settings"];
+            if server != tun.dns_upstream {
+                settings["rewriteAddress"] = json!(tun.dns_upstream);
+            }
+            if outbounds.iter().any(|o| {
+                o["protocol"].as_str().is_some_and(|p| {
+                    p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("socks")
+                })
+            }) {
+                settings["rewriteNetwork"] = json!("tcp");
+            }
+            // Route other record types back through the selected portal too.
+            outbound["streamSettings"] = json!({"sockopt":{"dialerProxy":relay}});
+            outbounds.push(outbound);
+            outbounds.push(json!({
+                "tag":relay, "protocol":"loopback", "settings":{"inboundTag":DNS_UPSTREAM}
+            }));
+        }
     }
     outbounds.push(direct);
     rules.push(route);
@@ -214,21 +294,31 @@ fn finish_session(
 }
 
 fn pinned_hosts(pins: &BTreeMap<String, Vec<IpAddr>>) -> Result<Value, ErrorBody> {
-    // Xray strips the final dot and folds case before looking up static hosts.
-    // A missed pin would ask the tunnel to resolve its own endpoint.
+    let hosts = normalized_pins(pins)?
+        .into_iter()
+        .map(|(name, ips)| (format!("full:{name}"), json!(ips)))
+        .collect();
+    Ok(Value::Object(hosts))
+}
+
+/// Xray strips the final dot and folds case before looking up static hosts.
+/// Preflight and the forwarder must reject the same conflicting aliases.
+pub fn normalized_pins(
+    pins: &BTreeMap<String, Vec<IpAddr>>,
+) -> Result<BTreeMap<String, Vec<IpAddr>>, ErrorBody> {
     let mut hosts = BTreeMap::new();
     for (host, ips) in pins {
         let name = host.strip_suffix('.').unwrap_or(host).to_lowercase();
         if hosts
-            .insert(format!("full:{name}"), ips)
-            .is_some_and(|old| old != ips)
+            .insert(name, ips.clone())
+            .is_some_and(|old| old != *ips)
         {
             return Err(bad_request(
                 "Conflicting addresses for the same proxy hostname",
             ));
         }
     }
-    Ok(json!(hosts))
+    Ok(hosts)
 }
 
 // A balancer or health check can select any outbound by prefix. Pick an initial
@@ -420,6 +510,7 @@ pub fn generate_tun(input: &TunConfigInputs) -> Result<String, ErrorBody> {
         input.api_listen,
         &input.selected,
         input.log_level,
+        &input.dns,
         Some(input),
     )
 }
@@ -519,10 +610,10 @@ fn outbound_with_tag(spec: &OutboundSpec) -> Result<Value, ErrorBody> {
     Ok(Value::Object(object))
 }
 
-fn log_section(level: LogLevel, tunnel: bool) -> Value {
+fn log_section(level: LogLevel, uses_xray_dns: bool) -> Value {
     // Xray logs DNS questions and answers at Info even with dnsLog disabled.
     // Access logs are independent of loglevel and can also contain destinations.
-    let (level, access) = match (tunnel, level) {
+    let (level, access) = match (uses_xray_dns, level) {
         (_, LogLevel::Debug) => ("debug", ""),
         (true, LogLevel::Error) => ("error", "none"),
         (true, LogLevel::Info | LogLevel::Warn) => ("warning", "none"),
@@ -607,6 +698,7 @@ mod tests {
 
     fn inputs(selected: OutboundSpec) -> ConfigInputs {
         ConfigInputs {
+            dns: SessionDns::default(),
             listen_socks: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080),
             api_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1081),
             selected,
@@ -682,6 +774,29 @@ mod tests {
     }
 
     #[test]
+    fn literal_socks_portal_uses_profile_dns_for_named_udp_relays() {
+        let mut input = inputs(spec("relay", "socks"));
+        input.selected.outbound["settings"] =
+            json!({"servers":[{"address":"127.0.0.1","port":1081}]});
+        input.selected.outbound["streamSettings"]["sockopt"] = json!({"domainStrategy":"UseIP"});
+        let strategy = |input: &ConfigInputs| {
+            let config: Value = serde_json::from_str(&generate(input).unwrap()).unwrap();
+            config["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"].clone()
+        };
+        assert_eq!(strategy(&input), "UseIP");
+        input.dns.profile = Some(ProfileDns {
+            internal_tcp_port: 10300,
+            relay: None,
+            destinations: vec![DohDestination {
+                socket: "/tmp/example.sock".into(),
+                host: "one.test".into(),
+                port: 443,
+            }],
+        });
+        assert_eq!(strategy(&input), "ForceIP");
+    }
+
+    #[test]
     fn wrong_api_port_is_refused_instead_of_guessed() {
         let mut input = inputs(spec("a", "vless"));
         input.api_listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9999);
@@ -744,9 +859,9 @@ mod tests {
 
     fn tun_inputs(selected: OutboundSpec) -> TunConfigInputs {
         TunConfigInputs {
+            dns: SessionDns::default(),
             api_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1081),
             selected,
-            proxy_dns: BTreeMap::new(),
             log_level: LogLevel::Info,
             addresses: vec!["198.18.0.1/15".to_string()],
             gateway: "198.18.0.1".to_string(),
@@ -839,7 +954,7 @@ mod tests {
             "realitySettings": {"serverName": "cover.example.com"},
             "sockopt": {"tcpFastOpen": false}
         });
-        input.proxy_dns.insert(
+        input.dns.pins.insert(
             "A.Example.COM.".into(),
             vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()],
         );

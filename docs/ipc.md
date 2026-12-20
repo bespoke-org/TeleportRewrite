@@ -40,7 +40,7 @@ The macOS menu reads a snapshot when the panel opens. With the `probe` capabilit
 
 Every portal follows the same 24-hour interval, including failed probes. The background scheduler takes up to eight due portals per minute. It skips missed ticks after sleep. Opening or scrolling the picker leaves the schedule unchanged. Only an explicit probe can repeat a fresh measurement.
 
-The daemon keeps results in memory. Restarting it clears all measurements. Changing a portal’s configuration clears its previous result.
+The daemon keeps results in memory. Restarting it clears all measurements. Changing a portal’s outbound configuration clears its previous result. Changing only the profile DNS policy keeps it because probes use the current system resolver.
 
 Automatic probes pause during connection changes. While connected, Teleport binds the temporary Xray process’s portal connections to the physical interface selected during tunnel setup. This measures the direct path and exposes the uplink’s public IP to each portal provider, including providers you haven’t selected. Hostname resolution still uses the current resolver. During tunnel setup the helper requests default routes scoped to that physical interface. Other apps explicitly binding to that interface can also use it. Ordinary IPv4 and IPv6 traffic continues through the tunnel. If the bound route is unavailable, the daemon returns a local error without caching a portal failure, and the picker keeps the previous measurement.
 
@@ -62,9 +62,9 @@ During a TUN session the daemon watches the primary interface and each family’
 
 ## Portal management
 
-Teleport accepts an Xray JSON object with an outbound list or an array of independent profiles. Each array entry describes one proxy or one automatic group. Teleport uses `remarks` for the portal name, falling back to a useful tag or the endpoint. Teleport supplies its own listeners, DNS and API routing. Provider split routing rules are currently ignored.
+Teleport accepts an Xray JSON object with an outbound list or an array of independent profiles. Each array entry describes one proxy or one automatic group. Teleport uses `remarks` for the portal name, falling back to a useful tag or the endpoint. Teleport controls listeners and API routing. It uses [profile DNS](macos.md#profile-dns) when supplied and its default DNS behavior otherwise. Provider split routing rules are currently ignored.
 
-In proxy mode, SOCKS and HTTP clients (including CONNECT) share `socks_listen`, which defaults to `127.0.0.1:1080`. Xray accepts both protocols on the same loopback port, with no authentication and UDP enabled for SOCKS. TUN mode opens no local proxy. Teleport assigns inbound tags (`socks` or `tun-in`), user level 0 and the local log level. The loopback StatsService uses tag `api` and the next port. Imported addresses, ports, credentials and other listener settings cannot change these choices or open extra ports.
+In proxy mode, SOCKS and HTTP clients (including CONNECT) share `socks_listen`, which defaults to `127.0.0.1:1080`. Xray accepts both protocols on the same loopback port, with no authentication and UDP enabled for SOCKS. TUN mode opens no local proxy. Teleport assigns inbound tags (`socks` or `tun-in`), user level 0 and the local log level. The loopback StatsService uses tag `api` and the next port. Imported listener settings cannot override these choices. Teleport allocates any additional loopback ports for profile DNS.
 
 Both modes use the first SOCKS inbound’s `sniffing.enabled`, HTTP/TLS entries in `destOverride` and `routeOnly`. With `routeOnly: true`, Xray can route by the HTTP Host or TLS server name while keeping the original destination. With `false` (the default), Xray also forwards the detected name as the destination. Teleport disables sniffing when the policy uses nonstandard capitalization for these keys, requests metadata only or excludes domains or IPs. Without an explicit sniffing policy, TUN uses HTTP/TLS destination overrides and proxy mode leaves sniffing off. Probes and the API never inherit sniffing.
 
@@ -86,7 +86,7 @@ Hysteria 2 imports accept Xray JSON with `protocol: hysteria`, flat `settings.ad
 
 Single-port [Hysteria 2 links](https://v2.hysteria.network/docs/developers/URI-Scheme/) work standalone and in plain or Base64 lists. Both `hy2://` and `hysteria2://` default to port 443, the server hostname for SNI and `h3` ALPN. Use percent-encoded credentials or `user:password`. Links support `sni`, `pinSHA256`, `fp` and Salamander with `obfs-password`. Teleport rejects insecure TLS, port ranges and unknown link options. Clash YAML support is unchanged.
 
-The `import_nodes` reply is `{"result":"nodes_imported","ids":["n1","n2"]}`. It lists only newly added standalone IDs in input order. A duplicate-only import returns an empty array. The app applies a custom name when there is exactly one new ID.
+The `import_nodes` reply is `{"result":"nodes_imported","ids":["n1","n2"]}`. It lists only newly added standalone IDs in input order. A duplicate-only import with matching DNS policies returns an empty array. A different DNS policy for an existing manual ID rejects the entire import. The app applies a custom name when there is exactly one new ID.
 
 The `add_subscription` reply is `{"result":"subscription_added","id":"1ac6d581-4eed-478a-983a-94b2666dd89d"}`, regardless of how many nodes it contains. The daemon generates a fresh UUID for each new subscription. Use the returned ID for refresh and deletion. Refreshing a subscription returns `ok`.
 

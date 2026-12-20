@@ -1795,16 +1795,41 @@ async fn partial_import_reports_skipped_profiles_on_the_request() {
 async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
     let (origin, _) = subscription_responses(|index| {
         let first = profile("First", UUID_1, 443);
-        let second = balanced_profile(8443, 443, "127.0.0.1:80".parse().unwrap());
+        let mut second = balanced_profile(8443, 443, "127.0.0.1:80".parse().unwrap());
+        second["outbounds"][1]["settings"]["vnext"][0]["address"] = json!("localhost");
+        second["dns"] = json!({"servers": if index==0 {
+            ["https://one.test/a","https://two.test/b"]
+        } else {
+            ["https://two.test/b","https://one.test/a"]
+        },"queryStrategy":"UseIP"});
         let unsupported = serde_json::json!({"outbounds":[{"protocol":"secret"}]});
         let body = match index {
             0 => serde_json::json!([first, unsupported, second]),
             1 => serde_json::json!([second, first, unsupported]),
+            2 => {
+                second["outbounds"][1]["targetStrategy"] = json!("ForceIP");
+                json!([second])
+            }
+            3 => {
+                second["outbounds"][1]["streamSettings"] =
+                    json!({"sockopt":{"addressPortStrategy":"SrvPortOnly"}});
+                json!([second])
+            }
             _ => serde_json::json!([unsupported]),
         };
         format!("200 OK\r\n\r\n{body}")
     });
     let harness = ControlHarness::start("arrays", None).await;
+    let saved_dns = |dir: &Path| {
+        let data = std::fs::read(dir.join("subscriptions.json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        let nodes = saved[0]["nodes"].as_array().unwrap();
+        nodes
+            .iter()
+            .find(|node| node["name"] == "Automatic")
+            .unwrap()["dns"]
+            .clone()
+    };
     let client = &harness.client;
     let Response::SubscriptionAdded {
         id,
@@ -1819,6 +1844,10 @@ async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
         panic!("missing skipped-profile warning")
     };
     assert!(warning.contains("[2]") && !warning.contains("secret"));
+    assert_eq!(
+        saved_dns(&harness.dir),
+        json!({"servers":["https://one.test/a","https://two.test/b"],"queryStrategy":"UseIP"})
+    );
     let nodes = list_nodes(client).await;
     assert_eq!(nodes.len(), 2);
     let selected = nodes
@@ -1855,9 +1884,18 @@ async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
             .any(|l| l.level == LogLevel::Warn && l.message.contains(pos)));
     }
     assert!(!format!("{logs:?}").contains("secret"));
-    let error = client.request(refresh()).await.unwrap_err();
-    assert!(!format!("{error:?}").contains("secret"));
-    assert_eq!(list_nodes(client).await, refreshed);
+    let path = harness.dir.join("subscriptions.json");
+    let saved = std::fs::read(&path).unwrap();
+    // Reject recursive DNS, an unpinnable fallback and an unsupported protocol.
+    for _ in 0..3 {
+        let error = client.request(refresh()).await.unwrap_err();
+        assert!(!format!("{error:?}").contains("secret"));
+        assert_eq!(list_nodes(client).await, refreshed);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+    let expected_dns =
+        json!({"servers":["https://two.test/b","https://one.test/a"],"queryStrategy":"UseIP"});
+    assert_eq!(saved_dns(&harness.dir), expected_dns);
     let saved = temp_dir("saved-arrays");
     for file in ["subscriptions.json", "settings.json"] {
         std::fs::copy(harness.dir.join(file), saved.join(file)).unwrap();
@@ -1865,6 +1903,7 @@ async fn mixed_profiles_survive_reordering_failed_refresh_and_restart() {
     harness.shutdown().await;
     let restarted = ControlHarness::start_in(saved).await;
     assert_eq!(list_nodes(&restarted.client).await, refreshed);
+    assert_eq!(saved_dns(&restarted.dir), expected_dns);
     let Response::Settings(settings) = restarted
         .client
         .request(Request::GetSettings)
@@ -2496,9 +2535,12 @@ async fn check_tunnel_dns(protocol: &str) {
         }),
     };
     let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
+        dns: tp_xrayconf::SessionDns {
+            profile: None,
+            pins: [("server.test.".into(), vec!["127.0.0.1".parse().unwrap()])].into(),
+        },
         api_listen: ([127, 0, 0, 1], listen + 1).into(),
         selected,
-        proxy_dns: [("server.test.".into(), vec!["127.0.0.1".parse().unwrap()])].into(),
         log_level: tp_contract::model::SettingsView::default().log_level,
         addresses: vec!["198.18.0.1/15".into()],
         gateway: "198.18.0.1".into(),

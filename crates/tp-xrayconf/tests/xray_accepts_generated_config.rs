@@ -45,6 +45,7 @@ fn node_from_link(link: &str) -> OutboundSpec {
 
 fn proxy_inputs(selected: OutboundSpec) -> ConfigInputs {
     ConfigInputs {
+        dns: Default::default(),
         selected,
         listen_socks: "127.0.0.1:1090".parse().unwrap(),
         api_listen: "127.0.0.1:1091".parse().unwrap(),
@@ -198,13 +199,16 @@ fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
         let proxy: Value = serde_json::from_str(&generate(&input).unwrap()).unwrap();
         let tun: Value = serde_json::from_str(
             &tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
+                dns: tp_xrayconf::SessionDns {
+                    profile: None,
+                    pins: [(
+                        "s0.example.test".to_owned(),
+                        vec!["192.0.2.1".parse().unwrap()],
+                    )]
+                    .into(),
+                },
                 api_listen: input.api_listen,
                 selected: input.selected.clone(),
-                proxy_dns: [(
-                    "s0.example.test".to_owned(),
-                    vec!["192.0.2.1".parse().unwrap()],
-                )]
-                .into(),
                 log_level: input.log_level,
                 addresses: vec!["198.18.0.1/15".into()],
                 gateway: "198.18.0.1".into(),

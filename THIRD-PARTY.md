@@ -4,7 +4,9 @@ Teleport includes Rust code derived from the `xraytun-next/` subtree of [XrayTun
 
 The macOS app includes [Xray-core](https://github.com/XTLS/Xray-core) from the official macOS release archives. Teleport signs the executable and runs it as a separate process. Xray-core is available under the Mozilla Public License 2.0, included in the app as `Contents/Resources/Xray-LICENSE`. The app omits geoip.dat and geosite.dat.
 
-The source tree’s `Cargo.lock` records the versions of the Rust dependencies. Each dependency retains its own license. The macOS helper uses `security-framework` and `security-framework-sys` (MIT OR Apache-2.0) for code signing checks.
+The source tree’s `Cargo.lock` records the versions of the Rust dependencies. The macOS build collects license and notice files from the resolved Rust dependencies, including nested notices for bundled code and data, in `Contents/Resources/Rust-Notices.txt`. The macOS helper uses `security-framework` and `security-framework-sys` (MIT OR Apache-2.0) for code signing checks.
+
+Profile DNS uses `domain` (BSD-3-Clause) for DNS wire messages, `reqwest` (MIT OR Apache-2.0) with rustls (Apache-2.0 OR ISC OR MIT) for HTTPS, `rustls-pki-types` (MIT OR Apache-2.0) for server names, and `tempfile` (MIT OR Apache-2.0) for private socket directories. The loopback tests use `rcgen` and `tokio-rustls` (both MIT OR Apache-2.0) to serve synthetic HTTPS responses.
 
 ## XrayTun Next
 

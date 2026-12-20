@@ -44,6 +44,8 @@ unzip -p "$archive" LICENSE > "$contents/Resources/Xray-LICENSE"
 cp Resources/dev.bespoke.teleport.daemon.plist "$contents/Library/LaunchAgents/"
 cp Resources/dev.bespoke.teleport.helper.plist "$contents/Library/LaunchDaemons/"
 cp ../LICENSE ../THIRD-PARTY.md "$contents/Resources/"
+cargo metadata --locked --format-version 1 --filter-platform "$(rustc --print host-tuple)" |
+    swift Resources/RustNotices.swift > "$contents/Resources/Rust-Notices.txt"
 xray_version=$(plutil -extract version raw xray-release.json)
 printf '\n[Xray-core %s source](https://github.com/XTLS/Xray-core/tree/%s)\n' \
     "$xray_version" "$xray_version" >> "$contents/Resources/THIRD-PARTY.md"
