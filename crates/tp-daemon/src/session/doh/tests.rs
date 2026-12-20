@@ -38,14 +38,7 @@ async fn respond(
     let mut stream = BufReader::new(stream);
     let connect = headers(&mut stream).await;
     let host = connect[0].split_whitespace().nth(1).unwrap();
-    if matches!(
-        host,
-        "route.test:443"
-            | "service.test:443"
-            | "192.0.2.7:443"
-            | "fail.test:443"
-            | "unrelated.test:443"
-    ) {
+    if matches!(host, "route.test:443" | "service.test:443") {
         seen.send(format!("CONNECT {host}")).unwrap();
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nok")
@@ -114,10 +107,7 @@ async fn respond(
     if first && name.starts_with("mismatch.") {
         response[0] ^= 1;
     }
-    if code == Rcode::NOERROR
-        && !name.starts_with("empty.")
-        && !(name == "service.test" && q.qtype() == Rtype::AAAA)
-    {
+    if code == Rcode::NOERROR && !name.starts_with("empty.") {
         let large = [vec![224u8], vec![b'a'; 224]].concat().repeat(4);
         let kind = if first && name == "family.test" {
             Rtype::AAAA
@@ -140,9 +130,7 @@ async fn respond(
             response.extend([0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, alias.len() as u8]);
             response.extend(alias);
         }
-        if name == "chain.test"
-            || (first && matches!(name.as_str(), "owner.test" | "unrelated.test"))
-        {
+        if name == "chain.test" || (first && name == "owner.test") {
             response.extend(alias);
         } else {
             response.extend([0xc0, 12]);
@@ -650,38 +638,24 @@ async fn switch_profiles() {
         log_level: LogLevel::Info,
         probe_url: "http://127.0.0.1:1/".into(),
     };
-    let profile = |name: &str, server: &str, strategy: &str| {
+    let profile = |name: &str, server: &str| {
         json!({
             "remarks":name,
-            "outbounds":[{"protocol":"http","targetStrategy":strategy,"settings":{
+            "outbounds":[{"protocol":"http","targetStrategy":"AsIs","settings":{
                 "servers":[{"address":"127.0.0.1","port":port}]
             }}],
             "dns":{"servers":[server]}
         })
     };
+    let literal = "https://192.0.2.53/dns-query?token=private";
     let profiles = json!([
-        profile("First", "https://one.test/dns-query?token=private", "AsIs"),
-        profile(
-            "Recursive",
-            "https://one.test/dns-query?token=private",
-            "AsIs"
-        ),
-        profile("Second", "https://two.test:8443/other?token=second", "AsIs"),
-        profile(
-            "IP",
-            "https://192.0.2.53/dns-query?token=private",
-            "ForceIP"
-        ),
-        profile(
-            "Fallback",
-            "https://192.0.2.53/dns-query?token=private",
-            "AsIs"
-        )
+        profile("First", literal),
+        profile("Forced", literal),
+        profile("Second", "https://two.test:8443/other?token=second"),
     ]);
-    // Older builds saved combinations that new imports reject.
+    // Older builds accepted ForceIP when every DoH URL used a literal address.
     let mut saved = tp_subs::parse(profiles.to_string()).unwrap().nodes;
     saved[1].outbound["targetStrategy"] = json!("ForceIP");
-    saved[4].outbound["targetStrategy"] = json!("UseIP");
     crate::storage::write_json(&config.imported_nodes_path(), &saved).unwrap();
     let socks = crate::session::tests::socks_listen();
     tp_settings::save(
@@ -760,21 +734,19 @@ async fn switch_profiles() {
     .await;
     assert_eq!(first.stage, Stage::Connected);
     assert_eq!(first.node_id.as_ref(), Some(&ids[0]));
-    let (old, old_addr) = check_resolver("one.test:443", "before").await;
+    let (old, old_addr) = check_resolver("192.0.2.53:443", "before").await;
 
     // A rejected switch must leave the working resolver and selection intact.
     let switch = |i: usize| Request::SwitchNode {
         node_id: ids[i].clone(),
         mode,
     };
-    for index in [1, 4] {
-        let error = client.request(switch(index)).await.unwrap_err();
-        assert!(error.message.contains("targetStrategy"));
-    }
+    let error = client.request(switch(1)).await.unwrap_err();
+    assert!(error.message.contains("targetStrategy"));
     let saved = tp_settings::load(&config.settings_path()).unwrap();
     assert_eq!(saved.selected_node.as_ref(), Some(&ids[0]));
     assert_eq!(
-        check_resolver("one.test:443", "preserved").await.1,
+        check_resolver("192.0.2.53:443", "preserved").await.1,
         old_addr
     );
 
@@ -786,29 +758,9 @@ async fn switch_profiles() {
     if addr != old_addr {
         assert!(TcpStream::connect(old_addr).await.is_err());
     }
-    // AsIs delegates domain resolution to the portal. ForceIP resolves via
-    // profile DNS before sending an IP through the same HTTP CONNECT portal.
+    // AsIs passes the destination hostname through to the portal.
     assert_eq!(&socks_request(&socks, "service.test").await.unwrap(), b"ok");
     assert_eq!(calls.try_recv().unwrap(), "CONNECT service.test:443");
-    assert_eq!(complete(switch(3)).await.stage, Stage::Connected);
-    assert!(!socket.exists());
-    let (socket, addr) = sockets();
-    assert_eq!(&socks_request(&socks, "service.test").await.unwrap(), b"ok");
-    assert_eq!(calls.try_recv().unwrap(), "192.0.2.53:443 service.test");
-    let mut event = calls.try_recv().unwrap();
-    if event == "192.0.2.53:443 service.test" {
-        event = calls.try_recv().unwrap();
-    }
-    assert_eq!(event, "CONNECT 192.0.2.7:443");
-    // Neither SERVFAIL nor an unrelated address should produce a CONNECT.
-    for name in ["unrelated.test", "fail.test"] {
-        assert!(socks_request(&socks, name).await.is_err());
-        let expected = format!("192.0.2.53:443 {name}");
-        assert_eq!(calls.try_recv().unwrap(), expected);
-        while let Ok(event) = calls.try_recv() {
-            assert_eq!(event, expected);
-        }
-    }
     assert_eq!(
         complete(Request::Disconnect).await.stage,
         Stage::Disconnected

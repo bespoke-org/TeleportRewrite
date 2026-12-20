@@ -513,28 +513,15 @@ impl ParsedNode {
             return Ok(());
         };
         policy.validate_endpoints()?;
-        let needs_hostname = policy.needs_hostname();
         for member in proxy_members(&self.outbound)? {
             // Profile DNS needs a pinnable proxy endpoint in both modes.
             member_endpoint(member).map_err(bad_request)?;
             let strategy = text_field(member, "targetStrategy").map_err(bad_request)?;
-            if strategy.is_empty() || strategy.eq_ignore_ascii_case("AsIs") {
-                continue;
-            }
-            // Resolving a resolver through itself would prevent bootstrap.
-            if needs_hostname {
+            // Resolving targets locally can recurse on the DoH host or skip
+            // profile DNS when Xray reuses a SOCKS UDP association.
+            if !strategy.is_empty() && !strategy.eq_ignore_ascii_case("AsIs") {
                 return Err(bad_request(
-                    "DoH hostnames require targetStrategy AsIs on every proxy",
-                ));
-            }
-            // Xray's UseIP variants send the original hostname to the portal
-            // when DNS fails. Only ForceIP variants stop on lookup failure.
-            if !matches!(
-                strategy.to_ascii_lowercase().as_str(),
-                "forceip" | "forceipv4" | "forceipv6" | "forceipv4v6" | "forceipv6v4"
-            ) {
-                return Err(bad_request(
-                    "Profile DNS requires targetStrategy AsIs or a ForceIP strategy on every proxy",
+                    "Profile DNS requires targetStrategy AsIs on every proxy",
                 ));
             }
         }
@@ -945,19 +932,20 @@ mod tests {
 
     #[test]
     fn incompatible_dns_is_rejected_before_saving_or_skipped_in_a_mixed_array() {
-        let valid = json!({"remarks":"valid", "dns":{"servers":["https://192.0.2.53/dns-query"]},
-            "outbounds":[{"protocol":"trojan","targetStrategy":"ForceIP",
+        let valid = json!({"remarks":"valid",
+            "dns":{"servers":["https://192.0.2.53/dns-query"],"queryStrategy":"UseIP"},
+            "outbounds":[{"protocol":"trojan","targetStrategy":"AsIs",
                 "settings":{"servers":[{"address":"portal.test","port":443}]}}]});
-        let mut recursive = valid.clone();
-        recursive["dns"]["servers"][0] = json!("https://one.test/dns-query");
+        let mut forced = valid.clone();
+        forced["outbounds"][0]["targetStrategy"] = json!("ForceIP");
         let mut fallback = valid.clone();
         fallback["outbounds"][0]["targetStrategy"] = json!("UseIP");
-        for invalid in [&recursive, &fallback] {
+        for invalid in [&forced, &fallback] {
             let error = crate::parse(invalid.to_string()).unwrap_err();
             assert!(error.message.contains("targetStrategy"));
             assert!(crate::parse(json!([invalid]).to_string()).is_err());
         }
-        let mixed = crate::parse(json!([recursive, valid, fallback]).to_string()).unwrap();
+        let mixed = crate::parse(json!([forced, valid, fallback]).to_string()).unwrap();
         assert_eq!(mixed.nodes.len(), 1);
         assert!(mixed.warning.unwrap().contains("[1, 3]"));
     }
@@ -982,7 +970,7 @@ mod tests {
     }
 
     #[test]
-    fn hostname_doh_requires_remote_resolution_on_every_member() {
+    fn profile_dns_requires_asis_on_every_member() {
         let proxy = json!({"protocol":"trojan","settings":{"servers":[{"address":"portal.test","port":443}]}});
         let mut node = crate::parse(
             json!({"outbounds":[proxy], "dns":{"servers":[
@@ -1010,22 +998,10 @@ mod tests {
         node.dns = Some(
             serde_json::from_value(json!({"servers":["https://[2001:db8::1]/dns-query"]})).unwrap(),
         );
-        for strategy in ["UseIP", "useipv4", "UseIPv6", "UseIPv4v6", "UseIPv6v4"] {
+        for strategy in ["UseIP", "UseIPv6", "ForceIP", "forceipv4", "ForceIPv6v4"] {
             node.outbound["outbounds"][1]["targetStrategy"] = json!(strategy);
             assert!(node.validate_dns().is_err());
         }
-        for strategy in [
-            "AsIs",
-            "ForceIP",
-            "ForceIPv4",
-            "ForceIPv6",
-            "ForceIPv4v6",
-            "ForceIPv6v4",
-        ] {
-            node.outbound["outbounds"][1]["targetStrategy"] = json!(strategy);
-            assert!(node.validate_dns().is_ok());
-        }
-        node.outbound["outbounds"][1]["targetStrategy"] = json!("UseIP");
         node.dns = None;
         assert!(node.validate_dns().is_ok());
     }

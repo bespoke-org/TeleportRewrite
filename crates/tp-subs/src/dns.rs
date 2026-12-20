@@ -37,10 +37,6 @@ impl DnsPolicy {
     pub(crate) fn url_bytes(&self) -> usize {
         self.servers.iter().map(|url| url.as_str().len()).sum()
     }
-
-    pub(crate) fn needs_hostname(&self) -> bool {
-        self.servers.iter().any(|url| url.domain().is_some())
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
