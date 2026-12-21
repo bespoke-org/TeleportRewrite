@@ -161,6 +161,8 @@ fn table_handles_unicode_and_keeps_source_urls_out_of_text() {
     // An older daemon can still send the obsolete error field.
     let sub: SubscriptionView = serde_json::from_value(serde_json::json!({
         "id": "remote", "url": "https://user:secret@example.invalid/feed?token=secret",
+        "support_url": "https://help.invalid/secret",
+        "profile_web_page_url": "https://account.invalid/?token=secret",
         "node_count": 1, "last_error": {"code": "io", "message": "stale failure"}
     }))
     .unwrap();
@@ -171,6 +173,12 @@ fn table_handles_unicode_and_keeps_source_urls_out_of_text() {
     assert!(safe.get("last_error").is_none() && full.get("last_error").is_none());
     assert!(safe.get("url").is_none() && !safe.to_string().contains("secret"));
     assert_eq!(full["url"], sub.url);
+    assert_eq!(full["support_url"], "https://help.invalid/secret");
+    assert_eq!(
+        full["profile_web_page_url"],
+        "https://account.invalid/?token=secret"
+    );
+    assert!(!output::subscription_details(&sub, 0).contains("secret"));
     let list = output::subscription_list(subscriptions, false, 0, 80);
     assert!(list.contains("example.invalid") && !list.contains("secret"));
     assert!(!list.contains("stale failure"));

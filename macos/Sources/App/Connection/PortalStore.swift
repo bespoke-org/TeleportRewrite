@@ -151,4 +151,10 @@ extension PortalSubscription {
 
 extension DestinationList {
     var standalone: [Destination] { nodes.filter { $0.source?.id == nil } }
+
+    // Restored records can share an ID. Never offer another account’s links.
+    func uniqueSubscription(id: String) -> PortalSubscription? {
+        let matches = subscriptions.filter { $0.id == id }
+        return matches.count == 1 ? matches.first : nil
+    }
 }

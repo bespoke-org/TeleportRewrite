@@ -103,6 +103,19 @@ struct DestinationGroupsTests {
         #expect(manual.displayName(restored.names) == "Original")
     }
 
+    @Test func subscriptionDetailsRequireAnUnambiguousID() {
+        let first = PortalSubscription(
+            id: "shared", host: "example.invalid", nodeCount: 1, updated: nil,
+            announcement: nil, usage: nil, accountURL: URL(string: "https://example.invalid/a"))
+        var list = DestinationList(nodes: [], subscriptions: [first])
+        #expect(list.uniqueSubscription(id: "shared") == first)
+        #expect(list.uniqueSubscription(id: "missing") == nil)
+        var second = first
+        second.accountURL = URL(string: "https://example.invalid/b")
+        list.subscriptions.append(second)
+        #expect(list.uniqueSubscription(id: "shared") == nil)
+    }
+
     @Test func providerTitlesFollowRefreshUntilOverridden() throws {
         let suite = "PortalNamesTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))

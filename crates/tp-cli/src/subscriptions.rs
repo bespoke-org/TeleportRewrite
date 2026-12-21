@@ -215,10 +215,12 @@ pub(super) fn json(
 ) -> Result<serde_json::Value, ErrorBody> {
     let mut value = serde_json::to_value(sub).map_err(|e| internal(e.to_string()))?;
     if !include_urls {
-        value
+        let fields = value
             .as_object_mut()
-            .ok_or_else(|| internal("Expected subscription fields"))?
-            .remove("url");
+            .ok_or_else(|| internal("Expected subscription fields"))?;
+        for key in ["url", "support_url", "profile_web_page_url"] {
+            fields.remove(key);
+        }
     }
     value["name"] = output::subscription_name(sub).into();
     Ok(value)
