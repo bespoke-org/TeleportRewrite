@@ -18,16 +18,6 @@ On Linux, run `cargo test --workspace --locked` for the Rust workspace. `just te
 
 For manual testing, use [standalone mode](../docs/ipc.md#standalone-mode) with temporary state, a private socket and synthetic portals. Set `TP_SOCKET` before using `just cli`. The app still uses your macOS preferences, so use a separate test account for UI work. A standalone daemon does not isolate system routes or DNS. Leave Connect off unless you intend to change the machine’s network.
 
-### Verify a mixed subscription
-
-The [mixed feed tests](../crates/tp-daemon/tests/mixed_feed/mod.rs) generate 31 single portals and six groups. `just test` checks the catalog, refresh and restart. `just test-xray` validates proxy and TUN configurations, probes all 37 portals and switches between five transports over loopback. The test server redirects requests to a local origin. These checks do not install routes or exercise macOS DNS.
-
-For live verification on a separately authorized test Mac, use a synthetic subscription with controlled upstreams, resolvers and distinct egress addresses. Record the commit, macOS build and Xray version. Keep configuration, proxy and live VPN results separate.
-
-1. Record the direct HTTP and DNS results before connecting. Import the feed, select a group, refresh with the entries reordered and restart the daemon. Confirm the selection and group membership survive.
-2. Connect in VPN mode. For each transport, switch portals and verify a fresh request from an app without proxy settings reaches the expected upstream. Check both the destination and physical interface. Test group failover by taking the preferred member offline and bringing it back.
-3. Compare fresh A, AAAA and TXT lookups with and without profile DoH. Drop resolver replies and check for fallback to the physical resolver. Follow the [live verification checklist](../docs/macos.md#live-verification-checklist) for recovery and teardown. Confirm the original routes and DNS return on disconnect.
-
 ## Inspect Rust coverage locally
 
 Install the optional tools once, then run `just coverage` whenever you want to find untested code.
