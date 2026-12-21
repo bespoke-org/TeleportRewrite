@@ -285,12 +285,12 @@ fn rollback(snap: Snapshot, dir: &Path) -> Result<(), ErrorBody> {
 fn rollback_with(
     mut snap: Snapshot,
     dir: &Path,
-    restore_dns: impl FnOnce(&DnsBackup) -> Result<(), ErrorBody>,
+    restore_dns: impl FnOnce(&DnsBackup, &[String]) -> Result<(), ErrorBody>,
     mut restore_route: impl FnMut(&InstalledRoute) -> Result<(), ErrorBody>,
 ) -> Result<(), ErrorBody> {
     let mut failure = None;
     if let Some(backup) = &snap.dns {
-        match restore_dns(backup) {
+        match restore_dns(backup, &snap.dns_servers) {
             Ok(()) => snap.dns = None,
             Err(error) => failure = Some(error),
         }

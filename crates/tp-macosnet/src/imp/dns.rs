@@ -51,7 +51,7 @@ const TUN_NETWORK_PREFIX: &str = "198.18.0.0/15";
 /// Discard leftover tunnel resolvers from earlier sessions. An empty server list restores DHCP.
 pub(crate) fn backup(interface: &str) -> Result<DnsBackup, ErrorBody> {
     let service = service_for_interface(interface)?;
-    let servers = get_dns(&service)?;
+    let servers = usable_servers(read_service(&service)?);
     Ok(DnsBackup { service, servers })
 }
 
@@ -83,12 +83,27 @@ pub(crate) fn set(service: &str, servers: &[String]) -> Result<(), ErrorBody> {
     apply_servers(service, servers)
 }
 
-/// Restore DNS for the backed-up network service.
-///
-/// Filter the sentinel again because old snapshots may contain 198.18.0.2. Clear DNS for DHCP if filtering
-/// removes the entire list.
-pub(crate) fn restore(backup: &DnsBackup) -> Result<(), ErrorBody> {
-    apply_servers(&backup.service, &usable_servers(backup.servers.clone()))
+/// Compare the complete service setting before touching it. Filtering the live
+/// list like a backup could hide a second resolver added during the session.
+pub(crate) fn restore(backup: &DnsBackup, installed: &[String]) -> Result<(), ErrorBody> {
+    let current = read_service(&backup.service)?;
+    if owns_override(&current, installed) {
+        apply_servers(&backup.service, &usable_servers(backup.servers.clone()))?;
+    }
+    Ok(())
+}
+
+fn owns_override(current: &[String], installed: &[String]) -> bool {
+    // Pre-override snapshots may lack the installed list. Only the old
+    // tunnel sentinel is recognizable without guessing at user settings.
+    if installed.is_empty() {
+        return current == ["198.18.0.2"];
+    }
+    current.len() == installed.len()
+        && current
+            .iter()
+            .zip(installed)
+            .all(|(a, b)| a.parse::<IpAddr>().is_ok_and(|ip| b.parse() == Ok(ip)))
 }
 
 fn usable_servers(mut servers: Vec<String>) -> Vec<String> {
@@ -125,11 +140,9 @@ fn service_for_interface(interface: &str) -> Result<String, ErrorBody> {
     })
 }
 
-/// Read the service's DNS addresses, excluding stale tunnel resolvers.
-fn get_dns(service: &str) -> Result<Vec<String>, ErrorBody> {
+fn read_service(service: &str) -> Result<Vec<String>, ErrorBody> {
     validate_service_name(service)?;
-    let out = run(NETWORKSETUP, &args(&["-getdnsservers", service]))?;
-    Ok(parse_dns_list(&out))
+    parse_dns_list(&run(NETWORKSETUP, &args(&["-getdnsservers", service]))?)
 }
 
 /// Write parsed addresses to the service. Use Empty for DHCP and flush caches on success.
@@ -207,21 +220,29 @@ fn parse_service_for_interface(output: &str, interface: &str) -> Option<String> 
     None
 }
 
-/// Parse -getdnsservers output.
-///
-/// When DNS is unset, networksetup prints "There aren't any DNS Servers set on Wi-Fi." Otherwise each IP is
-/// on its own line. Discard other text.
-fn parse_dns_list(output: &str) -> Vec<String> {
-    if output.contains("aren't any") {
-        return Vec::new();
+// A failed read must never masquerade as DHCP or a partial match.
+fn parse_dns_list(output: &str) -> Result<Vec<String>, ErrorBody> {
+    let output = output.trim();
+    if !output.contains('\n') && output.starts_with("There aren't any DNS Servers set on ") {
+        return Ok(Vec::new());
     }
-    let servers = output
+    let servers: Vec<_> = output
         .lines()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    usable_servers(servers)
+    if servers.is_empty()
+        || servers
+            .iter()
+            .any(|s| s.parse::<IpAddr>().is_err() && !is_usable_resolver(s))
+    {
+        return Err(ErrorBody::new(
+            ErrorCode::Io,
+            "Could not read the current DNS settings",
+        ));
+    }
+    Ok(servers)
 }
 
 fn is_sentinel_ip(ip: IpAddr) -> bool {
@@ -320,23 +341,37 @@ An asterisk (*) denotes that a network service is disabled.
     // -----------------------------------------------------------------------
 
     #[test]
-    fn parses_dns_list_and_empty_case() {
-        assert_eq!(
-            parse_dns_list("1.1.1.1\n8.8.8.8\n"),
-            vec!["1.1.1.1", "8.8.8.8"]
-        );
-        assert!(parse_dns_list("There aren't any DNS Servers set on Wi-Fi.").is_empty());
-        assert!(parse_dns_list("There aren't any DNS Servers set on USB LAN.").is_empty());
-        // Keep only IPs when informational text or blank lines appear.
-        assert_eq!(parse_dns_list("1.1.1.1\nsome note\n\n"), vec!["1.1.1.1"]);
+    fn rollback_requires_the_entire_override_even_after_restart() {
+        let expected = ["1.1.1.1".into()];
+        let owns = |output: &str| owns_override(&parse_dns_list(output).unwrap(), &expected);
+        assert!(owns("1.1.1.1\n"));
+        for current in [
+            "There aren't any DNS Servers set on Wi-Fi.",
+            "192.0.2.1",
+            "1.1.1.1\n192.0.2.1",
+            "1.1.1.1\nfe80::1%en0",
+            "198.18.0.2\n1.1.1.1",
+        ] {
+            assert!(!owns(current));
+        }
+        assert!(owns_override(
+            &["2606:4700:4700:0:0:0:0:1111".into()],
+            &["2606:4700:4700::1111".into()]
+        ));
+        assert!(owns_override(&["198.18.0.2".into()], &[]));
+        assert!(!owns_override(&["192.0.2.1".into()], &[]));
     }
 
     #[test]
-    fn parses_v6_dns() {
-        assert_eq!(
-            parse_dns_list("2606:4700:4700::1111\n1.1.1.1\n"),
-            vec!["2606:4700:4700::1111", "1.1.1.1"]
+    fn unreadable_settings_are_never_treated_as_dhcp_or_a_partial_match() {
+        assert!(
+            parse_dns_list("There aren't any DNS Servers set on USB LAN.")
+                .unwrap()
+                .is_empty()
         );
+        for output in ["", "1.1.1.1\nunexpected", "unknown service"] {
+            assert!(parse_dns_list(output).is_err());
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -376,15 +411,15 @@ An asterisk (*) denotes that a network service is disabled.
     /// Discard leftover sentinels from backups. Keep user resolvers or record an empty list for DHCP.
     #[test]
     fn backup_drops_only_the_sentinel_from_a_mixed_list() {
-        let now = parse_dns_list("198.18.0.2\n1.1.1.1\n");
+        let now = usable_servers(parse_dns_list("198.18.0.2\n1.1.1.1\n").unwrap());
         assert_eq!(now, ["1.1.1.1"]);
-        assert!(parse_dns_list("198.18.0.2\n").is_empty());
+        assert!(usable_servers(parse_dns_list("198.18.0.2\n").unwrap()).is_empty());
         assert!(usable_servers(vec!["198.18.0.2".into()]).is_empty());
     }
 
     #[test]
     fn restores_scoped_ipv6_and_filters_legacy_tunnel_addresses() {
-        let saved = parse_dns_list("fe80::1%en0\n1.1.1.1\nfe80::2%4\n");
+        let saved = parse_dns_list("fe80::1%en0\n1.1.1.1\nfe80::2%4\n").unwrap();
         assert_eq!(saved, ["fe80::1%en0", "1.1.1.1", "fe80::2%4"]);
         assert_eq!(usable_servers(saved.clone()), saved);
         let mut mixed = saved.clone();

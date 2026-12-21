@@ -309,7 +309,10 @@ mod tests {
         let result = rollback_with(
             snap,
             &dir,
-            |_| Err(dns_error.clone()),
+            |_, installed| {
+                assert_eq!(installed, ["1.1.1.1"]);
+                Err(dns_error.clone())
+            },
             |route| {
                 attempted.push(route.destination);
                 if route == &routes[1] {
@@ -328,7 +331,10 @@ mod tests {
         rollback_with(
             remaining,
             &dir,
-            |_| Ok(()),
+            |_, installed| {
+                assert_eq!(installed, ["1.1.1.1"]);
+                Ok(())
+            },
             |_| Err(tp_contract::error::internal("still busy")),
         )
         .unwrap_err();
@@ -337,7 +343,7 @@ mod tests {
         rollback_with(
             remaining,
             &dir,
-            |_| panic!("DNS already restored"),
+            |_, _| panic!("DNS already restored"),
             |_| Ok(()),
         )
         .unwrap();
