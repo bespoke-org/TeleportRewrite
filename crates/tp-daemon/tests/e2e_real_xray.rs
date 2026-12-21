@@ -21,6 +21,8 @@ use tp_contract::protocol::{Event, PortalTarget, Request, Response};
 use tp_daemon::{Daemon, DaemonConfig};
 use tp_xray::DatapathSpec;
 
+mod mixed_feed;
+
 /// Return 64 KiB to span multiple Xray copies and verify the full count.
 const PAYLOAD_LEN: usize = 64 * 1024;
 
@@ -499,6 +501,11 @@ impl ControlHarness {
     /// Signal shutdown, await serve within its deadline, and remove the temporary directory. Failed
     /// assertions leave artifacts for diagnosis.
     async fn shutdown(self) {
+        let dir = self.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn stop(self) -> PathBuf {
         drop(self.client);
         self.shutdown_tx.send(()).expect("send shutdown signal");
         tokio::time::timeout(STOP_DEADLINE, self.serve)
@@ -506,7 +513,7 @@ impl ControlHarness {
             .expect("daemon must return after shutdown")
             .expect("join serve task")
             .expect("serve must exit normally");
-        let _ = std::fs::remove_dir_all(self.dir);
+        self.dir
     }
 }
 
