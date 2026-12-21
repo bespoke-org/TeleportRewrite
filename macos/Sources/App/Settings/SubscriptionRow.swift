@@ -35,19 +35,30 @@ struct SubscriptionDetails: View {
             }
         }
         if hasLinks {
-            HStack(spacing: 16) {
-                if let url = source.supportURL {
-                    Button("Support", systemImage: "arrow.up.right") { openURL(url) }
-                }
-                if let url = source.accountURL {
-                    Button("Account", systemImage: "arrow.up.right") { openURL(url) }
-                }
+            HStack(spacing: 14) {
+                if let url = source.supportURL { providerLink("Support", url: url) }
+                if let url = source.accountURL { providerLink("Account", url: url) }
             }
             .buttonStyle(.link)
             .disabled(store.busy)
         }
         if canRefresh || source.updated != nil {
             footer(canRefresh: canRefresh)
+        }
+    }
+
+    private func providerLink(_ title: LocalizedStringKey, url: URL) -> some View {
+        Button {
+            openURL(url)
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "arrow.up.right")
+                    .font(.caption2.weight(.medium))
+                    .accessibilityHidden(true)
+                Text(title).font(.callout)
+            }
+            .frame(minHeight: 20)
+            .contentShape(Rectangle())
         }
     }
 
