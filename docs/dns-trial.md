@@ -2,7 +2,7 @@
 
 **Decision for [#92](https://github.com/bespoke-org/TeleportRewrite/issues/92)**
 
-Keep the service override and its recovery record in ordinary builds. The prototype can register a supplemental resolver without writing Wi-Fi preferences. We have no live evidence yet that macOS will use it exclusively, especially on timeout. A public lookup reaching a physical DNS server would rule out this approach.
+Keep the service override and its recovery record in ordinary builds. The prototype requests a supplemental resolver without writing Wi-Fi preferences. We have no live evidence yet that macOS will use it exclusively, especially on timeout. A public lookup reaching a physical DNS server would rule out this approach.
 
 ## What changes in the trial
 
@@ -16,13 +16,13 @@ The trial daemon watches the helper connection even with protection off. Helper 
 
 ## Isolated evidence
 
-On macOS 27.3 (26C62, arm64) with Xray 26.11.9, the prototype at `2d20637` built and passed signature verification. Tests constructed the native dictionaries for both IPv4 destinations and the IPv6 destination, verified distinct keys and rejected invalid input. The following test uses a simulated helper, socket pairs in place of utun and synthetic network changes.
+On macOS 27.3 (26C62, arm64) with Xray 26.11.9, the prototype at `f4e29c8` built and passed signature verification. Tests constructed the native dictionaries for both IPv4 destinations and the IPv6 destination, verified distinct keys and rejected invalid input. The following suite uses a simulated helper, socket pairs in place of utun and synthetic network changes.
 
 ```sh
-TP_DNS_TRIAL=1 cargo test --locked -p tp-daemon --lib session::tests
+TP_DNS_TRIAL=1 cargo test --locked -p tp-helperd -p tp-macosnet -p tp-daemon --lib
 ```
 
-All 35 session tests passed, including unprotected helper loss, interrupted commit, guest sign-in, IPv6 recovery and protected switching. No DNS key was published. Loopback Xray tests exercise forwarding downstream of macOS resolver selection.
+The trial passed 155 library tests, including 35 session tests covering unprotected helper loss, interrupted commit, guest sign-in, IPv6 recovery and protected switching. No DNS key was published. Loopback Xray tests exercise forwarding downstream of macOS resolver selection.
 
 ## Pending live checks
 
