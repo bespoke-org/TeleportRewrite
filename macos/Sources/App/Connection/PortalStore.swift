@@ -87,7 +87,13 @@ final class PortalStore {
                 }
             case .subscriptionAdded(let id):
                 rename(PortalSubscription.nameKey(id), to: name)
-            case .subscriptionRefreshed, .routingUpdated: break
+            case .subscriptionRefreshed(let hasWarning):
+                // Other clients can change routing between loads. Keep provider diagnostics private.
+                if hasWarning {
+                    notice =
+                        "Subscription refreshed with a warning. Check for skipped portals or disabled TCP routing before reconnecting."
+                }
+            case .routingUpdated: break
             case .nodeDeleted(let id): rename(Destination.nameKey(id), to: "")
             case .subscriptionDeleted(let id): rename(PortalSubscription.nameKey(id), to: "")
             }

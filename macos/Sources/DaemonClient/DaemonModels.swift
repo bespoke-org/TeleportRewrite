@@ -268,7 +268,7 @@ package struct PortalTarget: Encodable, Sendable {
 package enum PortalResult: Equatable, Sendable {
     case nodesImported([String])
     case subscriptionAdded(String)
-    case subscriptionRefreshed
+    case subscriptionRefreshed(hasWarning: Bool)
     case routingUpdated
     case nodeDeleted(String)
     case subscriptionDeleted(String)

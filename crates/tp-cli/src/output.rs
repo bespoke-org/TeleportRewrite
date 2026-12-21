@@ -329,6 +329,13 @@ pub(super) fn subscription_details(sub: &SubscriptionView, now: u64) -> String {
             routing.portals
         )
         .unwrap();
+        if let (Some(revision), Some(_)) = (sub.fetched_at_ms, &routing.direct) {
+            writeln!(
+                text,
+                "  Revision   {revision} (use --revision {revision} to enable)"
+            )
+            .unwrap();
+        }
         if routing.direct.is_none() {
             writeln!(
                 text,

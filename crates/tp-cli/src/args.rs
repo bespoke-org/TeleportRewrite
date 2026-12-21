@@ -268,6 +268,9 @@ pub enum SubscriptionCommand {
         target: SubscriptionTarget,
         #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(["on","off"]))]
         tcp: String,
+        /// Revision from 'tp subscription show' (fetched_at_ms in JSON). Required to enable.
+        #[arg(long, required_if_eq("tcp", "on"))]
+        revision: Option<u64>,
     },
     /// Delete one remote subscription and its cached portals.
     Delete(SubscriptionTarget),

@@ -106,7 +106,7 @@ Use `delete_node` with `node_id` for manual imports and `delete_subscription` wi
 
 ### Provider TCP routing
 
-IPC v12 adds `subscription_tcp_routing`. A detailed `list_subscriptions` response can include `tcp_routing` with the saved `enabled` flag, the number of eligible `portals` and the union of possible `direct` matches. An empty array means no direct rules. A null list means the preview exceeded 16 KiB for one subscription or the aggregate frame limit. In that case offer only disabling. Summary requests omit this field.
+IPC v12 adds `subscription_tcp_routing`. A detailed `list_subscriptions` response can include `tcp_routing` with the saved `enabled` flag, the number of eligible `portals` and the union of possible `direct` matches. An empty array means no direct rules. A null list means the preview exceeded 16 KiB for one subscription or the aggregate frame limit. In that case offer only disabling. If the combined response still exceeds the limit, the daemon omits inactive routing controls, announcements, provider links and usage to keep enabled policies visible. Summary requests omit routing details.
 
 Send the subscription’s current `fetched_at_ms` when enabling. A stale revision returns `conflict`. Disabling accepts zero. A successful response is `ok`. Changes apply when starting a session. Refresh resets approval when the portal IDs, ordered TCP policies or sniffing settings change. A portal shared by several sources cannot connect while one of them has enabled rules for it.
 

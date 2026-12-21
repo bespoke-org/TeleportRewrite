@@ -161,10 +161,12 @@ struct IncomingFrame: Decodable {
         case nodesImported([String])
         case subscriptionAdded(String)
         case shareLink(String)
-        case ok, accepted
+        case ok(hasWarning: Bool)
+        case accepted
 
         private enum CodingKeys: String, CodingKey {
-            case result, sample, link, results, topics, nodes, subscriptions, capabilities, ids, id
+            case result, warning, sample, link, results, topics, nodes, subscriptions, capabilities,
+                ids, id
             case protocolVersion = "protocol_version"
             case selectedNode = "selected_node"
         }
@@ -196,7 +198,9 @@ struct IncomingFrame: Decodable {
                 self = .subscriptionAdded(try values.decode(String.self, forKey: .id))
             case "share_link":
                 self = .shareLink(try values.decode(String.self, forKey: .link))
-            case "ok": self = .ok
+            case "ok":
+                self = .ok(
+                    hasWarning: try values.decodeIfPresent(String.self, forKey: .warning) != nil)
             case "accepted": self = .accepted
             default:
                 throw DaemonProtocolError.unexpectedFrame

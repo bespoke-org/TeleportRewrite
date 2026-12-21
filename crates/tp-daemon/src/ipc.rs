@@ -281,18 +281,7 @@ async fn dispatch(
                 .iter()
                 .map(|record| subs::view(record, summary))
                 .collect();
-            // The aggregate frame may be full even when each individual preview fits.
-            // Omit whole previews instead of presenting a partial set of bypasses.
-            if subscriptions.iter().any(|s| s.tcp_routing.is_some())
-                && serde_json::to_vec(&subscriptions)
-                    .is_ok_and(|bytes| bytes.len() + 128 > tp_contract::MAX_FRAME_BYTES as usize)
-            {
-                for sub in &mut subscriptions {
-                    if let Some(view) = &mut sub.tcp_routing {
-                        view.direct = None;
-                    }
-                }
-            }
+            fit_routing_previews(&mut subscriptions);
             Response::Subscriptions { subscriptions }
         }
         Request::DeleteNode { node_id } => {
@@ -333,11 +322,62 @@ async fn dispatch(
     })
 }
 
+fn fit_routing_previews(items: &mut [tp_contract::model::SubscriptionView]) {
+    // Reserve room for the response envelope and the largest request ID.
+    let oversized = |rows: &[_]| {
+        serde_json::to_vec(rows)
+            .is_ok_and(|bytes| bytes.len() + 128 > tp_contract::MAX_FRAME_BYTES as usize)
+    };
+    if !items.iter().any(|s| s.tcp_routing.is_some()) || !oversized(items) {
+        return;
+    }
+    // Never present a partial set of possible bypasses.
+    for view in items.iter_mut().filter_map(|s| s.tcp_routing.as_mut()) {
+        if view
+            .direct
+            .as_ref()
+            .is_some_and(|targets| !targets.is_empty())
+        {
+            view.direct = None;
+        }
+    }
+    if oversized(items) {
+        // Prefer visible controls for disabling active policies over optional details.
+        for item in items {
+            item.tcp_routing = item.tcp_routing.take().filter(|v| v.enabled);
+            item.announcement = None;
+            item.support_url = None;
+            item.profile_web_page_url = None;
+            item.usage = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::helper::tests::{accept_status, daemon_config};
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn large_catalog_keeps_enabled_routing_visible_and_revocable() {
+        let mut row = subs::view(&subs::SubscriptionRecord::default(), false);
+        row.tcp_routing = Some(tp_contract::model::TcpRoutingView {
+            enabled: true,
+            portals: 1,
+            direct: Some(vec!["full:one.test".into()]),
+        });
+        row.announcement = Some("a".repeat(tp_contract::MAX_FRAME_BYTES as usize - 128));
+        let mut items = vec![row];
+        fit_routing_previews(&mut items);
+        let routing = items[0].tcp_routing.as_ref().unwrap();
+        assert!(routing.enabled);
+        assert!(routing.direct.is_none());
+        assert!(
+            serde_json::to_vec(&items).unwrap().len() + 128
+                <= tp_contract::MAX_FRAME_BYTES as usize
+        );
+    }
 
     #[tokio::test]
     async fn diagnostics_check_the_executable_and_only_request_helper_status() {

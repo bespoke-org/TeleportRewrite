@@ -10,6 +10,7 @@ fn rejects_ambiguous_targets_and_invalid_limits() {
         "tp portal test Berlin --id a",
         "tp settings set --portal Berlin --selected-node a",
         "tp subscription delete Personal --id sub-1",
+        "tp subscription routing Personal --tcp on",
         "tp portal list --limit 0",
     ] {
         assert!(

@@ -81,7 +81,7 @@ tp disconnect
 
 `portal add` saves standalone portals from links or configuration text. `subscription add` fetches a remote subscription from a single URL.
 
-For [provider TCP routing](docs/macos.md#provider-tcp-routing), review possible direct connections with `tp subscription show Personal`. Direct connections expose your IP address. Use `tp subscription routing Personal --tcp on` or `--tcp off` for the next connection. UDP is unchanged.
+For [provider TCP routing](docs/macos.md#provider-tcp-routing), review possible direct connections with `tp subscription show Personal`. Direct connections expose your IP address. Use the displayed revision in `tp subscription routing Personal --tcp on --revision <revision>`. Turn it off with `tp subscription routing Personal --tcp off`. Changes apply on the next connection. UDP is unchanged.
 
 If an import or refresh skips invalid Xray profiles, Teleport saves the usable ones and reports the skipped positions. Check `warning` in the JSON result when scripting these commands.
 

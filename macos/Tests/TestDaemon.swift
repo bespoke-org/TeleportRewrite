@@ -23,6 +23,7 @@ final class TestDaemon {
     var probeEventInterval: Duration = .zero
     var subscriptions: String?
     var supportsRefresh = false
+    var refreshWarning = false
     var supportsKillSwitch = false
 
     private var capabilities: String {
@@ -121,7 +122,9 @@ final class TestDaemon {
                                 #"{"status":"error","error":{"code":"io","message":"private"}}"#)
                         return
                     }
-                    payload = #"{"result":"ok"}"#
+                    payload =
+                        await self?.refreshWarning == true
+                        ? #"{"result":"ok","warning":"private"}"# : #"{"result":"ok"}"#
                 case "list_subscriptions":
                     payload =
                         #"{"result":"subscriptions","subscriptions":\#(await self?.subscriptions ?? "[]")}"#

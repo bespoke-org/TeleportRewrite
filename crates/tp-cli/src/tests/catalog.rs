@@ -420,36 +420,17 @@ async fn explicit_subscription_changes_need_no_catalog() {
 async fn routing_uses_the_reviewed_revision_and_can_turn_off_without_listing() {
     let fixture = TestDaemon::new("tcp-routing").await;
     for enabled in [true, false] {
-        let cli = fixture.cli(&[
-            "subscription",
-            "routing",
-            "--id",
-            "s1",
-            "--tcp",
-            if enabled { "on" } else { "off" },
-        ]);
+        let mut args = vec!["subscription", "routing", "--id", "s1", "--tcp"];
+        if enabled {
+            args.extend(["on", "--revision", "56"]);
+        } else {
+            args.push("off");
+        }
+        let cli = fixture.cli(&args);
         let daemon = async {
             let mut conn = fixture
-                .handshake(vec![
-                    Capability::SubscriptionTcpRouting,
-                    Capability::Subscriptions,
-                ])
+                .handshake(vec![Capability::SubscriptionTcpRouting])
                 .await;
-            if enabled {
-                let sub = serde_json::from_value(serde_json::json!({
-                    "id":"s1","url":"https://example.test","node_count":1,"fetched_at_ms":56,
-                    "tcp_routing":{"enabled":false,"portals":1,"direct":["full:example.test"]}
-                }))
-                .unwrap();
-                reply(
-                    &mut conn,
-                    Request::ListSubscriptions { summary: false },
-                    Response::Subscriptions {
-                        subscriptions: vec![sub],
-                    },
-                )
-                .await;
-            }
             reply(
                 &mut conn,
                 Request::SetSubscriptionTcpRouting {

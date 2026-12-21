@@ -147,7 +147,8 @@ package struct DaemonClient: Sendable {
             switch (change, reply) {
             case (.importNode, .nodesImported(let ids)): return PortalResult.nodesImported(ids)
             case (.addSubscription, .subscriptionAdded(let id)): return .subscriptionAdded(id)
-            case (.refreshSubscription, .ok): return .subscriptionRefreshed
+            case (.refreshSubscription, .ok(let hasWarning)):
+                return .subscriptionRefreshed(hasWarning: hasWarning)
             case (.setTcpRouting, .ok): return .routingUpdated
             case (.deleteNode(let id), .ok): return .nodeDeleted(id)
             case (.deleteSubscription(let id), .ok): return .subscriptionDeleted(id)
