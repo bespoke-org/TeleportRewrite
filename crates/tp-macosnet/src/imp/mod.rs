@@ -170,10 +170,13 @@ pub fn commit_routes(session: &SessionRef) -> Result<(), ErrorBody> {
             "The interrupted route commit needs teardown before retrying",
         ));
     }
-    let physical = snap
+    dns::validate_override(&snap.dns_servers)?;
+    let interface = snap
         .physical
         .as_ref()
-        .ok_or_else(|| not_found("missing physical uplink in snapshot"))?;
+        .ok_or_else(|| not_found("missing physical uplink in snapshot"))?
+        .interface
+        .clone();
     if snap
         .pending_routes
         .iter()
@@ -181,17 +184,17 @@ pub fn commit_routes(session: &SessionRef) -> Result<(), ErrorBody> {
     {
         route::check_ipv6_routes(&snap.interface)?;
     }
-    let backup = dns::backup(&physical.interface)?;
 
     install_routes(&mut snap, dir, route::existing_route, route::add)?;
 
+    // Capture edits made while route installation was in progress.
+    let backup = dns::backup(&interface)?;
     snap.dns = Some(backup.clone());
     snapshot::save(&snap, dir)?;
-    dns::set(&backup.service, &snap.dns_servers)?;
+    dns::apply_servers(&backup.service, &snap.dns_servers)?;
 
     snap.state = SessionState::Up;
-    snapshot::save(&snap, dir)?;
-    Ok(())
+    snapshot::save(&snap, dir)
 }
 
 /// Save the rollback record before the first add. A later add can fail, or the helper can exit.
@@ -285,12 +288,12 @@ fn rollback(snap: Snapshot, dir: &Path) -> Result<(), ErrorBody> {
 fn rollback_with(
     mut snap: Snapshot,
     dir: &Path,
-    restore_dns: impl FnOnce(&DnsBackup) -> Result<(), ErrorBody>,
+    restore_dns: impl FnOnce(&DnsBackup, &[String]) -> Result<(), ErrorBody>,
     mut restore_route: impl FnMut(&InstalledRoute) -> Result<(), ErrorBody>,
 ) -> Result<(), ErrorBody> {
     let mut failure = None;
     if let Some(backup) = &snap.dns {
-        match restore_dns(backup) {
+        match restore_dns(backup, &snap.dns_servers) {
             Ok(()) => snap.dns = None,
             Err(error) => failure = Some(error),
         }
