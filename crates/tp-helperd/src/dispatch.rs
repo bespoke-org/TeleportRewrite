@@ -172,18 +172,21 @@ fn dispatch_with(
             Ok(Outcome::reply(Response::Ok))
         }
         Request::CommitRoutes { session } => {
-            let claimed = state
-                .lock()?
-                .as_ref()
-                .filter(|s| s.session == session)
-                .ok_or_else(|| not_found("No matching active TUN session"))?
-                .claimed;
-            if !claimed {
-                return Err(conflict(
-                    "Claim the tunnel descriptor before committing routes",
-                ));
-            }
-            let registration = commit(&session)?;
+            let registered = {
+                let active = state.lock()?;
+                let current = active
+                    .as_ref()
+                    .filter(|s| s.session == session)
+                    .ok_or_else(|| not_found("No matching active TUN session"))?;
+                if !current.claimed {
+                    return Err(conflict(
+                        "Claim the tunnel descriptor before committing routes",
+                    ));
+                }
+                current.dns.is_some()
+            };
+            // A repeated commit keeps the existing temporary registration.
+            let registration = if registered { None } else { commit(&session)? };
             let mut active = state.lock()?;
             let current = active
                 .as_mut()
@@ -191,8 +194,7 @@ fn dispatch_with(
             if let Some(policy) = &current.policy {
                 network::guard::verify(policy)?;
             }
-            // A repeated commit must keep the original store session alive.
-            if registration.is_some() {
+            if !registered {
                 current.dns = registration;
             }
             tracing::info!(id = %session.id, "Committed default routes and DNS");
@@ -275,6 +277,20 @@ mod tests {
                 .code,
             ErrorCode::NotFound
         );
+        let stale_down = Request::TunDown {
+            session: SessionRef {
+                id: "previous".into(),
+                ..session.clone()
+            },
+        };
+        let error = dispatch_with(
+            &state,
+            stale_down,
+            |_| unreachable!(),
+            |_| panic!("stale teardown"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
         let request = Request::CommitRoutes {
             session: session.clone(),
         };

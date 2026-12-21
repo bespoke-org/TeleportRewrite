@@ -8,7 +8,7 @@
 //! | Function | When | Purpose |
 //! | --- | --- | --- |
 //! | [`backup`] | Before commit_routes changes DNS | Save original settings |
-//! | [`set`] | During commit_routes | Apply DNS or clear the list for DHCP |
+//! | [`apply_servers`] | During commit_routes | Apply the tunnel DNS override |
 //! | [`restore`] | During tun_down or restore_stale | Restore saved settings |
 //!
 //! # Persistent DNS settings
@@ -24,7 +24,7 @@
 //! unreachable resolver after every session.
 //!
 //! [`backup`] removes sentinel addresses. An empty result means DNS was unset and should revert to DHCP.
-//! [`restore`] repeats the filter for older snapshots. [`set`] rejects addresses in the tunnel range
+//! [`restore`] repeats the filter for older snapshots. [`validate_override`] rejects addresses in the tunnel range
 //! because callers should not pass a sentinel as user DNS.
 //!
 //! # Command execution
@@ -55,11 +55,13 @@ pub(crate) fn backup(interface: &str) -> Result<DnsBackup, ErrorBody> {
     Ok(DnsBackup { service, servers })
 }
 
-/// Set DNS for the primary network service. An empty list clears DNS and restores DHCP.
-///
-/// Every entry must parse as an IP address and be outside the tunnel range. Invalid entries return
-/// [`ErrorCode::InvalidRequest`].
-pub(crate) fn set(service: &str, servers: &[String]) -> Result<(), ErrorBody> {
+/// Only rollback may clear the service to DHCP.
+pub(super) fn validate_override(servers: &[String]) -> Result<(), ErrorBody> {
+    if servers.is_empty() {
+        return Err(tp_contract::error::bad_request(
+            "Missing tunnel DNS address",
+        ));
+    }
     for raw in servers {
         let ip: IpAddr = raw.parse().map_err(|_| {
             ErrorBody::new(
@@ -80,7 +82,7 @@ pub(crate) fn set(service: &str, servers: &[String]) -> Result<(), ErrorBody> {
         }
     }
 
-    apply_servers(service, servers)
+    Ok(())
 }
 
 /// Compare the complete service setting before touching it. Filtering the live
@@ -146,7 +148,7 @@ fn read_service(service: &str) -> Result<Vec<String>, ErrorBody> {
 }
 
 /// Write parsed addresses to the service. Use Empty for DHCP and flush caches on success.
-fn apply_servers(service: &str, servers: &[String]) -> Result<(), ErrorBody> {
+pub(super) fn apply_servers(service: &str, servers: &[String]) -> Result<(), ErrorBody> {
     validate_service_name(service)?;
 
     let mut argv = vec!["-setdnsservers".to_string(), service.to_string()];
@@ -437,17 +439,12 @@ An asterisk (*) denotes that a network service is disabled.
         assert_eq!(usable_servers(mixed), saved);
     }
 
-    /// set must reject invalid IPs and tunnel addresses.
     #[test]
-    fn set_rejects_non_ip_and_sentinel_servers() {
-        let rejects_non_ip: Result<IpAddr, _> = "not-an-ip".parse::<IpAddr>();
-        assert!(rejects_non_ip.is_err());
-        assert!(is_sentinel_ip("198.18.0.2".parse().unwrap()));
-        // Accept all valid user DNS entries here.
-        for ok in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
-            let ip: IpAddr = ok.parse().unwrap();
-            assert!(!is_sentinel_ip(ip), "{ok} must not match the sentinel");
-        }
+    fn only_rollback_can_restore_automatic_dns() {
+        assert!(validate_override(&[]).is_err());
+        assert!(validate_override(&["not-an-ip".into()]).is_err());
+        assert!(validate_override(&["198.18.0.2".into()]).is_err());
+        assert!(validate_override(&["2606:4700:4700::1111".into()]).is_ok());
     }
 
     #[test]

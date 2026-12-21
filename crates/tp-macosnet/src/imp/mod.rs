@@ -157,11 +157,24 @@ pub fn tun_up(req: &TunUpArgs) -> Result<(SessionRef, OwnedFd), ErrorBody> {
 }
 
 pub fn commit_routes(session: &SessionRef) -> Result<Option<crate::DnsRegistration>, ErrorBody> {
-    let dir = Path::new(DEFAULT_STATE_DIR);
+    commit_routes_in(session, Path::new(DEFAULT_STATE_DIR))
+}
+
+fn commit_routes_in(
+    session: &SessionRef,
+    dir: &Path,
+) -> Result<Option<crate::DnsRegistration>, ErrorBody> {
     let mut snap = snapshot::load(dir)?
         .filter(|s| s.session_id == session.id && s.interface == session.interface)
         .ok_or_else(|| not_found("no matching session snapshot"))?;
+    let trial = matches!(option_env!("TP_DNS_TRIAL"), Some("1"));
     if snap.state == SessionState::Up {
+        // The helper handles repeats while it still holds the trial store.
+        if trial {
+            return Err(conflict(
+                "Temporary DNS owner lost. Tear down the tunnel before retrying.",
+            ));
+        }
         return Ok(None);
     }
 
@@ -170,10 +183,13 @@ pub fn commit_routes(session: &SessionRef) -> Result<Option<crate::DnsRegistrati
             "The interrupted route commit needs teardown before retrying",
         ));
     }
-    let physical = snap
+    dns::validate_override(&snap.dns_servers)?;
+    let interface = snap
         .physical
         .as_ref()
-        .ok_or_else(|| not_found("missing physical uplink in snapshot"))?;
+        .ok_or_else(|| not_found("missing physical uplink in snapshot"))?
+        .interface
+        .clone();
     if snap
         .pending_routes
         .iter()
@@ -181,20 +197,17 @@ pub fn commit_routes(session: &SessionRef) -> Result<Option<crate::DnsRegistrati
     {
         route::check_ipv6_routes(&snap.interface)?;
     }
-    let backup = if matches!(option_env!("TP_DNS_TRIAL"), Some("1")) {
-        None
-    } else {
-        Some(dns::backup(&physical.interface)?)
-    };
 
     install_routes(&mut snap, dir, route::existing_route, route::add)?;
-    let registration = if let Some(backup) = backup {
+    let registration = if trial {
+        Some(crate::temporary_dns::publish(&snap.dns_servers)?)
+    } else {
+        // Route installation can take time. Capture any edits made meanwhile.
+        let backup = dns::backup(&interface)?;
         snap.dns = Some(backup.clone());
         snapshot::save(&snap, dir)?;
-        dns::set(&backup.service, &snap.dns_servers)?;
+        dns::apply_servers(&backup.service, &snap.dns_servers)?;
         None
-    } else {
-        Some(crate::temporary_dns::publish(&snap.dns_servers)?)
     };
     snap.state = SessionState::Up;
     snapshot::save(&snap, dir)?;
