@@ -24,17 +24,17 @@ If you already have `/Applications/TeleportRewrite.app`, `just reinstall` update
 
 To switch to the new filename, first make sure `/Applications/Teleport.app` is free. Disconnect, run `just uninstall`, then `just install`. Your preferences, subscriptions and destinations carry over. If you linked `tp` from Settings, [install the link again](#command-line-tool). Avoid renaming a registered app in Finder.
 
-### Upgrading to IPC v11
+### Upgrading to IPC v12
 
-The installer checks that the running daemon is disconnected before replacing it. If you see `Protocol version 11 does not match daemon version 10`, disconnect Teleport and run the following from the current checkout.
+The installer checks that the running daemon is disconnected before replacing it. If you see `Protocol version 12 does not match daemon version 11`, disconnect Teleport and run the following from the current checkout.
 
 ```sh
 previous=$(mktemp -d)
-git archive 0165625 | tar -x -C "$previous"
+git archive 655cce2 | tar -x -C "$previous"
 TP_CLI_MANIFEST="$previous/Cargo.toml" just reinstall
 ```
 
-For other versions, replace `0165625` with the commit used to build the installed daemon. For IPC v9 use `72e0a1c`, for v8 use `a8f3e00`, for v7 use `7f31d24`, for v6 use `39f82e2`, for v2 use `c32d8e9`, and for v1 use `4d77ead`. Only the status checks use the previous CLI. The app, daemon and helper build from the current checkout. Once the upgrade succeeds, you can discard the temporary directory and use `just reinstall` normally. To remove an older installation instead, use the same override with `just uninstall`.
+For other versions, replace `655cce2` with the commit used to build the installed daemon. For IPC v10 use `0165625`, for v9 use `72e0a1c`, for v8 use `a8f3e00`, for v7 use `7f31d24`, for v6 use `39f82e2`, for v2 use `c32d8e9`, and for v1 use `4d77ead`. Only the status checks use the previous CLI. The app, daemon and helper build from the current checkout. Once the upgrade succeeds, you can discard the temporary directory and use `just reinstall` normally. To remove an older installation instead, use the same override with `just uninstall`.
 
 ### Installing again after uninstall
 
@@ -101,6 +101,16 @@ Open the destination list and hover over a subscription to browse its servers. R
 - **Check Latency** requests a fresh measurement. To check a whole group, open the actions for **Favourites** or a subscription and choose **Check All Latencies**. You can click or right-click **Favourites**, or focus the heading with Tab and press Space or Return. [Latency checks](ipc.md#portal-latency) contact each server directly, even when the VPN is connected.
 - **Copy Address** copies the server host and port. Groups with multiple endpoints have no single address to copy.
 - **Refresh Subscription** retrieves the latest list from a remote subscription.
+
+## Provider TCP routing
+
+In **Settings → Portals**, refresh any remote Xray subscription saved by an earlier build. Open **Settings → Routing**, expand **Direct matches** and review the possible exceptions before enabling a subscription. Direct connections expose your IP address. Each subscription starts with routing off. The switch applies to the next connection or portal switch. Reconnect to apply a change immediately.
+
+The list combines possible direct matches across the subscription. Each portal uses its own rules in order. A rule can send TCP through the portal, connect directly or block it. Other traffic follows the usual route. When the [kill switch](#kill-switch) protects a VPN connection, direct matches use the tunnel. Proxy mode has no kill switch.
+
+Name matches depend on the name an app supplies or Xray can detect in HTTP or TLS traffic. A raw IP address may have no detectable name. The GeoSite group uses the app’s bundled list, which can change with app updates. Standalone Xray users need the matching `geosite.dat` from the official release in Xray’s asset directory or a directory set through `XRAY_LOCATION_ASSET`.
+
+A refresh that changes portals, rules or sniffing settings turns routing off for the next connection. Review the new matches before enabling it again. [Unsupported rules](ipc.md#provider-tcp-routing) leave the affected portal on its usual route. UDP, including QUIC on UDP port 443, keeps its existing behavior while [UDP isolation is unresolved](https://github.com/bespoke-org/TeleportRewrite/issues/99).
 
 ## Service ownership
 

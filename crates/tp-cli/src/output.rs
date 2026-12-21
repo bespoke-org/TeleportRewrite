@@ -321,6 +321,45 @@ pub(super) fn subscription_details(sub: &SubscriptionView, now: u64) -> String {
             writeln!(text, "  Expires    {}", time.format("%Y-%m-%d %H:%M UTC")).unwrap();
         }
     }
+    if let Some(routing) = &sub.tcp_routing {
+        let status = if routing.enabled { "on" } else { "off" };
+        writeln!(
+            text,
+            "  Provider TCP routing   {status} ({} of {count} portals, next connection)",
+            routing.portals
+        )
+        .unwrap();
+        if routing.direct.is_none() {
+            writeln!(
+                text,
+                "  Direct matches exceed the preview limit. Routing can only be turned off."
+            )
+            .unwrap();
+        }
+        for target in routing.direct.iter().flatten() {
+            let label = if target.starts_with("domain:") {
+                "Domain and subdomains"
+            } else if target.starts_with("full:") {
+                "Exact name"
+            } else if target.starts_with("geosite:") {
+                "GeoSite group"
+            } else if target.starts_with("protocol:") {
+                "Protocol"
+            } else {
+                "Name contains"
+            };
+            writeln!(
+                text,
+                "  Direct     {label} · {}",
+                clean(
+                    target
+                        .split_once(':')
+                        .map_or(target.as_str(), |(_, value)| value)
+                )
+            )
+            .unwrap();
+        }
+    }
     writeln!(text, "  ID         {}", clean(sub.id.as_str())).unwrap();
     text
 }

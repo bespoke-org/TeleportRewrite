@@ -21,6 +21,7 @@ final class TestDaemon {
     var cachedProbes: String?
     var probeEvents: [String]?
     var probeEventInterval: Duration = .zero
+    var subscriptions: String?
     var supportsRefresh = false
     var supportsKillSwitch = false
 
@@ -29,6 +30,7 @@ final class TestDaemon {
         if supportsKillSwitch { names.append(#""kill_switch""#) }
         if cachedProbes != nil || probeEvents != nil { names.append(#""probe_cache""#) }
         if probeEvents != nil { names.append(#""probe""#) }
+        if subscriptions != nil { names.append(#""subscriptions","subscription_tcp_routing""#) }
         if supportsRefresh { names.append(#""subscription_fetch""#) }
         return names.joined(separator: ",")
     }
@@ -71,7 +73,7 @@ final class TestDaemon {
                     if await self?.shouldDropHello() == true { return }
                     let capabilities = await self?.capabilities ?? ""
                     payload =
-                        #"{"result":"hello","protocol_version":11,"capabilities":[\#(capabilities)]}"#
+                        #"{"result":"hello","protocol_version":12,"capabilities":[\#(capabilities)]}"#
                 case "cached_probes":
                     payload = #"{"result":"probes","results":\#(await self?.cachedProbes ?? "[]")}"#
                 case "probe_nodes":
@@ -120,7 +122,10 @@ final class TestDaemon {
                         return
                     }
                     payload = #"{"result":"ok"}"#
-                case "patch_settings":
+                case "list_subscriptions":
+                    payload =
+                        #"{"result":"subscriptions","subscriptions":\#(await self?.subscriptions ?? "[]")}"#
+                case "patch_settings", "set_subscription_tcp_routing":
                     await self?.record(op)
                     guard await waitForAcknowledgement() else { return }
                     payload = #"{"result":"ok"}"#

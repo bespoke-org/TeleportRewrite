@@ -92,6 +92,11 @@ pub enum Request {
     AddSubscription {
         url: String,
     },
+    SetSubscriptionTcpRouting {
+        id: SubscriptionId,
+        enabled: bool,
+        fetched_at_ms: u64,
+    },
     RefreshSubscription {
         id: SubscriptionId,
     },

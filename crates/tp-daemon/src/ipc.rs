@@ -26,6 +26,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Subscriptions,
     Capability::NodeImport,
     Capability::SubscriptionFetch,
+    Capability::SubscriptionTcpRouting,
     Capability::PortalDeletion,
     Capability::PortalSharing,
 ];
@@ -271,16 +272,29 @@ async fn dispatch(
             }
             Response::ShareLink { link }
         }
-        Request::ListSubscriptions { summary } => Response::Subscriptions {
-            subscriptions: shared
+        Request::ListSubscriptions { summary } => {
+            let mut subscriptions: Vec<_> = shared
                 .catalog
                 .lock()
                 .await
                 .subscriptions()
                 .iter()
                 .map(|record| subs::view(record, summary))
-                .collect(),
-        },
+                .collect();
+            // The aggregate frame may be full even when each individual preview fits.
+            // Omit whole previews instead of presenting a partial set of bypasses.
+            if subscriptions.iter().any(|s| s.tcp_routing.is_some())
+                && serde_json::to_vec(&subscriptions)
+                    .is_ok_and(|bytes| bytes.len() + 128 > tp_contract::MAX_FRAME_BYTES as usize)
+            {
+                for sub in &mut subscriptions {
+                    if let Some(view) = &mut sub.tcp_routing {
+                        view.direct = None;
+                    }
+                }
+            }
+            Response::Subscriptions { subscriptions }
+        }
         Request::DeleteNode { node_id } => {
             session.delete(PortalTarget::Portal(node_id)).await?;
             Response::Ok { warning: None }
@@ -296,6 +310,19 @@ async fn dispatch(
         Request::AddSubscription { url } => {
             let (id, warning) = shared.add_subscription(url).await?;
             Response::SubscriptionAdded { id, warning }
+        }
+        Request::SetSubscriptionTcpRouting {
+            id,
+            enabled,
+            fetched_at_ms,
+        } => {
+            shared.catalog.lock().await.set_tcp_routing(
+                &id,
+                enabled,
+                fetched_at_ms,
+                &shared.config.subscriptions_path(),
+            )?;
+            Response::Ok { warning: None }
         }
         Request::RefreshSubscription { id } => Response::Ok {
             warning: shared.refresh_subscription(id).await?,

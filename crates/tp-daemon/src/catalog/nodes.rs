@@ -97,6 +97,64 @@ impl Catalog {
         Ok(index)
     }
 
+    pub(crate) fn set_tcp_routing(
+        &mut self,
+        id: &SubscriptionId,
+        enabled: bool,
+        fetched_at_ms: u64,
+        path: &Path,
+    ) -> Result<(), ErrorBody> {
+        let index = self.unique_index(id)?;
+        let record = &mut self.subscriptions[index];
+        if id.as_str() == "local"
+            || (enabled
+                && (record.fetched_at_ms != Some(fetched_at_ms)
+                    || record.tcp_routing().and_then(|view| view.direct).is_none()))
+        {
+            return Err(conflict(
+                "No matching TCP rules. Reload the subscription before enabling.",
+            ));
+        }
+        let previous = std::mem::replace(&mut record.tcp_routing_enabled, enabled);
+        if let Err(error) = write_json(path, &self.subscriptions) {
+            self.subscriptions[index].tcp_routing_enabled = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn routing_enabled(&self, source: &NodeSource) -> bool {
+        let NodeSource::Subscription { id } = source else {
+            return false;
+        };
+        id.as_str() != "local"
+            && self
+                .unique_index(id)
+                .is_ok_and(|i| self.subscriptions[i].tcp_routing_enabled)
+    }
+
+    pub(crate) fn session_outbound(
+        &self,
+        source: &NodeSource,
+        node: &ParsedNode,
+        protected: bool,
+    ) -> OutboundSpec {
+        use tp_contract::model::TcpAction;
+        let mut spec = Self::outbound(node);
+        if self.routing_enabled(source) {
+            spec.tcp_rules = node.tcp_rules.clone();
+            if protected {
+                // Keep first-match ordering, including exceptions before a later block.
+                for rule in &mut spec.tcp_rules {
+                    if matches!(rule.action, TcpAction::Direct | TcpAction::DirectIp) {
+                        rule.action = TcpAction::Portal;
+                    }
+                }
+            }
+        }
+        spec
+    }
+
     pub(super) fn remove_subscription(
         &mut self,
         index: usize,
@@ -124,8 +182,37 @@ impl Catalog {
         if current.url != url {
             return Err(conflict("Subscription changed during refresh"));
         }
-        let info = (parsed.nodes.len(), parsed.warning.take());
-        let record = SubscriptionRecord::fetched(id, url, parsed);
+        let mut warning = parsed.warning.take();
+        let mut record = SubscriptionRecord::fetched(id, url, parsed);
+        if let Some(previous) = current.fetched_at_ms {
+            record.fetched_at_ms = Some(
+                record
+                    .fetched_at_ms
+                    .unwrap()
+                    .max(previous.saturating_add(1)),
+            );
+        }
+        if current.tcp_routing_enabled {
+            let previous: HashMap<_, _> = current
+                .nodes
+                .iter()
+                .map(|n| (&n.id, (&n.tcp_rules, &n.sniffing)))
+                .collect();
+            record.tcp_routing_enabled = previous.len() == record.nodes.len()
+                && record
+                    .nodes
+                    .iter()
+                    .all(|n| previous.get(&n.id) == Some(&(&n.tcp_rules, &n.sniffing)));
+            if !record.tcp_routing_enabled {
+                let message =
+                    "Provider TCP rules changed. Review them before turning routing back on.";
+                warning = Some(match warning {
+                    Some(w) => format!("{w} {message}"),
+                    None => message.into(),
+                });
+            }
+        }
+        let info = (record.nodes.len(), warning);
         let previous = std::mem::replace(current, record);
         if let Err(error) = write_json(path, &self.subscriptions) {
             self.subscriptions[index] = previous;
@@ -158,10 +245,19 @@ impl Catalog {
         let entry = entries
             .next()
             .ok_or_else(|| not_found("Portal not found"))?;
-        if entries.any(|(_, other)| other.dns != entry.1.dns) {
-            return Err(conflict(
-                "This portal has conflicting DNS settings. Update or remove the duplicate before connecting.",
-            ));
+        for (source, other) in entries {
+            if (!entry.1.tcp_rules.is_empty() && self.routing_enabled(entry.0))
+                || (!other.tcp_rules.is_empty() && self.routing_enabled(source))
+            {
+                return Err(conflict(
+                    "This portal has multiple sources. Disable provider TCP routing or remove the duplicate before connecting.",
+                ));
+            }
+            if other.dns != entry.1.dns {
+                return Err(conflict(
+                    "This portal has conflicting DNS settings. Update or remove the duplicate before connecting.",
+                ));
+            }
         }
         entry.1.validate_dns()?;
         Ok(entry)
@@ -256,6 +352,7 @@ impl Catalog {
             node_id: node.id.clone(),
             outbound: node.outbound.clone(),
             sniffing: node.sniffing.clone(),
+            tcp_rules: Vec::new(),
         }
     }
 }
@@ -281,6 +378,71 @@ mod tests {
         tp_subs::parse_links(&line)
             .expect("build test node")
             .remove(0)
+    }
+
+    #[test]
+    fn oversized_direct_lists_never_offer_partial_approval() {
+        use tp_contract::model::{TcpAction, TcpMatch, TcpRule};
+        let mut node = parsed("vless", "gateway.test", "One");
+        node.tcp_rules.push(TcpRule {
+            action: TcpAction::Direct,
+            matcher: TcpMatch::Domains(
+                (0..1000).map(|i| format!("domain:host-{i}.test")).collect(),
+            ),
+        });
+        let mut record = subscription("remote", vec![node]);
+        record.fetched_at_ms = Some(42);
+        assert!(record.tcp_routing().unwrap().direct.is_none());
+        let mut catalog = Catalog::default();
+        catalog.add_subscription(record);
+        let err = catalog
+            .set_tcp_routing(
+                &SubscriptionId::new("remote"),
+                true,
+                42,
+                Path::new("/dev/null/invalid"),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(!catalog.subscriptions[0].tcp_routing_enabled);
+    }
+
+    #[test]
+    fn routing_requires_one_source_and_never_grants_protected_bypasses() {
+        use tp_contract::model::{TcpAction, TcpMatch, TcpRule};
+        let mut node = parsed("vless", "gateway.test", "One");
+        node.tcp_rules.push(TcpRule {
+            action: TcpAction::Direct,
+            matcher: TcpMatch::BitTorrent,
+        });
+        let mut record = subscription("remote", vec![node.clone()]);
+        record.tcp_routing_enabled = true;
+        let mut c = Catalog::default();
+        c.add_subscription(record);
+        let (source, selected) = c.connection_entry(&node.id).unwrap();
+        assert_eq!(
+            c.session_outbound(source, selected, false).tcp_rules[0].action,
+            TcpAction::Direct
+        );
+        assert_eq!(
+            c.session_outbound(source, selected, true).tcp_rules[0].action,
+            TcpAction::Portal
+        );
+        assert!(c.outbound_spec(&node.id).unwrap().tcp_rules.is_empty());
+        c.set_manual(vec![node.clone()]);
+        assert_eq!(
+            c.connection_entry(&node.id).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        assert!(c
+            .set_tcp_routing(
+                &SubscriptionId::new("remote"),
+                false,
+                0,
+                Path::new("/dev/null/invalid")
+            )
+            .is_err());
+        assert!(c.subscriptions[0].tcp_routing_enabled);
     }
 
     #[tokio::test]

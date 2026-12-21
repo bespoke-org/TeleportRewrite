@@ -32,9 +32,13 @@ struct DaemonRequest: Encodable, Sendable {
         var url: String?
         var id: String?
         var target: PortalTarget?
+        var enabled: Bool?
+        var fetchedAtMs: UInt64?
 
         private enum CodingKeys: String, CodingKey {
             case op, topics, target, source, patch, mode, payload, url, id
+            case enabled
+            case fetchedAtMs = "fetched_at_ms"
             case clientVersion = "client_version"
             case protocolVersion = "protocol_version"
             case nodeID = "node_id"
@@ -79,6 +83,12 @@ struct DaemonRequest: Encodable, Sendable {
             Self(id: 12, request: Body(op: "add_subscription", url: url))
         case .refreshSubscription(let id):
             Self(id: 13, request: Body(op: "refresh_subscription", id: id))
+        case .setTcpRouting(let id, let enabled, let fetchedAtMs):
+            Self(
+                id: 22,
+                request: Body(
+                    op: "set_subscription_tcp_routing", id: id, enabled: enabled,
+                    fetchedAtMs: fetchedAtMs))
         case .deleteNode(let id):
             Self(id: 14, request: Body(op: "delete_node", nodeID: id))
         case .deleteSubscription(let id):
@@ -112,7 +122,7 @@ struct DaemonRequest: Encodable, Sendable {
 }
 
 enum DaemonProtocol {
-    static let version: UInt32 = 11
+    static let version: UInt32 = 12
     static let maximumLength = 1_024 * 1_024
 
     static func payloadLength(_ prefix: Data) throws -> Int {

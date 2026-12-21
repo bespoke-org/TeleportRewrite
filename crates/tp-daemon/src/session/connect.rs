@@ -183,7 +183,11 @@ impl Session {
             let catalog = self.shared.catalog.lock().await;
             let (source, node) = catalog.connection_entry(&node_id)?;
             (
-                crate::catalog::Catalog::outbound(node),
+                catalog.session_outbound(
+                    source,
+                    node,
+                    mode == RunMode::Tun && self.tun.protection.state != KillSwitch::Off,
+                ),
                 PortalTarget::for_node(&node_id, source),
                 node.dns.clone(),
             )
@@ -487,6 +491,7 @@ mod tests {
         let mut spec = OutboundSpec {
             node_id: NodeId::new("test"),
             sniffing: None,
+            tcp_rules: Vec::new(),
             outbound: json!({
                 "outbounds":[member("pool-0","192.0.2.1"), member("pool-1","192.0.2.1"),
                     member("pool-2","192.0.2.2"),member("pool-3","localhost"),
@@ -565,6 +570,7 @@ mod tests {
             node_id: node.id,
             outbound: node.outbound,
             sniffing: node.sniffing,
+            tcp_rules: Vec::new(),
         };
         assert!(
             matches!(proxy_routes(&spec, KillSwitch::Off, None).await, Err(e) if e.code == ErrorCode::InvalidRequest)

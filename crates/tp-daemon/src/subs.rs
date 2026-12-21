@@ -35,6 +35,8 @@ use tp_subs::{ParsedNode, MAX_BODY_BYTES};
 /// redact_url for all logs and errors.
 #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SubscriptionRecord {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tcp_routing_enabled: bool,
     pub id: String,
     /// Original user-supplied URL, including any tokens.
     pub url: String,
@@ -57,8 +59,44 @@ pub(crate) struct SubscriptionRecord {
 }
 
 impl SubscriptionRecord {
+    pub fn tcp_routing(&self) -> Option<tp_contract::model::TcpRoutingView> {
+        use tp_contract::model::{TcpAction, TcpMatch, TcpRoutingView};
+        if self.id == "local" {
+            return None;
+        }
+        let mut direct = std::collections::BTreeSet::new();
+        let mut portals = 0;
+        for node in &self.nodes {
+            if node.tcp_rules.is_empty() {
+                continue;
+            }
+            portals += 1;
+            for rule in &node.tcp_rules {
+                if matches!(rule.action, TcpAction::Direct | TcpAction::DirectIp) {
+                    match &rule.matcher {
+                        TcpMatch::BitTorrent => {
+                            direct.insert("protocol:bittorrent");
+                        }
+                        TcpMatch::Domains(names) => direct.extend(names.iter().map(String::as_str)),
+                    }
+                }
+            }
+        }
+        // Never ask users to approve an incomplete list of exceptions.
+        if portals == 0 {
+            return None;
+        }
+        Some(TcpRoutingView {
+            enabled: self.tcp_routing_enabled,
+            portals,
+            direct: (direct.iter().map(|name| name.len() + 3).sum::<usize>() <= 16384)
+                .then(|| direct.into_iter().map(str::to_owned).collect()),
+        })
+    }
+
     pub fn fetched(id: &SubscriptionId, url: &str, parsed: tp_subs::Subscription) -> Self {
         Self {
+            tcp_routing_enabled: false,
             id: id.to_string(),
             url: url.to_owned(),
             fetched_at_ms: Some(crate::now_ms()),
@@ -83,6 +121,7 @@ const USER_AGENT: &str = concat!("Teleport/", env!("CARGO_PKG_VERSION"));
 pub(crate) fn view(record: &SubscriptionRecord, summary: bool) -> SubscriptionView {
     let details = (!summary).then_some(record);
     SubscriptionView {
+        tcp_routing: details.and_then(SubscriptionRecord::tcp_routing),
         id: SubscriptionId::new(record.id.clone()),
         url: record.url.clone(),
         announcement: details.and_then(|r| r.announcement.clone()),

@@ -262,6 +262,13 @@ pub enum SubscriptionCommand {
         after_help = "Examples:\n  tp subscription refresh Personal\n  tp subscription refresh --id <id>"
     )]
     Refresh(SubscriptionTarget),
+    /// Use provider TCP rules on the next connection. Direct traffic exposes your IP. UDP is unchanged.
+    Routing {
+        #[command(flatten)]
+        target: SubscriptionTarget,
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(["on","off"]))]
+        tcp: String,
+    },
     /// Delete one remote subscription and its cached portals.
     Delete(SubscriptionTarget),
 }

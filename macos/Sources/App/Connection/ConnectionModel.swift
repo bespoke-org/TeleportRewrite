@@ -447,7 +447,9 @@ final class ConnectionModel {
     func refreshSubscription(_ id: String) async {
         guard !portals.busy, id != "local" else { return }
         destinations.notice = nil
-        if !(await portals.update(.refreshSubscription(id))) {
+        portals.notice = nil
+        let refreshed = await portals.update(.refreshSubscription(id))
+        if !refreshed || portals.notice != nil {
             destinations.notice = portals.notice ?? "Couldn’t refresh the subscription."
             portals.notice = nil
         }

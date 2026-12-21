@@ -34,27 +34,11 @@ struct SettingsView: View {
                 // A fast tab switch can beat the first load. Avoid resizing to the spinner.
                 .frame(minHeight: model.portals.list == nil ? contentHeight : nil)
                 .settingsPane(selected: page == .portals)
-            VStack(spacing: 8) {
-                Image(systemName: "point.bottomleft.forward.to.point.topright.scurvepath")
-                    .font(.system(size: 44, weight: .light))
-                    .foregroundStyle(.primary, .secondary)
-                    .accessibilityHidden(true)
-                    .padding(.bottom, 8)
-                Text("Routing is coming soon")
-                    .font(.title2.weight(.semibold))
-                Text(
-                    "You’ll be able to choose which sites use Teleport and which connect directly."
-                )
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 280)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 40)
-            .settingsPane(selected: page == .routing)
+            RoutingSettings(store: model.portals, selected: page == .routing)
+                .settingsPane(selected: page == .routing)
         }
         .task {
-            if page != .portals && model.portals.list == nil {
+            if page == .general && model.portals.list == nil {
                 await model.portals.load()
             }
         }

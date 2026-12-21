@@ -11,7 +11,7 @@ For a standalone daemon, pass `--socket` before or after the command. The CLI on
 Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-endian payload length. The maximum payload is 1 MiB. The first request on every connection must be a hello.
 
 ```json
-{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":11}}
+{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":12}}
 ```
 
 1. Match each response to its request ID on the same socket. Keep each ID unique until its terminal reply. A protocol version mismatch ends the connection. The hello response advertises capabilities. Clients should offer only supported operations.
@@ -62,7 +62,7 @@ During a TUN session the daemon watches the primary interface and each family’
 
 ## Portal management
 
-Teleport accepts an Xray JSON object with an outbound list or an array of independent profiles. Each array entry describes one proxy or one automatic group. Teleport uses `remarks` for the portal name, falling back to a useful tag or the endpoint. Teleport controls listeners and API routing. It uses [profile DNS](macos.md#profile-dns) when supplied and its default DNS behavior otherwise. Provider split routing rules are currently ignored.
+Teleport accepts an Xray JSON object with an outbound list or an array of independent profiles. Each array entry describes one proxy or one automatic group. Teleport uses `remarks` for the portal name, falling back to a useful tag or the endpoint. Teleport controls listeners and API routing. It uses [profile DNS](macos.md#profile-dns) when supplied and its default DNS behavior otherwise. Remote subscriptions can opt into [provider TCP routing](#provider-tcp-routing).
 
 In proxy mode, SOCKS and HTTP clients (including CONNECT) share `socks_listen`, which defaults to `127.0.0.1:1080`. Xray accepts both protocols on the same loopback port, with no authentication and UDP enabled for SOCKS. TUN mode opens no local proxy. Teleport assigns inbound tags (`socks` or `tun-in`), user level 0 and the local log level. The loopback StatsService uses tag `api` and the next port. Imported listener settings cannot override these choices. Teleport allocates any additional loopback ports for profile DNS.
 
@@ -104,9 +104,23 @@ IPC v8 adds the `portal_sharing` capability. The standalone list includes `"shar
 
 Use `delete_node` with `node_id` for manual imports and `delete_subscription` with `id` for remote subscriptions. Both return `ok` after saving. The CLI exposes them as `just cli portal delete <id>` and `just cli subscription delete <name-or-id>`. The daemon rejects deletion during connection changes or when the target supplies the active connection. The `local` subscription belongs to the external file and cannot be deleted through IPC.
 
+### Provider TCP routing
+
+IPC v12 adds `subscription_tcp_routing`. A detailed `list_subscriptions` response can include `tcp_routing` with the saved `enabled` flag, the number of eligible `portals` and the union of possible `direct` matches. An empty array means no direct rules. A null list means the preview exceeded 16 KiB for one subscription or the aggregate frame limit. In that case offer only disabling. Summary requests omit this field.
+
+Send the subscription’s current `fetched_at_ms` when enabling. A stale revision returns `conflict`. Disabling accepts zero. A successful response is `ok`. Changes apply when starting a session. Refresh resets approval when the portal IDs, ordered TCP policies or sniffing settings change. A portal shared by several sources cannot connect while one of them has enabled rules for it.
+
+```json
+{"op":"set_subscription_tcp_routing","id":"s1","enabled":true,"fetched_at_ms":1800000000000}
+```
+
+Teleport accepts up to 256 ordered rules per profile with a single proxy or automatic group. TCP rules can match exact names (`full:`), domains and subdomains (`domain:`), plain substrings, `geosite:category-ru` or the BitTorrent protocol. Actions use the selected portal, Freedom with one resolution strategy (`AsIs` or `UseIP`) or Blackhole with no response or an HTTP response. Teleport builds these outbounds itself. API and DNS handling take precedence. Probes ignore provider routing.
+
+UDP-only rules are skipped. Unsupported TCP conditions, unknown tags and conflicting policies for otherwise identical portals cause Teleport to discard the affected policy as a unit. The portal remains usable with its ordinary route. See [settings and limitations](macos.md#provider-tcp-routing).
+
 ## CLI command changes
 
-The CLI now groups portal, subscription, settings and daemon commands. Upgrade the daemon, CLI and app together for IPC version 11. Update scripts to use the commands below and review the JSON and exit code changes. The old command names have no aliases.
+The CLI now groups portal, subscription, settings and daemon commands. Upgrade the daemon, CLI and app together for IPC version 12. Update scripts to use the commands below and review the JSON and exit code changes. The old command names have no aliases.
 
 | Previous command | Current command |
 | --- | --- |

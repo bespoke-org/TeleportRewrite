@@ -1296,6 +1296,7 @@ async fn protected_switch_checks_aliases_among_selected_pins() {
     let mut spec = tp_xrayconf::OutboundSpec {
         node_id: NodeId::new("group"),
         sniffing: None,
+        tcp_rules: Vec::new(),
         outbound: json!({"outbounds":[member("portal.test"), member("portal.test.")]}),
     };
     let pins = crate::protection::Pins::from([

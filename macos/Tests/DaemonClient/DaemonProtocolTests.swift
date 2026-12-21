@@ -6,7 +6,7 @@ import Testing
 struct DaemonProtocolTests {
     @Test func requestFramesMatchTheWireProtocol() throws {
         let requests: [(DaemonRequest, UInt64, [String: Any])] = [
-            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 11]),
+            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 12]),
             (.subscribe, 2, ["op": "subscribe", "topics": ["state", "notice"]]),
             (.probeNodes(["a", "b"]), 20, ["op": "probe_nodes", "node_ids": ["a", "b"]]),
             (.cachedProbes(["a"]), 17, ["op": "cached_probes", "node_ids": ["a"]]),
@@ -26,6 +26,13 @@ struct DaemonProtocolTests {
                 .portal(.refreshSubscription("sub-1")), 13,
                 ["op": "refresh_subscription", "id": "sub-1"]
             ),
+            (
+                .portal(.setTcpRouting("a", enabled: true, fetchedAtMs: 123)), 22,
+                [
+                    "op": "set_subscription_tcp_routing", "id": "a", "enabled": true,
+                    "fetched_at_ms": 123,
+                ]
+            ),
             (.portal(.deleteNode("a")), 14, ["op": "delete_node", "node_id": "a"]),
             (
                 .portal(.deleteSubscription("sub-1")), 15,
@@ -43,6 +50,19 @@ struct DaemonProtocolTests {
                 JSONSerialization.jsonObject(with: frame.dropFirst(4)) as? NSDictionary)
             #expect(json == ["kind": "request", "id": id, "request": expected] as NSDictionary)
         }
+    }
+
+    @Test func routingApprovalUsesTheDisplayedRevision() throws {
+        let data = Data(
+            #"{"id":"a","url":"https://example.invalid","node_count":2,"fetched_at_ms":123,"tcp_routing":{"enabled":false,"portals":1,"direct":["full:example.test"]}}"#
+                .utf8)
+        let item = try JSONDecoder().decode(PortalSubscription.self, from: data)
+        #expect(item.fetchedAtMs == 123)
+        #expect(item.tcpRouting?.direct == ["full:example.test"])
+        #expect(item.tcpRouting?.enabled == false)
+        #expect(
+            PortalChange.setTcpRouting("a", enabled: true, fetchedAtMs: 123).requiredCapability
+                == .subscriptionTcpRouting)
     }
 
     @Test func providerLinksStayWithTheirSubscriptionAndRejectUnsafeDestinations() throws {
@@ -207,7 +227,7 @@ struct DaemonProtocolTests {
     @Test func invalidHandshake() throws {
         for body in [
             #"{"result":"hello","protocol_version":9,"capabilities":[]}"#,
-            #"{"result":"hello","protocol_version":12,"capabilities":[]}"#,
+            #"{"result":"hello","protocol_version":13,"capabilities":[]}"#,
             #"{"result":"subscribed","topics":["log"]}"#,
         ] {
             let frame = #"{"kind":"response","id":1,"outcome":{"status":"ok","response":\#(body)}}"#

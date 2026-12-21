@@ -182,6 +182,12 @@ package struct SubscriptionUsage: Equatable, Decodable, Sendable {
     }
 }
 
+package struct TcpRouting: Equatable, Decodable, Sendable {
+    package let enabled: Bool
+    package let portals: Int
+    package let direct: [String]?
+}
+
 package struct PortalSubscription: Identifiable, Equatable, Decodable, Sendable {
     package let id: String
     package let host: String?
@@ -192,6 +198,8 @@ package struct PortalSubscription: Identifiable, Equatable, Decodable, Sendable 
     package var profileTitle: String?
     package var supportURL: URL?
     package var accountURL: URL?
+    package var tcpRouting: TcpRouting?
+    package var fetchedAtMs: UInt64?
 }
 
 extension PortalSubscription {
@@ -202,6 +210,7 @@ extension PortalSubscription {
         case accountURL = "profile_web_page_url"
         case nodeCount = "node_count"
         case fetchedAt = "fetched_at_ms"
+        case tcpRouting = "tcp_routing"
     }
 
     package init(from decoder: Decoder) throws {
@@ -224,8 +233,9 @@ extension PortalSubscription {
         usage = try fields.decodeIfPresent(SubscriptionUsage.self, forKey: .usage)
         announcement = try fields.decodeIfPresent(String.self, forKey: .announcement)
         nodeCount = try fields.decode(Int.self, forKey: .nodeCount)
-        updated = try fields.decodeIfPresent(Double.self, forKey: .fetchedAt)
-            .map { Date(timeIntervalSince1970: $0 / 1000) }
+        fetchedAtMs = try fields.decodeIfPresent(UInt64.self, forKey: .fetchedAt)
+        updated = fetchedAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000) }
+        tcpRouting = try fields.decodeIfPresent(TcpRouting.self, forKey: .tcpRouting)
     }
 }
 
@@ -235,6 +245,7 @@ package enum PortalCapability: String, Sendable {
     case nodeImport = "node_import"
     case subscriptions
     case subscriptionFetch = "subscription_fetch"
+    case subscriptionTcpRouting = "subscription_tcp_routing"
     case portalSharing = "portal_sharing"
     case killSwitch = "kill_switch"
     case portalDeletion = "portal_deletion"
@@ -258,6 +269,7 @@ package enum PortalResult: Equatable, Sendable {
     case nodesImported([String])
     case subscriptionAdded(String)
     case subscriptionRefreshed
+    case routingUpdated
     case nodeDeleted(String)
     case subscriptionDeleted(String)
 }
@@ -266,12 +278,14 @@ package enum PortalChange: Sendable {
     case importNode(String)
     case addSubscription(String)
     case refreshSubscription(String)
+    case setTcpRouting(String, enabled: Bool, fetchedAtMs: UInt64)
     case deleteNode(String)
     case deleteSubscription(String)
 
     var requiredCapability: PortalCapability {
         switch self {
         case .importNode: .nodeImport
+        case .setTcpRouting: .subscriptionTcpRouting
         case .addSubscription, .refreshSubscription: .subscriptionFetch
         case .deleteNode, .deleteSubscription: .portalDeletion
         }

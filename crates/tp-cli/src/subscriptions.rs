@@ -67,6 +67,46 @@ pub(super) async fn run(opts: &Options, command: SubscriptionCommand) -> Result<
                 confirmation(&client, "Added", id, opts.verbose).await;
             }
         }
+        SubscriptionCommand::Routing { target, tcp } => {
+            client = opts
+                .open(Some(Capability::SubscriptionTcpRouting), &[])
+                .await?;
+            let enabled = tcp == "on";
+            let (id, fetched_at_ms) = if enabled {
+                if !client.supports(Capability::Subscriptions) {
+                    return Err(unsupported("TCP routing requires catalog access."));
+                }
+                let items = list(&client, false).await?;
+                let sub = select(&items, &target)?;
+                let routing = sub.tcp_routing.as_ref().ok_or_else(|| {
+                    unsupported("No supported TCP routing rules. Refresh the subscription first.")
+                })?;
+                if routing.direct.is_none() {
+                    return Err(unsupported(
+                        "The list of direct matches exceeds the preview limit.",
+                    ));
+                }
+                (
+                    sub.id.clone(),
+                    sub.fetched_at_ms
+                        .ok_or_else(|| bad_request("Refresh the subscription first"))?,
+                )
+            } else {
+                (resolve(&client, target).await?, 0)
+            };
+            request_ok(
+                &client,
+                Request::SetSubscriptionTcpRouting {
+                    id,
+                    enabled,
+                    fetched_at_ms,
+                },
+            )
+            .await?;
+            opts.confirm(format_args!(
+                "Provider TCP routing {tcp} on next connection. UDP is unchanged."
+            ))?;
+        }
         SubscriptionCommand::Refresh(target) => {
             client = opts.open(Some(Capability::SubscriptionFetch), &[]).await?;
             let explicit = target.id.is_some();

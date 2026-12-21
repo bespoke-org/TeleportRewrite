@@ -112,7 +112,7 @@ pub async fn start(spec: &DatapathSpec<'_>) -> Result<RunningDatapath, ErrorBody
         }
     }
 
-    let mut cmd = Command::new(&spec.xray_bin);
+    let mut cmd = core_command(&spec.xray_bin);
     cmd.arg("run").arg("-c").arg(&spec.config_path);
     cmd.stdin(Stdio::null());
     // Use the configuration directory as Xray's working directory so it can find relative assets
@@ -255,7 +255,7 @@ fn launch(
 pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), ErrorBody> {
     let output = tokio::time::timeout(
         CONFIG_TEST_DEADLINE,
-        Command::new(xray_bin)
+        core_command(xray_bin)
             .arg("run")
             .arg("-test")
             .arg("-c")
@@ -284,6 +284,9 @@ pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), 
 
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if stderr.contains("geosite.dat") || stdout.contains("geosite.dat") {
+        return Err(geosite_error());
+    }
     let reason = if !stderr.is_empty() { stderr } else { stdout };
     Err(ErrorBody::new(
         ErrorCode::ConfigInvalid,
@@ -294,6 +297,23 @@ pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), 
         "stderr": String::from_utf8_lossy(&output.stderr).trim(),
         "config_path": config_path.display().to_string(),
     })))
+}
+
+fn geosite_error() -> ErrorBody {
+    ErrorBody::new(ErrorCode::ConfigInvalid,
+        "Xray could not load geosite.dat. Restore the matching GeoSite data or turn off provider TCP routing.")
+}
+
+fn core_command(binary: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    if let Some(contents) = binary
+        .parent()
+        .filter(|dir| dir.ends_with("Contents/MacOS"))
+        .and_then(Path::parent)
+    {
+        cmd.env("XRAY_LOCATION_ASSET", contents.join("Resources"));
+    }
+    cmd
 }
 
 impl RunningDatapath {
@@ -474,6 +494,13 @@ impl XrayProcess {
     }
 
     fn exited_early_error(&self, code: Option<i32>) -> ErrorBody {
+        if self
+            .recent_tail()
+            .iter()
+            .any(|line| line.contains("geosite.dat"))
+        {
+            return geosite_error();
+        }
         let code_text = code
             .map(|c| c.to_string())
             .unwrap_or_else(|| "unknown".to_string());

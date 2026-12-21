@@ -87,11 +87,19 @@ final class PortalStore {
                 }
             case .subscriptionAdded(let id):
                 rename(PortalSubscription.nameKey(id), to: name)
-            case .subscriptionRefreshed: break
+            case .subscriptionRefreshed, .routingUpdated: break
             case .nodeDeleted(let id): rename(Destination.nameKey(id), to: "")
             case .subscriptionDeleted(let id): rename(PortalSubscription.nameKey(id), to: "")
             }
+            let previous = list
             await reload(using: client, afterChange: true)
+            if case .refreshSubscription(let id) = change,
+                previous?.uniqueSubscription(id: id)?.tcpRouting?.enabled == true,
+                list?.uniqueSubscription(id: id)?.tcpRouting?.enabled != true
+            {
+                notice =
+                    "Provider TCP rules changed. Routing and blocking for this subscription are off for the next connection. Review them in Routing."
+            }
             return true
         } catch DaemonProtocolError.unsupportedOperation {
             notice = "Update Teleport’s background service to use this action."
@@ -106,6 +114,10 @@ final class PortalStore {
             case .importNode: notice = "Couldn’t import the portal. Check the config link."
             case .addSubscription:
                 notice = "Couldn’t add the subscription. Check its URL and your connection."
+            case .setTcpRouting:
+                notice =
+                    "Couldn’t update TCP routing. Review the latest subscription rules and try again."
+                await reload(using: client, afterChange: false)
             case .refreshSubscription:
                 notice =
                     "Couldn’t refresh the subscription. The existing portals are still available."

@@ -39,6 +39,7 @@ lipo -verify_arch "$arch" "$xray.new" || {
 chmod 755 "$xray.new"
 sign_staged "$xray" dev.bespoke.teleport.xray
 trap - EXIT
+unzip -p "$archive" geosite.dat > "$contents/Resources/geosite.dat"
 unzip -p "$archive" LICENSE > "$contents/Resources/Xray-LICENSE"
 
 cp Resources/dev.bespoke.teleport.daemon.plist "$contents/Library/LaunchAgents/"

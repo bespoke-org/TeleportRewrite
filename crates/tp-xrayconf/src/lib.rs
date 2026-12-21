@@ -55,6 +55,7 @@ pub struct OutboundSpec {
     pub node_id: NodeId,
     pub outbound: Value,
     pub sniffing: Option<Value>,
+    pub tcp_rules: Vec<tp_contract::model::TcpRule>,
 }
 
 impl OutboundSpec {
@@ -234,7 +235,8 @@ fn finish_session(
     if let Some(tun) = tun {
         direct["streamSettings"]["sockopt"]["interface"] = json!(tun.physical_interface);
         let server = tun.dns_server_addr;
-        let tags = dns_tags(&selected.outbound, &outbounds)?;
+        let prefix = infrastructure_prefix(&selected.outbound, &outbounds)?;
+        let tags = (format!("{prefix}-dns-out"), format!("{prefix}-dns-relay"));
 
         let intercept = |network: &str, tag: &str| {
             json!({
@@ -285,6 +287,50 @@ fn finish_session(
             }));
         }
     }
+    if !selected.tcp_rules.is_empty() {
+        use tp_contract::model::{TcpAction, TcpMatch};
+        // Prefix selectors may match any outbound, including infrastructure.
+        let prefix = infrastructure_prefix(&selected.outbound, &outbounds)?;
+        for rule in &selected.tcp_rules {
+            let mut field = json!({"type":"field","inboundTag":[tag],"network":"tcp"});
+            match &rule.matcher {
+                TcpMatch::Domains(domains) => field["domain"] = json!(domains),
+                TcpMatch::BitTorrent => field["protocol"] = json!(["bittorrent"]),
+            }
+            match rule.action {
+                TcpAction::Portal => {
+                    let key = if selected.is_group() {
+                        "balancerTag"
+                    } else {
+                        "outboundTag"
+                    };
+                    field[key] = route[key].clone();
+                }
+                TcpAction::Direct | TcpAction::DirectIp => {
+                    // Managed DNS must never fall back to the system resolver.
+                    if uses_xray_dns {
+                        direct["streamSettings"]["sockopt"]["domainStrategy"] = json!("ForceIP");
+                    } else if rule.action == TcpAction::DirectIp {
+                        direct["streamSettings"]["sockopt"]["domainStrategy"] = json!("UseIP");
+                    }
+                    field["outboundTag"] = json!(DIRECT_TAG);
+                }
+                TcpAction::Block | TcpAction::BlockHttp => {
+                    let response = if rule.action == TcpAction::BlockHttp {
+                        "http"
+                    } else {
+                        "none"
+                    };
+                    let block = format!("{prefix}-block-{response}");
+                    if !outbounds.iter().any(|o| o["tag"] == block) {
+                        outbounds.push(json!({"tag":block,"protocol":"blackhole","settings":{"response":{"type":response}}}));
+                    }
+                    field["outboundTag"] = json!(block);
+                }
+            }
+            rules.push(field);
+        }
+    }
     outbounds.push(direct);
     rules.push(route);
     root.insert("outbounds".into(), Value::Array(outbounds));
@@ -323,7 +369,7 @@ pub fn normalized_pins(
 
 // A balancer or health check can select any outbound by prefix. Pick an initial
 // absent from both the runtime selectors and member tags, including fallback members.
-fn dns_tags(profile: &Value, outbounds: &[Value]) -> Result<(String, String), ErrorBody> {
+fn infrastructure_prefix(profile: &Value, outbounds: &[Value]) -> Result<char, ErrorBody> {
     let selectors = [
         profile.pointer("/routing/balancers/0/selector"),
         profile.pointer("/observatory/subjectSelector"),
@@ -337,10 +383,9 @@ fn dns_tags(profile: &Value, outbounds: &[Value]) -> Result<(String, String), Er
         .chain(outbounds.iter().map(|o| &o["tag"]))
         .filter_map(|s| s.as_str()?.chars().next())
         .collect();
-    let prefix = ('a'..=char::MAX)
+    ('a'..=char::MAX)
         .find(|c| c.is_alphanumeric() && !used.contains(c))
-        .ok_or_else(|| bad_request("No available DNS handler prefix"))?;
-    Ok((format!("{prefix}-dns-out"), format!("{prefix}-dns-relay")))
+        .ok_or_else(|| bad_request("No available infrastructure tag prefix"))
 }
 
 // Preserve member tags so prefix selectors, regular expressions and weights keep Xray semantics.
@@ -685,6 +730,7 @@ mod tests {
         OutboundSpec {
             node_id: NodeId::new(id),
             sniffing: None,
+            tcp_rules: Vec::new(),
             outbound: json!({
                 "protocol": protocol,
                 "settings": { "vnext": [{ "address": "a.example.com", "port": 443, "users": [{ "id": "u", "encryption": "none" }] }] },
@@ -1043,6 +1089,53 @@ mod tests {
     }
 
     #[test]
+    fn tcp_routes_follow_control_rules_and_leave_dns_udp_and_probes_alone() {
+        use tp_contract::model::{TcpAction, TcpMatch, TcpRule};
+        let mut selected = spec("example", "vless");
+        selected.tcp_rules = [TcpAction::BlockHttp, TcpAction::DirectIp]
+            .map(|action| TcpRule {
+                action,
+                matcher: TcpMatch::Domains(vec!["full:one.test".into()]),
+            })
+            .into();
+        let mut input = tun_inputs(selected.clone());
+        input.dns.profile = Some(ProfileDns {
+            internal_tcp_port: 12211,
+            relay: Some(RelayPorts {
+                tcp: 11211,
+                udp: 11212,
+            }),
+            destinations: vec![DohDestination {
+                socket: "/tmp/synthetic.sock".into(),
+                host: "one.test".into(),
+                port: 443,
+            }],
+        });
+        let config = tun_config(&input);
+        let rules = config["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 6);
+        assert_eq!(rules[0]["outboundTag"], "api");
+        for rule in &rules[1..3] {
+            assert_eq!(rule["port"], 53);
+        }
+        for rule in &rules[3..5] {
+            assert_eq!(rule["network"], "tcp");
+            assert_eq!(rule["inboundTag"], json!(["tun-in"]));
+        }
+        assert_eq!(rules[4]["outboundTag"], "direct");
+        assert_eq!(rules[5]["inboundTag"], json!(["tun-in", "doh-0"]));
+        assert_eq!(rules[5]["outboundTag"], node_tag(&selected.node_id));
+        let direct = outbound(&config, "freedom");
+        assert_eq!(
+            direct["streamSettings"]["sockopt"],
+            json!({"interface":"en0","domainStrategy":"ForceIP"})
+        );
+        let (probe, _) = generate_probe(&[selected], 19000, None).unwrap();
+        assert!(!probe.contains("full:one.test"));
+        assert!(!probe.contains("blackhole"));
+    }
+
+    #[test]
     fn tunnel_dns_never_becomes_a_group_member_or_probe_target() {
         let member = |tag: &str| {
             json!({"tag":tag,"protocol":"trojan","settings":{"servers":[
@@ -1059,6 +1152,7 @@ mod tests {
             node_id: node.id,
             outbound: node.outbound,
             sniffing: node.sniffing,
+            tcp_rules: Vec::new(),
         }));
         let handler = outbound(&config, "dns");
         let relay = outbound(&config, "loopback");

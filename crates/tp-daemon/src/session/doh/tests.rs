@@ -230,6 +230,7 @@ async fn loopback() {
         selected: tp_xrayconf::OutboundSpec {
             node_id: NodeId::new("group"),
             sniffing: None,
+            tcp_rules: Vec::new(),
             outbound: json!({
                 "outbounds":[{"protocol":"http","tag":"member","settings":{
                     "servers":[{"address":"portal.test","port":port}]

@@ -415,3 +415,53 @@ async fn explicit_subscription_changes_need_no_catalog() {
         result.unwrap();
     }
 }
+
+#[tokio::test]
+async fn routing_uses_the_reviewed_revision_and_can_turn_off_without_listing() {
+    let fixture = TestDaemon::new("tcp-routing").await;
+    for enabled in [true, false] {
+        let cli = fixture.cli(&[
+            "subscription",
+            "routing",
+            "--id",
+            "s1",
+            "--tcp",
+            if enabled { "on" } else { "off" },
+        ]);
+        let daemon = async {
+            let mut conn = fixture
+                .handshake(vec![
+                    Capability::SubscriptionTcpRouting,
+                    Capability::Subscriptions,
+                ])
+                .await;
+            if enabled {
+                let sub = serde_json::from_value(serde_json::json!({
+                    "id":"s1","url":"https://example.test","node_count":1,"fetched_at_ms":56,
+                    "tcp_routing":{"enabled":false,"portals":1,"direct":["full:example.test"]}
+                }))
+                .unwrap();
+                reply(
+                    &mut conn,
+                    Request::ListSubscriptions { summary: false },
+                    Response::Subscriptions {
+                        subscriptions: vec![sub],
+                    },
+                )
+                .await;
+            }
+            reply(
+                &mut conn,
+                Request::SetSubscriptionTcpRouting {
+                    id: tp_contract::model::SubscriptionId::new("s1"),
+                    enabled,
+                    fetched_at_ms: if enabled { 56 } else { 0 },
+                },
+                Response::Ok { warning: None },
+            )
+            .await;
+        };
+        let (result, ()) = tokio::join!(execute(cli), daemon);
+        result.unwrap();
+    }
+}

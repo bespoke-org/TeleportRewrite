@@ -148,6 +148,7 @@ package struct DaemonClient: Sendable {
             case (.importNode, .nodesImported(let ids)): return PortalResult.nodesImported(ids)
             case (.addSubscription, .subscriptionAdded(let id)): return .subscriptionAdded(id)
             case (.refreshSubscription, .ok): return .subscriptionRefreshed
+            case (.setTcpRouting, .ok): return .routingUpdated
             case (.deleteNode(let id), .ok): return .nodeDeleted(id)
             case (.deleteSubscription(let id), .ok): return .subscriptionDeleted(id)
             default: throw DaemonProtocolError.unexpectedFrame

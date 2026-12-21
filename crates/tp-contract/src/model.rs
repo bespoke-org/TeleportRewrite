@@ -5,6 +5,29 @@
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpRule {
+    pub matcher: TcpMatch,
+    pub action: TcpAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpMatch {
+    Domains(Vec<String>),
+    BitTorrent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpAction {
+    Portal,
+    Direct,
+    DirectIp,
+    Block,
+    BlockHttp,
+}
+
 /// Epoch milliseconds, clamped to meet the positive sample timestamp requirement.
 pub fn timestamp_ms(time: std::time::SystemTime) -> u64 {
     time.duration_since(std::time::UNIX_EPOCH)
@@ -372,7 +395,17 @@ pub struct SubscriptionUsage {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpRoutingView {
+    pub enabled: bool,
+    pub portals: u32,
+    /// None when the complete preview cannot fit. Clients may still disable the policy.
+    pub direct: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_routing: Option<TcpRoutingView>,
     pub id: SubscriptionId,
     /// Keep the supplied URL, including its token, in the local file. Do not log it.
     pub url: String,
@@ -463,6 +496,7 @@ pub enum Capability {
     /// Local parsing and remote refresh are separate user actions. Independent flags let the UI expose each
     /// one accurately.
     SubscriptionFetch,
+    SubscriptionTcpRouting,
     /// Parse pasted subscription text or share links and save them to the local catalog via
     /// `Request::ImportNodes`.
     ///
