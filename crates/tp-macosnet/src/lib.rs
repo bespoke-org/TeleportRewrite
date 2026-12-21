@@ -16,3 +16,11 @@ mod imp;
 
 pub use imp::{commit_routes, discover_physical, restore_stale, tun_down, tun_up};
 pub use model::{Cidr, InstalledRoute, PhysicalUplink, RouteVia, Snapshot};
+
+#[cfg(target_os = "macos")]
+mod temporary_dns;
+#[cfg(target_os = "macos")]
+pub use temporary_dns::DnsRegistration;
+
+#[cfg(not(target_os = "macos"))]
+pub enum DnsRegistration {}

@@ -156,13 +156,13 @@ pub fn tun_up(req: &TunUpArgs) -> Result<(SessionRef, OwnedFd), ErrorBody> {
     Ok((SessionRef { id, interface }, fd))
 }
 
-pub fn commit_routes(session: &SessionRef) -> Result<(), ErrorBody> {
+pub fn commit_routes(session: &SessionRef) -> Result<Option<crate::DnsRegistration>, ErrorBody> {
     let dir = Path::new(DEFAULT_STATE_DIR);
     let mut snap = snapshot::load(dir)?
         .filter(|s| s.session_id == session.id && s.interface == session.interface)
         .ok_or_else(|| not_found("no matching session snapshot"))?;
     if snap.state == SessionState::Up {
-        return Ok(());
+        return Ok(None);
     }
 
     if !snap.installed_routes.is_empty() || snap.dns.is_some() {
@@ -181,17 +181,24 @@ pub fn commit_routes(session: &SessionRef) -> Result<(), ErrorBody> {
     {
         route::check_ipv6_routes(&snap.interface)?;
     }
-    let backup = dns::backup(&physical.interface)?;
+    let backup = if matches!(option_env!("TP_DNS_TRIAL"), Some("1")) {
+        None
+    } else {
+        Some(dns::backup(&physical.interface)?)
+    };
 
     install_routes(&mut snap, dir, route::existing_route, route::add)?;
-
-    snap.dns = Some(backup.clone());
-    snapshot::save(&snap, dir)?;
-    dns::set(&backup.service, &snap.dns_servers)?;
-
+    let registration = if let Some(backup) = backup {
+        snap.dns = Some(backup.clone());
+        snapshot::save(&snap, dir)?;
+        dns::set(&backup.service, &snap.dns_servers)?;
+        None
+    } else {
+        Some(crate::temporary_dns::publish(&snap.dns_servers)?)
+    };
     snap.state = SessionState::Up;
     snapshot::save(&snap, dir)?;
-    Ok(())
+    Ok(registration)
 }
 
 /// Save the rollback record before the first add. A later add can fail, or the helper can exit.

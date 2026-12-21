@@ -12,7 +12,7 @@ pub fn tun_up(_req: &TunUpArgs) -> Result<(SessionRef, std::os::fd::OwnedFd), Er
     Err(unsupported("TUN mode is available only on macOS"))
 }
 
-pub fn commit_routes(_session: &SessionRef) -> Result<(), ErrorBody> {
+pub fn commit_routes(_session: &SessionRef) -> Result<Option<crate::DnsRegistration>, ErrorBody> {
     Err(unsupported("TUN mode is available only on macOS"))
 }
 

@@ -1832,8 +1832,10 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "system-configuration",
  "tp-contract",
  "tp-settings",
+ "uuid",
 ]
 
 [[package]]

@@ -268,7 +268,10 @@ impl Session {
                         "Timed out committing TUN routes",
                     )
                 })??;
-            if self.tun.protection.state.requires_release() {
+            // A trial resolver lives only as long as its helper process.
+            if self.tun.protection.state.requires_release()
+                || matches!(option_env!("TP_DNS_TRIAL"), Some("1"))
+            {
                 self.core_mut()?.helper = Some(tunnel.helper);
             }
             self.advance(Signal::RoutesCommitted)?;

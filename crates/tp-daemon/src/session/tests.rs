@@ -73,6 +73,7 @@ const DEADLINE: Duration = Duration::from_secs(8);
 struct Fixture {
     config: DaemonConfig,
     listener: UnixListener,
+    helper: Option<UnixStream>,
     network: watch::Sender<Option<Uplink>>,
     client: Client,
     initial: tp_ipc::Replies,
@@ -157,6 +158,7 @@ sys.exit(1)
         Self {
             config,
             listener,
+            helper: None,
             network,
             client,
             initial,
@@ -345,6 +347,7 @@ sys.exit(1)
         write_response_frame(&mut stream, &Reply::Ok).await;
         let view = self.wait_for(Stage::Connected).await;
         assert_eq!(view.mode, Some(RunMode::Tun));
+        self.helper = Some(stream);
         control
     }
 
@@ -526,6 +529,25 @@ async fn core_exit_waits_for_tunnel_cleanup() {
         let detail = error.detail.unwrap();
         assert_eq!(detail["exit_code"], 1);
         assert_eq!(detail["reason"], "connection_interrupted");
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn helper_lifetime_matters_for_trial_dns_without_protection() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("dns-owner").await;
+        let owned = session("first");
+        let _child = f.connect(&owned).await;
+        drop(f.helper.take());
+        if matches!(option_env!("TP_DNS_TRIAL"), Some("1")) {
+            write_response_frame(&mut f.down(&owned, true).await, &Reply::Ok).await;
+            assert!(f.wait_for(Stage::Disconnected).await.last_error.is_some());
+        } else {
+            f.disconnect(&owned).await;
+        }
         f.finish().await;
     })
     .await

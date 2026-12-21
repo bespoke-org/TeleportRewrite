@@ -769,14 +769,14 @@ async fn wait_for_exit(core: &mut Option<Core>) -> ErrorBody {
                     None => std::future::pending().await,
                 }
             } => conflict("Profile DNS stopped unexpectedly"),
-            // A restarted helper removes all peer and utun exceptions even if
-            // Xray is still running. The original socket's EOF invalidates readiness.
+            // A helper restart invalidates PF exceptions and temporary DNS
+            // even if Xray is still running.
             _ = async {
                 match &mut core.helper {
                     Some(helper) => helper.lost().await,
                     None => std::future::pending().await,
                 }
-            } => conflict("Lost connection to the kill switch helper"),
+            } => conflict("Lost connection to the network helper"),
         },
         None => std::future::pending().await,
     }
