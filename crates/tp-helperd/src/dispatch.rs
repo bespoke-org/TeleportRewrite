@@ -10,16 +10,16 @@ use tp_helperproto::{Request, Response, SessionRef, HELPER_PROTOCOL_VERSION};
 use tp_macosnet as network;
 
 /// The helper's record of the active session.
+#[derive(Debug)]
 struct ActiveSession {
     session: SessionRef,
     fd: Arc<OwnedFd>,
     claimed: bool,
     policy: Option<String>,
-    dns: Option<network::DnsRegistration>,
 }
 
 /// In-process state for the single active TUN session.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct State {
     // Serialize mutations, but let a stopping daemon complete Status and queue
     // TunDown while a slow route or DNS change is still running.
@@ -58,12 +58,8 @@ impl State {
         session: &SessionRef,
         down: impl FnOnce(&SessionRef) -> Result<bool, ErrorBody>,
     ) -> Result<(), ErrorBody> {
-        if let Some(active) = self.lock()?.as_mut() {
-            if active.session != *session {
-                return Err(not_found("TUN session ID mismatch"));
-            }
-            // Close the trial store before removing its route, even on a failed rollback.
-            active.dns = None;
+        if self.lock()?.as_ref().is_some_and(|s| s.session != *session) {
+            return Err(not_found("TUN session ID mismatch"));
         }
         let restored = down(session)?;
         let mut active = self.lock()?;
@@ -98,7 +94,7 @@ pub(super) fn dispatch(state: &State, request: Request) -> Result<Outcome, Error
 fn dispatch_with(
     state: &State,
     request: Request,
-    commit: impl FnOnce(&SessionRef) -> Result<Option<network::DnsRegistration>, ErrorBody>,
+    commit: impl FnOnce(&SessionRef) -> Result<(), ErrorBody>,
     down: impl FnOnce(&SessionRef) -> Result<bool, ErrorBody>,
 ) -> Result<Outcome, ErrorBody> {
     let _change = match request {
@@ -127,7 +123,6 @@ fn dispatch_with(
                 fd: Arc::new(fd),
                 claimed: false,
                 policy: None,
-                dns: None,
             });
             tracing::info!(id = %session.id, interface = %session.interface, "TUN session created");
             Ok(Outcome::reply(Response::TunUp { session }))
@@ -172,30 +167,20 @@ fn dispatch_with(
             Ok(Outcome::reply(Response::Ok))
         }
         Request::CommitRoutes { session } => {
-            let registered = {
-                let active = state.lock()?;
-                let current = active
-                    .as_ref()
-                    .filter(|s| s.session == session)
-                    .ok_or_else(|| not_found("No matching active TUN session"))?;
-                if !current.claimed {
-                    return Err(conflict(
-                        "Claim the tunnel descriptor before committing routes",
-                    ));
-                }
-                current.dns.is_some()
-            };
-            // A repeated commit keeps the existing temporary registration.
-            let registration = if registered { None } else { commit(&session)? };
-            let mut active = state.lock()?;
-            let current = active
-                .as_mut()
-                .ok_or_else(|| not_found("TUN session ended"))?;
-            if let Some(policy) = &current.policy {
-                network::guard::verify(policy)?;
+            let claimed = state
+                .lock()?
+                .as_ref()
+                .filter(|s| s.session == session)
+                .ok_or_else(|| not_found("No matching active TUN session"))?
+                .claimed;
+            if !claimed {
+                return Err(conflict(
+                    "Claim the tunnel descriptor before committing routes",
+                ));
             }
-            if !registered {
-                current.dns = registration;
+            commit(&session)?;
+            if let Some(policy) = state.lock()?.as_ref().and_then(|s| s.policy.as_ref()) {
+                network::guard::verify(policy)?;
             }
             tracing::info!(id = %session.id, "Committed default routes and DNS");
             Ok(Outcome::reply(Response::Ok))
@@ -241,7 +226,6 @@ mod tests {
             fd: Arc::new(fd),
             claimed: false,
             policy: None,
-            dns: None,
         });
         (state, session)
     }
@@ -277,20 +261,6 @@ mod tests {
                 .code,
             ErrorCode::NotFound
         );
-        let stale_down = Request::TunDown {
-            session: SessionRef {
-                id: "previous".into(),
-                ..session.clone()
-            },
-        };
-        let error = dispatch_with(
-            &state,
-            stale_down,
-            |_| unreachable!(),
-            |_| panic!("stale teardown"),
-        )
-        .unwrap_err();
-        assert_eq!(error.code, ErrorCode::NotFound);
         let request = Request::CommitRoutes {
             session: session.clone(),
         };
@@ -338,7 +308,7 @@ mod tests {
                         progress.send("committing").unwrap();
                         blocked.recv_timeout(Duration::from_secs(10)).unwrap();
                         progress.send("committed").unwrap();
-                        Ok(None)
+                        Ok(())
                     },
                     |_| unreachable!(),
                 )

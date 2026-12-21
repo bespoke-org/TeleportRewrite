@@ -1,40 +1,11 @@
-//! Back up, set and restore system DNS.
-//!
-//! macOS configures DNS per network service. For example, en0 may belong to Wi-Fi and en1 to USB
-//! 10/100/1000 LAN. Read `networksetup -listnetworkserviceorder` to match the physical uplink to its service.
-//!
-//! The orchestration layer in [`crate::imp`] uses three entry points:
-//!
-//! | Function | When | Purpose |
-//! | --- | --- | --- |
-//! | [`backup`] | Before commit_routes changes DNS | Save original settings |
-//! | [`apply_servers`] | During commit_routes | Apply the tunnel DNS override |
-//! | [`restore`] | During tun_down or restore_stale | Restore saved settings |
-//!
-//! # Persistent DNS settings
-//!
-//! Values set by networksetup persist after tunnel teardown. Leaving the tunnel resolver in place can make
-//! all sites unreachable. Save the original settings before changing them and restore them on rollback. The
-//! caller persists them in [`crate::model::Snapshot`] so they survive helper termination.
-//!
-//! # Tunnel resolver sentinel
-//!
-//! The tunnel DNS sentinel, 198.18.0.2, belongs to the RFC 2544 reserved range 198.18.0.0/15. A previous
-//! session may have left it in the system DNS list. Saving that as the original value would restore an
-//! unreachable resolver after every session.
-//!
-//! [`backup`] removes sentinel addresses. An empty result means DNS was unset and should revert to DHCP.
-//! [`restore`] repeats the filter for older snapshots. [`validate_override`] rejects addresses in the tunnel range
-//! because callers should not pass a sentinel as user DNS.
-//!
-//! # Command execution
-//!
-//! Use an absolute executable path ([`crate::imp::tools::NETWORKSETUP`]) and an argument array with
-//! [`crate::imp::run`]. Validate service names with [`crate::validate::validate_service_name`].
+//! The service override persists across crashes. Back it up before writing and
+//! restore it only while the service still has the full list we installed.
+//! Old sessions could leave 198.18.0.2 behind. Never restore tunnel addresses
+//! from a backup, even when recovering a snapshot from an older build.
 
 use std::net::{IpAddr, Ipv6Addr};
 
-use tp_contract::error::{ErrorBody, ErrorCode};
+use tp_contract::error::{bad_request, conflict, ErrorBody, ErrorCode};
 
 use crate::imp::{args, run, run_ok, tools::NETWORKSETUP};
 use crate::model::DnsBackup;
@@ -42,14 +13,7 @@ use crate::validate::{validate_interface_name, validate_service_name};
 
 const TUN_NETWORK_PREFIX: &str = "198.18.0.0/15";
 
-// ---------------------------------------------------------------------------
-// Public entry points used by imp/mod.rs
-// ---------------------------------------------------------------------------
-
-/// Back up DNS for the current primary network service.
-///
-/// Discard leftover tunnel resolvers from earlier sessions. An empty server list restores DHCP.
-pub(crate) fn backup(interface: &str) -> Result<DnsBackup, ErrorBody> {
+pub(super) fn backup(interface: &str) -> Result<DnsBackup, ErrorBody> {
     let service = service_for_interface(interface)?;
     let servers = usable_servers(read_service(&service)?);
     Ok(DnsBackup { service, servers })
@@ -58,41 +22,31 @@ pub(crate) fn backup(interface: &str) -> Result<DnsBackup, ErrorBody> {
 /// Only rollback may clear the service to DHCP.
 pub(super) fn validate_override(servers: &[String]) -> Result<(), ErrorBody> {
     if servers.is_empty() {
-        return Err(tp_contract::error::bad_request(
-            "Missing tunnel DNS address",
-        ));
+        return Err(bad_request("Missing tunnel DNS address"));
     }
     for raw in servers {
-        let ip: IpAddr = raw.parse().map_err(|_| {
-            ErrorBody::new(
-                ErrorCode::InvalidRequest,
-                format!("DNS server is not a valid IP address: {raw}"),
-            )
-            .with_detail(serde_json::json!({ "dns_server": raw }))
+        let ip = raw.parse().map_err(|_| {
+            bad_request(format!("DNS server is not a valid IP address: {raw}"))
+                .with_detail(serde_json::json!({ "dns_server": raw }))
         })?;
         if is_sentinel_ip(ip) {
-            return Err(ErrorBody::new(
-                ErrorCode::InvalidRequest,
-                format!("Refusing DNS server {raw} inside tunnel range {TUN_NETWORK_PREFIX}"),
-            )
-            .with_detail(serde_json::json!({
-                "dns_server": raw,
-                "reason": "tunnel_sentinel",
-            })));
+            return Err(bad_request(format!(
+                "Refusing DNS server {raw} inside tunnel range {TUN_NETWORK_PREFIX}"
+            ))
+            .with_detail(serde_json::json!({ "dns_server": raw, "reason": "tunnel_sentinel" })));
         }
     }
-
     Ok(())
 }
 
 /// Compare the complete service setting before touching it. Filtering the live
 /// list like a backup could hide a second resolver added during the session.
-pub(crate) fn restore(backup: &DnsBackup, installed: &[String]) -> Result<(), ErrorBody> {
+pub(super) fn restore(backup: &DnsBackup, installed: &[String]) -> Result<(), ErrorBody> {
     let current = read_service(&backup.service)?;
-    if owns_override(&current, installed) {
-        apply_servers(&backup.service, &usable_servers(backup.servers.clone()))?;
+    if !owns_override(&current, installed) {
+        return Ok(());
     }
-    Ok(())
+    apply_servers(&backup.service, &usable_servers(backup.servers.clone()))
 }
 
 fn owns_override(current: &[String], installed: &[String]) -> bool {
@@ -101,50 +55,46 @@ fn owns_override(current: &[String], installed: &[String]) -> bool {
     if installed.is_empty() {
         return current == ["198.18.0.2"];
     }
+    // Compare IPs to tolerate IPv6 formatting changes. A scope added to an
+    // unscoped address is an edit, so don't strip it here.
     current.len() == installed.len()
-        && current
-            .iter()
-            .zip(installed)
-            .all(|(a, b)| a.parse::<IpAddr>().is_ok_and(|ip| b.parse() == Ok(ip)))
+        && current.iter().zip(installed).all(|(live, saved)| {
+            live.parse::<IpAddr>()
+                .is_ok_and(|ip| saved.parse() == Ok(ip))
+        })
 }
 
 fn usable_servers(mut servers: Vec<String>) -> Vec<String> {
     let count = servers.len();
-    servers.retain(|s| is_usable_resolver(s));
+    servers.retain(|s| resolver_ip(s).is_some_and(|ip| !is_sentinel_ip(ip)));
     if servers.len() != count {
         eprintln!("tp-macosnet: ignored stale or invalid DNS addresses in the backup");
     }
     servers
 }
 
-// A link-local IPv6 resolver needs its original interface scope to be usable.
-// Keep the spelling networksetup returned, including the zone after '%'.
-fn is_usable_resolver(raw: &str) -> bool {
-    match raw.split_once('%') {
-        Some((ip, zone)) => ip.parse::<Ipv6Addr>().is_ok() && validate_interface_name(zone).is_ok(),
-        None => raw.parse::<IpAddr>().is_ok_and(|ip| !is_sentinel_ip(ip)),
+// Keep the original spelling, including the IPv6 scope, for comparison and restore.
+fn resolver_ip(raw: &str) -> Option<IpAddr> {
+    if let Some((ip, zone)) = raw.split_once('%') {
+        validate_interface_name(zone).ok()?;
+        return ip.parse::<Ipv6Addr>().ok().map(IpAddr::V6);
     }
+    raw.parse().ok()
 }
-
-// ---------------------------------------------------------------------------
-// networksetup calls
-// ---------------------------------------------------------------------------
 
 /// Find the enabled network service for the physical uplink used by Xray.
 fn service_for_interface(interface: &str) -> Result<String, ErrorBody> {
     let out = run(NETWORKSETUP, &args(&["-listnetworkserviceorder"]))?;
     parse_service_for_interface(&out, interface).ok_or_else(|| {
-        ErrorBody::new(
-            ErrorCode::Conflict,
-            format!("No enabled network service found for {interface}"),
-        )
-        .with_detail(serde_json::json!({ "output": out }))
+        conflict(format!("No enabled network service found for {interface}"))
+            .with_detail(serde_json::json!({ "output": out }))
     })
 }
 
 fn read_service(service: &str) -> Result<Vec<String>, ErrorBody> {
     validate_service_name(service)?;
-    parse_dns_list(&run(NETWORKSETUP, &args(&["-getdnsservers", service]))?)
+    let output = run(NETWORKSETUP, &args(&["-getdnsservers", service]))?;
+    parse_dns_list(service, &output)
 }
 
 /// Write parsed addresses to the service. Use Empty for DHCP and flush caches on success.
@@ -223,9 +173,9 @@ fn parse_service_for_interface(output: &str, interface: &str) -> Option<String> 
 }
 
 // A failed read must never masquerade as DHCP or a partial match.
-fn parse_dns_list(output: &str) -> Result<Vec<String>, ErrorBody> {
+fn parse_dns_list(service: &str, output: &str) -> Result<Vec<String>, ErrorBody> {
     let output = output.trim();
-    if !output.contains('\n') && output.starts_with("There aren't any DNS Servers set on ") {
+    if output == format!("There aren't any DNS Servers set on {service}.") {
         return Ok(Vec::new());
     }
     let servers: Vec<_> = output
@@ -234,11 +184,7 @@ fn parse_dns_list(output: &str) -> Result<Vec<String>, ErrorBody> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    if servers.is_empty()
-        || servers
-            .iter()
-            .any(|s| s.parse::<IpAddr>().is_err() && !is_usable_resolver(s))
-    {
+    if servers.is_empty() || servers.iter().any(|s| resolver_ip(s).is_none()) {
         return Err(ErrorBody::new(
             ErrorCode::Io,
             "Could not read the current DNS settings",
@@ -343,9 +289,10 @@ An asterisk (*) denotes that a network service is disabled.
     // -----------------------------------------------------------------------
 
     #[test]
-    fn rollback_requires_the_entire_override_even_after_restart() {
+    fn rollback_requires_the_entire_override() {
         let expected = ["1.1.1.1".into()];
-        let owns = |output: &str| owns_override(&parse_dns_list(output).unwrap(), &expected);
+        let owns =
+            |output: &str| owns_override(&parse_dns_list("Wi-Fi", output).unwrap(), &expected);
         assert!(owns("1.1.1.1\n"));
         for current in [
             "There aren't any DNS Servers set on Wi-Fi.",
@@ -360,6 +307,11 @@ An asterisk (*) denotes that a network service is disabled.
             &["2606:4700:4700:0:0:0:0:1111".into()],
             &["2606:4700:4700::1111".into()]
         ));
+        assert!(!owns_override(&["fe80::1%en0".into()], &["fe80::1".into()]));
+        assert!(!owns_override(
+            &["1.0.0.1".into(), "1.1.1.1".into()],
+            &["1.1.1.1".into(), "1.0.0.1".into()]
+        ));
         assert!(owns_override(&["198.18.0.2".into()], &[]));
         assert!(!owns_override(&["192.0.2.1".into()], &[]));
     }
@@ -367,12 +319,18 @@ An asterisk (*) denotes that a network service is disabled.
     #[test]
     fn unreadable_settings_are_never_treated_as_dhcp_or_a_partial_match() {
         assert!(
-            parse_dns_list("There aren't any DNS Servers set on USB LAN.")
+            parse_dns_list("USB LAN", "There aren't any DNS Servers set on USB LAN.")
                 .unwrap()
                 .is_empty()
         );
-        for output in ["", "1.1.1.1\nunexpected", "unknown service"] {
-            assert!(parse_dns_list(output).is_err());
+        for output in [
+            "",
+            "1.1.1.1\nunexpected",
+            "unknown service",
+            "There aren't any DNS Servers set on USB LAN.",
+            "There aren't any DNS Servers set on Wi-Fi.\n1.1.1.1",
+        ] {
+            assert!(parse_dns_list("Wi-Fi", output).is_err());
         }
     }
 
@@ -389,7 +347,7 @@ An asterisk (*) denotes that a network service is disabled.
             "dns.example.com",
             "",
         ] {
-            assert!(!is_usable_resolver(raw), "{raw}");
+            assert!(usable_servers(vec![raw.into()]).is_empty(), "{raw}");
         }
         for raw in [
             "1.1.1.1",
@@ -398,7 +356,7 @@ An asterisk (*) denotes that a network service is disabled.
             "198.17.255.255",
             "198.20.0.1",
         ] {
-            assert!(is_usable_resolver(raw), "{raw}");
+            assert_eq!(usable_servers(vec![raw.into()]), [raw]);
         }
     }
 
@@ -413,15 +371,15 @@ An asterisk (*) denotes that a network service is disabled.
     /// Discard leftover sentinels from backups. Keep user resolvers or record an empty list for DHCP.
     #[test]
     fn backup_drops_only_the_sentinel_from_a_mixed_list() {
-        let now = usable_servers(parse_dns_list("198.18.0.2\n1.1.1.1\n").unwrap());
+        let now = usable_servers(parse_dns_list("Wi-Fi", "198.18.0.2\n1.1.1.1\n").unwrap());
         assert_eq!(now, ["1.1.1.1"]);
-        assert!(usable_servers(parse_dns_list("198.18.0.2\n").unwrap()).is_empty());
+        assert!(usable_servers(parse_dns_list("Wi-Fi", "198.18.0.2\n").unwrap()).is_empty());
         assert!(usable_servers(vec!["198.18.0.2".into()]).is_empty());
     }
 
     #[test]
     fn restores_scoped_ipv6_and_filters_legacy_tunnel_addresses() {
-        let saved = parse_dns_list("fe80::1%en0\n1.1.1.1\nfe80::2%4\n").unwrap();
+        let saved = parse_dns_list("Wi-Fi", "fe80::1%en0\n1.1.1.1\nfe80::2%4\n").unwrap();
         assert_eq!(saved, ["fe80::1%en0", "1.1.1.1", "fe80::2%4"]);
         assert_eq!(usable_servers(saved.clone()), saved);
         let mut mixed = saved.clone();

@@ -371,13 +371,6 @@ mod tests {
         assert!(!super::super::tun_down_in(&session, &dir).unwrap());
         assert_eq!(load(&dir).unwrap(), Some(snap.clone()));
         session.id = snap.session_id;
-        // A persisted Up record alone cannot prove a trial store still exists.
-        let repeat = super::super::commit_routes_in(&session, &dir);
-        if matches!(option_env!("TP_DNS_TRIAL"), Some("1")) {
-            assert!(matches!(repeat, Err(error) if error.code == ErrorCode::Conflict));
-        } else {
-            assert!(matches!(repeat, Ok(None)));
-        }
         assert!(super::super::tun_down_in(&session, &dir).unwrap());
         assert!(load(&dir).unwrap().is_none());
         assert!(!super::super::tun_down_in(&session, &dir).unwrap()); // Previous acknowledgment may have been lost.

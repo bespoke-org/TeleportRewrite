@@ -156,26 +156,13 @@ pub fn tun_up(req: &TunUpArgs) -> Result<(SessionRef, OwnedFd), ErrorBody> {
     Ok((SessionRef { id, interface }, fd))
 }
 
-pub fn commit_routes(session: &SessionRef) -> Result<Option<crate::DnsRegistration>, ErrorBody> {
-    commit_routes_in(session, Path::new(DEFAULT_STATE_DIR))
-}
-
-fn commit_routes_in(
-    session: &SessionRef,
-    dir: &Path,
-) -> Result<Option<crate::DnsRegistration>, ErrorBody> {
+pub fn commit_routes(session: &SessionRef) -> Result<(), ErrorBody> {
+    let dir = Path::new(DEFAULT_STATE_DIR);
     let mut snap = snapshot::load(dir)?
         .filter(|s| s.session_id == session.id && s.interface == session.interface)
         .ok_or_else(|| not_found("no matching session snapshot"))?;
-    let trial = matches!(option_env!("TP_DNS_TRIAL"), Some("1"));
     if snap.state == SessionState::Up {
-        // The helper handles repeats while it still holds the trial store.
-        if trial {
-            return Err(conflict(
-                "Temporary DNS owner lost. Tear down the tunnel before retrying.",
-            ));
-        }
-        return Ok(None);
+        return Ok(());
     }
 
     if !snap.installed_routes.is_empty() || snap.dns.is_some() {
@@ -199,19 +186,15 @@ fn commit_routes_in(
     }
 
     install_routes(&mut snap, dir, route::existing_route, route::add)?;
-    let registration = if trial {
-        Some(crate::temporary_dns::publish(&snap.dns_servers)?)
-    } else {
-        // Route installation can take time. Capture any edits made meanwhile.
-        let backup = dns::backup(&interface)?;
-        snap.dns = Some(backup.clone());
-        snapshot::save(&snap, dir)?;
-        dns::apply_servers(&backup.service, &snap.dns_servers)?;
-        None
-    };
-    snap.state = SessionState::Up;
+
+    // Capture edits made while route installation was in progress.
+    let backup = dns::backup(&interface)?;
+    snap.dns = Some(backup.clone());
     snapshot::save(&snap, dir)?;
-    Ok(registration)
+    dns::apply_servers(&backup.service, &snap.dns_servers)?;
+
+    snap.state = SessionState::Up;
+    snapshot::save(&snap, dir)
 }
 
 /// Save the rollback record before the first add. A later add can fail, or the helper can exit.
