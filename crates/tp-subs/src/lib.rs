@@ -80,6 +80,8 @@ pub struct Subscription {
     pub warning: Option<String>,
     pub announcement: Option<String>,
     pub profile_title: Option<String>,
+    pub support_url: Option<String>,
+    pub profile_web_page_url: Option<String>,
     pub usage: Option<SubscriptionUsage>,
 }
 
@@ -132,6 +134,8 @@ pub fn parse(body: impl AsRef<[u8]>) -> Result<Subscription, ErrorBody> {
         warning,
         announcement,
         profile_title: None,
+        support_url: None,
+        profile_web_page_url: None,
         usage: None,
     })
 }
@@ -234,6 +238,24 @@ fn take_announcement(line: &[u8], announcement: &mut Option<String>) -> bool {
             .and_then(parse_announcement);
     }
     true
+}
+
+/// Reject credentials and malformed links that a browser would silently repair.
+pub fn parse_provider_url(value: &str) -> Option<String> {
+    const MAX_URL_BYTES: usize = 4096;
+    if value.len() > MAX_URL_BYTES {
+        return None;
+    }
+    let invalid = std::cell::Cell::new(false);
+    let url = url::Url::options()
+        .syntax_violation_callback(Some(&|_| invalid.set(true)))
+        .parse(value)
+        .ok()?;
+    (!invalid.get()
+        && matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.as_str().len() <= MAX_URL_BYTES)
+        .then(|| url.into())
 }
 
 /// Titles share the notice encoding but must fit on one line in the picker.
@@ -492,6 +514,34 @@ mod tests {
         let parsed = parse(URL_SAFE_NO_PAD.encode(list)).unwrap();
         assert_eq!(parsed.announcement.as_deref(), Some("Hello"));
         assert_eq!(parsed.nodes.len(), 1);
+    }
+
+    #[test]
+    fn provider_links_require_absolute_web_urls() {
+        for valid in [
+            "https://example.invalid/account?token=a%2Fb#usage",
+            "http://[::1]:8080/help",
+        ] {
+            assert_eq!(parse_provider_url(valid).as_deref(), Some(valid));
+        }
+        for invalid in [
+            "",
+            "/help",
+            "//example.invalid",
+            "file:///tmp/a",
+            "javascript:alert(1)",
+            "https:example.invalid",
+            "https:///help",
+            "https://",
+            "https://host:99999",
+            "https://name:pass@example.invalid",
+            "https://example.invalid/a b",
+            "https://example.invalid/%zz",
+            "https://example.invalid/\nhelp",
+            &format!("https://example.invalid/{}", "a".repeat(4096)),
+        ] {
+            assert_eq!(parse_provider_url(invalid), None, "{invalid:?}");
+        }
     }
 
     #[test]

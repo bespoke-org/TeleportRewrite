@@ -1952,25 +1952,31 @@ async fn provider_metadata_follows_the_last_successful_subscription() {
     const UNLIMITED: &str =
         "subscription-userinfo: download=13000000000; upload=1000000000; total=0; expire=0";
     const INVALID: &str = "subscription-userinfo: total=bad; expire=oops";
+    const SUPPORT: &str = "https://help.example.invalid/ticket?token=private";
+    const ACCOUNT: &str = "https://example.invalid/account/a";
+    const NEW_ACCOUNT: &str = "https://example.invalid/account/b";
     let (origin, _) = subscription_responses(|index| match index {
         0 => "302 Found\r\nLocation: /feed\r\nannounce: Ignore redirect\r\n\
-              profile-title: Ignore\r\n\r\n"
+              profile-title: Ignore\r\nsupport-url: https://redirect.invalid/\r\n\r\n"
             .into(),
         1 => format!(
             "200 OK\r\nAnnounce: Tonight\r\n{CAPPED}\r\nProfile-Title: North\r\n\
-             profile-update-interval: 12\r\n\r\n#announce: Fallback\n{LINK}"
+             profile-update-interval: 12\r\nSupport-URL: {SUPPORT}\r\n\
+             Profile-Web-Page-URL: {ACCOUNT}\r\n\r\n#announce: Fallback\n{LINK}"
         ),
         2 => format!(
             "200 OK\r\nannounce: Base64:VG9tb3Jyb3c=\r\n{UNLIMITED}\r\n\
-             profile-title: base64:U291dGg=\r\n\r\n{LINK}"
+             profile-title: base64:U291dGg=\r\nsupport-url: file:///tmp/help\r\n\
+             profile-web-page-url: {NEW_ACCOUNT}\r\n\r\n{LINK}"
         ),
         3 => "503 Unavailable\r\nannounce: Not saved\r\n\r\n".into(),
-        4 => "200 OK\r\nannounce: Not saved\r\n\r\ninvalid feed".into(),
+        4 => format!("200 OK\r\nsupport-url: {SUPPORT}\r\n\r\ninvalid feed"),
         5 => format!(
-            "200 OK\r\nannounce: BASE64:!!!\r\n{INVALID}\r\nprofile-title: base64:!\r\n\r\n{LINK}"
+            "200 OK\r\nannounce: BASE64:!!!\r\n{INVALID}\r\nprofile-title: base64:!\r\n\
+             profile-web-page-url: https://\r\n\r\n{LINK}"
         ),
         6 => format!(
-            "200 OK\r\n{CAPPED}\r\nprofile-title: North\r\n\r\n\
+            "200 OK\r\n{CAPPED}\r\nprofile-title: North\r\nsupport-url: {SUPPORT}\r\n\r\n\
              #announce: In feed\n{LINK}"
         ),
         _ => format!("200 OK\r\n\r\n{LINK}"),
@@ -1978,14 +1984,36 @@ async fn provider_metadata_follows_the_last_successful_subscription() {
     let harness = ControlHarness::start("metadata", None).await;
     let id = add_subscription(&harness.client, &format!("http://{origin}/sub")).await;
     let path = harness.dir.join("subscriptions.json");
-    for (index, (notice, usage, title, failed)) in [
-        (Some("Tonight"), Some(&initial), Some("North"), false),
-        (Some("Tomorrow"), Some(&refreshed), Some("South"), false),
-        (Some("Tomorrow"), Some(&refreshed), Some("South"), true),
-        (Some("Tomorrow"), Some(&refreshed), Some("South"), true),
-        (None, None, None, false),
-        (Some("In feed"), Some(&initial), Some("North"), false),
-        (None, None, None, false),
+    let imported = (
+        Some("Tonight"),
+        Some(&initial),
+        Some("North"),
+        Some(SUPPORT),
+        Some(ACCOUNT),
+    );
+    let updated = (
+        Some("Tomorrow"),
+        Some(&refreshed),
+        Some("South"),
+        None,
+        Some(NEW_ACCOUNT),
+    );
+    let support_only = (
+        Some("In feed"),
+        Some(&initial),
+        Some("North"),
+        Some(SUPPORT),
+        None,
+    );
+    let empty = (None, None, None, None, None);
+    for (index, ((notice, usage, title, support, account), failed)) in [
+        (imported, false),
+        (updated, false),
+        (updated, true),
+        (updated, true),
+        (empty, false),
+        (support_only, false),
+        (empty, false),
     ]
     .into_iter()
     .enumerate()
@@ -1998,12 +2026,23 @@ async fn provider_metadata_follows_the_last_successful_subscription() {
                 .request(Request::RefreshSubscription { id: id.clone() })
                 .await;
             assert_eq!(result.is_err(), failed, "step {index}: {result:?}");
+            if let Err(error) = result {
+                assert!(!serde_json::to_string(&error)
+                    .unwrap()
+                    .contains("example.invalid"));
+            }
         }
         let views = list_subscriptions(&harness.client).await;
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].id, id);
         assert_eq!(views[0].announcement.as_deref(), notice, "step {index}");
         assert_eq!(views[0].profile_title.as_deref(), title, "step {index}");
+        assert_eq!(views[0].support_url.as_deref(), support, "step {index}");
+        assert_eq!(
+            views[0].profile_web_page_url.as_deref(),
+            account,
+            "step {index}"
+        );
         assert_eq!(views[0].usage.as_ref(), usage, "step {index}");
         assert_eq!(views[0].node_count, 1);
         let bytes = std::fs::read(&path).unwrap();
@@ -2021,10 +2060,23 @@ async fn provider_metadata_follows_the_last_successful_subscription() {
         assert!(saved[0].get("last_error").is_none());
         assert_eq!(saved[0]["announcement"].as_str(), notice);
         assert_eq!(saved[0]["profile_title"].as_str(), title);
+        assert_eq!(saved[0]["support_url"].as_str(), support);
+        assert_eq!(saved[0]["profile_web_page_url"].as_str(), account);
         assert_eq!(saved[0]["usage"], serde_json::json!(usage));
         assert_eq!(saved[0]["nodes"].as_array().unwrap().len(), 1);
         assert_eq!(saved[0]["nodes"][0]["original_link"], LINK);
     }
+    let Response::Logs { logs } = harness
+        .client
+        .request(Request::TailLogs { lines: 50 })
+        .await
+        .unwrap()
+    else {
+        panic!("expected logs")
+    };
+    assert!(!logs
+        .iter()
+        .any(|line| line.message.contains("example.invalid")));
     harness.shutdown().await;
 }
 

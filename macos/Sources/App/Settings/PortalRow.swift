@@ -100,7 +100,7 @@ private struct PortalEditor: View {
     private var isPortal: Bool { target.kind == .portal }
 
     var body: some View {
-        let source = isPortal ? nil : store.list?.subscriptions.first { $0.id == target.id }
+        let source = isPortal ? nil : store.list?.uniqueSubscription(id: target.id)
         let title = source?.defaultName ?? defaultName
         let name = store.names[nameKey] ?? title
         VStack(alignment: .leading, spacing: 14) {

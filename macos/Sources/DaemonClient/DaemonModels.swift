@@ -190,12 +190,16 @@ package struct PortalSubscription: Identifiable, Equatable, Decodable, Sendable 
     package let announcement: String?
     package let usage: SubscriptionUsage?
     package var profileTitle: String?
+    package var supportURL: URL?
+    package var accountURL: URL?
 }
 
 extension PortalSubscription {
     private enum CodingKeys: String, CodingKey {
         case id, url, announcement, usage
         case profileTitle = "profile_title"
+        case supportURL = "support_url"
+        case accountURL = "profile_web_page_url"
         case nodeCount = "node_count"
         case fetchedAt = "fetched_at_ms"
     }
@@ -203,10 +207,20 @@ extension PortalSubscription {
     package init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         id = try fields.decode(String.self, forKey: .id)
-        // The URL may contain credentials. Only the host belongs in the app's catalog.
+        // The feed URL may contain credentials. Only the host belongs in the app's catalog.
         let url = try fields.decode(String.self, forKey: .url)
         host = URLComponents(string: url)?.host
         profileTitle = try fields.decodeIfPresent(String.self, forKey: .profileTitle)
+        func providerURL(_ key: CodingKeys) -> URL? {
+            guard let raw = try? fields.decode(String.self, forKey: key),
+                let link = URL(string: raw, encodingInvalidCharacters: false),
+                let scheme = link.scheme?.lowercased(), scheme == "https" || scheme == "http",
+                link.host()?.isEmpty == false, link.user() == nil, link.password() == nil
+            else { return nil }
+            return link
+        }
+        supportURL = providerURL(.supportURL)
+        accountURL = providerURL(.accountURL)
         usage = try fields.decodeIfPresent(SubscriptionUsage.self, forKey: .usage)
         announcement = try fields.decodeIfPresent(String.self, forKey: .announcement)
         nodeCount = try fields.decode(Int.self, forKey: .nodeCount)

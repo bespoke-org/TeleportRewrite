@@ -43,6 +43,10 @@ pub(crate) struct SubscriptionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_web_page_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<SubscriptionUsage>,
     /// Last successful fetch timestamp, or None if a fetch has never succeeded.
     #[serde(default)]
@@ -60,6 +64,8 @@ impl SubscriptionRecord {
             fetched_at_ms: Some(crate::now_ms()),
             announcement: parsed.announcement,
             profile_title: parsed.profile_title,
+            support_url: parsed.support_url,
+            profile_web_page_url: parsed.profile_web_page_url,
             usage: parsed.usage,
             nodes: parsed.nodes,
         }
@@ -75,16 +81,15 @@ const USER_AGENT: &str = concat!("Teleport/", env!("CARGO_PKG_VERSION"));
 
 /// Build the UI view and derive the count from the stored nodes.
 pub(crate) fn view(record: &SubscriptionRecord, summary: bool) -> SubscriptionView {
+    let details = (!summary).then_some(record);
     SubscriptionView {
         id: SubscriptionId::new(record.id.clone()),
         url: record.url.clone(),
-        announcement: if summary {
-            None
-        } else {
-            record.announcement.clone()
-        },
+        announcement: details.and_then(|r| r.announcement.clone()),
         profile_title: record.profile_title.clone(),
-        usage: if summary { None } else { record.usage.clone() },
+        support_url: details.and_then(|r| r.support_url.clone()),
+        profile_web_page_url: details.and_then(|r| r.profile_web_page_url.clone()),
+        usage: details.and_then(|r| r.usage.clone()),
         node_count: record.nodes.len() as u32,
         fetched_at_ms: record.fetched_at_ms,
     }
@@ -174,7 +179,8 @@ pub(crate) async fn fetch(url: &str) -> Result<tp_subs::Subscription, ErrorBody>
             "--silent",
             // curl 7.84+ extracts headers from the final response after redirects. A header value cannot contain LF.
             "--write-out",
-            "\n%header{announce}\n%header{subscription-userinfo}\n%header{profile-title}",
+            "\n%header{announce}\n%header{subscription-userinfo}\n%header{profile-title}\
+             \n%header{support-url}\n%header{profile-web-page-url}",
             "--show-error",
             // Make curl report HTTP 4xx and 5xx failures directly so an error page cannot
             // masquerade as an invalid subscription.
@@ -222,8 +228,10 @@ pub(crate) async fn fetch(url: &str) -> Result<tp_subs::Subscription, ErrorBody>
             ),
         ));
     }
-    let mut parts = output.stdout.rsplitn(4, |byte| *byte == b'\n');
+    let mut parts = output.stdout.rsplitn(6, |byte| *byte == b'\n');
     let mut header = || std::str::from_utf8(parts.next()?).ok();
+    let account = header();
+    let support = header();
     let title = header();
     let userinfo = header();
     let notice = header();
@@ -243,6 +251,8 @@ pub(crate) async fn fetch(url: &str) -> Result<tp_subs::Subscription, ErrorBody>
     }
     parsed.usage = userinfo.and_then(tp_subs::parse_userinfo);
     parsed.profile_title = title.and_then(tp_subs::parse_profile_title);
+    parsed.support_url = support.and_then(tp_subs::parse_provider_url);
+    parsed.profile_web_page_url = account.and_then(tp_subs::parse_provider_url);
     Ok(parsed)
 }
 
@@ -365,7 +375,11 @@ mod tests {
         let mut one = record("sub-1", "https://a.com");
         one.nodes = tp_subs::parse_links("trojan://test@a.example.com:443#n1").unwrap();
         one.announcement = Some("news".into());
+        one.support_url = Some("https://example.invalid/support".into());
+        one.profile_web_page_url = Some("https://example.invalid/account".into());
         let summary = view(&one, true);
+        assert!(summary.support_url.is_none());
+        assert!(summary.profile_web_page_url.is_none());
         assert!(summary.announcement.is_none());
         let view = view(&one, false);
         assert_eq!(view.announcement, one.announcement);

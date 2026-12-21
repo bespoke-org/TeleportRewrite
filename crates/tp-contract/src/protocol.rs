@@ -82,7 +82,7 @@ pub enum Request {
         patch: SettingsPatch,
     },
     ListSubscriptions {
-        /// Omit announcements and usage when only source names and IDs are needed.
+        /// Omit announcements, provider links and usage when only source names and IDs are needed.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         summary: bool,
     },

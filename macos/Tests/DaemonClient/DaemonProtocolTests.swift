@@ -45,6 +45,28 @@ struct DaemonProtocolTests {
         }
     }
 
+    @Test func providerLinksStayWithTheirSubscriptionAndRejectUnsafeDestinations() throws {
+        let data = Data(
+            #"""
+            [
+              {"id":"a","url":"https://example.invalid/a","node_count":1,
+               "support_url":"https://help.invalid/a","profile_web_page_url":"https://example.invalid/me?t=a%2Fb"},
+              {"id":"b","url":"https://example.invalid/b","node_count":1,
+               "support_url":"file:///tmp/help","profile_web_page_url":"http://example.invalid/b"},
+              {"id":"c","url":"https://example.invalid/c","node_count":1,
+               "support_url":"https://name:pass@example.invalid","profile_web_page_url":"https:///missing"},
+              {"id":"local","url":"/tmp/local","node_count":1}
+            ]
+            """#.utf8)
+        let sources = try JSONDecoder().decode([PortalSubscription].self, from: data)
+        #expect(
+            sources.map(\.supportURL?.absoluteString) == ["https://help.invalid/a", nil, nil, nil])
+        #expect(
+            sources.map(\.accountURL?.absoluteString) == [
+                "https://example.invalid/me?t=a%2Fb", "http://example.invalid/b", nil, nil,
+            ])
+    }
+
     @Test func portalRepliesDistinguishImportsFromSubscriptions() throws {
         func decode(_ json: String) throws -> IncomingFrame.Reply {
             try JSONDecoder().decode(IncomingFrame.Reply.self, from: Data(json.utf8))

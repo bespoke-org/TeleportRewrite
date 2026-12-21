@@ -13,11 +13,13 @@ extension PortalRow {
 struct SubscriptionDetails: View {
     let store: PortalStore
     let source: PortalSubscription
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         let canRefresh =
             source.id != "local" && store.list?.capabilities.contains(.subscriptionFetch) == true
-        if source.usage != nil || source.announcement != nil { Divider() }
+        let hasLinks = source.supportURL != nil || source.accountURL != nil
+        if source.usage != nil || source.announcement != nil || hasLinks { Divider() }
         if let usage = source.usage { usageView(usage) }
         if let message = source.announcement {
             VStack(alignment: .leading, spacing: 5) {
@@ -31,6 +33,18 @@ struct SubscriptionDetails: View {
                 .frame(maxHeight: 180)
                 .fixedSize(horizontal: false, vertical: true)
             }
+        }
+        if hasLinks {
+            HStack(spacing: 16) {
+                if let url = source.supportURL {
+                    Button("Support", systemImage: "arrow.up.right") { openURL(url) }
+                }
+                if let url = source.accountURL {
+                    Button("Account", systemImage: "arrow.up.right") { openURL(url) }
+                }
+            }
+            .buttonStyle(.link)
+            .disabled(store.busy)
         }
         if canRefresh || source.updated != nil {
             footer(canRefresh: canRefresh)
