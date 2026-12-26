@@ -74,16 +74,11 @@ struct MenuBarView: View {
                         .buttonStyle(.link)
                 }
                 command("Settings…", key: ",", action: showSettings)
-                if let updates, updates.available {
-                    Button {
+                if let updates, updates.availability == .ready {
+                    command("Check for Updates…") {
                         dismiss()
                         updates.check()
-                    } label: {
-                        Text("Check for Updates…")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 12)
                     }
-                    .buttonStyle(.menuRow(height: Self.rowHeight))
                 }
                 command("Quit Teleport", key: "q") { NSApp.terminate(nil) }
             }
@@ -249,20 +244,22 @@ struct MenuBarView: View {
     }
 
     private func command(
-        _ title: LocalizedStringKey, key: KeyEquivalent, action: @escaping () -> Void
+        _ title: LocalizedStringKey, key: KeyEquivalent? = nil, action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             HStack {
                 Text(title)
                 Spacer()
-                Text(verbatim: "⌘ \(key.character.uppercased())")
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
+                if let key {
+                    Text(verbatim: "⌘ \(key.character.uppercased())")
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
             }
             .padding(.horizontal, 12)
         }
         .buttonStyle(.menuRow(height: Self.rowHeight))
-        .keyboardShortcut(key, modifiers: .command)
+        .keyboardShortcut(key.map { KeyboardShortcut($0) })
     }
 }
 

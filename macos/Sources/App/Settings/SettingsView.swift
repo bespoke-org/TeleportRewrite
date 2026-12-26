@@ -234,7 +234,7 @@ private struct GeneralSettings: View {
 
             if let updates {
                 Section("Software Update") {
-                    if updates.available {
+                    if updates.availability == .ready {
                         @Bindable var updates = updates
                         LabeledContent("Teleport \(AppUpdates.version)") {
                             Button("Check for Updates…", action: updates.check)
@@ -243,7 +243,7 @@ private struct GeneralSettings: View {
                     } else {
                         LabeledContent("Teleport \(AppUpdates.version)") {
                             Text(
-                                updates.failedToStart
+                                updates.availability == .failed
                                     ? "Updater unavailable" : "Manual updates only"
                             )
                             .foregroundStyle(.secondary)

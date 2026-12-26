@@ -83,12 +83,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     let updates = AppUpdates()
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // Sparkle also installs a prepared update on ordinary quit. Wait for Install and Relaunch.
-        if model.preparingUpdate && !updates.approvedRelaunch {
-            updates.showUpdate()
-            return .terminateCancel
-        }
-        return .terminateNow
+        updates.shouldTerminate()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -106,7 +101,7 @@ struct TeleportApp: App {
             if model.preparingUpdate {
                 HStack {
                     ProgressView().controlSize(.small)
-                    Button("Show Update", action: delegate.updates.showUpdate)
+                    Button("Show Update", action: delegate.updates.check)
                 }.padding()
             } else {
                 MenuBarView(model: model).environment(delegate.updates)

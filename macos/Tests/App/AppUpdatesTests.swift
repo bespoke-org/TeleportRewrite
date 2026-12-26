@@ -8,10 +8,9 @@ struct AppUpdatesTests {
     @Test func standaloneBuildDoesNotStartTheUpdater() {
         let updates = AppUpdates()
         updates.start(model: ConnectionModel(client: nil))
-        #expect(!updates.available)
+        #expect(updates.availability == .manual)
         #expect(!updates.automatic)
-        #expect(!updates.failedToStart)
-        #expect(!updates.approvedRelaunch)
+        #expect(updates.shouldTerminate() == .terminateNow)
     }
 
     #if TP_ENABLE_SPARKLE

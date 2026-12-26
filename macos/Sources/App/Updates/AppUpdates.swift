@@ -15,27 +15,21 @@ final class AppUpdates {
             && Bundle.main.bundleURL.resolvingSymlinksInPath().path == "/Applications/Teleport.app"
     }
 
-    private(set) var available = false
-    private(set) var failedToStart = false
-    var automatic = false {
-        didSet {
-            #if TP_ENABLE_SPARKLE
-                updater?.automaticallyChecksForUpdates = automatic
-            #endif
-        }
-    }
+    enum Availability { case manual, ready, failed }
+    private(set) var availability = Availability.manual
+
     #if TP_ENABLE_SPARKLE
         @ObservationIgnored private var updater: SPUUpdater?
         @ObservationIgnored private var driver: UpdateDriver?
-    #endif
+        var automatic = false {
+            didSet { updater?.automaticallyChecksForUpdates = automatic }
+        }
 
-    func start(model: ConnectionModel) {
-        #if TP_ENABLE_SPARKLE
+        func start(model: ConnectionModel) {
             guard Self.installed, ProcessInfo.processInfo.environment["TP_SOCKET"] == nil,
                 updater == nil
             else { return }
-            let driver = UpdateDriver(hostBundle: .main, delegate: nil)
-            driver.model = model
+            let driver = UpdateDriver(model: model)
             let updater = SPUUpdater(
                 hostBundle: .main, applicationBundle: .main, userDriver: driver, delegate: driver)
             do {
@@ -43,33 +37,30 @@ final class AppUpdates {
                 automatic = updater.automaticallyChecksForUpdates
                 self.driver = driver
                 self.updater = updater
-                available = true
-            } catch {
-                failedToStart = true
-            }
-        #endif
-    }
+                availability = .ready
+            } catch { availability = .failed }
+        }
 
-    var approvedRelaunch: Bool {
-        #if TP_ENABLE_SPARKLE
-            driver?.approvedRelaunch == true
-        #else
-            false
-        #endif
-    }
-
-    func showUpdate() {
-        #if TP_ENABLE_SPARKLE
-            guard let updater, updater.sessionInProgress else { return }
+        func check() {
+            // During rollback only refocus an existing window. Don't start another session.
+            guard let updater, updater.sessionInProgress || driver?.model.preparingUpdate != true
+            else { return }
             updater.checkForUpdates()
-        #endif
-    }
+        }
 
-    func check() {
-        #if TP_ENABLE_SPARKLE
-            updater?.checkForUpdates()
-        #endif
-    }
+        func shouldTerminate() -> NSApplication.TerminateReply {
+            guard let driver, driver.model.preparingUpdate, !driver.approvedRelaunch else {
+                return .terminateNow
+            }
+            check()
+            return .terminateCancel
+        }
+    #else
+        var automatic = false
+        func start(model: ConnectionModel) {}
+        func check() {}
+        func shouldTerminate() -> NSApplication.TerminateReply { .terminateNow }
+    #endif
 
     static func recoverAtLaunch(maintenance: Bool) async throws -> Bool {
         let external = ProcessInfo.processInfo.environment["TP_SOCKET"] != nil
@@ -104,8 +95,13 @@ final class AppUpdates {
     // authorizing the download, not in willInstallUpdate or a relaunch callback.
     final class UpdateDriver: SPUStandardUserDriver, SPUUpdaterDelegate {
         private(set) var approvedRelaunch = false
-        weak var model: ConnectionModel?
+        let model: ConnectionModel
         private let transaction = UpdateTransaction()
+
+        init(model: ConnectionModel) {
+            self.model = model
+            super.init(hostBundle: .main, delegate: nil)
+        }
 
         func updater(
             _ updater: SPUUpdater, shouldProceedWithUpdate item: SUAppcastItem,
@@ -137,33 +133,22 @@ final class AppUpdates {
                 return
             }
             super.showUpdateFound(with: item, state: state) { [weak self] choice in
-                guard choice == .install else {
-                    reply(choice)
-                    return
-                }
-                guard let self, let model, !model.preparingUpdate else {
-                    reply(.dismiss)
-                    return
-                }
-                Task { @MainActor in
-                    do {
-                        if let id = Bundle.main.bundleIdentifier,
-                            NSRunningApplication.runningApplications(withBundleIdentifier: id)
-                                .contains(where: { $0 != .current })
-                        {
-                            throw UpdateError.busy
-                        }
-                        try await model.pauseForUpdate()
-                        try await transaction.prepare()
-                        reply(.install)
-                    } catch {
-                        if model.preparingUpdate { model.resumeAfterUpdate() }
-                        reply(.dismiss)
-                        AppUpdates.report(
-                            (error as? LocalizedError)?.errorDescription
-                                ?? UpdateError.unavailable.localizedDescription)
-                    }
-                }
+                guard choice == .install else { return reply(choice) }
+                guard let self else { return reply(.dismiss) }
+                Task { await self.prepare(reply: reply) }
+            }
+        }
+
+        private func prepare(reply: (SPUUserUpdateChoice) -> Void) async {
+            guard !model.preparingUpdate else { return reply(.dismiss) }
+            do {
+                try await model.pauseForUpdate()
+                try await transaction.prepare()
+                reply(.install)
+            } catch {
+                if model.preparingUpdate { model.resumeAfterUpdate() }
+                reply(.dismiss)
+                AppUpdates.report((error as? UpdateError ?? .unavailable).localizedDescription)
             }
         }
 
@@ -180,7 +165,7 @@ final class AppUpdates {
             error: Error?
         ) {
             // Success terminates this process. A cancelled download or failed check does not.
-            guard transaction.prepared, let model else { return }
+            guard transaction.prepared else { return }
             approvedRelaunch = false
             Task {
                 do { try await transaction.cancel() } catch {

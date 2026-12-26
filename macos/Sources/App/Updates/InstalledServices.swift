@@ -1,3 +1,4 @@
+import AppKit
 import DaemonClient
 import Darwin
 import Foundation
@@ -7,13 +8,16 @@ nonisolated struct InstalledServices: UpdateServices {
 
     @concurrent
     func preflight() async throws -> (helper: Bool, status: ConnectionSnapshot) {
+        guard let id = Bundle.main.bundleIdentifier else { throw UpdateError.unavailable }
+        let copies = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+        guard copies.allSatisfy({ $0 == .current }) else { throw UpdateError.busy }
         try BundledService.requirePreviousServicesRemoved()
         let agent = await BundledService(.userAgent).inspect()
         let helper = await BundledService(.networkHelper).inspect()
-        let enabled = helper == .enabled
         try Self.validate(.userAgent, state: agent, job: Self.jobStatus(.userAgent))
         try Self.validate(.networkHelper, state: helper, job: Self.jobStatus(.networkHelper))
         try Self.checkRecovery()
+        let enabled = helper == .enabled
         return (enabled, try await status(helper: enabled))
     }
 
@@ -131,5 +135,4 @@ nonisolated struct InstalledServices: UpdateServices {
             guard lstat(path, &info) == -1, errno == ENOENT else { throw UpdateError.disconnect }
         }
     }
-
 }
