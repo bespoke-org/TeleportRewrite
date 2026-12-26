@@ -113,8 +113,8 @@ final class ConnectionModel {
 
     private(set) var preparingUpdate = false
 
-    func pauseForUpdate() async throws -> DaemonClient {
-        guard !preparingUpdate, let client, services.agentState == .enabled,
+    func pauseForUpdate() async throws {
+        guard !preparingUpdate, client != nil, services.agentState == .enabled,
             !services.isRestartingAgent, !services.isSettingUpHelper,
             !savingProtection, pendingChange == nil, !portals.busy, !portals.routing.saving
         else { throw UpdateError.busy }
@@ -125,7 +125,6 @@ final class ConnectionModel {
         cancelLaunchConnection()
         stopObservation()
         await services.pauseRegistrationChecks()
-        return client
     }
 
     func resumeAfterUpdate() {

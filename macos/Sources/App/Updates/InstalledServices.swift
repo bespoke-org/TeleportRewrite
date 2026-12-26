@@ -6,63 +6,78 @@ nonisolated struct InstalledServices: UpdateServices {
     typealias Role = BundledService.Role
 
     @concurrent
-    func preflight() async throws -> Bool {
+    func preflight() async throws -> (helper: Bool, status: ConnectionSnapshot) {
         try BundledService.requirePreviousServicesRemoved()
         let agent = await BundledService(.userAgent).inspect()
         let helper = await BundledService(.networkHelper).inspect()
+        let enabled = helper == .enabled
         try Self.validate(.userAgent, state: agent, job: Self.jobStatus(.userAgent))
         try Self.validate(.networkHelper, state: helper, job: Self.jobStatus(.networkHelper))
         try Self.checkRecovery()
-        return helper == .enabled
+        return (enabled, try await status(helper: enabled))
     }
 
     @concurrent
     func stop(_ role: Role) async throws {
         try Task.checkCancellation()
         try await BundledService(role).unregister()
-        try await Self.waitForJob(role, present: false)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while try Self.hasJob(role) {
+            guard ContinuousClock.now < deadline else { throw UpdateError.unavailable }
+            try await Task.sleep(for: .milliseconds(150))
+        }
         try Self.checkRecovery()
     }
 
-    @concurrent
     func restore(_ role: Role) async throws {
-        switch await BundledService(role).check(retry: true) {
-        case .enabled: try await Self.waitForJob(role, present: true)
-        case .requiresApproval: throw Failure.approval
-        case .failed: throw Failure.registration
+        guard await BundledService(role).check(retry: true) == .enabled else {
+            throw UpdateError.unavailable
         }
     }
 
+    @concurrent
     func verifyRestored(helper: Bool) async throws {
+        try Self.requireXray(in: Bundle.main.bundleURL)
+        let deadline = ContinuousClock.now + .seconds(10)
+        // A registered KeepAlive job may still be failing to spawn. Both jobs and the
+        // live handshake must be ready within the same retry window.
+        repeat {
+            if try Self.hasJob(.userAgent), try !helper || Self.hasJob(.networkHelper),
+                (try? await status(helper: helper)) != nil
+            {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        } while ContinuousClock.now < deadline
+        throw UpdateError.unavailable
+    }
+
+    static func requireXray(in bundle: URL) throws {
+        let xray = bundle.appending(path: "Contents/MacOS/xray")
+        guard FileManager.default.isExecutableFile(atPath: xray.path),
+            try xray.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
+        else { throw UpdateError.unavailable }
+    }
+
+    private func status(helper: Bool) async throws -> ConnectionSnapshot {
         guard
             case .managed(let path) = try DaemonEndpoint(
                 environment: ProcessInfo.processInfo.environment)
         else {
-            throw Failure.registration
+            throw UpdateError.unavailable
         }
         let client = DaemonClient(path: path, clientVersion: AppUpdates.version)
-        let deadline = ContinuousClock.now + .seconds(10)
-        // A registered KeepAlive job may still be failing to spawn. Diagnostics sends
-        // only Status to the helper, and only if it was previously registered.
-        while true {
-            do {
-                _ = try await client.updateStatus(daemon: Self.daemon, requireHelper: helper)
-                return
-            } catch {
-                guard ContinuousClock.now < deadline else { throw Failure.registration }
-                try await Task.sleep(for: .milliseconds(250))
-            }
-        }
+        return try await client.updateStatus(
+            daemon: Bundle.main.bundleURL.appending(path: "Contents/Resources/tp-daemon"),
+            requireHelper: helper)
     }
-
-    static let daemon = Bundle.main.bundleURL.appending(path: "Contents/Resources/tp-daemon")
 
     static func validate(_ role: Role, state: AgentState?, job: Int32) throws {
         switch (state, job) {
         case (.enabled, 0): return
         case (nil, 113) where role == .networkHelper: return
-        case (.requiresApproval, _): throw Failure.approval
-        default: throw Failure.registration
+        case (.requiresApproval, _): throw UpdateError.approval
+        default: throw UpdateError.unavailable
         }
     }
 
@@ -75,15 +90,11 @@ nonisolated struct InstalledServices: UpdateServices {
         return try BundledService.jobStatus(job)
     }
 
-    private static func waitForJob(_ role: Role, present: Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while true {
-            let status = try jobStatus(role)
-            if status == (present ? 0 : 113) { return }
-            guard status == 0 || status == 113, ContinuousClock.now < deadline else {
-                throw Failure.registration
-            }
-            try await Task.sleep(for: .milliseconds(150))
+    private static func hasJob(_ role: Role) throws -> Bool {
+        switch try jobStatus(role) {
+        case 0: true
+        case 113: false
+        default: throw UpdateError.unavailable
         }
     }
 
@@ -91,10 +102,12 @@ nonisolated struct InstalledServices: UpdateServices {
         // The LaunchAgent inherits launchd's environment, not necessarily the menu's.
         let output = Pipe()
         guard try BundledService.launchctl(["getenv", "XDG_DATA_HOME"], output: output) == 0 else {
-            throw Failure.recovery
+            throw UpdateError.disconnect
         }
         let data = try output.fileHandleForReading.readToEnd() ?? Data()
-        guard var dataHome = String(data: data, encoding: .utf8) else { throw Failure.recovery }
+        guard var dataHome = String(data: data, encoding: .utf8) else {
+            throw UpdateError.disconnect
+        }
         if dataHome.last == "\n" { dataHome.removeLast() }
         try requireNoRecovery(
             dataHome: dataHome, home: NSHomeDirectory(),
@@ -107,7 +120,7 @@ nonisolated struct InstalledServices: UpdateServices {
     ) throws {
         let root = dataHome.isEmpty ? "\(home)/.local/share" : dataHome
         guard root.hasPrefix("/"), !root.contains(where: \.isNewline), !root.contains("\0") else {
-            throw Failure.recovery
+            throw UpdateError.disconnect
         }
         for path in [
             "\(root)/teleport/tun-session.json", "\(root)/teleport/kill-switch.json",
@@ -115,22 +128,8 @@ nonisolated struct InstalledServices: UpdateServices {
         ] {
             // fileExists can hide a permission error or a dangling recovery symlink.
             var info = stat()
-            guard lstat(path, &info) == -1, errno == ENOENT else { throw Failure.recovery }
+            guard lstat(path, &info) == -1, errno == ENOENT else { throw UpdateError.disconnect }
         }
     }
 
-    enum Failure: LocalizedError {
-        case approval, registration, recovery
-
-        var errorDescription: String? {
-            switch self {
-            case .approval:
-                "Allow Teleport in System Settings → General → Login Items & Extensions."
-            case .registration:
-                "Could not verify Teleport’s background services. Reopen Teleport and try again."
-            case .recovery:
-                "Could not confirm tunnel cleanup. Disconnect Teleport and resolve any pending recovery before updating."
-            }
-        }
-    }
 }

@@ -2,20 +2,21 @@ import DaemonClient
 import Foundation
 
 protocol UpdateServices {
-    func preflight() async throws -> Bool
+    func preflight() async throws -> (helper: Bool, status: ConnectionSnapshot)
     func stop(_ role: BundledService.Role) async throws
     func restore(_ role: BundledService.Role) async throws
     func verifyRestored(helper: Bool) async throws
 }
 
-enum UpdateError: LocalizedError {
-    case busy, disconnect, unavailable, recovery, incomplete, unsupported, notWritable
+nonisolated enum UpdateError: LocalizedError {
+    case busy, disconnect, unavailable, recovery, incomplete, unsupported, notWritable, approval
 
     var errorDescription: String? {
         switch self {
         case .busy: "Wait for Teleport to finish its current operation and check for updates again."
         case .disconnect:
             "Disconnect Teleport and finish any pending network recovery before updating."
+        case .approval: "Allow Teleport in System Settings → General → Login Items & Extensions."
         case .unavailable:
             "Couldn’t verify that this copy’s background services are idle. Restart Teleport and try again."
         case .recovery:
@@ -61,12 +62,11 @@ final class UpdateTransaction {
         return fd
     }
 
-    func prepare(build: String, status: (Bool) async throws -> ConnectionSnapshot) async throws {
+    func prepare(build: String) async throws {
         guard lock == nil, pending == nil else { throw UpdateError.busy }
         let fd = try acquire(LOCK_EX)
         do {
-            let helper = try await services.preflight()
-            let snapshot = try await status(helper)
+            let (helper, snapshot) = try await services.preflight()
             guard snapshot.stage == .disconnected,
                 snapshot.killSwitch == nil || snapshot.killSwitch == .enabled
             else { throw UpdateError.disconnect }

@@ -8,7 +8,7 @@ import Observation
 @Observable
 final class AppUpdates {
     static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
-    static let version =
+    nonisolated static let version =
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         ?? "Development"
     static var installed: Bool {
@@ -173,11 +173,8 @@ final class AppUpdates {
                         {
                             throw UpdateError.busy
                         }
-                        let client = try await model.pauseForUpdate()
-                        try await transaction.prepare(build: AppUpdates.build) {
-                            try await client.updateStatus(
-                                daemon: InstalledServices.daemon, requireHelper: $0)
-                        }
+                        try await model.pauseForUpdate()
+                        try await transaction.prepare(build: AppUpdates.build)
                         reply(.install)
                     } catch {
                         if model.preparingUpdate { model.resumeAfterUpdate() }

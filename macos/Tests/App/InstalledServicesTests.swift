@@ -4,11 +4,28 @@ import Testing
 @testable import TeleportMenuBar
 
 struct InstalledServicesTests {
+    @Test func recoveryRequiresAnExecutableXrayEvenWithoutAHelper() throws {
+        let bundle = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let bin = bundle.appending(path: "Contents/MacOS")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: bundle) }
+        let xray = bin.appending(path: "xray")
+        #expect(throws: UpdateError.unavailable) {
+            try InstalledServices.requireXray(in: bundle)
+        }
+        try Data().write(to: xray)
+        #expect(throws: UpdateError.unavailable) {
+            try InstalledServices.requireXray(in: bundle)
+        }
+        try #require(chmod(xray.path, 0o700) == 0)
+        try InstalledServices.requireXray(in: bundle)
+    }
+
     @Test func onlyTheHelperCanBeAbsent() throws {
         try InstalledServices.validate(.userAgent, state: .enabled, job: 0)
         try InstalledServices.validate(.networkHelper, state: .enabled, job: 0)
         try InstalledServices.validate(.networkHelper, state: nil, job: 113)
-        #expect(throws: InstalledServices.Failure.registration) {
+        #expect(throws: UpdateError.unavailable) {
             try InstalledServices.validate(.userAgent, state: nil, job: 113)
         }
     }
@@ -18,12 +35,12 @@ struct InstalledServicesTests {
         for (state, job): (AgentState?, Int32) in [
             (nil, 0), (.enabled, 113), (.failed, 113), (nil, 1), (.enabled, 1),
         ] {
-            #expect(throws: InstalledServices.Failure.registration) {
+            #expect(throws: UpdateError.unavailable) {
                 try InstalledServices.validate(role, state: state, job: job)
             }
         }
         for job: Int32 in [0, 113] {
-            #expect(throws: InstalledServices.Failure.approval) {
+            #expect(throws: UpdateError.approval) {
                 try InstalledServices.validate(role, state: .requiresApproval, job: job)
             }
         }
@@ -51,11 +68,11 @@ struct InstalledServicesTests {
             helper, filter,
         ] {
             try Data().write(to: record)
-            #expect(throws: InstalledServices.Failure.recovery) { try check() }
+            #expect(throws: UpdateError.disconnect) { try check() }
             try files.removeItem(at: record)
         }
         try files.createSymbolicLink(at: helper, withDestinationURL: filter)
-        #expect(throws: InstalledServices.Failure.recovery) { try check() }
+        #expect(throws: UpdateError.disconnect) { try check() }
     }
 
     @Test func invalidDataDirectoryIsNotEvidenceOfCleanup() throws {
@@ -63,7 +80,7 @@ struct InstalledServicesTests {
         try Data().write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
         for path in ["relative", file.path] {
-            #expect(throws: InstalledServices.Failure.recovery) {
+            #expect(throws: UpdateError.disconnect) {
                 try InstalledServices.requireNoRecovery(
                     dataHome: path, home: file.path, helperRecord: file.path + ".helper",
                     filterRecord: file.path + ".filter")

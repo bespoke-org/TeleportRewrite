@@ -16,7 +16,13 @@ struct UpdateTransactionTests {
             verifiedHelper = helper
         }
 
-        func preflight() throws -> Bool { helper }
+        var fields = #""stage":"disconnected""#
+        func preflight() throws -> (helper: Bool, status: ConnectionSnapshot) {
+            (
+                helper,
+                try JSONDecoder().decode(ConnectionSnapshot.self, from: Data("{\(fields)}".utf8))
+            )
+        }
         func stop(_ role: BundledService.Role) throws { try record("stop \(role)") }
         func restore(_ role: BundledService.Role) throws { try record("restore \(role)") }
         private func record(_ event: String) throws {
@@ -32,12 +38,6 @@ struct UpdateTransactionTests {
         UpdateTransaction(services: jobs, bundle: bundle, receipt: receipt)
     }
 
-    private func snapshot(_ fields: String = #""stage":"disconnected""#) throws
-        -> ConnectionSnapshot
-    {
-        try JSONDecoder().decode(ConnectionSnapshot.self, from: Data("{\(fields)}".utf8))
-    }
-
     init() throws {
         try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: false)
     }
@@ -51,8 +51,9 @@ struct UpdateTransactionTests {
     func rejectsNonIdleStatus(_ fields: String) async throws {
         defer { try? FileManager.default.removeItem(at: bundle) }
         let update = transaction
+        jobs.fields = fields
         await #expect(throws: UpdateError.disconnect) {
-            try await update.prepare(build: "7") { _ in try snapshot(fields) }
+            try await update.prepare(build: "7")
         }
         #expect(!update.prepared)
         #expect(jobs.log.isEmpty)
@@ -67,11 +68,11 @@ struct UpdateTransactionTests {
         try #require(flock(fd, LOCK_SH | LOCK_NB) == 0)
         let update = transaction
         await #expect(throws: UpdateError.self) {
-            try await update.prepare(build: "7") { _ in try snapshot() }
+            try await update.prepare(build: "7")
         }
         #expect(jobs.log.isEmpty)
         try #require(flock(fd, LOCK_UN) == 0)
-        try await update.prepare(build: "7") { _ in try snapshot() }
+        try await update.prepare(build: "7")
         #expect(flock(fd, LOCK_SH | LOCK_NB) == -1)
         #expect(jobs.log == ["stop userAgent", "stop networkHelper"])
         try await update.cancel()
@@ -85,7 +86,7 @@ struct UpdateTransactionTests {
         let earlier = Data("incomplete".utf8)
         try earlier.write(to: receipt)
         await #expect(throws: UpdateError.recovery) {
-            try await transaction.prepare(build: "7") { _ in try snapshot() }
+            try await transaction.prepare(build: "7")
         }
         await #expect(throws: DecodingError.self) {
             _ = try await transaction.recover(build: "8") { true }
@@ -98,7 +99,7 @@ struct UpdateTransactionTests {
         defer { try? FileManager.default.removeItem(at: bundle) }
         jobs.fail = "stop networkHelper"
         await #expect(throws: UpdateError.unavailable) {
-            try await transaction.prepare(build: "7") { _ in try snapshot() }
+            try await transaction.prepare(build: "7")
         }
         #expect(
             jobs.log == [
@@ -111,7 +112,7 @@ struct UpdateTransactionTests {
     @Test func interruptedInstallNeedsConfirmationAndNeverAddsAHelper() async throws {
         defer { try? FileManager.default.removeItem(at: bundle) }
         jobs.helper = false
-        try await transaction.prepare(build: "7") { _ in try snapshot() }
+        try await transaction.prepare(build: "7")
         let marker = "dev.bespoke.teleport.updating"
         #expect(getxattr(bundle.path, marker, nil, 0, 0, 0) == 0)
         await #expect(throws: UpdateError.recovery) {
@@ -130,7 +131,7 @@ struct UpdateTransactionTests {
 
     @Test func relaunchRetriesAfterFailedHelperRestoration() async throws {
         defer { try? FileManager.default.removeItem(at: bundle) }
-        try await transaction.prepare(build: "7") { _ in try snapshot() }
+        try await transaction.prepare(build: "7")
         jobs.fail = "restore networkHelper"
         await #expect(throws: UpdateError.incomplete) {
             _ = try await transaction.recover(build: "8") { false }

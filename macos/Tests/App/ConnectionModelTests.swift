@@ -12,7 +12,7 @@ struct ConnectionModelTests {
         let agent = TestService(.enabled)
         let model = ConnectionModel(client: daemon.client, agent: agent)
         try await waitUntil { model.status.stage == .disconnected }
-        _ = try await model.pauseForUpdate()
+        try await model.pauseForUpdate()
         model.panelOpened()
         model.retryRegistration()
         model.restartAgent()
