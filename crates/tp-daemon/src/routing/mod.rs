@@ -1,0 +1,108 @@
+//! TCP rule precedence for startup and live replacements.
+
+mod compile;
+mod local;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use local::validate_saved;
+use tp_contract::error::{bad_request, ErrorBody};
+use tp_contract::model::{KillSwitch, LocalRule, Route, RunMode, TcpAction, TcpMatch, TcpRule};
+use tp_xray::GeoData;
+use url::Host;
+
+/// Owned inputs so neither catalog nor settings needs to be locked during
+/// Geo lookups, compilation, or a call to the running core.
+pub(crate) struct Policy {
+    provider: Vec<TcpRule>,
+    local: Vec<LocalRule>,
+    protected: bool,
+}
+
+impl Policy {
+    pub(crate) fn from_saved(
+        catalog: &crate::Catalog,
+        settings: &tp_settings::Settings,
+        mode: RunMode,
+        active: Option<KillSwitch>,
+    ) -> Self {
+        let (_, provider) = catalog.active_policy().unzip();
+        let enabled = active.map_or(settings.kill_switch, |state| state != KillSwitch::Off);
+        Self {
+            provider: provider.unwrap_or_default().into_owned(),
+            local: settings.local_rules.clone(),
+            protected: mode == RunMode::Tun && enabled,
+        }
+    }
+
+    pub(crate) fn validate_groups(&self, geo: &GeoData) -> Result<(), ErrorBody> {
+        local::validate_local_groups(&self.local, geo)?;
+        validate_groups(&self.provider, geo)
+    }
+
+    pub(crate) fn compile(&self) -> Vec<TcpRule> {
+        compile::compile(&self.local, &self.provider, self.protected)
+    }
+}
+
+pub(crate) fn normalize(domain: &str) -> Result<String, ErrorBody> {
+    let invalid = || {
+        bad_request(
+            "Enter a domain name such as example.com, without a URL, IP address or wildcard",
+        )
+    };
+    // Host handles IDNA and non-decimal IP spellings, but also decodes URL escapes.
+    if domain.contains('%') {
+        return Err(invalid());
+    }
+    let Ok(Host::Domain(mut name)) = Host::parse(domain.trim()) else {
+        return Err(invalid());
+    };
+    if name.ends_with('.') {
+        name.pop();
+    }
+    if name.len() > 253
+        || name.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(name)
+}
+
+pub(crate) fn route(action: TcpAction) -> Route {
+    match action {
+        TcpAction::Portal => Route::SelectedProxy,
+        TcpAction::Direct | TcpAction::DirectIp => Route::Direct,
+        TcpAction::Block | TcpAction::BlockHttp => Route::Block,
+    }
+}
+
+// Do not save an unusable policy or drop an unsupported exception from it.
+pub(crate) fn validate_groups(rules: &[TcpRule], geo: &GeoData) -> Result<(), ErrorBody> {
+    for rule in rules {
+        let supported = match &rule.matcher {
+            TcpMatch::Domains(names) => names.iter().all(|name| {
+                name.strip_prefix("geosite:")
+                    .is_none_or(|code| geo.has_site(code))
+            }),
+            TcpMatch::Ips(ips) => ips.iter().all(|ip| {
+                ip.strip_prefix("geoip:")
+                    .is_none_or(|code| geo.has_ip(code))
+            }),
+            TcpMatch::BitTorrent => true,
+        };
+        if !supported {
+            return Err(bad_request("A GeoSite or GeoIP group is missing from the installed Xray data. Choose another set or turn off provider rules.")
+                .with_detail(serde_json::json!({"reason":"missing_provider_group"})));
+        }
+    }
+    Ok(())
+}

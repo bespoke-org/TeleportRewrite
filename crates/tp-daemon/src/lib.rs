@@ -27,6 +27,7 @@ mod logs;
 mod network;
 mod probe;
 mod protection;
+mod routing;
 mod session;
 mod storage;
 mod subs;
@@ -112,6 +113,7 @@ struct Shared {
     config: DaemonConfig,
     bus: Bus,
     catalog: Mutex<Catalog>,
+    geo: Arc<tp_xray::GeoData>,
     settings: Mutex<Settings>,
     logs: Mutex<VecDeque<LogLine>>,
     probe_lock: Mutex<()>,
@@ -194,6 +196,7 @@ impl Daemon {
 
         let settings_path = config.settings_path();
         let mut settings = tp_settings::load(&settings_path)?;
+        routing::validate_saved(&settings.local_rules)?;
         if !settings_path.exists() {
             // Use the command-line log level on first launch. Existing persistent settings take
             // precedence.
@@ -214,6 +217,12 @@ impl Daemon {
         let diagnostic_helper = None;
         let shared = Arc::new(Shared {
             _state_dir_lock: directory,
+            geo: Arc::new(
+                config
+                    .resolve_xray_bin()
+                    .map(|bin| tp_xray::GeoData::for_binary(&bin))
+                    .unwrap_or_default(),
+            ),
             diagnostic_helper,
             #[cfg(test)]
             doh_test_root: None,

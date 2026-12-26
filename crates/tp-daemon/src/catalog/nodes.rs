@@ -1,5 +1,7 @@
 //! Catalog of imported nodes and cached probes. The daemon stores the selected ID in settings.
 
+mod providers;
+
 use crate::storage::write_json;
 use crate::subs::SubscriptionRecord;
 use std::collections::HashMap;
@@ -59,7 +61,8 @@ impl Catalog {
         self.activate(NodeSource::Manual);
     }
 
-    pub(super) fn add_subscription(&mut self, record: SubscriptionRecord) {
+    pub(super) fn add_subscription(&mut self, mut record: SubscriptionRecord) {
+        record.index_policies();
         let id = SubscriptionId::new(&record.id);
         let empty = record.nodes.is_empty();
         self.subscriptions.push(record);
@@ -124,8 +127,29 @@ impl Catalog {
         if current.url != url {
             return Err(conflict("Subscription changed during refresh"));
         }
-        let info = (parsed.nodes.len(), parsed.warning.take());
-        let record = SubscriptionRecord::fetched(id, url, parsed);
+        let mut warning = parsed.warning.take();
+        let mut record = SubscriptionRecord::fetched(id, url, parsed);
+        if let Some(previous) = current.fetched_at_ms {
+            record.fetched_at_ms = Some(
+                record
+                    .fetched_at_ms
+                    .unwrap()
+                    .max(previous.saturating_add(1)),
+            );
+        }
+        record.index_policies();
+        if current.approved_policy.is_some() {
+            record.retain_approval(current);
+            if record.approved_policy.is_none() {
+                let message =
+                    "Provider TCP rules changed. Review them before turning routing back on.";
+                warning = Some(match warning {
+                    Some(w) => format!("{w} {message}"),
+                    None => message.into(),
+                });
+            }
+        }
+        let info = (record.nodes.len(), warning);
         let previous = std::mem::replace(current, record);
         if let Err(error) = write_json(path, &self.subscriptions) {
             self.subscriptions[index] = previous;
@@ -158,10 +182,12 @@ impl Catalog {
         let entry = entries
             .next()
             .ok_or_else(|| not_found("Portal not found"))?;
-        if entries.any(|(_, other)| other.dns != entry.1.dns) {
-            return Err(conflict(
-                "This portal has conflicting DNS settings. Update or remove the duplicate before connecting.",
-            ));
+        for (_, other) in entries {
+            if other.dns != entry.1.dns {
+                return Err(conflict(
+                    "This portal has conflicting DNS settings. Update or remove the duplicate before connecting.",
+                ));
+            }
         }
         entry.1.validate_dns()?;
         Ok(entry)

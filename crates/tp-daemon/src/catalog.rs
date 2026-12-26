@@ -192,6 +192,15 @@ impl Shared {
             if catalog.subscriptions().iter().all(|r| r.id == "local") {
                 saved = read_records::<SubscriptionRecord>(&path).await?;
                 saved.retain(|r| r.id != "local");
+                // A retry can restore a global approval, unlike a fresh import.
+                // Startup publishes Connecting before taking this catalog lock.
+                if saved.iter().any(|r| r.approved_policy.is_some())
+                    && self.bus.connection().stage != tp_contract::model::Stage::Disconnected
+                {
+                    return Err(tp_contract::error::conflict(
+                        "Saved routing rules became available again. Disconnect before retrying the import.",
+                    ));
+                }
             }
             saved.push(record);
             let next: Vec<_> = catalog.subscriptions().iter().chain(&saved).collect();

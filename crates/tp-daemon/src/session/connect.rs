@@ -3,7 +3,7 @@
 use super::{doh, Core, Session};
 use crate::network::Uplink;
 use crate::protection::Pins;
-use crate::{helper::HelperClient, logs, now_ms};
+use crate::{helper::HelperClient, logs, now_ms, routing::Policy};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
@@ -170,6 +170,7 @@ pub(super) struct ConnectionInputs {
     source: PortalTarget,
     selected: OutboundSpec,
     dns_policy: Option<tp_subs::DnsPolicy>,
+    routing: Policy,
 }
 
 impl Session {
@@ -189,6 +190,7 @@ impl Session {
             source: PortalTarget::for_node(node_id, source),
             selected: crate::Catalog::outbound(node),
             dns_policy: node.dns.clone(),
+            routing: Policy::from_saved(&catalog, &settings, mode, Some(self.tun.protection.state)),
         })
     }
 
@@ -201,8 +203,9 @@ impl Session {
             mode,
             settings,
             source,
-            selected,
+            mut selected,
             dns_policy,
+            routing,
         } = inputs;
         let started = now_ms();
         self.shared
@@ -216,6 +219,9 @@ impl Session {
             .map_err(|_| internal("Could not create the private Xray API directory"))?;
         let api_socket = api_dir.path().join("api");
         let xray_bin = self.shared.config.resolve_xray_bin()?;
+        // An update can remove a group. Never skip a saved exception.
+        routing.validate_groups(&self.shared.geo)?;
+        selected.tcp_rules = routing.compile();
         let config_path = self.shared.config.active_config_path();
         let (required_addrs, tunnel, dns, routing) = match mode {
             RunMode::Proxy => {

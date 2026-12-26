@@ -395,6 +395,14 @@ pub struct SubscriptionUsage {
     pub expires_at_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingSource {
+    pub id: SubscriptionId,
+    pub fetched_at_ms: u64,
+    /// One-based and meaningful only at this subscription revision.
+    pub policy: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Route {

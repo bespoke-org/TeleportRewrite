@@ -1782,6 +1782,7 @@ dependencies = [
  "tp-xrayconf",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "which",
 ]
