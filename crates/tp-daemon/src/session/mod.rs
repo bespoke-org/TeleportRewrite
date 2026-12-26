@@ -248,7 +248,7 @@ impl Session {
                 None => break,
                 Some(Command::Snapshot(reply)) => {
                     let unconfirmed = self.core.as_ref().is_some_and(|core| core.rules.is_none());
-                    live::snapshot(&self.shared, reply, unconfirmed).await;
+                    let _ = reply.send(live::snapshot(&self.shared, unconfirmed));
                 }
                 Some(command) if recovery.is_some() => {
                     if commands
@@ -297,7 +297,7 @@ impl Session {
                     if pending.is_some() {
                         let _ = reply.send(Err(live::busy()));
                     } else {
-                        pending = self.live_check(domain, mode, reply).await;
+                        pending = self.live_check(domain, mode, reply);
                     }
                 }
                 Some(Command::Disconnect(completion)) => {

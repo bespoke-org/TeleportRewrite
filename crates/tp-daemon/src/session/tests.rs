@@ -1001,12 +1001,69 @@ async fn disconnect_cancels_recovery_even_while_the_catalog_is_locked() {
         while f.recorded() {
             tokio::task::yield_now().await;
         }
+        let reader = Client::connect(&f.config.socket_path, "routing")
+            .await
+            .unwrap();
+        for read in [
+            Request::GetRouting,
+            Request::CheckDomain {
+                domain: "test.example".into(),
+                mode: RunMode::Tun,
+            },
+        ] {
+            let error = timeout(Duration::from_secs(1), reader.request(read))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.detail.unwrap()["reason"], "routing_busy");
+        }
         let mut stop = f.client.submit(Request::Disconnect).await.unwrap();
         timeout(Duration::from_secs(2), stop.next_reply())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(f.status().await.stage, Stage::Disconnected);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn routing_contention_cannot_delay_disconnect_or_partially_save_an_edit() {
+    Fixture::recovery("locked-routing", async |f, old, _tunnel| {
+        let shared = f.shared.upgrade().unwrap();
+        let catalog = shared.catalog.lock().await;
+        let reader = Client::connect(&f.config.socket_path, "routing")
+            .await
+            .unwrap();
+        let check = Request::CheckDomain {
+            domain: "name.test".into(),
+            mode: RunMode::Proxy,
+        };
+        let error = timeout(Duration::from_secs(2), reader.request(check))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::DatapathUnavailable);
+        let add = Request::AddLocalRule {
+            rule: tp_contract::model::LocalRule {
+                kind: tp_contract::model::LocalKind::Exact,
+                target: "name.test".into(),
+                route: tp_contract::model::Route::Block,
+            },
+        };
+        let error = reader.request(add).await.unwrap_err();
+        assert_eq!(error.detail.unwrap()["reason"], "routing_busy");
+        assert!(tp_settings::load(&f.config.settings_path())
+            .unwrap()
+            .local_rules
+            .is_empty());
+        drop(catalog);
+        let _settings = shared.settings.lock().await;
+        let error = reader.request(Request::GetRouting).await.unwrap_err();
+        assert_eq!(error.detail.unwrap()["reason"], "routing_busy");
+        timeout(Duration::from_secs(2), f.disconnect(old))
+            .await
+            .unwrap();
     })
     .await;
 }

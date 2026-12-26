@@ -116,7 +116,7 @@ impl Catalog {
     }
 
     // Deletion during a fetch can expose a different URL under the same saved ID.
-    pub(super) fn refresh(
+    pub(crate) fn refresh(
         &mut self,
         id: &SubscriptionId,
         url: &str,

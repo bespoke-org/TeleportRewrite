@@ -47,16 +47,13 @@ impl Handle {
     }
 }
 
-pub(super) async fn snapshot(shared: &Shared, reply: Reply<Response>, unconfirmed: bool) {
-    let catalog = shared.catalog.lock().await;
-    let sources = catalog.routing_sources();
-    let local = shared.settings.lock().await.local_rules.clone();
-    drop(catalog);
-    let _ = reply.send(Ok(crate::ipc::routing_snapshot(
-        sources,
-        local,
-        unconfirmed,
-    )));
+pub(super) fn snapshot(shared: &Shared, unconfirmed: bool) -> Result<Response, ErrorBody> {
+    let (sources, local) = {
+        let catalog = shared.catalog.try_lock().map_err(|_| busy())?;
+        let settings = shared.settings.try_lock().map_err(|_| busy())?;
+        (catalog.routing_sources(), settings.local_rules.clone())
+    };
+    Ok(crate::ipc::routing_snapshot(sources, local, unconfirmed))
 }
 
 pub(super) type Reply<T> = oneshot::Sender<Result<T, ErrorBody>>;
@@ -130,8 +127,15 @@ impl Session {
         }
     }
 
-    async fn save(&self, edit: RoutingEdit) -> Result<Option<String>, ErrorBody> {
+    fn save(
+        &self,
+        edit: RoutingEdit,
+    ) -> Result<(Option<String>, Option<routing::Policy>), ErrorBody> {
         let shared = &self.shared;
+        // An import can be waiting on disk. Never park the session owner behind it,
+        // and never report busy after an edit has already reached disk.
+        let mut catalog = shared.catalog.try_lock().map_err(|_| busy())?;
+        let mut settings = shared.settings.try_lock().map_err(|_| busy())?;
         let mut warning = None;
         match edit {
             RoutingEdit::Delete(target) => {
@@ -140,32 +144,40 @@ impl Session {
                         "Switch destinations or disconnect before deleting the active portal",
                     ));
                 }
-                shared.delete(target).await?;
+                shared.delete(&mut catalog, &mut settings, target)?;
             }
             RoutingEdit::Source(source) => {
-                shared.catalog.lock().await.set_routing_source(
+                catalog.set_routing_source(
                     source.as_ref(),
                     &shared.config.subscriptions_path(),
                     &shared.geo,
                 )?;
             }
             RoutingEdit::Refresh { id, url, parsed } => {
-                warning = shared.commit_refresh(id, url, *parsed).await?;
+                (_, warning) =
+                    catalog.refresh(&id, &url, *parsed, &shared.config.subscriptions_path())?;
             }
             RoutingEdit::Add(rule) => {
-                let mut settings = shared.settings.lock().await;
                 shared.update_settings(&mut settings, |next| {
                     routing::add(&mut next.local_rules, rule, &shared.geo)
                 })?;
             }
             RoutingEdit::Remove(rules) => {
-                let mut settings = shared.settings.lock().await;
                 shared.update_settings(&mut settings, |next| {
                     routing::remove(&mut next.local_rules, rules)
                 })?;
             }
         }
-        Ok(warning)
+        let policy = match self.state {
+            State::Connected { mode, .. } => Some(routing::Policy::from_saved(
+                &catalog,
+                &settings,
+                mode,
+                Some(self.tun.protection.state),
+            )),
+            _ => None,
+        };
+        Ok((warning, policy))
     }
 
     pub(super) async fn edit(
@@ -173,22 +185,27 @@ impl Session {
         edit: RoutingEdit,
         reply: Reply<Response>,
     ) -> Option<Pending> {
-        let warning = match self.save(edit).await {
+        let refresh = match &edit {
+            RoutingEdit::Refresh { url, parsed, .. } => Some((url.clone(), parsed.nodes.len())),
+            _ => None,
+        };
+        let (warning, policy) = match self.save(edit) {
             Ok(value) => value,
             Err(error) => {
                 let _ = reply.send(Err(error));
                 return None;
             }
         };
-        let (Some(core), State::Connected { mode, .. }) = (&mut self.core, &self.state) else {
+        if let Some((url, count)) = refresh {
+            self.shared
+                .report_refresh(&url, count, warning.as_deref())
+                .await;
+        }
+        let (Some(core), Some(policy)) = (&mut self.core, policy) else {
             let _ = reply.send(Ok(Response::Ok { warning }));
             return None;
         };
-        let rules = self
-            .shared
-            .routing_policy(*mode, Some(self.tun.protection.state))
-            .await
-            .compile();
+        let rules = policy.compile();
         if core.rules.as_deref() == Some(rules.as_slice()) {
             let _ = reply.send(Ok(Response::Ok { warning }));
             return None;

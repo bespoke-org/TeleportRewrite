@@ -112,7 +112,7 @@ In IPC v17 each routing request has its own capability named after its `op`. The
 
 Read `get_routing` after an edit or a lost reply. Don't replay an edit just because the reply was lost.
 
-- `conflict` with `detail.reason: "routing_busy"` means the session couldn't accept the operation during a connection change or another routing operation. Wait and retry.
+- `conflict` with `detail.reason: "routing_busy"` means the session couldn't accept the operation during a connection change, another routing operation or a catalog or settings update. No routing edit was saved. Wait and retry.
 - `datapath_unavailable` with `detail.reason: "routing_not_applied"` means the change **was saved** but the daemon couldn't confirm the active rules. Don't assume either policy is live. A check in the active mode also returns this error while the rules remain unconfirmed. Reconnect to load the saved policy.
 - `get_routing` reports `unconfirmed: true` while a replacement is pending or couldn't be confirmed. The field is omitted when false. Show a warning next to the saved rules even if this client didn't make the edit. The flag survives truncation of the source list. A successful replacement or fresh connection clears the warning.
 

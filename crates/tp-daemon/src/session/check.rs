@@ -25,7 +25,7 @@ impl Handle {
 }
 
 impl Session {
-    pub(super) async fn live_check(
+    pub(super) fn live_check(
         &self,
         domain: String,
         mode: RunMode,
@@ -48,7 +48,6 @@ impl Session {
                 // TestRoute can advance the balancer. Only the session owner can
                 // change a connected policy, and the last replacement is confirmed.
                 self.predict(domain, mode, Some(self.tun.protection.state))
-                    .await
             } else {
                 let geo = self.shared.geo.clone();
                 let socket = core.api_dir.path().join("api");
@@ -72,7 +71,7 @@ impl Session {
                 })
             }
         } else {
-            self.predict(domain, mode, None).await
+            self.predict(domain, mode, None)
         };
         Some(Pending::Check(Box::pin(async move {
             let result = tokio::time::timeout(Duration::from_millis(500), query)
@@ -82,15 +81,17 @@ impl Session {
         })))
     }
 
-    async fn predict(
+    fn predict(
         &self,
         domain: String,
         mode: RunMode,
         active: Option<KillSwitch>,
     ) -> Operation<Result<RouteDecision, ErrorBody>> {
-        let policy = self.shared.routing_policy(mode, active).await;
-        let geo = self.shared.geo.clone();
+        let shared = self.shared.clone();
         Box::pin(async move {
+            // Include lock acquisition in the same interruptible deadline as matching.
+            let policy = shared.routing_policy(mode, active).await;
+            let geo = shared.geo.clone();
             tokio::task::spawn_blocking(move || policy.predict(&domain, &geo))
                 .await
                 .map_err(|_| unavailable())

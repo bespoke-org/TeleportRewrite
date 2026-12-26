@@ -126,8 +126,12 @@ impl Shared {
     }
 
     /// The session owner locks the catalog before settings, as in patch_settings.
-    pub(super) async fn delete(&self, target: PortalTarget) -> Result<(), ErrorBody> {
-        let mut catalog = self.catalog.lock().await;
+    pub(super) fn delete(
+        &self,
+        catalog: &mut Catalog,
+        settings: &mut tp_settings::Settings,
+        target: PortalTarget,
+    ) -> Result<(), ErrorBody> {
         match &target {
             PortalTarget::Portal(id) => {
                 let manual = catalog.manual();
@@ -135,9 +139,8 @@ impl Shared {
                 if remaining.len() == manual.len() {
                     return Err(not_found("Standalone portal not found"));
                 }
-                self.clear_selection_if_last_source(&catalog, &target)
-                    .await?;
-                self.save_manual_nodes(&mut catalog, remaining)?;
+                self.clear_selection_if_last_source(catalog, settings, &target)?;
+                self.save_manual_nodes(catalog, remaining)?;
             }
             PortalTarget::Subscription(id) => {
                 if id.as_str() == "local" {
@@ -146,8 +149,7 @@ impl Shared {
                     ));
                 }
                 let index = catalog.unique_index(id)?;
-                self.clear_selection_if_last_source(&catalog, &target)
-                    .await?;
+                self.clear_selection_if_last_source(catalog, settings, &target)?;
                 catalog.remove_subscription(index, &self.config.subscriptions_path())?;
             }
         }
@@ -156,12 +158,12 @@ impl Shared {
 
     // Clear the selection first. If the catalog write fails, the portal remains available
     // to select again. A successful deletion never leaves a dangling selection.
-    async fn clear_selection_if_last_source(
+    fn clear_selection_if_last_source(
         &self,
         catalog: &Catalog,
+        settings: &mut tp_settings::Settings,
         target: &PortalTarget,
     ) -> Result<(), ErrorBody> {
-        let mut settings = self.settings.lock().await;
         let should_clear = settings.selected_node.as_ref().is_some_and(|id| {
             let mut entries = catalog.entries_for(id);
             let Some((source, _)) = entries.next() else {
@@ -170,7 +172,7 @@ impl Shared {
             entries.next().is_none() && &PortalTarget::for_node(id, source) == target
         });
         if should_clear {
-            self.update_settings(&mut settings, |settings| {
+            self.update_settings(settings, |settings| {
                 settings.selected_node = None;
                 Ok(())
             })?;
@@ -251,28 +253,16 @@ impl Shared {
         Ok((url, parsed))
     }
 
-    pub(super) async fn commit_refresh(
-        &self,
-        id: SubscriptionId,
-        url: String,
-        parsed: tp_subs::Subscription,
-    ) -> Result<Option<String>, ErrorBody> {
-        let (node_count, warning) = self.catalog.lock().await.refresh(
-            &id,
-            &url,
-            parsed,
-            &self.config.subscriptions_path(),
-        )?;
-        self.report_skipped_profiles(warning.as_deref()).await;
+    pub(super) async fn report_refresh(&self, url: &str, node_count: usize, warning: Option<&str>) {
+        self.report_skipped_profiles(warning).await;
         self.log_daemon(
             LogLevel::Info,
             format!(
                 "Refreshed subscription {} with {node_count} nodes",
-                subs::redact_url(&url)
+                subs::redact_url(url)
             ),
         )
         .await;
-        Ok(warning)
     }
 }
 
