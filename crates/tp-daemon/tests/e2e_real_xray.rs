@@ -14,8 +14,9 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::broadcast::error::RecvError;
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::{
-    Capability, ConnectionView, LogLevel, NodeId, NodeSource, NodeView, ProbeResult, RunMode,
-    SettingsPatch, Stage, SubscriptionId, SubscriptionUsage, SubscriptionView,
+    Capability, ConnectionView, LogLevel, NodeId, NodeSource, NodeView, ProbeResult,
+    ProviderSource, Route, RuleKind, RunMode, SettingsPatch, Stage, SubscriptionId,
+    SubscriptionUsage, SubscriptionView,
 };
 use tp_contract::protocol::{Event, PortalTarget, Request, Response};
 use tp_daemon::{Daemon, DaemonConfig};
@@ -2762,6 +2763,77 @@ async fn check_tunnel_dns(protocol: &str) {
             );
         }
     }
+}
+
+fn tcp_profile(port: u16, group: bool) -> serde_json::Value {
+    let mut profile = json!({
+        "remarks":if group {"Balanced"} else {"Single"},
+        "inbounds":[{"protocol":"socks","sniffing":{"enabled":true,"routeOnly":true,"destOverride":["http","tls"]}}],
+        "outbounds":[
+            {"protocol":"http","tag":"pool-1","settings":{"servers":[{"address":"127.0.0.1","port":port}]}},
+            {"protocol":"freedom","tag":"outside","settings":{"domainStrategy":"UseIP"}},
+            {"protocol":"blackhole","tag":"reject","settings":{"response":{"type":"http"}}}
+        ],
+        "routing":{"domainStrategy":"IPIfNonMatch","domainMatcher":"hybrid","rules":[
+            {"type":"field","network":"udp","port":"443","outboundTag":"reject"},
+            {"type":"field","domain":["full:blocked.direct.test"],"outboundTag":"reject"},
+            {"type":"field","domain":["domain:direct.test"],"outboundTag":"outside"}
+        ]}
+    });
+    if group {
+        profile["routing"]["balancers"] = json!([{"tag":"auto","selector":["pool-"]}]);
+        profile["routing"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"network":"tcp,udp","balancerTag":"auto"}));
+    }
+    profile
+}
+
+async fn routing_sources(client: &tp_ipc::Client) -> Vec<ProviderSource> {
+    let Response::Routing { sources, .. } = client.request(Request::GetRouting).await.unwrap()
+    else {
+        panic!("expected routing sources")
+    };
+    sources
+}
+
+#[tokio::test]
+async fn routing_preview_pages_preserve_order_and_all_targets() {
+    let mut profile = tcp_profile(18443, false);
+    let names: Vec<_> = (0..3842).map(|i| format!("domain:host-{i}.test")).collect();
+    profile["routing"]["rules"][2]["domain"] = json!(names);
+    let (addr, _) = start_subscription_server(json!([profile]).to_string());
+    let h = ControlHarness::start("routing-pages", None).await;
+    add_subscription(&h.client, &format!("http://{addr}")).await;
+    let source = routing_sources(&h.client).await.pop().unwrap().source;
+    let mut offset = 0;
+    while offset < 3843 {
+        let Response::ProviderRules { rules, total } = h
+            .client
+            .request(Request::ListProviderRules {
+                source: source.clone(),
+                offset,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(total, 3843);
+        assert!(!rules.is_empty());
+        for rule in rules {
+            if offset == 0 {
+                assert_eq!(rule.route, Route::Block);
+            } else {
+                assert_eq!(rule.target, format!("host-{}.test", offset - 1));
+                assert_eq!(rule.kind, RuleKind::Subdomains);
+            }
+            offset += 1;
+        }
+    }
+    assert_eq!(offset, 3843);
+    h.shutdown().await;
 }
 
 #[tokio::test]

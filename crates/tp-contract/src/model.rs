@@ -403,6 +403,14 @@ pub struct RoutingSource {
     pub policy: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSource {
+    pub source: RoutingSource,
+    /// First portal in a set. Omitted from the label for single-policy providers.
+    pub portal: Option<String>,
+    pub selected: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Route {
@@ -428,6 +436,39 @@ pub enum LocalKind {
     Geoip,
     Ip,
     Cidr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleKind {
+    Exact,
+    Subdomains,
+    Contains,
+    Geosite,
+    Geoip,
+    Ip,
+    Cidr,
+    Protocol,
+}
+
+impl From<LocalKind> for RuleKind {
+    fn from(kind: LocalKind) -> Self {
+        match kind {
+            LocalKind::Exact => Self::Exact,
+            LocalKind::Subdomains => Self::Subdomains,
+            LocalKind::Geosite => Self::Geosite,
+            LocalKind::Geoip => Self::Geoip,
+            LocalKind::Ip => Self::Ip,
+            LocalKind::Cidr => Self::Cidr,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderRule {
+    pub target: String,
+    pub kind: RuleKind,
+    pub route: Route,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -522,6 +563,12 @@ pub enum Capability {
     /// Local parsing and remote refresh are separate user actions. Independent flags let the UI expose each
     /// one accurately.
     SubscriptionFetch,
+    GetRouting,
+    SetRoutingSource,
+    ListProviderRules,
+    AddLocalRule,
+    RemoveLocalRules,
+    CheckDomain,
     /// Parse pasted subscription text or share links and save them to the local catalog via
     /// `Request::ImportNodes`.
     ///

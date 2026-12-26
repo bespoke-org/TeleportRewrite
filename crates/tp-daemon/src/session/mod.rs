@@ -4,6 +4,7 @@
 mod cleanup;
 mod connect;
 mod doh;
+mod live;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +36,7 @@ enum Command {
         accepted: oneshot::Sender<Result<(), ErrorBody>>,
     },
     Configure(SettingsPatch, oneshot::Sender<Result<(), ErrorBody>>),
+    Snapshot(oneshot::Sender<Result<tp_contract::protocol::Response, ErrorBody>>),
     Delete(PortalTarget, oneshot::Sender<Result<(), ErrorBody>>),
     Disconnect(Completion),
     Sample(oneshot::Sender<ConnectionView>),
@@ -230,6 +232,9 @@ impl Session {
             };
             match command {
                 None => break,
+                Some(Command::Snapshot(reply)) => {
+                    live::snapshot(&self.shared, reply, false).await;
+                }
                 Some(command) if recovery.is_some() => {
                     if commands
                         .interrupt(command, &self.shared, &mut recovery)
@@ -767,6 +772,10 @@ impl Commands {
                 _,
             ) => {
                 let _ = accepted.send(Err(conflict("A connection change is already in progress")));
+            }
+            // Keep reads outside an incomplete connection change.
+            (Command::Snapshot(reply), _) => {
+                let _ = reply.send(Err(live::busy()));
             }
             (Command::Sample(reply), _) => {
                 let _ = reply.send(shared.bus.connection());

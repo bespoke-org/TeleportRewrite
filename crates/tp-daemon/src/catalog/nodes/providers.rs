@@ -1,9 +1,14 @@
 //! A subscription may publish several ordered rule sets. A picker number is
 //! scoped to one fetch; it is never used to restore approval after a refresh.
 use super::{Catalog, SubscriptionRecord};
+use crate::routing;
 use std::borrow::Cow;
 use std::collections::HashSet;
-use tp_contract::model::{RoutingSource, SubscriptionId, TcpAction, TcpRule};
+use tp_contract::error::{bad_request, conflict, ErrorBody};
+use tp_contract::model::{
+    ProviderRule, ProviderSource, RoutingSource, RuleKind, SubscriptionId, TcpAction, TcpMatch,
+    TcpRule,
+};
 use tp_subs::ParsedNode;
 
 // With profile DNS, Xray always resolves Direct destinations to IPs.
@@ -100,13 +105,101 @@ impl Catalog {
             policy(&record.nodes[record.policy_nodes[index]]),
         ))
     }
+
+    pub(crate) fn routing_sources(&self) -> Vec<ProviderSource> {
+        let active = self.approved_record();
+        let mut sources = Vec::new();
+        for record in &self.subscriptions {
+            if record.policy_nodes.is_empty()
+                || self.unique_index(&SubscriptionId::new(&record.id)).is_err()
+            {
+                continue;
+            }
+            for (i, &index) in record.policy_nodes.iter().enumerate() {
+                let node = &record.nodes[index];
+                sources.push(ProviderSource {
+                    source: record.source(i),
+                    portal: (record.policy_nodes.len() > 1).then(|| node.name.clone()),
+                    selected: active.is_some_and(|r| {
+                        r.id == record.id && r.approved_policy.as_ref() == Some(&node.id)
+                    }),
+                });
+            }
+        }
+        sources
+    }
+
+    fn resolve_policy(&self, source: &RoutingSource) -> Result<(usize, &ParsedNode), ErrorBody> {
+        let index = self.unique_index(&source.id)?;
+        let record = &self.subscriptions[index];
+        if record.fetched_at_ms == Some(source.fetched_at_ms) && source.policy > 0 {
+            if let Some(&i) = record.policy_nodes.get(source.policy as usize - 1) {
+                return Ok((index, &record.nodes[i]));
+            }
+        }
+        Err(conflict(
+            "Review the current rules before selecting this source",
+        ))
+    }
+
+    pub(crate) fn provider_page(
+        &self,
+        source: &RoutingSource,
+        offset: u32,
+    ) -> Result<(Vec<ProviderRule>, u32), ErrorBody> {
+        let (_, node) = self.resolve_policy(source)?;
+        // Imported names are bounded to 253 bytes. Keep even worst-case
+        // pages comfortably under the IPC frame limit without splitting rows.
+        const PAGE_SIZE: usize = 1024;
+        let mut rows = Vec::new();
+        let mut total = 0;
+        for rule in &node.tcp_rules {
+            let names: &[String] = match &rule.matcher {
+                TcpMatch::Domains(names) | TcpMatch::Ips(names) => names,
+                TcpMatch::BitTorrent => &[],
+            };
+            let count = names.len().max(1);
+            let skip = (offset as usize).saturating_sub(total);
+            total += count;
+            if skip >= count || rows.len() == PAGE_SIZE {
+                continue;
+            }
+            let route = routing::route(rule.action);
+            if names.is_empty() {
+                rows.push(ProviderRule {
+                    target: "bittorrent".into(),
+                    kind: RuleKind::Protocol,
+                    route,
+                });
+            } else {
+                for raw in names.iter().skip(skip).take(PAGE_SIZE - rows.len()) {
+                    let (kind, target) = match &rule.matcher {
+                        TcpMatch::Ips(_) => match raw.strip_prefix("geoip:") {
+                            Some(group) => (RuleKind::Geoip, group),
+                            None if raw.contains('/') => (RuleKind::Cidr, raw.as_str()),
+                            None => (RuleKind::Ip, raw.as_str()),
+                        },
+                        _ => routing::target(raw),
+                    };
+                    rows.push(ProviderRule {
+                        target: target.to_owned(),
+                        kind,
+                        route,
+                    });
+                }
+            }
+        }
+        if offset as usize > total {
+            return Err(bad_request("Invalid provider rule offset"));
+        }
+        Ok((rows, total as u32))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use tp_contract::model::TcpMatch;
 
     fn record(id: &str) -> SubscriptionRecord {
         let mut nodes =
@@ -169,6 +262,8 @@ mod tests {
         record.approved_policy = Some(record.nodes[1].id.clone());
         let mut catalog = Catalog::default();
         catalog.add_subscription(record);
+        assert_eq!(catalog.routing_sources().len(), 1);
+        assert!(!catalog.routing_sources()[0].selected);
         assert!(catalog.active_policy().is_none());
     }
 }

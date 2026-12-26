@@ -7,7 +7,9 @@ mod tests;
 
 pub(crate) use local::validate_saved;
 use tp_contract::error::{bad_request, ErrorBody};
-use tp_contract::model::{KillSwitch, LocalRule, Route, RunMode, TcpAction, TcpMatch, TcpRule};
+use tp_contract::model::{
+    KillSwitch, LocalRule, Route, RuleKind, RunMode, TcpAction, TcpMatch, TcpRule,
+};
 use tp_xray::GeoData;
 use url::Host;
 
@@ -82,6 +84,15 @@ pub(crate) fn route(action: TcpAction) -> Route {
         TcpAction::Portal => Route::SelectedProxy,
         TcpAction::Direct | TcpAction::DirectIp => Route::Direct,
         TcpAction::Block | TcpAction::BlockHttp => Route::Block,
+    }
+}
+
+pub(crate) fn target(raw: &str) -> (RuleKind, &str) {
+    match raw.split_once(':') {
+        Some(("full", name)) => (RuleKind::Exact, name),
+        Some(("domain", name)) => (RuleKind::Subdomains, name),
+        Some(("geosite", name)) => (RuleKind::Geosite, name),
+        _ => (RuleKind::Contains, raw),
     }
 }
 
