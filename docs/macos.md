@@ -20,27 +20,27 @@ If an earlier reinstall left the menu on **Checking connection…** because macO
 
 ### Existing installations
 
-If you already have `/Applications/TeleportRewrite.app`, `just reinstall` updates it at its current path and `just uninstall` removes it. This keeps registered services and the CLI link pointing to the right bundle during updates. A different app named `Teleport.app` is left alone.
-
-To switch to the new filename, first make sure `/Applications/Teleport.app` is free. Disconnect, run `just uninstall`, then `just install`. Your preferences, subscriptions and destinations carry over. If you linked `tp` from Settings, [install the link again](#command-line-tool). Avoid renaming a registered app in Finder.
+The app ID changed from `dev.bespoke.teleport.rewrite.menubar` to `dev.bespoke.teleport.menubar`. The old app can be named `Teleport.app` or `TeleportRewrite.app`. Check its ID with `plutil -extract CFBundleIdentifier raw /Applications/Teleport.app/Contents/Info.plist`, substituting the installed path. For the new ID, disconnect and use `just reinstall`. For the old ID, follow the steps below. Don't rename the registered bundle or replace it in Finder.
 
 ### Upgrading to IPC v17
 
-The installer checks that the running daemon is disconnected before replacing it. If you see `Protocol version 17 does not match daemon version 11`, disconnect Teleport and run the following from the current checkout.
+Disconnect in the old app. Turn off **Connect on launch** first if you don't want the new app to connect as soon as it opens. Check that no unrelated app occupies `/Applications/Teleport.app`. From the current checkout, use a CLI matching the installed daemon for the uninstall checks. For IPC v11:
 
 ```sh
 previous=$(mktemp -d)
 git archive 655cce2 | tar -x -C "$previous"
-TP_CLI_MANIFEST="$previous/Cargo.toml" just reinstall
+TP_CLI_MANIFEST="$previous/Cargo.toml" just uninstall && just install
 ```
 
-For other versions, replace `655cce2` with the commit used to build the installed daemon. For IPC v12 use `eb1fa5f`, for v10 use `0165625`, for v9 use `72e0a1c`, for v8 use `a8f3e00`, for v7 use `7f31d24`, for v6 use `39f82e2`, for v2 use `c32d8e9`, and for v1 use `4d77ead`. Only the status checks use the previous CLI. The app, daemon and helper build from the current checkout. Once the upgrade succeeds, you can discard the temporary directory and use `just reinstall` normally. To remove an older installation instead, use the same override with `just uninstall`.
+For another version, replace `655cce2` with the installed commit. For IPC v12 use `eb1fa5f`, for v10 use `0165625`, for v9 use `72e0a1c`, for v8 use `a8f3e00`, for v7 use `7f31d24`, for v6 use `39f82e2`, for v2 use `c32d8e9`, and for v1 use `4d77ead`. The override only changes the CLI used for status checks. If the app already has the **new** ID but an older protocol, use the same override with `just reinstall` instead. Discard the temporary directory after the upgrade.
+
+The old app unregisters its services and login item. The new app keeps the daemon's existing data. On its first normal launch it copies missing preferences for favorites, custom names, app icon, menu animation, last Settings page and **Connect on launch**. Existing values in the new app take precedence. The old preferences are left intact. Re-enable **Launch at login** in **Settings → General** and [reinstall the CLI link](#command-line-tool) if you used them.
 
 ### Installing again after uninstall
 
 `just install` reuses your settings, selected destination, imported nodes and subscriptions. Uninstall saves the signing team in the app preferences so the next install can verify the same team unless you override `CODE_SIGN_IDENTITY`. macOS may ask you to approve background activity again when the services register. The helper registers on demand.
 
-If the installed version predates `just uninstall`, run `just reinstall` once before uninstalling.
+If the installed version predates `just uninstall`, first update it from a checkout with the same app ID that supports uninstall. Never bypass a failed disconnect or recovery check.
 
 ## App icon
 
