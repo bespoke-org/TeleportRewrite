@@ -2763,3 +2763,72 @@ async fn check_tunnel_dns(protocol: &str) {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn tunnel_split_rules_drop_udp_443_but_keep_tcp_and_other_udp() {
+    use tp_contract::model::{TcpAction, TcpMatch, TcpRule};
+    let temp = private_dir("tunnel-udp443");
+    let dir = temp.path();
+    let (origin, http) = start_origin().await;
+    let udp = UdpSocket::bind(origin).await.unwrap();
+    for split in [false, true] {
+        let port = free_port();
+        let socks = SocketAddr::from(([127, 0, 0, 1], port));
+        // Redirect the selected portal to loopback so we can exercise port 443
+        // without privileged listeners or contacting a real destination.
+        let selected = tp_xrayconf::OutboundSpec {
+            node_id: NodeId::new("loopback"),
+            outbound: json!({"protocol":"freedom","settings":{"redirect":origin}}),
+            sniffing: None,
+            tcp_rules: if split {
+                vec![TcpRule {
+                    action: TcpAction::Direct,
+                    matcher: TcpMatch::Domains(vec!["full:direct.test".into()]),
+                }]
+            } else {
+                vec![]
+            },
+        };
+        let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
+            dns: Default::default(),
+            api_socket: dir.join(format!("api-{split}.sock")),
+            selected,
+            log_level: LogLevel::Info,
+            addresses: vec!["198.18.0.1/15".into()],
+            gateway: "198.18.0.1".into(),
+            mtu: 1420,
+            dns_server_addr: [127, 0, 0, 2].into(),
+            dns_upstream: [127, 0, 0, 2].into(),
+            physical_interface: "lo0".into(),
+        })
+        .unwrap();
+        let mut config: serde_json::Value = serde_json::from_str(&config).unwrap();
+        // Keep the tunnel tag and routing, substituting SOCKS for the utun descriptor.
+        config["inbounds"][0] = json!({"tag":tp_xrayconf::TUN_TAG,"protocol":"socks",
+            "listen":"127.0.0.1","port":port,"settings":{"udp":true}});
+        let client = start_server(dir, config, &[port]).await;
+        tokio::time::timeout(CONNECT_DEADLINE, async {
+            udp_round_trip(socks, &udp).await;
+            assert_eq!(
+                socks5_get(socks, "127.0.0.1", 443, "/").await,
+                expected_payload()
+            );
+            if split {
+                let (_control, _client) = send_udp(socks, 443).await;
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(1), udp.recv(&mut [0; 128]))
+                        .await
+                        .is_err(),
+                    "UDP/443 reached the portal with split routing enabled"
+                );
+            } else {
+                udp_round_trip_to(socks, &udp, 443).await;
+            }
+        })
+        .await
+        .unwrap();
+        client.stop().await.unwrap();
+    }
+    http.abort();
+}

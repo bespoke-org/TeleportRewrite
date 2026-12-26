@@ -1079,7 +1079,7 @@ mod tests {
         }];
         let config = tun_config(&tun_inputs(node.clone()));
         assert_eq!(tun_inbound(&config)["sniffing"]["routeOnly"], true);
-        let rule = &config["routing"]["rules"][1];
+        let rule = &config["routing"]["rules"][2];
         assert_eq!(rule["ip"], json!(["geoip:ru", "2001:db8::/32"]));
         assert_eq!(rule["network"], "tcp");
         assert_eq!(rule["inboundTag"], json!([TUN_TAG]));
@@ -1167,6 +1167,82 @@ mod tests {
     }
 
     #[test]
+    fn tunnel_split_rules_drop_udp_443_after_dns_and_before_tcp_rules() {
+        let mut selected = spec("example", "vless");
+        selected.tcp_rules = [TcpAction::BlockHttp, TcpAction::DirectIp]
+            .map(|action| TcpRule {
+                action,
+                matcher: TcpMatch::Domains(vec!["full:one.test".into()]),
+            })
+            .into();
+        let mut input = tun_inputs(selected.clone());
+        input.dns.profile = Some(ProfileDns {
+            internal_tcp_port: 12211,
+            relay: Some(RelayPorts {
+                tcp: 11211,
+                udp: 11212,
+            }),
+            destinations: vec![DohDestination {
+                socket: "/tmp/synthetic.sock".into(),
+                host: "one.test".into(),
+                port: 443,
+            }],
+        });
+        let (config, live) = generate_tun_live(&input).unwrap();
+        let config: Value = serde_json::from_str(&config).unwrap();
+        let rules = config["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 6);
+        for rule in &rules[..2] {
+            assert_eq!(rule["port"], 53);
+        }
+        let drop = outbound(&config, "blackhole");
+        assert_eq!(drop["settings"]["response"]["type"], "none");
+        assert_eq!(
+            rules[2],
+            json!({
+                "type":"field","inboundTag":["tun-in"],"network":"udp","port":443,
+                "outboundTag":drop["tag"]
+            })
+        );
+        for rule in &rules[3..5] {
+            assert_eq!(rule["network"], "tcp");
+            assert_eq!(rule["inboundTag"], json!(["tun-in"]));
+        }
+        assert_ne!(rules[3]["outboundTag"], drop["tag"]);
+        assert_eq!(rules[4]["outboundTag"], live.direct_ip_tag());
+        assert_eq!(rules[5]["inboundTag"], json!(["tun-in", "doh-0"]));
+        assert_eq!(rules[5]["outboundTag"], node_tag(&selected.node_id));
+        let cleared: Value = serde_json::from_str(&live.replacement(&[]).unwrap()).unwrap();
+        assert_eq!(
+            cleared["routing"]["rules"],
+            json!([rules[0], rules[1], rules[5]])
+        );
+        let proxy: Value =
+            serde_json::from_str(&generate(&inputs(selected.clone())).unwrap()).unwrap();
+        assert!(!proxy["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["network"] == "udp"));
+        let directs: Vec<_> = config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["protocol"] == "freedom")
+            .collect();
+        assert_eq!(directs.len(), 2);
+        for direct in directs {
+            assert_eq!(
+                direct["streamSettings"]["sockopt"],
+                json!({"interface":"en0","domainStrategy":"ForceIP"})
+            );
+        }
+        let (probe, _) = generate_probe(&[selected], 19000, None).unwrap();
+        assert!(!probe.contains("full:one.test"));
+        assert!(!probe.contains("blackhole"));
+    }
+
+    #[test]
     fn group_replacement_preserves_dns_and_bypasses_member_and_observer_prefixes() {
         let member = |tag: &str| {
             json!({"tag":tag,"protocol":"trojan","settings":{"servers":[
@@ -1222,9 +1298,10 @@ mod tests {
         );
         let rules = &replacement["routing"]["rules"];
         assert_eq!(rules[0], config["routing"]["rules"][0]);
-        assert_eq!(rules[1]["balancerTag"], "auto");
-        assert_eq!(rules[1]["inboundTag"], json!([TUN_TAG]));
-        assert_eq!(rules[2], config["routing"]["rules"][1]);
+        assert_eq!(rules[1]["port"], 443);
+        assert_eq!(rules[2]["balancerTag"], "auto");
+        assert_eq!(rules[2]["inboundTag"], json!([TUN_TAG]));
+        assert_eq!(rules[3], config["routing"]["rules"][1]);
     }
 
     /// Every invalid input must return InvalidRequest rather than produce a configuration the core will

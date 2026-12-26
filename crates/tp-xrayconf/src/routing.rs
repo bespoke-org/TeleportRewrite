@@ -2,7 +2,7 @@ use serde_json::{json, Map, Value};
 use tp_contract::error::ErrorBody;
 use tp_contract::model::{Route, TcpAction, TcpMatch, TcpRule};
 
-use super::{serialize, TunConfigInputs, DIRECT_TAG};
+use super::{serialize, TunConfigInputs, DIRECT_TAG, TUN_TAG};
 
 /// The session's immutable routing inputs. No proxy credentials or previous TCP rules are needed.
 #[derive(Clone)]
@@ -102,6 +102,13 @@ impl LiveRouting {
 
     pub(super) fn render(&self, policy: &[TcpRule]) -> Value {
         let mut rules = self.dns_rules.clone();
+        if self.inbound == TUN_TAG && !policy.is_empty() {
+            // Let HTTP/3 clients retry over TCP, where the domain rules apply.
+            rules.push(json!({
+                "type":"field","inboundTag":[TUN_TAG],"network":"udp","port":443,
+                "outboundTag":self.block
+            }));
+        }
         for rule in policy {
             let mut field = json!({"type":"field","inboundTag":[self.inbound],"network":"tcp"});
             match &rule.matcher {
