@@ -5,7 +5,7 @@
     <key>CFBundleExecutable</key>
     <string>TeleportMenuBar</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.bespoke.teleport.rewrite.menubar</string>
+    <string>dev.bespoke.teleport.menubar</string>
     <key>CFBundleDisplayName</key>
     <string>Teleport</string>
     <key>CFBundleName</key>
