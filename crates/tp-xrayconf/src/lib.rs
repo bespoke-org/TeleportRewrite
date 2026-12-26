@@ -6,8 +6,9 @@
 //! Only tp-contract is required. Generation consumes an outbound tag and JSON object, independently of how
 //! ParsedNode was produced.
 //!
-//! [`generate`] builds a SOCKS inbound. [`generate_tun`] builds a native TUN inbound with
+//! [`generate_live`] builds a SOCKS inbound. [`generate_tun_live`] builds a native TUN inbound with
 //! a helper-supplied XRAY_TUN_FD. Both expose stats and routing on a private Unix socket.
+//! A node switch restarts the core. [`LiveRouting`] can replace TCP policy without changing the node.
 //!
 //! # Why autoSystemRoutingTable is empty
 //!
@@ -26,6 +27,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
 use tp_contract::model::{LogLevel, NodeId};
+
+mod routing;
+pub use routing::LiveRouting;
 
 /// Prefix for outbound tags. The stable NodeId in `node-<id>` keeps routing rules and StatsService counters
 /// aligned across generations.
@@ -50,11 +54,17 @@ pub struct OutboundSpec {
     pub node_id: NodeId,
     pub outbound: Value,
     pub sniffing: Option<Value>,
+    pub tcp_rules: Vec<tp_contract::model::TcpRule>,
 }
 
 impl OutboundSpec {
     pub fn is_group(&self) -> bool {
         self.outbound.get("protocol").is_none() && self.outbound.get("outbounds").is_some()
+    }
+
+    fn balancers(&self) -> Option<&Value> {
+        self.is_group()
+            .then(|| &self.outbound["routing"]["balancers"])
     }
 }
 
@@ -88,7 +98,7 @@ pub struct DohDestination {
     pub port: u16,
 }
 
-/// Inputs to [`generate`] for proxy mode.
+/// Inputs to [`generate_live`] for proxy mode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConfigInputs {
     pub dns: SessionDns,
@@ -125,6 +135,11 @@ pub struct TunConfigInputs {
 
 /// Generate the main proxy-mode configuration.
 pub fn generate(input: &ConfigInputs) -> Result<String, ErrorBody> {
+    generate_live(input).map(|(config, _)| config)
+}
+
+/// Generate the proxy config and retain the routing context for this core.
+pub fn generate_live(input: &ConfigInputs) -> Result<(String, LiveRouting), ErrorBody> {
     let socks = input.listen_socks;
     if !socks.ip().is_loopback() {
         return Err(bad_request(format!(
@@ -154,7 +169,7 @@ fn finish_session(
     log_level: LogLevel,
     session_dns: &SessionDns,
     tun: Option<&TunConfigInputs>,
-) -> Result<String, ErrorBody> {
+) -> Result<(String, LiveRouting), ErrorBody> {
     let listen = api_socket
         .to_str()
         .filter(|s| s.starts_with('/') && !s.contains('\0'))
@@ -167,6 +182,18 @@ fn finish_session(
     if let Some(sniffing) = &selected.sniffing {
         inbound["sniffing"] = sniffing.clone();
     }
+    // A replacement may add IP rules, but can't change the inbound. Use sniffed names for
+    // matching only: the original IP stays available to rules and remains the dial target.
+    let sniffing_enabled = inbound["sniffing"]["enabled"] == true;
+    if sniffing_enabled {
+        inbound["sniffing"]["routeOnly"] = json!(true);
+    }
+    // tp-subs normalizes supported TLS aliases to a single "tls" entry.
+    let sees_tls_name = tun.is_some()
+        && sniffing_enabled
+        && inbound["sniffing"]["destOverride"]
+            .as_array()
+            .is_some_and(|protocols| protocols.iter().any(|p| p == "tls"));
     let mut root = Map::new();
     root.insert("log".into(), log_section(log_level));
     root.insert(
@@ -179,7 +206,7 @@ fn finish_session(
     root.insert("policy".into(), policy_section());
     root.insert("inbounds".into(), Value::Array(vec![inbound]));
     let mut outbounds = Vec::new();
-    let mut rules = Vec::new();
+    let mut dns_rules = Vec::new();
     let mut sources = vec![tag];
     let mut dns = json!({});
     if let Some(profile) = profile {
@@ -225,11 +252,10 @@ fn finish_session(
         }
         root.insert("dns".into(), dns);
     }
-    let mut direct = json!({"tag":DIRECT_TAG, "protocol":"freedom", "settings":{}});
+    let prefix = infrastructure_prefix(&selected.outbound, &outbounds)?;
     if let Some(tun) = tun {
-        direct["streamSettings"]["sockopt"]["interface"] = json!(tun.physical_interface);
         let server = tun.dns_server_addr;
-        let tags = dns_tags(&selected.outbound, &outbounds)?;
+        let tags = (format!("{prefix}-dns-out"), format!("{prefix}-dns-relay"));
 
         let intercept = |network: &str, tag: &str| {
             json!({
@@ -248,7 +274,7 @@ fn finish_session(
                 ("udp", udp_handler, ports.udp),
                 ("tcp", tcp_handler, ports.tcp),
             ] {
-                rules.push(intercept(network, &tag));
+                dns_rules.push(intercept(network, &tag));
                 outbounds.push(
                     json!({"tag":tag, "protocol":"dns", "sendThrough":"127.0.0.1",
                     "settings":{"rules":[{"action":"direct"}],"rewriteAddress":"127.0.0.1",
@@ -257,7 +283,7 @@ fn finish_session(
             }
         } else {
             let (handler, relay) = tags;
-            rules.push(intercept("tcp,udp", &handler));
+            dns_rules.push(intercept("tcp,udp", &handler));
             let mut outbound = json!({"tag":handler, "protocol":"dns", "settings":{
                 "rules":[{"qType":"1,28","action":"hijack"},{"action":"direct"}]
             }});
@@ -280,12 +306,18 @@ fn finish_session(
             }));
         }
     }
-    outbounds.push(direct);
-    rules.push(route);
+    let live = LiveRouting::new(
+        tag,
+        sees_tls_name,
+        dns_rules,
+        route,
+        selected.balancers(),
+        prefix,
+    );
+    live.add_outbounds(&mut outbounds, tun, uses_xray_dns);
     root.insert("outbounds".into(), Value::Array(outbounds));
-    root.entry("routing").or_insert_with(|| json!({}))["rules"] = Value::Array(rules);
-    root["routing"]["domainStrategy"] = json!("IPIfNonMatch");
-    serialize(root)
+    root.insert("routing".into(), live.render(&selected.tcp_rules));
+    Ok((serialize(root)?, live))
 }
 
 fn pinned_hosts(pins: &BTreeMap<String, Vec<IpAddr>>) -> Result<Value, ErrorBody> {
@@ -318,7 +350,7 @@ pub fn normalized_pins(
 
 // A balancer or health check can select any outbound by prefix. Pick an initial
 // absent from both the runtime selectors and member tags, including fallback members.
-fn dns_tags(profile: &Value, outbounds: &[Value]) -> Result<(String, String), ErrorBody> {
+fn infrastructure_prefix(profile: &Value, outbounds: &[Value]) -> Result<char, ErrorBody> {
     let selectors = [
         profile.pointer("/routing/balancers/0/selector"),
         profile.pointer("/observatory/subjectSelector"),
@@ -332,10 +364,9 @@ fn dns_tags(profile: &Value, outbounds: &[Value]) -> Result<(String, String), Er
         .chain(outbounds.iter().map(|o| &o["tag"]))
         .filter_map(|s| s.as_str()?.chars().next())
         .collect();
-    let prefix = ('a'..=char::MAX)
+    ('a'..=char::MAX)
         .find(|c| c.is_alphanumeric() && !used.contains(c))
-        .ok_or_else(|| bad_request("No available DNS handler prefix"))?;
-    Ok((format!("{prefix}-dns-out"), format!("{prefix}-dns-relay")))
+        .ok_or_else(|| bad_request("No available infrastructure tag prefix"))
 }
 
 // Preserve member tags so prefix selectors, regular expressions and weights keep Xray semantics.
@@ -347,19 +378,17 @@ fn add_portal(
     inbound_tags: &[&str],
 ) -> Result<Value, ErrorBody> {
     let mut rule = json!({"type":"field","inboundTag":inbound_tags});
-    if spec.is_group() {
+    if let Some(balancers) = spec.balancers() {
         let profile = &spec.outbound;
         let members = profile["outbounds"]
             .as_array()
             .filter(|m| !m.is_empty())
             .ok_or_else(|| bad_request("Missing balancer members"))?;
-        let balancers = &profile["routing"]["balancers"];
         let tag = balancers[0]["tag"]
             .as_str()
             .ok_or_else(|| bad_request("Missing balancer tag"))?;
         rule["balancerTag"] = json!(tag);
         outbounds.extend_from_slice(members);
-        root.insert("routing".into(), json!({"balancers": balancers}));
         if let Some(burst) = profile.get("burstObservatory") {
             // Xray sends connectivity checks directly when a member fails. Preserve the
             // provider setting in storage but never issue that request outside a proxy.
@@ -479,15 +508,22 @@ pub fn generate_probe(
     root.insert("log".into(), log_section(LogLevel::Warn));
     root.insert("inbounds".into(), Value::Array(inbounds));
     root.insert("outbounds".into(), Value::Array(rendered));
-    root.entry("routing").or_insert_with(|| json!({}))["rules"] = Value::Array(rules);
-    root["routing"]["domainStrategy"] = json!("IPIfNonMatch");
+    root.insert(
+        "routing".into(),
+        routing::section(rules, outbounds[0].balancers()),
+    );
     Ok((serialize(root)?, ports))
 }
 
 /// The helper passes the utun descriptor via XRAY_TUN_FD and owns all routes.
-/// Bind both Xray's internal sockets and the direct outbound to the physical interface.
+/// Bind Xray's internal sockets and both direct outbounds to the physical interface.
 /// The global setting alone did not reliably prevent traffic looping back into the tunnel.
 pub fn generate_tun(input: &TunConfigInputs) -> Result<String, ErrorBody> {
+    generate_tun_live(input).map(|(config, _)| config)
+}
+
+/// Generate the TUN config and retain the routing context for this core.
+pub fn generate_tun_live(input: &TunConfigInputs) -> Result<(String, LiveRouting), ErrorBody> {
     validate_tun(input)?;
 
     let inbound = json!({
@@ -645,11 +681,13 @@ fn serialize(root: Map<String, Value>) -> Result<String, ErrorBody> {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+    use tp_contract::model::{Route, TcpAction, TcpMatch, TcpRule};
 
     fn spec(id: &str, protocol: &str) -> OutboundSpec {
         OutboundSpec {
             node_id: NodeId::new(id),
             sniffing: None,
+            tcp_rules: Vec::new(),
             outbound: json!({
                 "protocol": protocol,
                 "settings": { "vnext": [{ "address": "a.example.com", "port": 443, "users": [{ "id": "u", "encryption": "none" }] }] },
@@ -706,7 +744,7 @@ mod tests {
                 assert_eq!(config["policy"]["system"][key], true, "{key}");
             }
             let outbounds = config["outbounds"].as_array().unwrap();
-            assert_eq!(outbounds.len(), if tag == TUN_TAG { 4 } else { 2 });
+            assert_eq!(outbounds.len(), if tag == TUN_TAG { 7 } else { 5 });
             assert_eq!(outbounds[0]["tag"], target);
             assert_eq!(outbounds[0]["protocol"], "vless");
             assert_eq!(outbound(&config, "freedom")["tag"], DIRECT_TAG);
@@ -736,11 +774,11 @@ mod tests {
         input.selected.outbound["settings"] =
             json!({"servers":[{"address":"127.0.0.1","port":1081}]});
         input.selected.outbound["streamSettings"]["sockopt"] = json!({"domainStrategy":"UseIP"});
-        let strategy = |input: &ConfigInputs| {
-            let config: Value = serde_json::from_str(&generate(input).unwrap()).unwrap();
-            config["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"].clone()
-        };
-        assert_eq!(strategy(&input), "UseIP");
+        let config: Value = serde_json::from_str(&generate(&input).unwrap()).unwrap();
+        assert_eq!(
+            config["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"],
+            "UseIP"
+        );
         input.dns.profile = Some(ProfileDns {
             internal_tcp_port: 10300,
             relay: None,
@@ -750,7 +788,15 @@ mod tests {
                 port: 443,
             }],
         });
-        assert_eq!(strategy(&input), "ForceIP");
+        let config: Value = serde_json::from_str(&generate(&input).unwrap()).unwrap();
+        for outbound in config["outbounds"].as_array().unwrap() {
+            if outbound["protocol"] != "blackhole" {
+                assert_eq!(
+                    outbound["streamSettings"]["sockopt"]["domainStrategy"],
+                    "ForceIP"
+                );
+            }
+        }
     }
 
     #[test]
@@ -893,6 +939,7 @@ mod tests {
             json!(false)
         );
         assert_eq!(tun["sniffing"]["enabled"], json!(true));
+        assert_eq!(tun["sniffing"]["routeOnly"], true);
         assert_eq!(tun["sniffing"]["destOverride"], json!(["http", "tls"]));
 
         // Let the kernel choose a free interface name. Pass the descriptor via XRAY_TUN_FD.
@@ -1008,26 +1055,145 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_dns_never_becomes_a_group_member_or_probe_target() {
+    fn tunnel_tls_visibility_follows_the_effective_sniffing_policy() {
+        let mut input = tun_inputs(spec("single", "vless"));
+        for (sniffing, visible) in [
+            (None, true),
+            (Some(json!({"enabled":false,"destOverride":["tls"]})), false),
+            (Some(json!({"enabled":true,"destOverride":["http"]})), false),
+            (Some(json!({"enabled":true,"destOverride":["tls"]})), true),
+        ] {
+            input.selected.sniffing = sniffing;
+            let (_, live) = generate_tun_live(&input).unwrap();
+            assert_eq!(live.sees_tls_name(), visible);
+            assert!(!live.is_group());
+        }
+    }
+
+    #[test]
+    fn ip_rules_retain_the_original_address_and_respect_disabled_sniffing() {
+        let mut node = spec("ip", "vless");
+        node.tcp_rules = vec![TcpRule {
+            matcher: TcpMatch::Ips(vec!["geoip:ru".into(), "2001:db8::/32".into()]),
+            action: TcpAction::Direct,
+        }];
+        let config = tun_config(&tun_inputs(node.clone()));
+        assert_eq!(tun_inbound(&config)["sniffing"]["routeOnly"], true);
+        let rule = &config["routing"]["rules"][1];
+        assert_eq!(rule["ip"], json!(["geoip:ru", "2001:db8::/32"]));
+        assert_eq!(rule["network"], "tcp");
+        assert_eq!(rule["inboundTag"], json!([TUN_TAG]));
+        assert_eq!(rule["outboundTag"], DIRECT_TAG);
+        node.sniffing = Some(json!({"enabled":true,"routeOnly":false,"destOverride":["tls"]}));
+        let proxy: Value = serde_json::from_str(&generate(&inputs(node.clone())).unwrap()).unwrap();
+        assert_eq!(proxy["inbounds"][0]["sniffing"]["routeOnly"], true);
+        let tun = tun_config(&tun_inputs(node.clone()));
+        assert_eq!(
+            tun_inbound(&tun)["sniffing"],
+            json!({"enabled":true,"routeOnly":true,"destOverride":["tls"]})
+        );
+        node.sniffing = Some(json!({"enabled":false}));
+        let tun = tun_config(&tun_inputs(node));
+        assert_eq!(tun_inbound(&tun)["sniffing"], json!({"enabled":false}));
+    }
+
+    #[test]
+    fn proxy_replacement_uses_preinstalled_actions_and_matches_a_fresh_start() {
+        let mut input = inputs(spec("single", "vless"));
+        input.selected.sniffing = Some(json!({"enabled":true,"destOverride":["tls"]}));
+        let (config, live) = generate_live(&input).unwrap();
+        assert!(!live.sees_tls_name());
+        assert!(!live.is_group());
+        let initial: Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(initial["inbounds"][0]["sniffing"]["routeOnly"], true);
+
+        input.selected.tcp_rules = vec![
+            TcpRule {
+                matcher: TcpMatch::Domains(vec!["full:one.test".into()]),
+                action: TcpAction::Direct,
+            },
+            TcpRule {
+                matcher: TcpMatch::Domains(vec!["full:two.test".into()]),
+                action: TcpAction::DirectIp,
+            },
+            TcpRule {
+                matcher: TcpMatch::BitTorrent,
+                action: TcpAction::Block,
+            },
+            TcpRule {
+                matcher: TcpMatch::Ips(vec!["192.0.2.0/24".into()]),
+                action: TcpAction::BlockHttp,
+            },
+            TcpRule {
+                matcher: TcpMatch::Domains(vec!["domain:test".into()]),
+                action: TcpAction::Portal,
+            },
+        ];
+        let updated: Value = serde_json::from_str(&generate(&input).unwrap()).unwrap();
+        let replacement: Value =
+            serde_json::from_str(&live.replacement(&input.selected.tcp_rules).unwrap()).unwrap();
+        assert_eq!(replacement, json!({"routing": updated["routing"]}));
+        assert_eq!(initial["outbounds"], updated["outbounds"]);
+        assert_eq!(initial["inbounds"], updated["inbounds"]);
+        let rules = replacement["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 6);
+        let tag = |i: usize| rules[i]["outboundTag"].as_str().unwrap();
+        let target = |i| {
+            initial["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["tag"] == tag(i))
+                .unwrap()
+        };
+        assert_eq!(tag(0), DIRECT_TAG);
+        assert_eq!(tag(1), live.direct_ip_tag());
+        assert!(target(0)["streamSettings"].is_null());
+        assert_eq!(
+            target(1)["streamSettings"]["sockopt"]["domainStrategy"],
+            "UseIP"
+        );
+        assert_eq!(rules[2]["protocol"], json!(["bittorrent"]));
+        assert_eq!(target(2)["settings"]["response"]["type"], "none");
+        assert_eq!(rules[3]["ip"], json!(["192.0.2.0/24"]));
+        assert_eq!(target(3)["settings"]["response"]["type"], "http");
+        assert_eq!(tag(4), node_tag(&input.selected.node_id));
+        assert_eq!(tag(5), tag(4));
+        assert_eq!(live.route_for_tag(tag(0)), Route::Direct);
+        assert_eq!(live.route_for_tag(tag(1)), Route::Direct);
+        assert_eq!(live.route_for_tag(tag(2)), Route::Block);
+        assert_eq!(live.route_for_tag(tag(3)), Route::Block);
+        assert_eq!(live.route_for_tag(tag(4)), Route::SelectedProxy);
+    }
+
+    #[test]
+    fn group_replacement_preserves_dns_and_bypasses_member_and_observer_prefixes() {
         let member = |tag: &str| {
             json!({"tag":tag,"protocol":"trojan","settings":{"servers":[
             {"address":"192.0.2.1","port":443,"password":"test"}]}})
         };
         let profile = json!({
-            "outbounds":[member("pool-1"), member("c-dns-out")],
+            "outbounds":[member("pool-1"), member("pool-direct-ip"), member("pool-block-none"), member("c-dns-out")],
             "routing":{"balancers":[{"tag":"auto","selector":["pool-","a-"],"fallbackTag":"c-dns-out"}],
                 "rules":[{"network":"tcp,udp","balancerTag":"auto"}]},
             "observatory":{"subjectSelector":["pool-","b-"],"probeURL":"https://probe.test/"}
         });
         let node = tp_subs::parse(profile.to_string()).unwrap().nodes.remove(0);
-        let config = tun_config(&tun_inputs(OutboundSpec {
+        let mut input = tun_inputs(OutboundSpec {
             node_id: node.id,
             outbound: node.outbound,
             sniffing: node.sniffing,
-        }));
+            tcp_rules: Vec::new(),
+        });
+        let (config, live) = generate_tun_live(&input).unwrap();
+        assert!(live.is_group());
+        let (_, proxy) = generate_live(&inputs(input.selected.clone())).unwrap();
+        assert!(proxy.is_group());
+        let config: Value = serde_json::from_str(&config).unwrap();
         let handler = outbound(&config, "dns");
         let relay = outbound(&config, "loopback");
-        for outbound in [handler, relay] {
+        let members = profile["outbounds"].as_array().unwrap().len();
+        for outbound in &config["outbounds"].as_array().unwrap()[members..] {
             let tag = outbound["tag"].as_str().unwrap();
             assert!(!tag.starts_with("a-") && !tag.starts_with("b-"));
             assert_ne!(tag, "c-dns-out");
@@ -1038,6 +1204,27 @@ mod tests {
             relay["tag"]
         );
         assert_eq!(relay["settings"]["inboundTag"], config["dns"]["tag"]);
+        for member in ["pool-direct-ip", "pool-block-none"] {
+            assert_eq!(live.route_for_tag(member), Route::SelectedProxy);
+        }
+        input.selected.tcp_rules.push(TcpRule {
+            matcher: TcpMatch::Domains(vec!["full:one.test".into()]),
+            action: TcpAction::Portal,
+        });
+        let updated = tun_config(&input);
+        let replacement: Value =
+            serde_json::from_str(&live.replacement(&input.selected.tcp_rules).unwrap()).unwrap();
+        assert_eq!(replacement, json!({"routing":updated["routing"]}));
+        assert_eq!(updated["outbounds"], config["outbounds"]);
+        assert_eq!(
+            replacement["routing"]["balancers"],
+            profile["routing"]["balancers"]
+        );
+        let rules = &replacement["routing"]["rules"];
+        assert_eq!(rules[0], config["routing"]["rules"][0]);
+        assert_eq!(rules[1]["balancerTag"], "auto");
+        assert_eq!(rules[1]["inboundTag"], json!([TUN_TAG]));
+        assert_eq!(rules[2], config["routing"]["rules"][1]);
     }
 
     /// Every invalid input must return InvalidRequest rather than produce a configuration the core will

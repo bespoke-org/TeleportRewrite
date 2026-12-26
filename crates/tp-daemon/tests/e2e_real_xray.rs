@@ -2598,6 +2598,7 @@ async fn check_tunnel_dns(protocol: &str) {
     let selected = tp_xrayconf::OutboundSpec {
         node_id: NodeId::new("dns-test"),
         sniffing: None,
+        tcp_rules: Vec::new(),
         outbound: json!({
             "outbounds":[{"tag":"pool-1","protocol":protocol,"settings":proxy,
                 "streamsettings":{"SockOpt":{"domainstrategy":"AsIs"}}}],

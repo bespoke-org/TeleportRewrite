@@ -130,6 +130,7 @@ struct Core {
     source: PortalTarget,
     process: RunningDatapath,
     _api_dir: tempfile::TempDir,
+    routing: tp_xrayconf::LiveRouting,
     dns: Option<doh::Forwarder>,
     helper: Option<crate::helper::HelperClient>,
     logs: JoinHandle<()>,
@@ -637,7 +638,7 @@ impl Core {
         {
             return;
         }
-        self.sample = match client.sample().await {
+        self.sample = match client.sample(self.routing.direct_ip_tag()).await {
             Ok(view) => Some((view, Instant::now())),
             Err(error) => {
                 tracing::warn!(%error, "Could not sample traffic statistics");

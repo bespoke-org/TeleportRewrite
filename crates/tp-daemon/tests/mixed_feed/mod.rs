@@ -419,6 +419,7 @@ async fn generated_configs() {
             node_id: node.id,
             outbound: node.outbound,
             sniffing: node.sniffing,
+            tcp_rules: Vec::new(),
         };
         let destinations = node
             .dns

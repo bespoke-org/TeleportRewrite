@@ -256,6 +256,7 @@ impl Catalog {
             node_id: node.id.clone(),
             outbound: node.outbound.clone(),
             sniffing: node.sniffing.clone(),
+            tcp_rules: Vec::new(),
         }
     }
 }

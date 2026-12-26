@@ -36,6 +36,7 @@ fn spec(node: tp_subs::ParsedNode) -> OutboundSpec {
         node_id: node.id,
         outbound: node.outbound,
         sniffing: node.sniffing,
+        tcp_rules: Vec::new(),
     }
 }
 
@@ -251,7 +252,9 @@ fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
             if inbound != "socks-0" {
                 let inbounds = config["inbounds"].as_array().unwrap();
                 assert_eq!(inbounds.len(), 1);
-                assert_eq!(inbounds[0]["sniffing"], profile["inbounds"][0]["sniffing"]);
+                let mut sniffing = profile["inbounds"][0]["sniffing"].clone();
+                sniffing["routeOnly"] = json!(true);
+                assert_eq!(inbounds[0]["sniffing"], sniffing);
                 assert_eq!(config["api"]["listen"], json!(input.api_socket));
                 assert_eq!(config["log"]["loglevel"], "warning");
                 assert_eq!(rules.len(), if tun { 2 } else { 1 });
@@ -260,7 +263,12 @@ fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
             let members = profile["outbounds"].as_array().unwrap();
             assert_eq!(
                 config["outbounds"].as_array().unwrap().len(),
-                members.len() + if tun { 2 } else { 0 }
+                members.len() - 1
+                    + match inbound {
+                        "tun-in" => 6,
+                        "socks" => 4,
+                        _ => 1,
+                    }
             );
             for (i, member) in members[..members.len() - 1].iter().enumerate() {
                 let mut expected = member.clone();

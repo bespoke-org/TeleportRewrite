@@ -80,12 +80,14 @@ impl XrayClient {
         Ok(Self { sender, connection })
     }
 
-    pub async fn sample(&self) -> Result<StatsView, ErrorBody> {
+    /// Exclude both direct outbounds. Compare the session's exact IP tag, since
+    /// a proxy group member could have the same suffix.
+    pub async fn sample(&self, direct_ip_tag: &str) -> Result<StatsView, ErrorBody> {
         let reply = self
             .unary(QUERY_STATS_URI, encode_query_stats_request(""))
             .await?;
         let entries = decode_query_stats_response(decode_grpc_frame(&reply)?)?;
-        let (uplink_bytes, downlink_bytes) = fold_traffic(&entries);
+        let (uplink_bytes, downlink_bytes) = fold_traffic(&entries, direct_ip_tag);
         Ok(StatsView {
             uplink_bytes,
             downlink_bytes,
@@ -156,7 +158,7 @@ impl XrayClient {
 ///
 /// Discard unknown names or flow directions before creating entries so they cannot appear as zero-byte
 /// links.
-fn fold_traffic(entries: &[StatEntry]) -> (u64, u64) {
+fn fold_traffic(entries: &[StatEntry], direct_ip_tag: &str) -> (u64, u64) {
     let mut uplink = 0u64;
     let mut downlink = 0u64;
     for entry in entries {
@@ -165,7 +167,7 @@ fn fold_traffic(entries: &[StatEntry]) -> (u64, u64) {
         };
         let counted = match parts.direction {
             "inbound" => parts.tag != API_INBOUND_TAG,
-            "outbound" => !matches!(parts.tag, "direct" | "api"),
+            "outbound" => parts.tag != direct_ip_tag && !matches!(parts.tag, "direct" | "api"),
             _ => false,
         };
         if !counted {
@@ -230,10 +232,13 @@ mod tests {
     /// Inbound downlink corresponds to the user's download, matching StatsView.
     #[test]
     fn downlink_is_download_and_uplink_is_upload() {
-        let (up, down) = fold_traffic(&[
-            stat("inbound>>>socks>>>traffic>>>downlink", 64 * 1024),
-            stat("inbound>>>socks>>>traffic>>>uplink", 300),
-        ]);
+        let (up, down) = fold_traffic(
+            &[
+                stat("inbound>>>socks>>>traffic>>>downlink", 64 * 1024),
+                stat("inbound>>>socks>>>traffic>>>uplink", 300),
+            ],
+            "session-direct-ip",
+        );
         assert_eq!(down, 64 * 1024);
         assert_eq!(up, 300);
     }
@@ -241,12 +246,15 @@ mod tests {
     /// Include single-node and group member counters.
     #[test]
     fn sums_socks_inbound_and_node_outbound() {
-        let (up, down) = fold_traffic(&[
-            stat("inbound>>>socks>>>traffic>>>downlink", 100),
-            stat("outbound>>>pool-1>>>traffic>>>downlink", 100),
-            stat("inbound>>>socks>>>traffic>>>uplink", 10),
-            stat("outbound>>>node-abc>>>traffic>>>uplink", 12),
-        ]);
+        let (up, down) = fold_traffic(
+            &[
+                stat("inbound>>>socks>>>traffic>>>downlink", 100),
+                stat("outbound>>>pool-1>>>traffic>>>downlink", 100),
+                stat("inbound>>>socks>>>traffic>>>uplink", 10),
+                stat("outbound>>>node-abc>>>traffic>>>uplink", 12),
+            ],
+            "session-direct-ip",
+        );
         assert_eq!(down, 200);
         assert_eq!(up, 22);
     }
@@ -254,33 +262,44 @@ mod tests {
     /// Exclude queries to our own API inbound so idle traffic is not overstated.
     #[test]
     fn excludes_the_api_inbound_and_non_node_outbounds() {
-        let (up, down) = fold_traffic(&[
-            stat("inbound>>>api>>>traffic>>>downlink", 999),
-            stat("inbound>>>api>>>traffic>>>uplink", 999),
-            stat("outbound>>>direct>>>traffic>>>downlink", 500),
-            stat("outbound>>>api>>>traffic>>>uplink", 500),
-            stat("inbound>>>socks>>>traffic>>>downlink", 7),
-        ]);
+        let (up, down) = fold_traffic(
+            &[
+                stat("inbound>>>api>>>traffic>>>downlink", 999),
+                stat("inbound>>>api>>>traffic>>>uplink", 999),
+                stat("outbound>>>direct>>>traffic>>>downlink", 500),
+                stat("outbound>>>session-direct-ip>>>traffic>>>downlink", 500),
+                stat("outbound>>>member-direct-ip>>>traffic>>>uplink", 9),
+                stat("outbound>>>api>>>traffic>>>uplink", 500),
+                stat("inbound>>>socks>>>traffic>>>downlink", 7),
+            ],
+            "session-direct-ip",
+        );
         assert_eq!(down, 7, "only actual links should count");
-        assert_eq!(up, 0);
+        assert_eq!(up, 9);
     }
 
     #[test]
     fn unknown_flow_and_malformed_names_are_dropped_whole() {
-        let (up, down) = fold_traffic(&[
-            stat("inbound>>>socks>>>traffic>>>sideways", 500),
-            stat("inbound>>>socks>>>traffic", 500),
-            stat("inbound>>>>>traffic>>>uplink", 500),
-            stat("user>>>a>>>traffic>>>uplink", 500),
-            stat("outbound>>>node-a>>>traffic>>>downlink>>>extra", 500),
-            stat("", 500),
-        ]);
+        let (up, down) = fold_traffic(
+            &[
+                stat("inbound>>>socks>>>traffic>>>sideways", 500),
+                stat("inbound>>>socks>>>traffic", 500),
+                stat("inbound>>>>>traffic>>>uplink", 500),
+                stat("user>>>a>>>traffic>>>uplink", 500),
+                stat("outbound>>>node-a>>>traffic>>>downlink>>>extra", 500),
+                stat("", 500),
+            ],
+            "session-direct-ip",
+        );
         assert_eq!((up, down), (0, 0));
     }
 
     #[test]
     fn negative_values_are_clamped_instead_of_wrapping() {
-        let (_, down) = fold_traffic(&[stat("inbound>>>socks>>>traffic>>>downlink", -1)]);
+        let (_, down) = fold_traffic(
+            &[stat("inbound>>>socks>>>traffic>>>downlink", -1)],
+            "session-direct-ip",
+        );
         assert_eq!(down, 0);
     }
 
@@ -326,7 +345,7 @@ mod tests {
             let _ = connection.accept().await;
         };
         let requests = async move {
-            let stats = client.sample().await.unwrap();
+            let stats = client.sample("session-direct-ip").await.unwrap();
             assert_eq!(stats.uplink_bytes, 0);
             let tag = client.test_route("tun", "site.test").await.unwrap();
             assert_eq!(tag, "direct");

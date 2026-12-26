@@ -217,7 +217,7 @@ impl Session {
         let api_socket = api_dir.path().join("api");
         let xray_bin = self.shared.config.resolve_xray_bin()?;
         let config_path = self.shared.config.active_config_path();
-        let (required_addrs, tunnel, dns) = match mode {
+        let (required_addrs, tunnel, dns, routing) = match mode {
             RunMode::Proxy => {
                 let (selected, proxy_dns) = if dns_policy.is_some() {
                     let (selected, routes) = proxy_routes(&selected, KillSwitch::Off, None).await?;
@@ -229,7 +229,7 @@ impl Session {
                     .shared
                     .start_profile_dns(dns_policy, None, &[socks_addr.port()])
                     .await?;
-                let json = tp_xrayconf::generate(&tp_xrayconf::ConfigInputs {
+                let (json, routing) = tp_xrayconf::generate_live(&tp_xrayconf::ConfigInputs {
                     dns: session_dns(proxy_dns, dns.as_ref()),
                     listen_socks: socks_addr,
                     api_socket: api_socket.to_owned(),
@@ -239,10 +239,10 @@ impl Session {
                 self.shared.config.write_xray_config(&json)?;
                 tp_xray::validate_config(&xray_bin, &config_path).await?;
                 self.advance(Signal::ConfigReady)?;
-                (vec![socks_addr], None, dns)
+                (vec![socks_addr], None, dns, routing)
             }
             RunMode::Tun => {
-                let (tunnel, fd, dns) = self
+                let (tunnel, fd, dns, routing) = self
                     .prepare_tunnel(
                         selected,
                         &api_socket,
@@ -251,7 +251,7 @@ impl Session {
                         dns_policy,
                     )
                     .await?;
-                (vec![], Some((tunnel, fd)), dns)
+                (vec![], Some((tunnel, fd)), dns, routing)
             }
         };
 
@@ -270,6 +270,7 @@ impl Session {
         let core = self.core.insert(Core {
             source,
             _api_dir: api_dir,
+            routing,
             helper: None,
             dns,
             process,
@@ -309,7 +310,7 @@ impl Session {
         } else {
             let shared = Arc::clone(&self.shared);
             let core = self.core_mut()?;
-            let warmup = warm_up_stats(&shared, &api_socket);
+            let warmup = warm_up_stats(&shared, &api_socket, core.routing.direct_ip_tag());
             core.stats =
                 doh::during_startup(&mut core.dns, core.process.during_startup(warmup)).await?;
             self.advance(signal)?;
@@ -341,7 +342,15 @@ impl Session {
         log_level: LogLevel,
         expected: Option<&Uplink>,
         policy: Option<tp_subs::DnsPolicy>,
-    ) -> Result<(Tunnel, OwnedFd, Option<super::doh::Forwarder>), ErrorBody> {
+    ) -> Result<
+        (
+            Tunnel,
+            OwnedFd,
+            Option<super::doh::Forwarder>,
+            tp_xrayconf::LiveRouting,
+        ),
+        ErrorBody,
+    > {
         let mut delays = [2, 5].into_iter();
         let ((selected, proxy), mut helper, physical) = loop {
             let discovery = async {
@@ -407,7 +416,7 @@ impl Session {
             .shared
             .start_profile_dns(policy, Some(&proxy.dns), &[])
             .await?;
-        let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
+        let (config, routing) = tp_xrayconf::generate_tun_live(&tp_xrayconf::TunConfigInputs {
             dns: session_dns(proxy.dns, dns.as_ref()),
             api_socket: api_socket.to_owned(),
             selected,
@@ -451,15 +460,19 @@ impl Session {
         }
         // Probe cores have no TUN inbound to select the physical uplink for them.
         *self.shared.probe_interface.lock().await = Some(physical_interface);
-        Ok((Tunnel { helper, session }, fd, dns))
+        Ok((Tunnel { helper, session }, fd, dns, routing))
     }
 }
 
-async fn warm_up_stats(shared: &crate::Shared, api_socket: &Path) -> Option<XrayClient> {
+async fn warm_up_stats(
+    shared: &crate::Shared,
+    api_socket: &Path,
+    direct_ip_tag: &str,
+) -> Option<XrayClient> {
     let warmup = async {
         loop {
             if let Ok(client) = XrayClient::connect(api_socket).await {
-                if client.sample().await.is_ok() {
+                if client.sample(direct_ip_tag).await.is_ok() {
                     return client;
                 }
             }
@@ -511,6 +524,7 @@ mod tests {
         let mut spec = OutboundSpec {
             node_id: NodeId::new("test"),
             sniffing: None,
+            tcp_rules: Vec::new(),
             outbound: json!({
                 "outbounds":[member("pool-0","192.0.2.1"), member("pool-1","192.0.2.1"),
                     member("pool-2","192.0.2.2"),member("pool-3","localhost"),
@@ -589,6 +603,7 @@ mod tests {
             node_id: node.id,
             outbound: node.outbound,
             sniffing: node.sniffing,
+            tcp_rules: Vec::new(),
         };
         assert!(
             matches!(proxy_routes(&spec, KillSwitch::Off, None).await, Err(e) if e.code == ErrorCode::InvalidRequest)
