@@ -55,16 +55,10 @@ impl AppBundle {
         #[cfg(target_os = "macos")]
         {
             use std::os::fd::AsRawFd;
+            let marker = c"dev.bespoke.teleport.updating".as_ptr();
             // SAFETY: the descriptor is live and a null buffer requests only the size.
             let size = unsafe {
-                libc::fgetxattr(
-                    guard.as_raw_fd(),
-                    c"dev.bespoke.teleport.updating".as_ptr(),
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    0,
-                )
+                libc::fgetxattr(guard.as_raw_fd(), marker, std::ptr::null_mut(), 0, 0, 0)
             };
             if size >= 0 {
                 return Err(conflict("Teleport is being updated"));

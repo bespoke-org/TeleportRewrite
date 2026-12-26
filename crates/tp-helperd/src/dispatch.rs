@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use tp_contract::error::{conflict, internal, not_found, ErrorBody};
-use tp_helperproto::{Request, Response, SessionRef, HELPER_PROTOCOL_VERSION};
+use tp_helperproto::{AppBundle, Request, Response, SessionRef, HELPER_PROTOCOL_VERSION};
 use tp_macosnet as network;
 
 /// The helper's record of the active session.
@@ -22,7 +22,7 @@ struct ActiveSession {
 /// In-process state for the single active TUN session.
 #[derive(Debug)]
 pub struct State {
-    bundle: tp_helperproto::AppBundle,
+    bundle: AppBundle,
     // Serialize mutations, but let a stopping daemon complete Status and queue
     // TunDown while a slow route or DNS change is still running.
     changes: Mutex<()>,
@@ -30,7 +30,7 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(bundle: tp_helperproto::AppBundle) -> Self {
+    pub fn new(bundle: AppBundle) -> Self {
         Self {
             bundle,
             changes: Mutex::new(()),
@@ -245,7 +245,7 @@ mod tests {
     }
 
     fn prepared() -> (State, SessionRef) {
-        let state = State::new(tp_helperproto::AppBundle::startup().unwrap().0);
+        let state = State::new(AppBundle::startup().unwrap().0);
         let session = state.prepare(|| Ok(fake_tun())).unwrap();
         (state, session)
     }
@@ -256,42 +256,34 @@ mod tests {
         use std::fs::{File, TryLockError};
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("Contents/MacOS/tp-helperd");
-        let state = State::new(tp_helperproto::AppBundle::for_executable(&exe).unwrap());
+        let state = State::new(AppBundle::for_executable(&exe).unwrap());
         let updater = File::open(dir.path()).unwrap();
-        updater.try_lock().unwrap();
-        assert_eq!(
-            state
+        let expect_conflict = || {
+            let error = state
                 .prepare(|| panic!("started while updating"))
-                .unwrap_err()
-                .code,
-            ErrorCode::Conflict
-        );
-        // Sparkle waits for the menu to exit before replacing the bundle.
-        use std::os::fd::AsRawFd;
-        let marker = c"dev.bespoke.teleport.updating".as_ptr();
-        // SAFETY: the directory is open, the name is static, and the attribute is empty.
-        let result = unsafe {
-            libc::fsetxattr(
-                updater.as_raw_fd(),
-                marker,
-                std::ptr::null(),
-                0,
-                0,
-                libc::XATTR_CREATE,
-            )
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict);
         };
-        assert_eq!(result, 0);
+        updater.try_lock().unwrap();
+        expect_conflict();
         updater.unlock().unwrap();
-        assert_eq!(
-            state
-                .prepare(|| panic!("started during replacement"))
-                .unwrap_err()
-                .code,
-            ErrorCode::Conflict
-        );
+
+        // The menu exits before Sparkle replaces the bundle. Any marker blocks a new TUN.
+        let marker = c"dev.bespoke.teleport.updating".as_ptr();
+        let boot = b"12345678-1234-1234-1234-123456789abc";
+        let fd = updater.as_raw_fd();
+        for value in [boot.as_slice(), &[]] {
+            updater.try_lock().unwrap();
+            // SAFETY: the directory is open, the name is static, and value lives through the call.
+            let result =
+                unsafe { libc::fsetxattr(fd, marker, value.as_ptr().cast(), value.len(), 0, 0) };
+            assert_eq!(result, 0);
+            updater.unlock().unwrap();
+            expect_conflict();
+        }
         // SAFETY: same open directory and static name as above.
-        let result = unsafe { libc::fremovexattr(updater.as_raw_fd(), marker, 0) };
-        assert_eq!(result, 0);
+        assert_eq!(unsafe { libc::fremovexattr(fd, marker, 0) }, 0);
+
         let blocked = || assert!(matches!(updater.try_lock(), Err(TryLockError::WouldBlock)));
         let session = state
             .prepare(|| {

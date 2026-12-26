@@ -1,6 +1,7 @@
 //! Exercise the real client, owner and child process with an isolated helper socket.
 //! A socket pair stands in for utun. Closing the test end makes the child exit.
 
+use std::fs::{File, TryLockError};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as Tunnel;
@@ -402,38 +403,40 @@ fn failed_dns() -> Reply {
     }
 }
 
+fn assert_update_blocked(updater: &File) {
+    assert!(matches!(updater.try_lock(), Err(TryLockError::WouldBlock)));
+}
+
 #[tokio::test]
 async fn bundle_update_excludes_connect_and_waits_for_network_recovery_to_stop() {
-    use std::fs::{File, TryLockError};
     timeout(DEADLINE, async {
         let mut f = Fixture::start("bundle").await;
         let app = f.config.state_dir.join("Synthetic.app");
         let updater = File::open(&app).unwrap();
-        let blocked = || assert!(matches!(updater.try_lock(), Err(TryLockError::WouldBlock)));
-        blocked(); // Connect accepted, still preparing the TUN.
+        assert_update_blocked(&updater); // Connect accepted, still preparing the TUN.
         let owned = session("old");
         let _child = f.connect(&owned).await;
-        blocked();
+        assert_update_blocked(&updater);
         f.offline().await;
         f.release(&owned).await;
         while f.recorded() {
             tokio::task::yield_now().await;
         }
         assert_eq!(f.status().await.stage, Stage::WaitingForNetwork);
-        blocked();
+        assert_update_blocked(&updater);
         let mut disconnect = f.client.submit(Request::Disconnect).await.unwrap();
         disconnect.next_reply().await.unwrap();
         updater.try_lock().unwrap();
-        for mode in [RunMode::Tun, RunMode::Proxy] {
+        let expect_conflict = async |mode, node: &NodeId| {
             let request = Request::Connect {
-                node_id: f.nodes[1].clone(),
+                node_id: node.clone(),
                 mode,
             };
-            assert_eq!(
-                f.client.request(request).await.unwrap_err().code,
-                ErrorCode::Conflict
-            );
-        }
+            let error = f.client.request(request).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict);
+        };
+        expect_conflict(RunMode::Tun, &f.nodes[1]).await;
+        expect_conflict(RunMode::Proxy, &f.nodes[1]).await;
         assert_eq!(
             tp_settings::load(&f.config.settings_path())
                 .unwrap()
@@ -444,14 +447,7 @@ async fn bundle_update_excludes_connect_and_waits_for_network_recovery_to_stop()
         std::fs::rename(&app, f.config.state_dir.join("Previous.app")).unwrap();
         std::fs::create_dir(&app).unwrap();
         drop(updater);
-        let request = Request::Connect {
-            node_id: f.nodes[0].clone(),
-            mode: RunMode::Proxy,
-        };
-        assert_eq!(
-            f.client.request(request).await.unwrap_err().code,
-            ErrorCode::Conflict
-        );
+        expect_conflict(RunMode::Proxy, &f.nodes[0]).await;
         f.finish().await;
     })
     .await
@@ -861,7 +857,7 @@ async fn shutdown_during_route_commit_reaps_core_before_cleanup() {
         let owned = session("first");
         let (_unanswered, control) = f.prepare(&owned).await;
         let pid = f.status().await.datapath.pid.unwrap();
-        let updater = std::fs::File::open(f.config.state_dir.join("Synthetic.app")).unwrap();
+        let updater = File::open(f.config.state_dir.join("Synthetic.app")).unwrap();
         f.stop.send(()).unwrap();
 
         let mut cleanup = accept_status(&f.listener, Some(&owned)).await;
@@ -869,10 +865,7 @@ async fn shutdown_during_route_commit_reaps_core_before_cleanup() {
             read_request_frame(&mut cleanup).await,
             Call::TunDown { session: owned }
         );
-        assert!(matches!(
-            updater.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
+        assert_update_blocked(&updater);
         // Check the child at the cleanup boundary. Socket EOF can arrive later.
         // SAFETY: signal zero only checks whether the fixture's process still exists.
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
@@ -1684,19 +1677,13 @@ async fn protected_switch_crash_retry_and_explicit_release() {
             f.wait_for(Stage::Disconnected).await.kill_switch,
             KillSwitch::Armed
         );
-        let updater = std::fs::File::open(f.config.state_dir.join("Synthetic.app")).unwrap();
-        assert!(matches!(
-            updater.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
+        let updater = File::open(f.config.state_dir.join("Synthetic.app")).unwrap();
+        assert_update_blocked(&updater);
         let mut failed = f.client.submit(Request::Disconnect).await.unwrap();
         f.allow_direct(failed_dns()).await;
         assert!(failed.next_reply().await.is_err());
         assert_eq!(f.status().await.kill_switch, KillSwitch::Unknown);
-        assert!(matches!(
-            updater.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
+        assert_update_blocked(&updater);
         let mut released = f.client.submit(Request::Disconnect).await.unwrap();
         f.allow_direct(Reply::Ok).await;
         let Response::Status(view) = released.next_reply().await.unwrap() else {
