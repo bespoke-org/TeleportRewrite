@@ -14,12 +14,16 @@ use tp_subs::ParsedNode;
 
 pub(super) async fn load(config: &DaemonConfig) -> (Catalog, Option<&'static str>) {
     let mut catalog = Catalog::default();
-    let mut subscriptions = load_at_startup(&config.subscriptions_path()).await;
+    let subscriptions = load_at_startup(&config.subscriptions_path()).await;
+    catalog.subscriptions_unreadable = subscriptions.is_none();
+    let mut subscriptions = subscriptions.unwrap_or_default();
     let warning = load_subscription(config, &mut subscriptions).await;
     for record in subscriptions {
         catalog.add_subscription(record);
     }
-    let manual = load_at_startup(&config.imported_nodes_path()).await;
+    let manual = load_at_startup(&config.imported_nodes_path())
+        .await
+        .unwrap_or_default();
     if !manual.is_empty() {
         catalog.set_manual(manual);
     }
@@ -27,11 +31,13 @@ pub(super) async fn load(config: &DaemonConfig) -> (Catalog, Option<&'static str
 }
 
 // Keep other sources usable. Before adding to an empty list we retry the read under its lock.
-async fn load_at_startup<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
-    read_records(path).await.unwrap_or_else(|error| {
-        tracing::error!(%error, "Could not load saved portals");
-        Vec::new()
-    })
+async fn load_at_startup<T: serde::de::DeserializeOwned>(path: &Path) -> Option<Vec<T>> {
+    read_records(path)
+        .await
+        .inspect_err(|error| {
+            tracing::error!(%error, "Could not load saved portals");
+        })
+        .ok()
 }
 
 impl Shared {
@@ -208,6 +214,7 @@ impl Shared {
             for record in saved {
                 catalog.add_subscription(record);
             }
+            catalog.subscriptions_unreadable = false;
         }
         self.report_skipped_profiles(warning.as_deref()).await;
         self.log_daemon(

@@ -16,6 +16,7 @@ use tp_xrayconf::OutboundSpec;
 #[derive(Default)]
 pub(crate) struct Catalog {
     subscriptions: Vec<SubscriptionRecord>,
+    pub(super) subscriptions_unreadable: bool,
     manual: Vec<ParsedNode>,
     // Sources gain precedence on first use, independently of display order.
     order: Vec<NodeSource>,

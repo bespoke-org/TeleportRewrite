@@ -5,7 +5,7 @@ use crate::routing;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
-use tp_contract::error::{bad_request, conflict, ErrorBody};
+use tp_contract::error::{bad_request, conflict, ErrorBody, ErrorCode};
 use tp_contract::model::{
     ProviderRule, ProviderSource, RoutingSource, RuleKind, SubscriptionId, TcpAction, TcpMatch,
     TcpRule,
@@ -40,7 +40,10 @@ impl SubscriptionRecord {
         }
         let mut seen = HashSet::new();
         for (index, node) in self.nodes.iter().enumerate() {
-            if counts[&node.id] == 1 && !node.tcp_rules.is_empty() && seen.insert(policy(node)) {
+            if counts[&node.id] == 1
+                && !node.tcp_rules.is_empty()
+                && seen.insert((policy(node), &node.sniffing))
+            {
                 self.policy_nodes.push(index);
             }
         }
@@ -149,6 +152,13 @@ impl Catalog {
         path: &Path,
         geo: &tp_xray::GeoData,
     ) -> Result<(), ErrorBody> {
+        // An empty in-memory catalog does not prove there is no saved Direct exception.
+        if self.subscriptions_unreadable {
+            return Err(ErrorBody::new(
+                ErrorCode::Io,
+                "Could not verify saved rules. Restore the subscriptions file and restart the daemon.",
+            ));
+        }
         let next = if let Some(key) = source {
             let (index, node) = self.resolve_policy(key)?;
             routing::validate_groups(&node.tcp_rules, geo)?;

@@ -503,6 +503,20 @@ impl ControlHarness {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // Reopen just the durable files, as in the other catalog restart tests.
+    // Parallel tests can briefly retain the old directory lock after shutdown.
+    async fn restart_dir(self) -> PathBuf {
+        let old = self.stop().await;
+        let saved = temp_dir("restart");
+        for file in ["subscription.txt", "settings.json", "subscriptions.json"] {
+            if old.join(file).try_exists().unwrap() {
+                std::fs::copy(old.join(file), saved.join(file)).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(old).unwrap();
+        saved
+    }
+
     async fn stop(self) -> PathBuf {
         drop(self.client);
         self.shutdown_tx.send(()).expect("send shutdown signal");
@@ -2899,7 +2913,7 @@ async fn routing_sources_follow_content_not_position_and_off_keeps_local_rules()
         .request(Request::DeleteSubscription { id })
         .await
         .unwrap();
-    let h = ControlHarness::start_in(h.stop().await).await;
+    let h = ControlHarness::start_in(h.restart_dir().await).await;
     assert!(routing_sources(&h.client).await.is_empty());
     let Response::DomainCheck { decision } = h.client.request(check.clone()).await.unwrap() else {
         panic!()
@@ -3093,31 +3107,81 @@ async fn routing_preview_pages_preserve_order_and_all_targets() {
 }
 
 #[tokio::test]
+async fn off_cannot_confirm_a_revocation_while_the_saved_catalog_is_unreadable() {
+    let h = ControlHarness::start("off-restore", Some("trojan://test@a.test:443")).await;
+    let (feed, _) = start_subscription_server(tcp_profile(1, false).to_string());
+    add_subscription(&h.client, &format!("http://{feed}")).await;
+    let source = routing_sources(&h.client).await.pop().unwrap().source;
+    h.client
+        .request(Request::SetRoutingSource {
+            source: Some(source),
+        })
+        .await
+        .unwrap();
+    let dir = h.restart_dir().await;
+    let path = dir.join("subscriptions.json");
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "[").unwrap();
+    let h = ControlHarness::start_in(dir).await;
+    let off = Request::SetRoutingSource { source: None };
+    assert_eq!(
+        h.client.request(off.clone()).await.unwrap_err().code,
+        ErrorCode::Io
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"[");
+    std::fs::write(&path, &saved).unwrap();
+    assert_eq!(
+        h.client.request(off.clone()).await.unwrap_err().code,
+        ErrorCode::Io
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    add_subscription(&h.client, &format!("http://{feed}/new")).await;
+    assert!(routing_sources(&h.client).await[0].selected);
+    h.client.request(off).await.unwrap();
+    let h = ControlHarness::start_in(h.restart_dir().await).await;
+    assert!(routing_sources(&h.client).await.iter().all(|s| !s.selected));
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn tcp_routing_approval_follows_rules_across_refresh_and_restart() {
     let (addr, _) = subscription_responses(|index| {
         let mut profile = tcp_profile(18443, false);
+        let mut other = tcp_profile(18444, false);
+        other["remarks"] = json!("Other");
+        other["inbounds"][0]["sniffing"]["enabled"] = json!(false);
         if index >= 2 {
             profile["routing"]["rules"][2]["domain"] = json!(["full:changed.test"]);
         }
-        format!("200 OK\r\n\r\n[{profile}]")
+        let body = if index == 0 {
+            json!([profile, other])
+        } else {
+            json!([other, profile])
+        };
+        format!("200 OK\r\n\r\n{body}")
     });
-    let h = ControlHarness::start("tcp-approval", None).await;
+    let mut h = ControlHarness::start("tcp-approval", None).await;
     let id = add_subscription(&h.client, &format!("http://{addr}")).await;
-    let initial = routing_sources(&h.client).await.pop().unwrap();
+    let sources = routing_sources(&h.client).await;
+    assert_eq!(sources.len(), 2);
+    let initial = &sources[0];
     assert!(!initial.selected);
-    assert!(initial.portal.is_none());
+    assert_eq!(initial.portal.as_deref(), Some("Single"));
     let enable = Request::SetRoutingSource {
-        source: Some(initial.source),
+        source: Some(initial.source.clone()),
     };
     h.client.request(enable.clone()).await.unwrap();
-    let h = ControlHarness::start_in(h.stop().await).await;
     let refresh = Request::RefreshSubscription { id };
     for expected in [true, false] {
         let Response::Ok { warning } = h.client.request(refresh.clone()).await.unwrap() else {
             panic!()
         };
         assert_eq!(warning.is_some(), !expected);
-        assert_eq!(routing_sources(&h.client).await[0].selected, expected);
+        h = ControlHarness::start_in(h.restart_dir().await).await;
+        let sources = routing_sources(&h.client).await;
+        assert_eq!(sources.len(), 2);
+        assert!(!sources[0].selected);
+        assert_eq!(sources[1].selected, expected);
     }
     assert_eq!(
         h.client.request(enable).await.unwrap_err().code,
@@ -3256,11 +3320,9 @@ async fn check_proxy_route(
 #[tokio::test]
 #[ignore = "requires Xray, run just test-xray"]
 async fn restoring_approved_rules_requires_an_idle_session() {
-    let dir = temp_dir("restore-policy");
-    let path = dir.join("subscriptions.json");
     let (feed, _) = start_subscription_server(tcp_profile(1, false).to_string());
     let url = format!("http://{feed}");
-    let first = ControlHarness::start_in(dir.clone()).await;
+    let first = ControlHarness::start("restore-policy", None).await;
     add_subscription(&first.client, &url).await;
     let source = routing_sources(&first.client).await.pop().unwrap().source;
     first
@@ -3270,7 +3332,8 @@ async fn restoring_approved_rules_requires_an_idle_session() {
         })
         .await
         .unwrap();
-    first.stop().await;
+    let dir = first.restart_dir().await;
+    let path = dir.join("subscriptions.json");
     let saved = std::fs::read(&path).unwrap();
     std::fs::write(&path, "[").unwrap();
     let (port, _, member) = controlled_member().await;
