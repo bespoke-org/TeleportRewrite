@@ -83,13 +83,13 @@ In **Settings → General**, **Launch at login** opens the menu bar app when you
 
 ## Portals
 
-If you have no destinations, choose **Add a Portal…** from the menu bar to open **Settings → Portals**.
+Open **Settings → Portals** or choose **Add a Portal…** from the menu bar if you have no destinations. Click **+ Add** next to **Standalone** for a server link or **Subscriptions** for a subscription URL.
 
-In **Settings → Portals**, use **+** to add a standalone share link or a subscription URL. Leave the name blank to use the imported portal name or the subscription’s provider title. If the provider supplies no title, Teleport uses the subscription hostname. Custom names survive refreshes. They are local to the Mac app and leave the daemon’s node IDs, CLI names and connection selection intact.
+Leave the name blank to use the imported portal name or the subscription’s provider title. If the provider supplies no title, Teleport uses the subscription hostname. Custom names survive refreshes. They are local to the Mac app and leave the daemon’s node IDs, CLI names and connection selection intact.
 
 Click **Share** beside the sliders to show a QR code. **Copy Link** puts the same link on the clipboard, even when it’s too long for a QR code. Anyone who has the link or code can use the portal or the entire remote subscription. Local subscription files have no Share button.
 
-Share uses the original provider URL or the exact link you pasted for a standalone portal. Local names stay on this Mac. You can also paste supported Xray JSON or Clash YAML into the **Link** field under **Standalone → +**. These portals have settings but no Share button because they have no original link.
+Share uses the original provider URL or the exact link you pasted for a standalone portal. Local names stay on this Mac. You can also paste supported Xray JSON or Clash YAML into the **Link** field under **Standalone → + Add**. These portals have settings but no Share button because they have no original link.
 
 The VPN can use an Xray profile’s [HTTP and TLS sniffing settings](ipc.md#portal-management) to identify the requested host. Importing a profile never opens its SOCKS or HTTP ports on your Mac. Teleport controls local access and logging so a provider can’t expose a proxy to your network or turn on debug logging.
 

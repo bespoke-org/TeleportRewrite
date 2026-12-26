@@ -105,7 +105,7 @@ struct PortalsSettings: View {
                 Spacer()
                 if let add { AddButton(store: store, target: add) }
             }
-            .padding(.leading, 10).padding(.trailing, 6)
+            .padding(.horizontal, 10)
             VStack(spacing: 0) {
                 if items.isEmpty {
                     Text(emptyText).foregroundStyle(.secondary)
@@ -138,12 +138,13 @@ private struct AddButton: View {
     @State private var link = ""
 
     var body: some View {
-        Button {
+        Button("Add", systemImage: "plus") {
             editing = true
-        } label: {
-            Image(systemName: "plus").portalGlassIcon()
         }
-        .buttonStyle(.plain)
+        .labelStyle(.titleAndIcon)
+        .buttonStyle(.glass)
+        .buttonBorderShape(.capsule)
+        .frame(height: 28)
         .help(title)
         .accessibilityLabel(title)
         .disabled(store.busy && !editing)
