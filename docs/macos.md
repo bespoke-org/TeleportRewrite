@@ -102,6 +102,44 @@ Open the destination list and hover over a subscription to browse its servers. R
 - **Copy Address** copies the server host and port. Groups with multiple endpoints have no single address to copy.
 - **Refresh Subscription** retrieves the latest list from a remote subscription.
 
+## Provider TCP routing
+
+In **Settings → Routing**, choose a source from **Add provider rules** below the **Rules** table. Teleport saves the selection immediately for every portal, including standalone proxies and portals from another subscription. If a subscription supplies several sets, each appears once with the name of its first portal. Refresh older Xray subscriptions in **Portals** if no rules appear. Older per-subscription approvals do not enable global routing.
+
+By default, the **Rules** table shows your own rules first, followed by the selected provider’s rules in their original order. The **Source** column identifies each row as **Local** or **Provider**. Provider rows are read-only. Switching providers replaces just those rows. Choosing **Off** leaves your local rules in place.
+
+Click **Target**, **Route** or **Source** to sort the table. Click the same heading again to reverse the order. Sorting doesn't change which rule wins. Sorting by **Source** with **Local** first restores the original order.
+
+**Target** shows internationalized domain names in Unicode. Hover over the name to see its Punycode spelling. This only changes how the domain is displayed. `*.example.com` means both `example.com` and its subdomains. The prefixes `geosite:` and `geoip:` identify database groups. Provider rules can also use `keyword:` for a name containing a string or `protocol:` for a protocol match.
+
+Click **+**, choose a **Match** type, enter the **Target**, then select **Selected Proxy**, **Direct** or **Block**. Click **Add** to save. Drag across rows or Shift-click to select a range. Command-click to add or remove individual rows from the selection. Click **−** to remove all selected local rules at once. Provider rules stay in place. To change a rule, remove it and add the replacement. Existing domain rules keep their scope and route after an upgrade.
+
+- **Exact Domain** matches just the name. **With Subdomains** also matches its descendants.
+- **IP Address** matches one IPv4 or IPv6 address. **CIDR** matches a network. Enter its first address and prefix, for example `192.0.2.0/24` or `2001:db8::/32`.
+- **GeoSite** matches a list of domain names. **GeoIP** matches a group of IP ranges. Enter the group name in **Target** without the `geosite:` or `geoip:` prefix. Teleport checks it against the installed data when you click **Add**. For example, `category-ru` is a GeoSite list and `ru` is a GeoIP group. Selecting one doesn’t add the other.
+
+When you change a rule or switch providers, new TCP connections use the changes immediately. You don't need to restart the VPN or local proxy. A browser can reuse an open connection and keep its old route. If **Active rules unconfirmed** appears beside **Rules**, the table shows what Teleport saved. Reconnect to apply those rules rather than repeating the edit.
+
+After Teleport's DNS handling, the first match wins: exact local name, most specific domain suffix, individual IP address, most specific CIDR range, GeoSite, GeoIP, then provider rules in their original order. If several local GeoSite groups match, the first one added wins. The same applies to GeoIP. Unmatched TCP uses the selected proxy or group. Direct exposes your IP address. When the [kill switch](#kill-switch) protects a VPN connection, Direct matches use the tunnel instead. Proxy mode has no kill switch.
+
+The destination portal controls DNS and whether Xray can read HTTP or TLS names. Selecting another provider's rules doesn't change those settings. When sniffing is enabled, Teleport sets `routeOnly: true` even before you add a rule. Xray can match a detected name but still connects to the original destination. This keeps the IP available for rules you add later, at the cost of ignoring any profile request to replace the destination with the detected name. A proxy client that supplies only a hostname provides no IP to match. Teleport doesn't look one up for routing.
+
+The app includes `geosite.dat` and `geoip.dat` from its Xray release. Available groups can change with app updates. Standalone users should place the matching files next to Xray or set `XRAY_LOCATION_ASSET` and restart the daemon after replacing them. If a group is missing, Teleport rejects the selection without changing your previous rules. If an update removes a group used by a saved rule, Teleport stops the connection rather than silently skipping the rule. Remove the affected local rule or change the provider selection before reconnecting.
+
+A refresh keeps the selected set if its ordered rules and sniffing settings still match. Otherwise, provider rules turn off until you select a set again. Removing the subscription also turns provider rules off. Neither action removes local rules. [Unsupported sets](ipc.md#provider-tcp-routing) are not offered.
+
+With any local or provider rules active, VPN mode blocks UDP port 443 for all destinations, including those outside the rules. Browsers can then retry HTTP/3 requests over TCP, where domain rules apply. Apps that require UDP/443 may stop working. Turning off provider rules and removing all local rules lifts the block for new flows. Local proxy mode is unaffected.
+
+TCP rules don't otherwise control UDP. When an app reuses a UDP socket, Xray can [reuse the first route](https://github.com/bespoke-org/TeleportRewrite/issues/99) across edits and destination ports. Traffic to port 443 can then get through, traffic to another port can be dropped, or a DNS query can [bypass profile DoH](#profile-dns). Don't rely on this block for UDP isolation.
+
+### Route Check
+
+In **Settings → Routing → Route Check**, type a domain such as `example.com`, without a URL or wildcard. Hover over the result or warning for details. Teleport predicts the route for a new HTTPS connection over TCP/443. It uses the current mode and active rules when connected, or saved VPN rules when disconnected. It doesn't look up the domain, contact the site or inspect browser traffic.
+
+In VPN mode the check assumes a visible TLS name unless the active portal disables TLS sniffing. In that case only IP rules and the default route can apply. **Depends on IP** means the destination address could change the result. In local proxy mode the check assumes the app supplied a hostname alone. A client that sends an IP instead can get a different route.
+
+For a single connected portal, Xray can report the route but not the exact rule. Teleport checks automatic groups locally so it won't advance the group's server selection. The local checker also handles disconnected checks. It can show **Unknown** when it can't resolve a GeoSite match. See [how Route Check works](domain-check.md) for examples and limitations.
+
 ## Service ownership
 
 The app registers the [LaunchAgent](../macos/Resources/dev.bespoke.teleport.daemon.plist) using SMAppService. The agent runs as the logged-in user and uses `Contents/MacOS/xray` inside the app for both connections and latency checks. A standalone daemon still accepts `--xray` or `TP_XRAY_BIN` and otherwise looks up `xray` on PATH.
@@ -169,7 +207,7 @@ If two sources give the same portal ID different DNS settings, Teleport refuses 
 }
 ```
 
-The [daemon](../crates/tp-daemon/src/session/doh.rs) starts a DNS forwarder for the active profile in proxy and tunnel modes. Proxy mode leaves system DNS alone. Xray uses the forwarder for internal lookups, including routing decisions. In tunnel mode the same forwarder also handles system queries, including TXT and HTTPS records. The address shown in Wi-Fi settings is the destination Xray intercepts. The profile chooses the upstream resolvers.
+The [daemon](../crates/tp-daemon/src/session/doh.rs) starts a DNS forwarder for the active profile in proxy and tunnel modes. Proxy mode leaves system DNS alone. Xray uses the forwarder for internal lookups. Route Check does not query it. In tunnel mode the same forwarder also handles system queries, including TXT and HTTPS records. The address shown in Wi-Fi settings is the destination Xray intercepts. The profile chooses the upstream resolvers.
 
 Xray 26.11.9 chooses a tunnel UDP route on the first packet from a source address and port. If an app reuses that port for DNS while an ordinary UDP flow is active, the query can go through the portal to the original DNS destination, bypassing profile DoH. This limitation does not affect TCP DNS or fresh UDP flows.
 
@@ -190,7 +228,7 @@ The forwarder tries the next configured resolver on timeout, transport failure, 
 The user daemon owns `$XDG_DATA_HOME/teleport` or `~/.local/share/teleport`. A standalone instance can override this with `--state-dir`. Only one daemon may own a state directory.
 
 - `settings.json`, `subscriptions.json`, `imported-nodes.json` and optional `subscription.txt` contain settings or provider data. Standalone imports and cached subscriptions retain original portal links when available.
-- `xray.json` is the generated connection configuration. Probe configurations go over stdin.
+- `xray.json` records the configuration at connection startup. Live rule changes do not rewrite it. Use `tp routing get` to see the saved rules and any warning about the active rules. Probe configurations go over stdin.
 - `tun-session.json` identifies a session whose teardown must be confirmed. The helper keeps the system rollback snapshot in `/Library/Application Support/Teleport/helper-session.json`.
 
 Teleport creates new state directories with mode `0700` and replaces each JSON file atomically using a new `0600` temporary file. The data remains unencrypted. Startup leaves existing permissions unchanged. Keep your state directory and any local subscription files private.

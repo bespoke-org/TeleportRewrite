@@ -12,6 +12,57 @@ struct RoutingSettingsTests {
     private let off =
         #"{"result":"routing","sources":[{"source":{"id":"sub","fetched_at_ms":42,"policy":1},"portal":null,"selected":false}],"local_rules":[]}"#
 
+    @Test(arguments: [false, true])
+    func routingShowsBothAppearancesAndSerializesRapidChanges(unconfirmed: Bool) async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let daemon = TestDaemon()
+        daemon.subscriptions =
+            #"[{"id":"sub","url":"https://north.test","profile_title":"North","node_count":3,"fetched_at_ms":42}]"#
+        daemon.routing = off
+        daemon.providerRules =
+            #"{"result":"provider_rules","rules":[{"target":"cdn.test","kind":"subdomains","route":"direct"}],"total":1}"#
+        try await daemon.start(snapshot: #""stage":"disconnected""#, holdAcknowledgement: true)
+        let store = PortalStore(client: daemon.client, defaults: defaults)
+        daemon.savedDestination("oslo")
+        await store.load()
+        await store.routing.load()
+        let options = ProviderOption.options(
+            for: try #require(store.routing.snapshot),
+            list: store.list, names: store.names)
+        #expect(
+            options == [ProviderOption(id: source, name: "North", selected: false, available: true)]
+        )
+        #expect(daemon.commands.isEmpty)
+        let update = Task.immediate { await store.routing.update(.source(source)) }
+        #expect(store.routing.saving)
+        #expect(await !store.routing.update(.source(nil)))
+        let selected = off.replacingOccurrences(of: "false", with: "true")
+        daemon.routing =
+            unconfirmed
+            ? selected.replacingOccurrences(
+                of: #""local_rules":[]"#, with: #""local_rules":[],"unconfirmed":true"#)
+            : selected
+        daemon.acknowledge()
+        #expect(await update.value)
+        #expect(store.routing.snapshot?.sources.first?.selected == true)
+        #expect(store.routing.snapshot?.unconfirmed == (unconfirmed ? true : nil))
+        #expect(daemon.commands == ["set_routing_source"])
+        #expect(try await store.routing.rules(for: source) == [direct])
+        #expect(daemon.commands == ["set_routing_source"])
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            let view = RoutingSettings(store: store, selected: false, connection: nil)
+                .frame(width: 520).fixedSize(horizontal: false, vertical: true)
+            let host = NSHostingView(rootView: view)
+            host.appearance = NSAppearance(named: appearance)
+            host.setFrameSize(host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            #expect((424...426).contains(host.frame.height))
+            #expect(host.frame.width == 520)
+        }
+    }
+
     private let notApplied =
         #"{"code":"datapath_unavailable","message":"private","detail":{"reason":"routing_not_applied"}}"#
     private let busy =
@@ -91,6 +142,21 @@ struct RoutingSettingsTests {
         #expect(daemon.commands == [op, op])
     }
 
+    @Test func localRulesDoNotRequirePortalMetadata() async throws {
+        let daemon = TestDaemon()
+        daemon.routing = off
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let store = RoutingStore(client: daemon.client)
+        await store.load()
+        let snapshot = try #require(store.snapshot)
+        #expect(snapshot.capabilities.contains(.addLocalRule))
+        #expect(snapshot.capabilities.contains(.removeLocalRules))
+        #expect(
+            ProviderOption.options(for: snapshot, list: nil, names: [:]).allSatisfy {
+                !$0.available
+            })
+    }
+
     @Test func unavailableGroupsPointToTheRightRoutingControl() throws {
         for (detail, expected) in [
             (#"{"reason":"missing_local_group","kind":"geoip","target":"lost"}"#, "GeoIP “lost”"),
@@ -123,6 +189,54 @@ struct RoutingSettingsTests {
             store.notice
                 == "The installed Xray data is missing a GeoSite or GeoIP group. Your selection hasn’t changed."
         )
+    }
+
+    @Test func offPreservesLocalRulesAndCheckerReportsOverrides() async throws {
+        let daemon = TestDaemon()
+        daemon.routing = off
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let store = RoutingStore(client: daemon.client)
+        await store.load()
+        daemon.routing = off.replacingOccurrences(
+            of: "[]", with: #"[{"kind":"subdomains","target":"cdn.test","route":"block"}]"#)
+        #expect(await store.update(.add(local)))
+        #expect(await store.update(.source(nil)))
+        let routing = try #require(store.snapshot)
+        #expect(routing.localRules == [local])
+        #expect(routing.matching(local) == local)
+        daemon.domainCheck =
+            #"{"result":"domain_check","decision":{"route":"block","origin":"local","matched":"cdn.test","overrides":"direct","protected":false}}"#
+        let decision = try await store.check("www.cdn.test", mode: .proxy)
+        #expect(decision.detail(provider: "North") == "Overrides North’s Direct rule · cdn.test")
+        daemon.routing = off
+        #expect(await store.update(.remove([local])))
+        #expect(store.snapshot?.localRules == [])
+        #expect(daemon.commands == ["add_local_rule", "set_routing_source", "remove_local_rules"])
+    }
+
+    @Test func namesRespectOverridesRevisionsAndDuplicateLabels() {
+        let sources = [
+            ProviderSource(source: source, portal: "East", selected: false),
+            ProviderSource(
+                source: .init(id: "sub", fetchedAtMs: 42, policy: 2), portal: "East", selected: true
+            ),
+            ProviderSource(
+                source: .init(id: "stale", fetchedAtMs: 1, policy: 1), portal: nil, selected: false),
+        ]
+        let list = DestinationList(
+            nodes: [],
+            subscriptions: ["sub", "stale"].map { id in
+                PortalSubscription(
+                    id: id, host: "north.test", nodeCount: 2, updated: nil,
+                    announcement: nil, usage: nil, profileTitle: "Off", fetchedAtMs: 42)
+            })
+        let options = ProviderOption.options(
+            for: Routing(sources: sources, localRules: [], sourcesOmitted: nil, unconfirmed: nil),
+            list: list,
+            names: [PortalSubscription.nameKey("sub"): "Home"])
+        #expect(options.map(\.name) == ["Home — East", "Home — East (2)", "Off (2)"])
+        #expect(options.map(\.available) == [true, true, false])
+        #expect(options.first(where: \.selected)?.id.policy == 2)
     }
 
     @Test func tableShowsMatchSyntaxWithoutChangingTheStoredTargets() {
@@ -335,5 +449,55 @@ struct RoutingSettingsTests {
         ] {
             #expect(RuleDraft.domain(invalid) == nil)
         }
+    }
+
+    @Test func checkerDistinguishesProtectionAndUncertainty() {
+        let protected = RouteDecision(
+            route: .selectedProxy, origin: .provider, matched: "x.test", overrides: nil,
+            protected: true, source: source)
+        let known = ProviderOption(id: source, name: "North", selected: true, available: true)
+        let stale = ProviderOption(
+            id: .init(id: source.id, fetchedAtMs: 43, policy: 1), name: "Old", selected: true,
+            available: true)
+        #expect(protected.providerName(matching: known) == "North")
+        #expect(protected.providerName(matching: stale) == nil)
+        #expect(
+            protected.detail(provider: "North")
+                == "Kill Switch replaces Direct · North · x.test")
+        let same = RouteDecision(
+            route: .direct, origin: .local, matched: "x.test", overrides: .direct, protected: false,
+            source: nil)
+        #expect(same.detail(provider: "North") == "Local · x.test")
+        let unknown = RouteDecision(
+            route: nil, origin: .unknown, matched: nil, overrides: nil, protected: false,
+            source: nil)
+        #expect(unknown.providerName(matching: known) == nil)
+        #expect(unknown.title == "Unknown")
+        #expect(unknown.detail(provider: nil).contains("couldn’t predict"))
+        let knownRoute = RouteDecision(
+            route: .block, origin: .unknown, matched: nil, overrides: nil, protected: false,
+            source: nil)
+        #expect(knownRoute.title == "Block")
+        #expect(knownRoute.detail(provider: nil).contains("All possible matches"))
+    }
+
+    @Test func checkerDistinguishesLiveDecisionsFromIPUncertainty() async throws {
+        let daemon = TestDaemon()
+        daemon.routing = off
+        try await daemon.start(snapshot: #""stage":"connected","mode":"proxy""#)
+        let store = RoutingStore(client: daemon.client)
+        daemon.domainCheck =
+            #"{"result":"domain_check","decision":{"origin":"xray","route":"direct","protected":false}}"#
+        let live = try await store.check("cdn.test", mode: .proxy)
+        #expect(live.title == "Direct")
+        #expect(live.matched == nil)
+        #expect(live.detail(provider: "North").contains("Active Xray"))
+        #expect(!live.detail(provider: "North").contains("North"))
+        daemon.domainCheck =
+            #"{"result":"domain_check","decision":{"origin":"depends_on_ip","route":null,"protected":false}}"#
+        let uncertain = try await store.check("cdn.test", mode: .tun)
+        #expect(uncertain.title == "Depends on IP")
+        #expect(uncertain.route == nil)
+        #expect(uncertain.detail(provider: nil).contains("destination IP address"))
     }
 }
