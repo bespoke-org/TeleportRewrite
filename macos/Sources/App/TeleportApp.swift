@@ -3,6 +3,16 @@ import SwiftUI
 @main
 enum TeleportMain {
     static func main() async {
+        let bundle = Bundle.main.bundleURL
+        if DiskImageLaunch.requiresInstallation(at: bundle) {
+            if CommandLine.arguments.dropFirst().first?.hasPrefix("--") == true {
+                print("Run Teleport maintenance commands from the installed app.")
+                exit(EXIT_FAILURE)
+            }
+            await DiskImageLaunch(source: bundle, applications: .applicationDirectory).prompt()
+            return
+        }
+
         // Manage SMAppService registrations from their owning bundle.
         // Do this before constructing the menu, which starts observing the agent.
         let role: BundledService.Role

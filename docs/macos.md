@@ -28,7 +28,9 @@ Run `just dmg` on macOS to build the app and create `macos/.build/Teleport-<vers
 
 [Packaging](../macos/dmg.sh) verifies the image checksum, mounts it read-only without opening Finder, checks the app signature, Applications link and layout files, then ejects it. CI verifies both formats on pull requests and uploads the DMG and ZIP as separate artifacts on pushes to `main`.
 
-Open the image to preview the layout. For a first install, drag Teleport to Applications and eject the image **before** launching the app. Do not run it from the image or replace a registered installation in Finder. For upgrades, see [Existing installations](#existing-installations).
+For a first install, drag Teleport to Applications. If you double-click the app on the image instead, choose **Move to Applications** or **Quit**. Teleport verifies the copy and reveals it in Finder without launching it. Eject the image and open Teleport from Applications.
+
+The app checks for a read-only volume before migrating preferences, managing services or starting the menu. It also refuses maintenance commands from the image. Writable development builds such as `just run` still work. The move never replaces `Teleport.app` or `TeleportRewrite.app`. For upgrades, see [Existing installations](#existing-installations).
 
 ### Existing installations
 
