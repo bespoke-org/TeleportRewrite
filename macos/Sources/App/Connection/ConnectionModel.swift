@@ -66,9 +66,7 @@ final class ConnectionModel {
     convenience init(allowAutoConnect: Bool = true) {
         let connectOnLaunch =
             allowAutoConnect && UserDefaults.standard.bool(forKey: "connectOnLaunch")
-        let version =
-            Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? "development"
+        let version = AppUpdates.version
         do {
             switch try DaemonEndpoint(environment: ProcessInfo.processInfo.environment) {
             case .external(let path):

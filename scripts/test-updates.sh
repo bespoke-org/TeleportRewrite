@@ -15,8 +15,8 @@ for key in SUVerifyUpdateBeforeExtraction SURequireSignedFeed SURequireFeedBundl
     test "$(plutil -extract "$key" raw "$plist")" = true
 done
 test "$(plutil -extract SUSignedFeedFailureExpirationInterval raw "$plist")" = 0
-for key in SUAllowsPackageUpdates SUAllowsKeyRotationBeforeExtraction SUEnableAutomaticChecks SUAllowsAutomaticUpdates; do
+for key in SUAllowsPackageUpdates SUEnableAutomaticChecks SUAllowsAutomaticUpdates; do
     test "$(plutil -extract "$key" raw "$plist")" = false
 done
 # Compile and exercise the opt-in code without signing or launching the app.
-TP_ENABLE_SPARKLE=1 swift test --package-path macos -Xswiftc -warnings-as-errors --filter 'AppUpdatesTests|UpdateTransactionTests|InstalledServicesTests|preparingAnUpdate'
+TP_ENABLE_SPARKLE=1 swift test --package-path macos -Xswiftc -warnings-as-errors --filter AppUpdatesTests

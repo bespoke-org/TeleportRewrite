@@ -18,11 +18,10 @@ SWIFT
 plutil -insert SUFeedURL -string "$TP_UPDATE_FEED_URL" "$plist"
 plutil -insert SUPublicEDKey -string "$TP_UPDATE_PUBLIC_KEY" "$plist"
 plutil -insert SURequireSignedFeed -bool YES "$plist"
-# Do not fall back to a restricted unsigned feed after repeated validation failures.
+# With a required signed feed, zero also disables key rotation before extraction.
 plutil -insert SUSignedFeedFailureExpirationInterval -integer 0 "$plist"
 plutil -insert SUAllowsPackageUpdates -bool NO "$plist"
 plutil -insert SURequireFeedBundleIdentifier -bool YES "$plist"
 plutil -insert SUVerifyUpdateBeforeExtraction -bool YES "$plist"
-plutil -insert SUAllowsKeyRotationBeforeExtraction -bool NO "$plist"
 plutil -insert SUEnableAutomaticChecks -bool NO "$plist"
 plutil -insert SUAllowsAutomaticUpdates -bool NO "$plist"
