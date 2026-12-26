@@ -6,6 +6,22 @@ import Testing
 
 @MainActor
 struct DestinationGroupsTests {
+    @Test func addFirstPortalRequiresAnEmptyCatalogAndAnAvailableImportAction() {
+        var list = DestinationList(nodes: [], capabilities: [.nodeImport])
+        #expect(DestinationCatalog.loaded(list).canAddFirstPortal)
+        #expect(!DestinationCatalog.loading(list).canAddFirstPortal)
+        #expect(!DestinationCatalog.failed(list).canAddFirstPortal)
+        list.capabilities = [.subscriptions, .subscriptionFetch]
+        #expect(DestinationCatalog.loaded(list).canAddFirstPortal)
+        for capabilities: Set<PortalCapability> in [[], [.subscriptions], [.subscriptionFetch]] {
+            list.capabilities = capabilities
+            #expect(!DestinationCatalog.loaded(list).canAddFirstPortal)
+        }
+        let populated = DestinationList(
+            nodes: [Destination(id: "a", name: "Home")], capabilities: [.nodeImport])
+        #expect(!DestinationCatalog.loaded(populated).canAddFirstPortal)
+    }
+
     @Test func providerUsageSummary() throws {
         func usage(_ json: String) throws -> SubscriptionUsage {
             try JSONDecoder().decode(SubscriptionUsage.self, from: Data(json.utf8))

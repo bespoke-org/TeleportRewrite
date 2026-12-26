@@ -9,6 +9,7 @@ struct MenuBarView: View {
     private var status: DaemonStatus { model.status }
     @Environment(\.openSettings) private var openSettings
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("settingsPage") private var settingsPage = SettingsPage.general
     @State private var confirmingReset = false
 
     var body: some View {
@@ -30,6 +31,23 @@ struct MenuBarView: View {
                 .controlSize(.small)
                 .buttonStyle(.glass)
                 .padding(.vertical, 6)
+            } else if model.catalog.canAddFirstPortal {
+                Button {
+                    // Switching panes under a sheet takes focus away from the editor.
+                    if NSApp.mainWindow?.attachedSheet == nil { settingsPage = .portals }
+                    showSettings()
+                } label: {
+                    HStack {
+                        Text("Add a Portal…")
+                        Spacer()
+                        Image(systemName: "plus").foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 12)
+                }
+                .buttonStyle(.menuRow(height: Self.rowHeight))
+                .help("Open Portals in Settings")
+                .padding(.vertical, 4)
             } else {
                 DestinationPicker(model: model, rowHeight: Self.rowHeight)
                     .padding(.vertical, 4)

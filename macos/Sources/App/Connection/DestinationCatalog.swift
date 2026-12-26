@@ -134,6 +134,12 @@ enum DestinationCatalog: Equatable {
     case failed(DestinationList?)
     case loaded(DestinationList)
 
+    var canAddFirstPortal: Bool {
+        guard case .loaded(let list) = self, list.nodes.isEmpty else { return false }
+        return list.capabilities.contains(.nodeImport)
+            || list.capabilities.isSuperset(of: [.subscriptions, .subscriptionFetch])
+    }
+
     var list: DestinationList? {
         switch self {
         case .loaded(let list), .loading(let list?), .failed(let list?): list

@@ -83,6 +83,8 @@ In **Settings → General**, **Launch at login** opens the menu bar app when you
 
 ## Portals
 
+If you have no destinations, choose **Add a Portal…** from the menu bar to open **Settings → Portals**.
+
 In **Settings → Portals**, use **+** to add a standalone share link or a subscription URL. Leave the name blank to use the imported portal name or the subscription’s provider title. If the provider supplies no title, Teleport uses the subscription hostname. Custom names survive refreshes. They are local to the Mac app and leave the daemon’s node IDs, CLI names and connection selection intact.
 
 Click **Share** beside the sliders to show a QR code. **Copy Link** puts the same link on the clipboard, even when it’s too long for a QR code. Anyone who has the link or code can use the portal or the entire remote subscription. Local subscription files have no Share button.
