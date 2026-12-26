@@ -125,6 +125,112 @@ struct RoutingSettingsTests {
         )
     }
 
+    @Test func tableShowsMatchSyntaxWithoutChangingTheStoredTargets() {
+        let cases: [(RuleKind, String, String)] = [
+            (.exact, "cdn.test", "cdn.test"),
+            (.subdomains, "cdn.test", "*.cdn.test"),
+            (.ip, "2001:db8::1", "2001:db8::1"),
+            (.cidr, "192.0.2.0/24", "192.0.2.0/24"),
+            (.geosite, "category-ru", "geosite:category-ru"),
+            (.geoip, "ru", "geoip:ru"),
+            (.contains, "cdn", "keyword:cdn"),
+            (.protocol, "bittorrent", "protocol:bittorrent"),
+        ]
+        for (kind, target, label) in cases {
+            let rule = ProviderRule(target: target, kind: kind, route: .block)
+            let row = RuleRows(local: [], provider: [rule]).items[0]
+            #expect(row.target == label)
+            #expect(row.value.target == target)
+        }
+        let row = RuleRows(local: [local], provider: []).items[0]
+        #expect(row.target == "*.cdn.test")
+        #expect(row.description == "cdn.test and all its subdomains")
+        #expect(row.id.localRule == local)
+    }
+
+    @Test func unicodeTargetsPreserveTheASCIIIdentityAndOnlyDecodeDomains() {
+        let local = LocalRule(kind: .exact, target: "xn--e1afmkfd.xn--p1ai", route: .block)
+        let provider = [RuleKind.subdomains, .contains, .geosite].map {
+            ProviderRule(target: "xn--p1ai", kind: $0, route: .direct)
+        }
+        let rows = RuleRows(local: [local], provider: provider)
+        #expect(
+            rows.items.map(\.target) == [
+                "пример.рф", "*.рф", "keyword:xn--p1ai", "geosite:xn--p1ai",
+            ])
+        #expect(rows.items[0].id.localRule == local)
+        #expect(rows.items[0].asciiHint == local.target)
+        #expect(rows.items[1].asciiHint == "*.xn--p1ai")
+        #expect(RuleDraft.displayDomain("www.xn--bcher-kva.test") == "www.bücher.test")
+        #expect(RuleDraft.displayDomain("xn--.test") == "xn--.test")
+        #expect(RuleDraft.domain(rows.items[0].target) == local.target)
+    }
+
+    @Test func multiSelectionOnlyRemovesLocalRulesInOneRequest() async throws {
+        let other = LocalRule(kind: .ip, target: "192.0.2.1", route: .direct)
+        let selected: Set<RuleSelection> = [
+            .local(local), .provider(0), .local(other), .provider(1),
+        ]
+        #expect(Set(selected.localRules) == [local, other])
+        #expect(Set([RuleSelection.provider(0)]).localRules.isEmpty)
+        let daemon = TestDaemon()
+        daemon.routing = off
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let store = RoutingStore(client: daemon.client)
+        #expect(await store.update(.remove(selected.localRules)))
+        #expect(daemon.commands == ["remove_local_rules"])
+    }
+
+    @Test func headerSortOnlyReordersDisplayAndKeepsSelectionIdentity() {
+        let rule = LocalRule(kind: .exact, target: "z.test", route: .selectedProxy)
+        let other = ProviderRule(target: "xn--bcher-kva.test", kind: .exact, route: .block)
+        let list = [other, direct, direct]
+        let normal = RuleRows(local: [rule], provider: list)
+        let keys: [KeyPath<RuleRows.Row, String> & Sendable] = [\.target, \.route, \.source]
+        for key in keys {
+            for order in [SortOrder.forward, .reverse] {
+                let sorted = RuleRows(
+                    local: [rule], provider: list,
+                    sort: KeyPathComparator(key, comparator: .localizedStandard, order: order))
+                let expected = normal.items.map { $0[keyPath: key] }.sorted {
+                    $0.localizedStandardCompare($1)
+                        == (order == .forward ? .orderedAscending : .orderedDescending)
+                }
+                #expect(sorted.items.map { $0[keyPath: key] } == expected)
+                #expect(sorted.items.compactMap { $0.id.localRule } == [rule])
+                #expect(
+                    sorted.items.filter { $0.value == direct }.map(\.id) == [
+                        .provider(1), .provider(2),
+                    ])
+                #expect(
+                    sorted.index(of: .local(rule))
+                        == sorted.items.firstIndex { $0.id == .local(rule) })
+            }
+        }
+        #expect(normal.items.map(\.id) == [.local(rule), .provider(0), .provider(1), .provider(2)])
+    }
+
+    @Test func combinedRulesKeepLocalOverridesAndRepeatedProviderRowsDistinct() {
+        let rows = RuleRows(local: [local], provider: [direct, direct])
+        let first = rows.items[0]
+        #expect(rows.count == 3)
+        #expect(first.id.localRule == local)
+        #expect(first.value.route == .block)
+        #expect(first.value.target == direct.target)
+        #expect(rows.items[1].value == direct)
+        #expect(rows.items[1].id.localRule == nil)
+        #expect(rows.items[2].id != rows.items[1].id)
+        #expect(rows.index(of: rows.items[2].id) == 2)
+
+        let off = RuleRows(local: [local], provider: [])
+        #expect(off.count == 1)
+        #expect(off.index(of: first.id) == 0)
+        #expect(off.index(of: rows.items[1].id) == nil)
+        let removed = RuleRows(local: [], provider: [direct])
+        #expect(removed.index(of: first.id) == nil)
+        #expect(removed.items[0].id.localRule == nil)
+    }
+
     @Test func providerListIncludesEveryRowAndRejectsIncompletePages() async throws {
         let block = ProviderRule(target: "bittorrent", kind: .protocol, route: .block)
         var offsets: [UInt32] = []
@@ -142,6 +248,18 @@ struct RoutingSettingsTests {
                 try await RoutingStore.collectRules { offset in
                     offset == 0 ? ProviderRules(rules: [direct], total: 2) : badPage
                 }
+            }
+        }
+    }
+
+    @Test func typingTargetsAndChangingRoutesKeepsTheSheetSize() {
+        let store = RoutingStore(client: nil)
+        for kind in LocalKind.allCases {
+            for route in Route.allCases {
+                let draft = RuleDraft(kind: kind, target: "test", route: route)
+                let sheet = AddLocalRuleSheet(routing: store, item: draft) { _ in }
+                let host = NSHostingView(rootView: sheet)
+                #expect(host.fittingSize == NSSize(width: 420, height: 232))
             }
         }
     }
