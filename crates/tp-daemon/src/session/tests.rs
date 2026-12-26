@@ -407,6 +407,18 @@ fn assert_update_blocked(updater: &File) {
     assert!(matches!(updater.try_lock(), Err(TryLockError::WouldBlock)));
 }
 
+// A concurrent child spawn can inherit the descriptor briefly before exec.
+// Each caller bounds this wait with the test deadline.
+async fn acquire_update(updater: &File) {
+    loop {
+        match updater.try_lock() {
+            Ok(()) => return,
+            Err(TryLockError::WouldBlock) => tokio::task::yield_now().await,
+            Err(TryLockError::Error(error)) => panic!("{error}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn bundle_update_excludes_connect_and_waits_for_network_recovery_to_stop() {
     timeout(DEADLINE, async {
@@ -426,7 +438,7 @@ async fn bundle_update_excludes_connect_and_waits_for_network_recovery_to_stop()
         assert_update_blocked(&updater);
         let mut disconnect = f.client.submit(Request::Disconnect).await.unwrap();
         disconnect.next_reply().await.unwrap();
-        updater.try_lock().unwrap();
+        acquire_update(&updater).await;
         let expect_conflict = async |mode, node: &NodeId| {
             let request = Request::Connect {
                 node_id: node.clone(),
@@ -878,7 +890,7 @@ async fn shutdown_during_route_commit_reaps_core_before_cleanup() {
         assert_eq!(control.read(&mut [0]).await.unwrap(), 0);
         write_response_frame(&mut cleanup, &Reply::Ok).await;
         f.task.await.unwrap().unwrap();
-        updater.try_lock().unwrap();
+        acquire_update(&updater).await;
         assert!(!f.config.state_dir.join("tun-session.json").exists());
         std::fs::remove_dir_all(f.config.state_dir).unwrap();
     })
@@ -1692,7 +1704,7 @@ async fn protected_switch_crash_retry_and_explicit_release() {
         assert_eq!(view.kill_switch, KillSwitch::Enabled);
         assert!(view.last_error.is_none());
         assert!(!f.config.state_dir.join("kill-switch.json").exists());
-        updater.try_lock().unwrap();
+        acquire_update(&updater).await;
         f.finish().await;
     })
     .await
