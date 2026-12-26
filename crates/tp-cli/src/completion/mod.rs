@@ -131,7 +131,7 @@ pub(super) fn candidates(words: Vec<OsString>) -> io::Result<Vec<String>> {
 }
 
 fn with_catalog(cmd: Command, socket: Option<&Path>, id_only: bool) -> Command {
-    let remote_only = matches!(cmd.get_name(), "refresh" | "delete");
+    let remote_only = matches!(cmd.get_name(), "refresh" | "delete" | "preview" | "approve");
     cmd.mut_args(|arg| {
         let Some(&kind) = arg.get::<Live>() else {
             return arg;

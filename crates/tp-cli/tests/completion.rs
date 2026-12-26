@@ -77,6 +77,14 @@ fn command_tree_and_flags_work_without_a_daemon() {
         complete(&["completion", "generate", ""]),
         ["zsh", "bash", "fish"]
     );
+    assert_eq!(
+        complete(&["routing", "add", "--kind", ""]),
+        ["exact", "subdomains", "geosite", "geoip", "ip", "cidr"]
+    );
+    assert_eq!(
+        complete(&["routing", "remove", "--kind=geo"]),
+        ["--kind=geosite", "--kind=geoip"]
+    );
     assert_eq!(complete(&["connect", "--i"]), ["--id"]);
     assert!(complete(&["connect", "Berlin"]).is_empty());
     assert!(complete(&["subscription", "refresh", "X"]).is_empty());

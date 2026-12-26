@@ -82,6 +82,21 @@ async fn unsupported_commands_stop_after_handshake_and_exit_with_two() {
         &["portal", "add", "vless://a@example.invalid:443"],
         &["portal", "delete", "a"],
         &["subscription", "delete", "--id", "sub-1"],
+        &["routing", "get"],
+        &[
+            "routing",
+            "preview",
+            "--id",
+            "s1",
+            "--revision",
+            "56",
+            "--policy",
+            "1",
+        ],
+        &["routing", "off"],
+        &["routing", "add", "example.invalid", "--route", "direct"],
+        &["routing", "remove", "example.invalid", "--route", "block"],
+        &["routing", "check", "example.invalid"],
     ];
     for &args in commands {
         let cli = fixture.cli(args);

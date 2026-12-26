@@ -20,6 +20,7 @@ mod doctor;
 mod ipc;
 mod output;
 mod portals;
+mod routing;
 mod settings;
 mod subscriptions;
 
@@ -27,8 +28,9 @@ mod subscriptions;
 mod tests;
 
 pub use args::{
-    Cli, CliCommand, DaemonCommand, Options, PortalCommand, PortalFilters, PortalTarget,
-    SettingsCommand, SubscriptionCommand, SubscriptionTarget,
+    Cli, CliCommand, DaemonCommand, LocalRuleArgs, Options, PortalCommand, PortalFilters,
+    PortalTarget, RoutingCommand, RoutingTarget, SettingsCommand, SubscriptionCommand,
+    SubscriptionTarget,
 };
 
 /// Version sent to the daemon, taken from the Cargo package.
@@ -89,7 +91,7 @@ pub async fn run(cli: Cli) -> i32 {
     match execute(cli).await {
         Ok(code) => code,
         Err(mut error) => {
-            strip_input(error.detail.as_mut());
+            sanitize_error(&mut error);
             report_error(&error, json, verbose);
             match error.code {
                 ErrorCode::Unsupported => 2,
@@ -99,13 +101,28 @@ pub async fn run(cli: Cli) -> i32 {
     }
 }
 
-// Validation errors can include the submitted value or the start of a provider response.
-fn strip_input(detail: Option<&mut serde_json::Value>) {
-    if let Some(serde_json::Value::Object(fields)) = detail {
-        fields.remove("raw");
-        fields.remove("head");
-        fields.remove("socks_listen");
+fn sanitize_error(error: &mut ErrorBody) {
+    let Some(serde_json::Value::Object(fields)) = &mut error.detail else {
+        return;
+    };
+    // Never print provider or runtime diagnostics for a routing update, even with -v or --json.
+    let reason = fields.get("reason").and_then(serde_json::Value::as_str);
+    match (error.code, reason) {
+        (ErrorCode::DatapathUnavailable, Some("routing_not_applied")) => {
+            error.message = "Change saved. Teleport couldn’t confirm which rules are active. Reconnect to apply the saved rules.".into();
+        }
+        (ErrorCode::Conflict, Some("routing_busy")) => {
+            error.message = "Routing is busy. Try again shortly.".into();
+        }
+        _ => {
+            // Validation errors can include the submitted value or the start of a provider response.
+            fields.remove("raw");
+            fields.remove("head");
+            fields.remove("socks_listen");
+            return;
+        }
     }
+    fields.retain(|key, _| key == "reason");
 }
 
 fn report_error(error: &ErrorBody, json: bool, verbose: bool) {
@@ -166,6 +183,7 @@ async fn dispatch(cli: Cli, deadline: tokio::time::Instant) -> Result<i32, Error
         CliCommand::Disconnect => connection::disconnect(&opts, deadline).await?,
         CliCommand::Portal(command) => portals::run(&opts, command, deadline).await?,
         CliCommand::Subscription(command) => subscriptions::run(&opts, command).await?,
+        CliCommand::Routing(command) => routing::run(&opts, command).await?,
         CliCommand::Settings(command) => settings::run(&opts, command).await?,
         CliCommand::Daemon(command) => daemon::run(&opts, command).await?,
     }

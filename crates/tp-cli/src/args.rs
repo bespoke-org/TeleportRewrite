@@ -126,6 +126,9 @@ pub enum CliCommand {
     /// Inspect, add, refresh or delete subscriptions.
     #[command(subcommand)]
     Subscription(SubscriptionCommand),
+    /// Manage TCP routing for any portal. VPN mode blocks UDP/443 when rules are active.
+    #[command(subcommand)]
+    Routing(RoutingCommand),
     /// Read or update settings.
     #[command(subcommand)]
     Settings(SettingsCommand),
@@ -264,6 +267,93 @@ pub enum SubscriptionCommand {
     Refresh(SubscriptionTarget),
     /// Delete one remote subscription and its cached portals.
     Delete(SubscriptionTarget),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RoutingCommand {
+    /// Show saved provider rule sets and local rules.
+    Get,
+    /// Review a provider's TCP rules in order without enabling them.
+    Preview(RoutingTarget),
+    /// Use the reviewed set for new TCP connections on any portal. Direct can expose your IP.
+    #[command(
+        after_help = "Run 'tp routing preview' with these same three flags before approving."
+    )]
+    Approve(RoutingTarget),
+    /// Disable provider rules for new TCP connections. Local rules still apply.
+    Off,
+    /// Add a local TCP rule before provider rules. Direct can expose your IP.
+    #[command(
+        after_help = "Examples:\n  tp routing add example.invalid --route block\n  tp routing add --kind geoip private --route block\n  tp routing add --kind cidr 2001:db8::/32 --route selected-proxy"
+    )]
+    Add(LocalRuleArgs),
+    /// Remove a local TCP rule by its target, kind and route.
+    Remove(LocalRuleArgs),
+    /// Predict the VPN route for HTTPS over TCP/443 without DNS.
+    #[command(
+        after_help = "Checks active Xray rules when connected in the requested mode, otherwise saved rules. Proxy checks use only the hostname. VPN routes may depend on the destination IP. Without TLS sniffing, an active VPN ignores hostname rules."
+    )]
+    Check {
+        /// Domain name, not a URL.
+        #[arg(value_parser = parse_routing_text)]
+        domain: String,
+        /// Check local proxy mode instead. The VPN kill switch does not apply.
+        #[arg(long)]
+        proxy: bool,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+pub struct RoutingTarget {
+    /// Subscription ID from 'tp routing get'.
+    #[arg(long, value_parser = parse_id, add = Live::SubscriptionId)]
+    pub(crate) id: String,
+    /// Subscription revision from 'tp routing get' (fetched_at_ms in JSON).
+    #[arg(long)]
+    pub(crate) revision: u64,
+    /// Rule set number in that revision, starting at 1.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) policy: u32,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct LocalRuleArgs {
+    /// Domain, bare GeoSite or GeoIP code, IPv4 or IPv6 address, or CIDR network.
+    #[arg(value_parser = parse_routing_text)]
+    pub(crate) target: String,
+    /// How to match the target. 'subdomains' includes the domain itself.
+    #[arg(long, value_enum, default_value_t = LocalKindArg::Exact)]
+    pub(crate) kind: LocalKindArg,
+    /// Shorthand for --kind subdomains.
+    #[arg(long, conflicts_with = "kind")]
+    pub(crate) include_subdomains: bool,
+    /// Route for matching TCP traffic.
+    #[arg(long, value_enum)]
+    pub(crate) route: RouteArg,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub(crate) enum LocalKindArg {
+    Exact,
+    Subdomains,
+    Geosite,
+    Geoip,
+    Ip,
+    Cidr,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub(crate) enum RouteArg {
+    SelectedProxy,
+    Direct,
+    Block,
+}
+
+fn parse_routing_text(text: &str) -> Result<String, &'static str> {
+    if text.trim().is_empty() || is_sensitive(text) {
+        return Err("Expected a routing value, not a URL or configuration");
+    }
+    Ok(text.into())
 }
 
 #[derive(Subcommand, Debug)]

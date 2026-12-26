@@ -10,6 +10,18 @@ fn rejects_ambiguous_targets_and_invalid_limits() {
         "tp portal test Berlin --id a",
         "tp settings set --portal Berlin --selected-node a",
         "tp subscription delete Personal --id sub-1",
+        "tp subscription routing Personal --tcp on --revision 56",
+        "tp routing approve Personal --revision 56 --policy 1",
+        "tp routing approve --id s1 --policy 1",
+        "tp routing approve --id s1 --revision 56",
+        "tp routing approve --id s1 --revision 56 --policy 0",
+        "tp routing off --id s1",
+        "tp routing remove example.invalid",
+        "tp routing add example.invalid --route allow",
+        "tp routing add example.invalid --kind contains --route direct",
+        "tp routing add example.invalid --kind exact --include-subdomains --route block",
+        "tp routing remove example.invalid --include-subdomains --kind subdomains --route block",
+        "tp routing add --kind geoip private",
         "tp portal list --limit 0",
     ] {
         assert!(
