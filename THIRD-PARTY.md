@@ -2,7 +2,7 @@
 
 Teleport includes Rust code derived from the `xraytun-next/` subtree of [XrayTun Next v1.2.5](https://github.com/harodggg/xrayTun/tree/2e990323f1badc9b2c43a6a90bf7f7ebe2faf158/xraytun-next), commit `2e990323f1badc9b2c43a6a90bf7f7ebe2faf158`. The [original MIT notice](#xraytun-next) applies to the upstream code. Teleport contributors modified that code and added a native macOS app. As of December 14, 2026, Teleport as a whole is licensed under [GPL-3.0-or-later](LICENSE).
 
-The macOS app includes [Xray-core](https://github.com/XTLS/Xray-core) from the official macOS release archives. Teleport signs the executable and runs it as a separate process. Xray-core is available under the Mozilla Public License 2.0, included in the app as `Contents/Resources/Xray-LICENSE`. The app omits geoip.dat and geosite.dat.
+The macOS app includes [Xray-core](https://github.com/XTLS/Xray-core) from the official macOS release archives. Teleport signs the executable and runs it as a separate process. Xray-core is available under the Mozilla Public License 2.0, included in the app as `Contents/Resources/Xray-LICENSE`. The app also includes `geosite.dat` and `geoip.dat` from the same archive for provider TCP routing. See [XTLS/Xray-rules-dat](https://github.com/XTLS/Xray-rules-dat) for the data sources and GPL-3.0 license.
 
 The source tree’s `Cargo.lock` records the versions of the Rust dependencies. The macOS build collects license and notice files from the resolved Rust dependencies, including nested notices for bundled code and data, in `Contents/Resources/Rust-Notices.txt`. The macOS helper uses `security-framework` and `security-framework-sys` (MIT OR Apache-2.0) for code signing checks.
 

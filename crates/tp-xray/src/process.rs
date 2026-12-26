@@ -112,7 +112,7 @@ pub async fn start(spec: &DatapathSpec<'_>) -> Result<RunningDatapath, ErrorBody
         }
     }
 
-    let mut cmd = Command::new(&spec.xray_bin);
+    let mut cmd = core_command(&spec.xray_bin);
     cmd.arg("run").arg("-c").arg(&spec.config_path);
     cmd.stdin(Stdio::null());
     // Use the configuration directory as Xray's working directory so it can find relative assets
@@ -255,7 +255,7 @@ fn launch(
 pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), ErrorBody> {
     let output = tokio::time::timeout(
         CONFIG_TEST_DEADLINE,
-        Command::new(xray_bin)
+        core_command(xray_bin)
             .arg("run")
             .arg("-test")
             .arg("-c")
@@ -284,6 +284,9 @@ pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), 
 
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if geo_failure(&stderr) || geo_failure(&stdout) {
+        return Err(geo_error());
+    }
     let reason = if !stderr.is_empty() { stderr } else { stdout };
     Err(ErrorBody::new(
         ErrorCode::ConfigInvalid,
@@ -294,6 +297,36 @@ pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), 
         "stderr": String::from_utf8_lossy(&output.stderr).trim(),
         "config_path": config_path.display().to_string(),
     })))
+}
+
+fn geo_failure(line: &str) -> bool {
+    line.contains("geosite.dat") || line.contains("geoip.dat")
+}
+
+fn geo_error() -> ErrorBody {
+    ErrorBody::new(ErrorCode::ConfigInvalid,
+        "Xray could not load routing data. Restore geosite.dat and geoip.dat or remove the affected routing rules.")
+}
+
+pub(crate) fn asset_dir(binary: &Path) -> Option<PathBuf> {
+    let dir = binary.parent()?;
+    if dir.ends_with("Contents/MacOS") {
+        return Some(dir.parent()?.join("Resources"));
+    }
+    // The session core runs in the configuration directory, unlike preflight.
+    let path = std::env::var_os("XRAY_LOCATION_ASSET")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.to_owned());
+    std::path::absolute(path).ok()
+}
+
+fn core_command(binary: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    if let Some(dir) = asset_dir(binary) {
+        cmd.env("XRAY_LOCATION_ASSET", dir);
+    }
+    cmd
 }
 
 impl RunningDatapath {
@@ -474,6 +507,9 @@ impl XrayProcess {
     }
 
     fn exited_early_error(&self, code: Option<i32>) -> ErrorBody {
+        if self.recent_tail().iter().any(|line| geo_failure(line)) {
+            return geo_error();
+        }
         let code_text = code
             .map(|c| c.to_string())
             .unwrap_or_else(|| "unknown".to_string());
