@@ -8,7 +8,7 @@
 
 - `just build` creates `macos/.build/Teleport.app`. `just run` opens that development bundle.
 - `just install` installs and opens `/Applications/Teleport.app`. It refuses to overwrite an existing app.
-- `just reinstall` replaces the installed copy, restarts registered jobs and opens the updated menu. Disconnect Teleport first. The installer checks the connection again after any sudo prompt and after quitting the menu. If a service restart fails, it still attempts the other service and opens the menu before returning an error.
+- `just reinstall` replaces the installed copy, restarts registered jobs and opens the updated menu. Disconnect Teleport first. The installer checks the connection again after any sudo prompt and after quitting the menu. It locks the installed app and checks for a pending in-app update, even one started by another login, before swapping the two copies. If a service restart fails, it still attempts the other service and opens the menu before returning an error.
 - `just uninstall` quits the menu, unregisters the agent and helper, and moves Teleport to the Trash. It removes stale sockets, the generated `xray.json`, app caches and the empty helper directory. Disconnect Teleport first. Uninstall stops if tunnel recovery is pending. It can ask for sudo to clean up the system helper's files.
 - Pick one location for registration. If you have been running the installed copy, use `just reinstall` to test an update. Opening a second development bundle does not replace running services.
 
@@ -42,9 +42,9 @@ Teleport checks the daemon’s version, executable path and current status. It c
 
 Before unregistering the agent and then the helper, Teleport records whether the helper was enabled in `~/Library/Application Support/dev.bespoke.teleport.update.json`. Cancellation or relaunch restores the helper if needed, then the agent. Teleport checks that the services respond and the bundled Xray is executable. Teleport leaves the login item, settings and saved portals alone. **Connect on launch** skips the recovery launch without changing your preference.
 
-If Sparkle loses contact with the installer, Teleport keeps services paused and warns that quitting may finish the installation. If the menu quits and the old app is still marked for replacement, let Sparkle finish. If installation failed, restart your Mac and reopen Teleport. The marker identifies the boot session: an old copy cannot restart services while the installer might still replace it. A normal update or cancellation needs no reboot.
+A failed DMG signature check rejects the update and restores services without a reboot. If Sparkle loses contact with the installer, Teleport keeps services paused and warns that quitting may finish the installation. If the menu quits and the old app is still marked for replacement, let Sparkle finish. If installation failed, restart your Mac and reopen Teleport. The marker identifies the boot session: an old copy cannot restart services while the installer might still replace it. A normal update or cancellation needs no reboot.
 
-If Teleport can’t read the update record, it offers to start the agent without changing the helper. If macOS needs approval, enable Teleport in **System Settings → General → Login Items & Extensions** and reopen the app. **Continue Without Retrying** stops automatic repair and lets you use the available services or uninstall. It discards only the update receipt, never tunnel recovery records.
+If Teleport can’t read the update record, it offers to start the agent without changing the helper. If macOS needs approval, enable Teleport in **System Settings → General → Login Items & Extensions** and reopen the app. **Continue Without Retrying** stops automatic repair and lets you use the available services or uninstall. It discards only the update receipt, never tunnel recovery records. If the receipt can’t be removed, check that your account can access the file and write to its parent folder, then retry.
 
 #### Building with Sparkle
 
