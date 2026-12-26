@@ -103,6 +103,12 @@ impl Fixture {
             &config.xray_bin,
             r#"#!/bin/sh
 if [ "$1" = version ]; then echo fake-xray; exit 0; fi
+if [ "$1" = api ]; then
+    cat > "$0.routing"
+    if test -f "$0.stall"; then exec sleep 15; fi
+    test ! -f "$0.reject"
+    exit $?
+fi
 if [ "$5" = stdin: ]; then cat > probe-input.json; exit 1; fi
 exec python3 -c '
 import json, os, socket, sys
@@ -1588,6 +1594,210 @@ async fn protected_recovery_can_switch_back_to_a_pinned_hostname_during_commit()
         f.confirm_block().await;
         f.allow_direct(Reply::Ok).await;
         release.next_reply().await.unwrap();
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn local_direct_uses_the_selected_portal_on_a_protected_switch() {
+    use tp_contract::model::{LocalRule, Route};
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start_with("route-guard", "127.0.0.1", true).await;
+        let first = session("initial");
+        let (_helper, _child) = f.protected_connection(&first).await;
+        let config = || std::fs::read(f.config.active_config_path()).unwrap();
+        let before = config();
+        f.client
+            .request(Request::AddLocalRule {
+                rule: LocalRule {
+                    target: "allowed.test".into(),
+                    kind: tp_contract::model::LocalKind::Exact,
+                    route: Route::Direct,
+                },
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            f.client.request(Request::GetRouting).await.unwrap(),
+            Response::Routing {
+                unconfirmed: false,
+                ..
+            }
+        ));
+        let replacement: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(f.config.xray_bin.with_extension("routing")).unwrap(),
+        )
+        .unwrap();
+        let live = replacement["routing"]["rules"].as_array().unwrap();
+        let added = live
+            .iter()
+            .find(|r| r["domain"][0] == "full:allowed.test")
+            .unwrap();
+        assert_eq!(added["outboundTag"], live.last().unwrap()["outboundTag"]);
+        assert_ne!(added["outboundTag"], tp_xrayconf::DIRECT_TAG);
+        assert!(live
+            .iter()
+            .any(|r| r["network"] == "udp" && r["port"] == 443));
+        assert_eq!(before, config());
+        let mut switch = f.switch(&f.nodes[1]).await;
+        f.release(&first).await;
+        f.confirm_block().await;
+        let next = session("next");
+        let (_helper, _child) = f.protected_connection(&next).await;
+        switch.next_reply().await.unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(f.config.active_config_path()).unwrap()).unwrap();
+        let rules = json["routing"]["rules"].as_array().unwrap();
+        let local = rules
+            .iter()
+            .find(|r| r["domain"][0] == "full:allowed.test")
+            .unwrap();
+        assert_eq!(local["network"], "tcp");
+        assert_eq!(local["outboundTag"], rules.last().unwrap()["outboundTag"]);
+        assert_ne!(local["outboundTag"], tp_xrayconf::DIRECT_TAG);
+        let mut release = f.client.submit(Request::Disconnect).await.unwrap();
+        f.release(&next).await;
+        f.confirm_block().await;
+        f.allow_direct(Reply::Ok).await;
+        release.next_reply().await.unwrap();
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_replacement_preserves_the_tunnel_and_marks_saved_rules_unconfirmed() {
+    use tp_contract::model::{LocalKind, LocalRule, Route};
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("live-failure").await;
+        let rule = LocalRule {
+            kind: LocalKind::Exact,
+            target: "example.test".into(),
+            route: Route::Block,
+        };
+        let add = Request::AddLocalRule { rule: rule.clone() };
+        let snapshot = f.client.request(Request::GetRouting).await.unwrap_err();
+        assert_eq!(snapshot.detail.unwrap()["reason"], "routing_busy");
+        let busy = f.client.request(add.clone()).await.unwrap_err();
+        assert_eq!(busy.detail.unwrap()["reason"], "routing_busy");
+        assert!(tp_settings::load(&f.config.settings_path())
+            .unwrap()
+            .local_rules
+            .is_empty());
+        let first = session("first");
+        let _child = f.connect(&first).await;
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(f.config.active_config_path()).unwrap()).unwrap();
+        let socket = std::path::Path::new(config["api"]["listen"].as_str().unwrap());
+        assert_eq!(
+            socket
+                .parent()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let before = f.status().await;
+        let flag = f.config.xray_bin.with_extension("reject");
+        std::fs::write(&flag, []).unwrap();
+        let failed = f.client.request(add).await.unwrap_err();
+        assert!(matches!(
+            f.client.request(Request::GetRouting).await.unwrap(),
+            Response::Routing {
+                unconfirmed: true,
+                ..
+            }
+        ));
+        assert_eq!(failed.detail.unwrap()["reason"], "routing_not_applied");
+        assert_eq!(
+            tp_settings::load(&f.config.settings_path())
+                .unwrap()
+                .local_rules,
+            std::slice::from_ref(&rule)
+        );
+        std::fs::remove_file(flag).unwrap();
+        f.client
+            .request(Request::RemoveLocalRules { rules: vec![rule] })
+            .await
+            .unwrap();
+        assert!(matches!(
+            f.client.request(Request::GetRouting).await.unwrap(),
+            Response::Routing {
+                unconfirmed: false,
+                ..
+            }
+        ));
+        let replacement: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(f.config.xray_bin.with_extension("routing")).unwrap(),
+        )
+        .unwrap();
+        let rules = replacement["routing"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["port"] == 53));
+        assert!(!rules
+            .iter()
+            .any(|r| r["domain"].is_array() || r["port"] == 443));
+        let after = f.status().await;
+        assert_eq!(after.stage, Stage::Connected);
+        assert_eq!(after.datapath.pid, before.datapath.pid);
+        f.disconnect(&first).await;
+        assert!(!socket.exists());
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stalled_routing_update_does_not_delay_disconnect_or_queue_more_edits() {
+    use tp_contract::model::{LocalKind, LocalRule, Route};
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("live-stall").await;
+        let first = session("first");
+        let _child = f.connect(&first).await;
+        let edit = Client::connect(&f.config.socket_path, "edit")
+            .await
+            .unwrap();
+        std::fs::write(f.config.xray_bin.with_extension("stall"), []).unwrap();
+        let request = Request::AddLocalRule {
+            rule: LocalRule {
+                kind: LocalKind::Exact,
+                target: "test.example".into(),
+                route: Route::Block,
+            },
+        };
+        let update = tokio::spawn(async move { edit.request(request).await });
+        while !f.config.xray_bin.with_extension("routing").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        timeout(Duration::from_secs(2), async {
+            let snapshot = f.client.request(Request::GetRouting).await.unwrap();
+            assert!(matches!(
+                snapshot,
+                Response::Routing {
+                    unconfirmed: true,
+                    ..
+                }
+            ));
+            let req = Request::SetRoutingSource { source: None };
+            let error = f.client.request(req).await.unwrap_err();
+            assert_eq!(error.detail.unwrap()["reason"], "routing_busy");
+            f.disconnect(&first).await;
+            let error = update.await.unwrap().unwrap_err();
+            assert_eq!(error.detail.unwrap()["reason"], "routing_not_applied");
+            let after = f.client.request(Request::GetRouting).await.unwrap();
+            assert!(
+                matches!(after, Response::Routing { unconfirmed: false, local_rules, .. }
+                if local_rules.len() == 1)
+            );
+        })
+        .await
+        .unwrap();
         f.finish().await;
     })
     .await

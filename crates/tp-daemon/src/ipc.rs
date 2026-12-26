@@ -1,7 +1,7 @@
 //! Local client protocol and event delivery.
 use crate::subs;
 use crate::{
-    session::{Handle, Intent},
+    session::{Handle, Intent, RoutingEdit},
     Shared,
 };
 use std::sync::Arc;
@@ -29,7 +29,10 @@ const CAPABILITIES: &[Capability] = &[
     Capability::NodeImport,
     Capability::SubscriptionFetch,
     Capability::GetRouting,
+    Capability::SetRoutingSource,
     Capability::ListProviderRules,
+    Capability::AddLocalRule,
+    Capability::RemoveLocalRules,
     Capability::PortalDeletion,
     Capability::PortalSharing,
 ];
@@ -287,12 +290,14 @@ async fn dispatch(
             Response::Subscriptions { subscriptions }
         }
         Request::DeleteNode { node_id } => {
-            session.delete(PortalTarget::Portal(node_id)).await?;
-            Response::Ok { warning: None }
+            session
+                .edit(RoutingEdit::Delete(PortalTarget::Portal(node_id)))
+                .await?
         }
         Request::DeleteSubscription { id } => {
-            session.delete(PortalTarget::Subscription(id)).await?;
-            Response::Ok { warning: None }
+            session
+                .edit(RoutingEdit::Delete(PortalTarget::Subscription(id)))
+                .await?
         }
         Request::ImportNodes { payload } => {
             let (ids, warning) = shared.import_nodes(payload).await?;
@@ -307,9 +312,19 @@ async fn dispatch(
             let (rules, total) = shared.catalog.lock().await.provider_page(&source, offset)?;
             Response::ProviderRules { rules, total }
         }
-        Request::RefreshSubscription { id } => Response::Ok {
-            warning: shared.refresh_subscription(id).await?,
-        },
+        Request::SetRoutingSource { source } => session.edit(RoutingEdit::Source(source)).await?,
+        Request::AddLocalRule { rule } => session.edit(RoutingEdit::Add(rule)).await?,
+        Request::RemoveLocalRules { rules } => session.edit(RoutingEdit::Remove(rules)).await?,
+        Request::RefreshSubscription { id } => {
+            let (url, parsed) = shared.fetch_refresh(&id).await?;
+            session
+                .edit(RoutingEdit::Refresh {
+                    id,
+                    url,
+                    parsed: Box::new(parsed),
+                })
+                .await?
+        }
         Request::TailLogs { lines } => Response::Logs {
             logs: shared.tail_logs(lines).await,
         },

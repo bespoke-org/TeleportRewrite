@@ -222,11 +222,11 @@ impl Shared {
         Ok((id, warning))
     }
 
-    /// Fetch a subscription again and replace its nodes.
-    pub(super) async fn refresh_subscription(
+    /// Keep network I/O out of the session owner. Only the commit can change live routing.
+    pub(super) async fn fetch_refresh(
         &self,
-        id: SubscriptionId,
-    ) -> Result<Option<String>, ErrorBody> {
+        id: &SubscriptionId,
+    ) -> Result<(String, tp_subs::Subscription), ErrorBody> {
         if id.as_str() == "local" {
             return Err(bad_request(
                 "Local file subscriptions reload from --subscription-file at startup and cannot be refreshed remotely",
@@ -236,11 +236,20 @@ impl Shared {
         // ListSubscriptions.
         let url = {
             let catalog = self.catalog.lock().await;
-            catalog.subscriptions()[catalog.unique_index(&id)?]
+            catalog.subscriptions()[catalog.unique_index(id)?]
                 .url
                 .clone()
         };
         let parsed = subs::fetch(&url).await?;
+        Ok((url, parsed))
+    }
+
+    pub(super) async fn commit_refresh(
+        &self,
+        id: SubscriptionId,
+        url: String,
+        parsed: tp_subs::Subscription,
+    ) -> Result<Option<String>, ErrorBody> {
         let (node_count, warning) = self.catalog.lock().await.refresh(
             &id,
             &url,

@@ -1,9 +1,10 @@
 //! A subscription may publish several ordered rule sets. A picker number is
 //! scoped to one fetch; it is never used to restore approval after a refresh.
-use super::{Catalog, SubscriptionRecord};
+use super::{write_json, Catalog, SubscriptionRecord};
 use crate::routing;
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::path::Path;
 use tp_contract::error::{bad_request, conflict, ErrorBody};
 use tp_contract::model::{
     ProviderRule, ProviderSource, RoutingSource, RuleKind, SubscriptionId, TcpAction, TcpMatch,
@@ -142,6 +143,44 @@ impl Catalog {
         ))
     }
 
+    pub(crate) fn set_routing_source(
+        &mut self,
+        source: Option<&RoutingSource>,
+        path: &Path,
+        geo: &tp_xray::GeoData,
+    ) -> Result<(), ErrorBody> {
+        let next = if let Some(key) = source {
+            let (index, node) = self.resolve_policy(key)?;
+            routing::validate_groups(&node.tcp_rules, geo)?;
+            Some((index, node.id.clone()))
+        } else {
+            None
+        };
+        if next.is_none()
+            && self
+                .subscriptions
+                .iter()
+                .all(|r| r.approved_policy.is_none())
+        {
+            return Ok(());
+        }
+        let previous: Vec<_> = self
+            .subscriptions
+            .iter_mut()
+            .map(|r| r.approved_policy.take())
+            .collect();
+        if let Some((index, id)) = next {
+            self.subscriptions[index].approved_policy = Some(id);
+        }
+        if let Err(error) = write_json(path, &self.subscriptions) {
+            for (record, old) in self.subscriptions.iter_mut().zip(previous) {
+                record.approved_policy = old;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(crate) fn provider_page(
         &self,
         source: &RoutingSource,
@@ -265,5 +304,83 @@ mod tests {
         assert_eq!(catalog.routing_sources().len(), 1);
         assert!(!catalog.routing_sources()[0].selected);
         assert!(catalog.active_policy().is_none());
+    }
+
+    #[test]
+    fn unavailable_groups_cannot_replace_the_selected_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("subscriptions.json");
+        let geo = tp_xray::GeoData::default();
+        let mut catalog = Catalog::default();
+        catalog.add_subscription(record("existing"));
+        let mut other = record("other");
+        other.nodes[0].tcp_rules[0].matcher = TcpMatch::Domains(vec!["geosite:missing".into()]);
+        other.nodes[1].tcp_rules[0].matcher = TcpMatch::Ips(vec!["geoip:missing".into()]);
+        catalog.add_subscription(other);
+        let sources = catalog.routing_sources();
+        assert_eq!(sources.len(), 3);
+        catalog
+            .set_routing_source(Some(&sources[0].source), &path, &geo)
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let (page, _) = catalog.provider_page(&sources[2].source, 0).unwrap();
+        assert_eq!(page[0].kind, RuleKind::Geoip);
+        assert_eq!(page[0].target, "missing");
+        for candidate in &sources[1..] {
+            assert_eq!(
+                catalog
+                    .set_routing_source(Some(&candidate.source), &path, &geo)
+                    .unwrap_err()
+                    .code,
+                tp_contract::error::ErrorCode::InvalidRequest
+            );
+            assert_eq!(catalog.active_policy().unwrap().0, sources[0].source);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn approval_is_exclusive_atomic_and_never_inherited_from_old_opt_ins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("subscriptions.json");
+        let geo = tp_xray::GeoData::default();
+        let mut data = serde_json::to_value(record("a")).unwrap();
+        data["tcp_routing_enabled"] = json!(true);
+        let mut catalog = Catalog::default();
+        catalog.add_subscription(serde_json::from_value(data).unwrap());
+        catalog.add_subscription(record("b"));
+        let sources = catalog.routing_sources();
+        assert_eq!(sources.len(), 2);
+        assert!(catalog.active_policy().is_none());
+        let mut invalid = sources[0].source.clone();
+        invalid.policy = 0;
+        assert!(catalog
+            .set_routing_source(Some(&invalid), &path, &geo)
+            .is_err());
+        catalog
+            .set_routing_source(Some(&sources[0].source), &path, &geo)
+            .unwrap();
+        assert!(catalog
+            .set_routing_source(Some(&sources[1].source), &path.join("bad"), &geo)
+            .is_err());
+        assert!(catalog.routing_sources()[0].selected);
+        catalog
+            .set_routing_source(Some(&sources[1].source), &path, &geo)
+            .unwrap();
+        let choices = catalog.routing_sources();
+        assert!(!choices[0].selected && choices[1].selected);
+        let node = catalog.subscriptions[1].nodes[0].clone();
+        catalog.set_manual(vec![node.clone()]);
+        assert!(catalog.connection_entry(&node.id).is_ok());
+        assert!(catalog
+            .outbound_spec(&node.id)
+            .unwrap()
+            .tcp_rules
+            .is_empty());
+        catalog.add_subscription(record("b"));
+        assert!(catalog.active_policy().is_none());
+        assert!(catalog
+            .set_routing_source(Some(&sources[1].source), &path, &geo)
+            .is_err());
     }
 }

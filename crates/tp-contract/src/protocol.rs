@@ -94,9 +94,20 @@ pub enum Request {
         url: String,
     },
     GetRouting,
+    SetRoutingSource {
+        // A missing field must never mean Off.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        source: Option<RoutingSource>,
+    },
     ListProviderRules {
         source: RoutingSource,
         offset: u32,
+    },
+    AddLocalRule {
+        rule: LocalRule,
+    },
+    RemoveLocalRules {
+        rules: Vec<LocalRule>,
     },
     RefreshSubscription {
         id: SubscriptionId,

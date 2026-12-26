@@ -5,6 +5,7 @@ mod cleanup;
 mod connect;
 mod doh;
 mod live;
+pub(super) use live::RoutingEdit;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,7 +38,10 @@ enum Command {
     },
     Configure(SettingsPatch, oneshot::Sender<Result<(), ErrorBody>>),
     Snapshot(oneshot::Sender<Result<tp_contract::protocol::Response, ErrorBody>>),
-    Delete(PortalTarget, oneshot::Sender<Result<(), ErrorBody>>),
+    Edit(
+        RoutingEdit,
+        oneshot::Sender<Result<tp_contract::protocol::Response, ErrorBody>>,
+    ),
     Disconnect(Completion),
     Sample(oneshot::Sender<ConnectionView>),
 }
@@ -66,14 +70,6 @@ impl Handle {
         reply
             .await
             .map_err(|_| internal("Session stopped before acknowledging request"))?
-    }
-
-    // Serialize deletion with session intents so even the gap between switch stages is protected.
-    pub(super) async fn delete(&self, target: PortalTarget) -> Result<(), ErrorBody> {
-        let (tx, rx) = oneshot::channel();
-        self.send(Command::Delete(target, tx)).await?;
-        rx.await
-            .map_err(|_| internal("Session stopped before acknowledging deletion"))?
     }
 
     pub(super) async fn configure(&self, patch: SettingsPatch) -> Result<(), ErrorBody> {
@@ -131,8 +127,11 @@ struct Core {
     // Preserve the actual origin even if a refresh changes the catalog while connected.
     source: PortalTarget,
     process: RunningDatapath,
-    _api_dir: tempfile::TempDir,
+    api_dir: tempfile::TempDir,
+    xray_bin: std::path::PathBuf,
     routing: tp_xrayconf::LiveRouting,
+    // None after an unconfirmed replacement: a lost reply doesn't tell us which set won.
+    rules: Option<Arc<[tp_contract::model::TcpRule]>>,
     dns: Option<doh::Forwarder>,
     helper: Option<crate::helper::HelperClient>,
     logs: JoinHandle<()>,
@@ -184,6 +183,7 @@ impl Session {
         commands: &mut Commands,
         observe: impl Fn() -> Network + Send,
     ) -> Result<(), ErrorBody> {
+        let mut pending = None;
         let mut network = Network::default();
         let mut recovery: Option<Recovery> = None;
         while !*self.stopping.borrow() {
@@ -210,6 +210,9 @@ impl Session {
                 _ = self.stopping.changed() => break,
                 Some(online) = network.changed() => {
                     self.network_changed(online, &network, &mut recovery);
+                    if recovery.is_some() {
+                        live::cancel(&mut pending);
+                    }
                     // The login page may need the service's own DNS before the path is usable.
                     if !online && recovery.is_some() && self.core.is_some() {
                         self.teardown(None, commands, &mut recovery).await?;
@@ -217,7 +220,12 @@ impl Session {
                     continue;
                 }
                 error = wait_for_exit(&mut self.core) => {
+                    live::cancel(&mut pending);
                     self.teardown(recovery.is_none().then_some(error), commands, &mut recovery).await?;
+                    continue;
+                }
+                result = live::complete(&mut pending) => {
+                    self.finish_routing(result).await;
                     continue;
                 }
                 command = commands.rx.recv() => command,
@@ -233,7 +241,8 @@ impl Session {
             match command {
                 None => break,
                 Some(Command::Snapshot(reply)) => {
-                    live::snapshot(&self.shared, reply, false).await;
+                    let unconfirmed = self.core.as_ref().is_some_and(|core| core.rules.is_none());
+                    live::snapshot(&self.shared, reply, unconfirmed).await;
                 }
                 Some(command) if recovery.is_some() => {
                     if commands
@@ -270,21 +279,22 @@ impl Session {
                     };
                     let _ = reply.send(result);
                 }
-                Some(Command::Delete(target, reply)) => {
-                    let result = if self.core.as_ref().is_some_and(|core| core.source == target) {
-                        Err(conflict(
-                            "Switch destinations or disconnect before deleting the active portal",
-                        ))
+                Some(Command::Edit(edit, reply)) => {
+                    if pending.is_some() {
+                        let _ = reply.send(Err(live::busy()));
                     } else {
-                        self.shared.delete(target).await
-                    };
-                    let _ = reply.send(result);
+                        pending = self.edit(edit, reply).await;
+                    }
                 }
                 Some(Command::Disconnect(completion)) => {
+                    live::cancel(&mut pending);
                     commands.wait_for_disconnect(completion);
                     if self.state.stage() != Stage::Disconnected {
                         self.teardown(None, commands, &mut recovery).await?;
                     }
+                }
+                Some(Command::Start { accepted, .. }) if pending.is_some() => {
+                    let _ = accepted.send(Err(live::busy()));
                 }
                 Some(Command::Start {
                     node,
@@ -765,16 +775,11 @@ impl Commands {
                 let _ = accepted.send(result);
                 return changed;
             }
-            (
-                Command::Start { accepted, .. }
-                | Command::Delete(_, accepted)
-                | Command::Configure(_, accepted),
-                _,
-            ) => {
+            (Command::Start { accepted, .. } | Command::Configure(_, accepted), _) => {
                 let _ = accepted.send(Err(conflict("A connection change is already in progress")));
             }
-            // Keep reads outside an incomplete connection change.
-            (Command::Snapshot(reply), _) => {
+            // Keep reads and edits outside an incomplete connection change.
+            (Command::Edit(_, reply) | Command::Snapshot(reply), _) => {
                 let _ = reply.send(Err(live::busy()));
             }
             (Command::Sample(reply), _) => {

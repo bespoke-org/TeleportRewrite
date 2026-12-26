@@ -1,6 +1,7 @@
-use super::{compile::compile, normalize, route, validate_saved};
+use super::{add, compile::compile, normalize, remove, route, validate_saved};
 use tp_contract::error::ErrorCode;
 use tp_contract::model::{LocalKind, LocalRule, Route, TcpAction, TcpMatch, TcpRule};
+use tp_xray::GeoData;
 
 fn local(domain: &str, include_subdomains: bool, route: Route) -> LocalRule {
     LocalRule {
@@ -122,6 +123,96 @@ fn accepts_only_bare_hosts_and_checks_lengths_after_idna() {
             ErrorCode::InvalidRequest,
             "{invalid}"
         );
+    }
+}
+
+#[test]
+fn canonical_domain_and_scope_are_unique_but_removal_also_requires_the_route() {
+    let mut rules = vec![];
+    let exact = local("Bücher.test.", false, Route::Direct);
+    let suffix = local("xn--bcher-kva.test", true, Route::Block);
+    let stale = local("xn--bcher-kva.test", false, Route::Block);
+    add(&mut rules, exact.clone(), &GeoData::default()).unwrap();
+    add(&mut rules, suffix.clone(), &GeoData::default()).unwrap();
+    assert_eq!(rules[0].target, suffix.target);
+    validate_saved(&rules).unwrap();
+    assert_eq!(
+        add(&mut rules, stale.clone(), &GeoData::default())
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(
+        remove(&mut rules, vec![stale]).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    remove(&mut rules, vec![exact.clone()]).unwrap();
+    assert_eq!(rules, std::slice::from_ref(&suffix));
+    assert!(validate_saved(&[exact]).is_err());
+    assert!(validate_saved(&[suffix.clone(), suffix]).is_err());
+}
+
+#[test]
+fn removal_validates_the_whole_selection_before_changing_rule_order() {
+    let row = |target| local(target, false, Route::Block);
+    let original = vec![row("a.test"), row("b.test"), row("c.test"), row("d.test")];
+    let mut rules = original.clone();
+    for (selection, expected) in [
+        (vec![], ErrorCode::InvalidRequest),
+        (
+            vec![row("a.test"), row("A.TEST.")],
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            vec![row("a.test"), row("*.test")],
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            vec![row("a.test"), row("missing.test")],
+            ErrorCode::NotFound,
+        ),
+        (
+            vec![row("a.test"), local("b.test", false, Route::Direct)],
+            ErrorCode::NotFound,
+        ),
+    ] {
+        assert_eq!(remove(&mut rules, selection).unwrap_err().code, expected);
+        assert_eq!(rules, original);
+    }
+    remove(&mut rules, vec![row(" C.Test. "), row("a.test")]).unwrap();
+    assert_eq!(rules, [row("b.test"), row("d.test")]);
+}
+
+#[test]
+fn add_and_remove_enforce_both_list_limits() {
+    for suffix in [
+        "test".to_string(),
+        format!("{}.{}.test", "a".repeat(60), "b".repeat(60)),
+    ] {
+        let row = |n| local(&format!("n{n:04}.{suffix}"), false, Route::Block);
+        // Each row has the same byte length. Count commas and the final bracket.
+        let row_bytes = serde_json::to_vec(&row(0)).unwrap().len() + 1;
+        let limit = 4096.min((512 * 1024 - 1) / row_bytes);
+        let mut rules: Vec<_> = (0..limit).map(row).collect();
+        validate_saved(&rules).unwrap();
+        assert_eq!(
+            add(&mut rules, row(limit), &GeoData::default())
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(rules.len(), limit);
+        let mut oversized = rules.clone();
+        oversized.push(row(limit));
+        assert!(validate_saved(&oversized).is_err());
+        assert_eq!(
+            remove(&mut rules, oversized).unwrap_err().code,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(rules.len(), limit);
+        let all = rules.clone();
+        remove(&mut rules, all).unwrap();
+        assert!(rules.is_empty());
     }
 }
 

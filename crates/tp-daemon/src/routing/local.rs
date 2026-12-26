@@ -1,6 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use tp_contract::error::{bad_request, internal, ErrorBody};
+use tp_contract::error::{bad_request, conflict, internal, not_found, ErrorBody};
 use tp_contract::model::{LocalKind, LocalRule};
 use tp_xray::GeoData;
 
@@ -87,6 +87,54 @@ pub(super) fn validate_local_groups(rules: &[LocalRule], geo: &GeoData) -> Resul
     Ok(())
 }
 
+pub(crate) fn remove(
+    rules: &mut Vec<LocalRule>,
+    mut selection: Vec<LocalRule>,
+) -> Result<(), ErrorBody> {
+    if selection.is_empty() {
+        return Err(bad_request("Select at least one local rule to remove"));
+    }
+    validate_size(&selection)?;
+    // Groups that disappeared after an update must still be removable.
+    for rule in &mut selection {
+        rule.target = normalize(rule.kind, &rule.target)?;
+    }
+    let selected: HashMap<_, _> = selection.iter().map(|r| (key(r), r)).collect();
+    if selected.len() != selection.len() {
+        return Err(bad_request("Duplicate local rule in selection"));
+    }
+    // Saved keys are unique. Match the entire row, including its route, before deleting any.
+    let matches = rules
+        .iter()
+        .filter(|r| selected.get(&key(r)) == Some(r))
+        .count();
+    if matches != selection.len() {
+        return Err(not_found("Local rule not found"));
+    }
+    rules.retain(|rule| !selected.contains_key(&key(rule)));
+    Ok(())
+}
+
+pub(crate) fn add(
+    rules: &mut Vec<LocalRule>,
+    mut rule: LocalRule,
+    geo: &GeoData,
+) -> Result<(), ErrorBody> {
+    rule.target = normalize(rule.kind, &rule.target)?;
+    if rules.iter().any(|r| key(r) == key(&rule)) {
+        return Err(conflict(
+            "A local rule already exists for this target and match type",
+        ));
+    }
+    validate_local_groups(std::slice::from_ref(&rule), geo)?;
+    rules.push(rule);
+    if let Err(err) = validate_size(rules) {
+        rules.pop();
+        return Err(err);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +186,31 @@ mod tests {
             (Cidr, "192.0.2.0/33"),
         ] {
             assert!(normalize(kind, input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn a_single_ip_conflicts_with_its_host_network_but_not_a_broader_range() {
+        for (ip, host, subnet) in [
+            ("192.0.2.1", "192.0.2.1/32", "192.0.2.0/24"),
+            ("2001:DB8::1", "2001:db8::1/128", "2001:db8::/32"),
+        ] {
+            let row = |kind, target: &str| LocalRule {
+                kind,
+                target: target.into(),
+                route: Route::Direct,
+            };
+            let geo = GeoData::default();
+            let mut list = Vec::new();
+            add(&mut list, row(Ip, ip), &geo).unwrap();
+            add(&mut list, row(Cidr, subnet), &geo).unwrap();
+            let err = add(&mut list, row(Cidr, host), &geo).unwrap_err();
+            assert_eq!(err.code, tp_contract::error::ErrorCode::Conflict);
+            assert_eq!(list.len(), 2);
+            validate_saved(&list).unwrap();
+            remove(&mut list, vec![row(Ip, ip)]).unwrap();
+            add(&mut list, row(Cidr, host), &geo).unwrap();
+            assert!(add(&mut list, row(Ip, ip), &geo).is_err());
         }
     }
 }

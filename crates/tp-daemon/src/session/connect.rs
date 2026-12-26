@@ -223,6 +223,7 @@ impl Session {
         routing.validate_groups(&self.shared.geo)?;
         selected.tcp_rules = routing.compile();
         let config_path = self.shared.config.active_config_path();
+        let rules = Arc::from(selected.tcp_rules.as_slice());
         let (required_addrs, tunnel, dns, routing) = match mode {
             RunMode::Proxy => {
                 let (selected, proxy_dns) = if dns_policy.is_some() {
@@ -263,7 +264,7 @@ impl Session {
 
         // Store the child before any further fallible work. Only Xray keeps the TUN fd.
         let process = tp_xray::start(&DatapathSpec {
-            xray_bin,
+            xray_bin: xray_bin.clone(),
             config_path,
             api_socket: Some(&api_socket),
             required_addrs,
@@ -275,8 +276,10 @@ impl Session {
         let logs = tokio::spawn(logs::pump_logs(Arc::clone(&self.shared), process.logs()));
         let core = self.core.insert(Core {
             source,
-            _api_dir: api_dir,
+            api_dir,
+            xray_bin,
             routing,
+            rules: Some(rules),
             helper: None,
             dns,
             process,

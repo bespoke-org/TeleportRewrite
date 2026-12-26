@@ -5,7 +5,7 @@ mod local;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use local::validate_saved;
+pub(crate) use local::{add, remove, validate_saved};
 use tp_contract::error::{bad_request, ErrorBody};
 use tp_contract::model::{
     KillSwitch, LocalRule, Route, RuleKind, RunMode, TcpAction, TcpMatch, TcpRule,
@@ -19,6 +19,14 @@ pub(crate) struct Policy {
     provider: Vec<TcpRule>,
     local: Vec<LocalRule>,
     protected: bool,
+}
+
+impl crate::Shared {
+    pub(super) async fn routing_policy(&self, mode: RunMode, active: Option<KillSwitch>) -> Policy {
+        let catalog = self.catalog.lock().await;
+        let settings = self.settings.lock().await;
+        Policy::from_saved(&catalog, &settings, mode, active)
+    }
 }
 
 impl Policy {
