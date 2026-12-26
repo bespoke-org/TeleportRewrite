@@ -4,6 +4,14 @@ set positional-arguments
 default:
     @just --list --unsorted
 
+# Show the version a build from this checkout would use.
+[group('Development')]
+version:
+    #!/bin/sh
+    set -eu
+    . ./scripts/version.sh
+    printf 'Teleport %s\nBuild: %s\nCommit: %s\nChannel: %s\n' "$version" "$build_number" "$commit" "$channel"
+
 # Build and sign the app, daemon and helper.
 [group('Development')]
 build:

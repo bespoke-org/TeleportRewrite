@@ -33,6 +33,8 @@ The command runs the Rust workspace tests and opens an HTML report in your brows
 ## Send a pull request
 
 - Branch from `main` and target `main`. Keep the change focused and include a regression test for bug fixes.
+- Bump `workspace.package.version` in `Cargo.toml` once per PR, including docs and tests. Increment patch by one from the latest `origin/main`. Only a release PR increments minor and resets patch to zero. If another PR lands first, rebase and recalculate even when Git reports no conflict.
+- Run `cargo metadata --format-version 1 > /dev/null` to refresh `Cargo.lock`, check the diff and commit both files. Run `just version` to check the result.
 - Explain the user-visible effect, checks run, and anything untested. Distinguish loopback tests from a live tunnel. For UI changes, check light and dark appearances and rapid interactions.
 - Review the diff and any screenshots for personal or provider data. Use fictional names and reserved domains such as `example.invalid`. Keep real links, configs, logs and credentials out of Git and GitHub.
 - Preserve third-party notices and identify any new dependencies or borrowed code and their licenses.

@@ -10,7 +10,7 @@
 
 ## Development builds
 
-Sign in to GitHub and open the [latest successful builds from main](https://github.com/bespoke-org/TeleportRewrite/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush+is%3Asuccess). Choose the newest run and download the Teleport ZIP under **Artifacts**. The filename includes the Mac architecture and commit.
+Sign in to GitHub and open the [latest successful builds from main](https://github.com/bespoke-org/TeleportRewrite/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush+is%3Asuccess). Choose the newest run and download the Teleport ZIP under **Artifacts**. The filename includes the version, Mac architecture and commit.
 
 For a first install on macOS 26+, unzip the app and move it to Applications before opening it. These builds use ad-hoc signing and aren't notarized, so macOS may block them.
 

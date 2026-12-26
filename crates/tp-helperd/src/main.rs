@@ -37,6 +37,7 @@ mod app {
     #[derive(Parser, Debug)]
     #[command(
         name = "tp-helperd",
+        version,
         about = "Teleport privileged helper daemon (root, macOS)"
     )]
     struct Cli {
