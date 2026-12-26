@@ -11,7 +11,7 @@ use tp_contract::model::LogLevel;
 use tp_daemon::{Daemon, DaemonConfig};
 
 #[derive(Parser, Debug)]
-#[command(name = "tp-daemon", about = "Teleport control-plane daemon")]
+#[command(name = "tp-daemon", version, about = "Teleport control-plane daemon")]
 struct Cli {
     /// AF_UNIX socket path
     #[arg(long, default_value = "/tmp/teleport.sock")]

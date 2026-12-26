@@ -5,6 +5,14 @@
 - Check PR overlap and dependencies. Give concurrent PRs separate branches and worktrees. State any merge order.
 - Push via SSH. Target `main` with focused PRs. File agreed follow-ups as issues. Merge only when explicitly asked and CI passes on the latest commit.
 
+## Versioning
+
+- Every PR into `main` must include exactly one version bump, even for docs, tests or CI. Use `workspace.package.version` in the root `Cargo.toml` as the source of truth. Commit both `Cargo.toml` and `Cargo.lock` in the PR.
+- For a normal PR, increment patch by one relative to the latest `origin/main` (`0.7.12` → `0.7.13`). Do not bump again for review fixes or additional commits.
+- For an explicitly requested release PR, increment minor and reset patch **instead** (`0.7.12` → `0.8.0`). Keep major at `0` until the user explicitly approves `1.0.0`.
+- After each version edit, refresh `Cargo.lock` with `cargo metadata --format-version 1 > /dev/null`. Check the diff for unrelated dependency changes.
+- Fetch `origin/main` before opening the PR and again before merging. If another PR landed first, rebase onto the new `origin/main` and recompute the version from that base, even if Git reports no conflict. Rerun checks, push the rebased branch with `--force-with-lease` and wait for CI on the new head.
+
 ## Design
 
 - Start simple with idiomatic Rust and Swift. Justify abstractions, dependencies, persistence, scheduling, prioritization, live updates and new IPC operations with current user needs.

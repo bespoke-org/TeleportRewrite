@@ -1722,7 +1722,7 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tp-bus"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "tokio",
  "tp-contract",
@@ -1731,7 +1731,7 @@ dependencies = [
 
 [[package]]
 name = "tp-cli"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "chrono",
  "clap",
@@ -1748,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "tp-contract"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "tp-daemon"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "clap",
  "core-foundation",
@@ -1789,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "tp-helperd"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "clap",
  "core-foundation",
@@ -1807,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "tp-helperproto"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "libc",
  "serde",
@@ -1818,7 +1818,7 @@ dependencies = [
 
 [[package]]
 name = "tp-ipc"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "libc",
  "serde_json",
@@ -1829,7 +1829,7 @@ dependencies = [
 
 [[package]]
 name = "tp-macosnet"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "libc",
  "serde",
@@ -1840,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "tp-settings"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1849,14 +1849,14 @@ dependencies = [
 
 [[package]]
 name = "tp-state"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "tp-contract",
 ]
 
 [[package]]
 name = "tp-subs"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "base64 0.22.1",
  "percent-encoding",
@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "tp-xray"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "bytes",
  "h2",
@@ -1885,7 +1885,7 @@ dependencies = [
 
 [[package]]
 name = "tp-xrayconf"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "serde_json",

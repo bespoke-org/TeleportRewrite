@@ -12,7 +12,11 @@
 - `just uninstall` quits the menu, unregisters the agent and helper, and moves Teleport to the Trash. It removes stale sockets, the generated `xray.json`, app caches and the empty helper directory. Disconnect Teleport first. Uninstall stops if tunnel recovery is pending. It can ask for sudo to clean up the system helper's files.
 - Pick one location for registration. If you have been running the installed copy, use `just reinstall` to test an update. Opening a second development bundle does not replace running services.
 
-The short version comes from `workspace.package.version` in [Cargo.toml](../Cargo.toml). Regenerate Cargo.lock after a version bump. The build number defaults to the current Git commit count, or 1 outside Git. Set `BUILD_NUMBER` to supply a specific number, especially with shallow history.
+Run `just version` to see the Teleport version, build number, commit and channel for the current checkout. The app, `tp`, `tp-daemon` and `tp-helperd` use `workspace.package.version` in [Cargo.toml](../Cargo.toml). Each bundled Rust tool reports it with `--version` without starting a service. Xray and the IPC protocol keep their own versions.
+
+Local and CI builds use the number of commits reachable from `HEAD` as `CFBundleVersion`. Development builds from a shallow clone or a source archive default to build 1. Set `BUILD_NUMBER` to override the development build number.
+
+Builds default to `development`, even at a tag. To mark a build as `release`, use `RELEASE_TAG=v0.8.0 just build` for version `0.8.0`. This requires a clean checkout with full history, the matching tag at `HEAD`, a zero patch and no build number override. This only sets build metadata. It does not publish, notarize or change the signing identity.
 
 New builds default to ad-hoc signing. For local Apple Development signing use `CODE_SIGN_IDENTITY="Apple Development" just install`. When the installed app or its registered services specify a signing team, `just reinstall` defaults to Apple Development and verifies that the app, CLI, daemon, helper and Xray match that team before replacing anything. Set `CODE_SIGN_IDENTITY` explicitly to select a particular certificate. For distribution, use a Developer ID Application identity and notarize and staple separately.
 

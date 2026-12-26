@@ -1,9 +1,11 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 
 [ "$#" -eq 0 ] || { echo "Usage: $0" >&2; exit 2; }
 
+. ./scripts/version.sh
+cd macos
 bundle="$PWD/.build/Teleport.app"
 contents="$bundle/Contents"
 identity=${CODE_SIGN_IDENTITY:--}
@@ -73,13 +75,12 @@ if [ -f "$bundle/$(printf 'Icon\r')" ]; then
     swift -e 'import AppKit; _ = NSWorkspace.shared.setIcon(nil, forFile: CommandLine.arguments[1], options: [])' "$bundle"
 fi
 
-package_id=$(cargo pkgid --locked -p tp-daemon)
-version=${package_id##*#}
-build_number=${BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}
 plist="$contents/Info.plist"
 cp Resources/Info.plist "$plist"
 plutil -insert CFBundleShortVersionString -string "$version" "$plist"
 plutil -insert CFBundleVersion -string "$build_number" "$plist"
+plutil -insert TeleportBuildChannel -string "$channel" "$plist"
+plutil -insert TeleportCommit -string "$commit" "$plist"
 
 min_macos=$(plutil -extract LSMinimumSystemVersion raw "$plist")
 xcrun actool "$PWD/Resources/AppIcon.icon" --compile "$contents/Resources" \
