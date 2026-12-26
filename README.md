@@ -27,7 +27,7 @@ just build
 The build downloads and verifies [Xray-core](https://github.com/XTLS/Xray-core) and bundles it in `macos/.build/Teleport.app`. It doesn't launch the app or register background services.
 
 1. Open Teleport with `just run` and [allow background activity](docs/macos.md#service-ownership) if prompted.
-2. In **Settings → Portals**, click **+** and add a share link or subscription URL.
+2. In **Settings → Portals**, click **+ Add** and paste a share link or subscription URL.
 3. Choose a portal in the menu bar and click the power button to connect.
 
 Quitting the app leaves the tunnel open. Click the power button again to disconnect.

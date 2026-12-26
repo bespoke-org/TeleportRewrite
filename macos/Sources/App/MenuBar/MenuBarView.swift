@@ -33,8 +33,10 @@ struct MenuBarView: View {
                 .padding(.vertical, 6)
             } else if model.catalog.canAddFirstPortal {
                 Button {
-                    // Switching panes under a sheet takes focus away from the editor.
-                    if NSApp.mainWindow?.attachedSheet == nil { settingsPage = .portals }
+                    // Settings may not be the main window while its editor is open.
+                    if !NSApp.windows.contains(where: { $0.attachedSheet != nil }) {
+                        settingsPage = .portals
+                    }
                     showSettings()
                 } label: {
                     HStack {
