@@ -47,17 +47,35 @@ tp disconnect
 
 Run `tp connect` without a name to reuse the saved portal. Use `tp switch Paris` to change portals. A failed switch can leave you disconnected.
 
-The [CLI guide](docs/cli.md) covers [imports and subscriptions](docs/cli.md#portals-and-subscriptions), [scripting](docs/cli.md#status-and-scripting), [TCP routing](docs/cli.md#tcp-routing) and [shell completions](docs/cli.md#shell-completions).
+Run `tp --help` to list commands and `tp <command> --help` for options and examples. See [IPC](docs/ipc.md#cli-command-changes) for JSON output and exit codes.
 
 ## Local proxy on macOS and Linux
 
 Only apps configured to use the proxy send traffic through Teleport. The proxy leaves system routes and DNS unchanged and has no kill switch. By default, SOCKS5 and HTTP share `127.0.0.1:1080` without authentication. Other local users can use it too.
 
-On macOS, disconnect the VPN first, then run `tp connect --proxy Berlin`. Use `tp switch --proxy Paris` to switch portals. The [proxy and VPN](docs/cli.md#local-proxy-on-macos-and-linux) share the same saved portal.
+On macOS, disconnect the VPN first, then run `tp connect --proxy Berlin`. Use `tp switch --proxy Paris` to switch portals. The proxy and VPN share the same saved portal.
 
 ### Linux
 
-Linux supports proxy mode only. Follow the [Linux setup guide](docs/cli.md#linux) to build and start the daemon as your regular user. Pass `--socket` with every command and `--proxy` with `connect` and `switch`.
+Linux supports proxy mode only. You need Rust 1.89+ with Cargo, [Xray-core](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) as `xray` on your PATH, `/bin/sh` for cleanup and `/usr/bin/curl` for remote subscriptions.
+
+Run these commands as your regular user from the repository root. If `XDG_RUNTIME_DIR` is unset, set it to the same private directory in both terminals.
+
+```sh
+cargo build --locked -p tp-daemon -p tp-cli
+target/debug/tp-daemon --socket "${XDG_RUNTIME_DIR:?}/teleport.sock"
+```
+
+Leave the daemon running. In a second terminal, import your links from `portals.txt` and replace Berlin with a portal name.
+
+```sh
+export PATH="$PWD/target/debug:$PATH"
+export TP_SOCKET="${XDG_RUNTIME_DIR:?}/teleport.sock"
+tp --socket "$TP_SOCKET" portal add - < portals.txt
+tp --socket "$TP_SOCKET" connect --proxy Berlin
+```
+
+Pass `--socket` with every command and `--proxy` with `connect` and `switch`. To stop, run `tp --socket "$TP_SOCKET" disconnect`, then press Ctrl-C in the first terminal.
 
 ## Privacy and security
 
