@@ -47,11 +47,15 @@ struct PortalsSettings: View {
     }
 
     private func portalList(_ list: DestinationList) -> some View {
-        ScrollView {
+        let canImport = list.capabilities.contains(.nodeImport)
+        let canSubscribe = list.capabilities.contains(.subscriptionFetch)
+        return ScrollView {
             VStack(spacing: 24) {
                 group(
                     "Standalone", items: list.standalone,
-                    add: list.capabilities.contains(.nodeImport) ? .portal : nil
+                    emptyText: canImport
+                        ? "Add a server using its config link." : "No standalone portals",
+                    add: canImport ? .portal : nil
                 ) { node in
                     PortalRow(
                         store: store, target: PortalTarget(.portal, id: node.id),
@@ -62,8 +66,10 @@ struct PortalsSettings: View {
                 if list.capabilities.contains(.subscriptions) {
                     group(
                         "Subscriptions", items: list.subscriptions,
-                        add: list.capabilities.contains(.subscriptionFetch)
-                            ? .subscription : nil
+                        emptyText: canSubscribe
+                            ? "Import a list of servers with a subscription URL."
+                            : "No subscriptions",
+                        add: canSubscribe ? .subscription : nil
                     ) { source in
                         PortalRow(store: store, subscription: source)
                     }
@@ -90,7 +96,8 @@ struct PortalsSettings: View {
     }
 
     private func group<Item: Identifiable, Row: View>(
-        _ title: String, items: [Item], add: PortalTarget.Kind?, row: @escaping (Item) -> Row
+        _ title: String, items: [Item], emptyText: String, add: PortalTarget.Kind?,
+        row: @escaping (Item) -> Row
     ) -> some View {
         VStack(spacing: 8) {
             HStack {
@@ -98,10 +105,10 @@ struct PortalsSettings: View {
                 Spacer()
                 if let add { AddButton(store: store, target: add) }
             }
-            .padding(.leading, 10).padding(.trailing, 6)
+            .padding(.horizontal, 10)
             VStack(spacing: 0) {
                 if items.isEmpty {
-                    Text("None").foregroundStyle(.secondary)
+                    Text(emptyText).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                 }
                 ForEach(items) { item in
@@ -131,12 +138,13 @@ private struct AddButton: View {
     @State private var link = ""
 
     var body: some View {
-        Button {
+        Button("Add", systemImage: "plus") {
             editing = true
-        } label: {
-            Image(systemName: "plus").portalGlassIcon()
         }
-        .buttonStyle(.plain)
+        .labelStyle(.titleAndIcon)
+        .buttonStyle(.glass)
+        .buttonBorderShape(.capsule)
+        .frame(height: 28)
         .help(title)
         .accessibilityLabel(title)
         .disabled(store.busy && !editing)
