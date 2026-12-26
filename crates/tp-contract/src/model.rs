@@ -5,6 +5,30 @@
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TcpRule {
+    pub matcher: TcpMatch,
+    pub action: TcpAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpMatch {
+    Domains(Vec<String>),
+    Ips(Vec<String>),
+    BitTorrent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpAction {
+    Portal,
+    Direct,
+    DirectIp,
+    Block,
+    BlockHttp,
+}
+
 /// Epoch milliseconds, clamped to meet the positive sample timestamp requirement.
 pub fn timestamp_ms(time: std::time::SystemTime) -> u64 {
     time.duration_since(std::time::UNIX_EPOCH)

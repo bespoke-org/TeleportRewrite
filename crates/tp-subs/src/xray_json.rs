@@ -84,14 +84,24 @@ fn parse_array(profiles: &[&RawValue]) -> Result<(Vec<ParsedNode>, Option<String
     let mut first_by_id = HashMap::new();
     let mut skipped = Vec::new();
     for (index, profile) in profiles.iter().enumerate() {
-        let Some(node) = parse_profile(profile.get()) else {
+        let Some(mut node) = parse_profile(profile.get()) else {
             skipped.push(index + 1);
             continue;
         };
         let current = candidates.len();
         let first = first_by_id.entry(node.id.clone()).or_insert(Some(current));
-        if first.is_some_and(|i| i != current && candidates[i].1 != node) {
-            *first = None;
+        if let Some(i) = *first {
+            if i != current {
+                let previous = &mut candidates[i].1;
+                // Conflicting optional rules must never remove an otherwise usable portal.
+                if previous.tcp_rules != node.tcp_rules {
+                    previous.tcp_rules.clear();
+                    node.tcp_rules.clear();
+                }
+                if *previous != node {
+                    *first = None;
+                }
+            }
         }
         candidates.push((index + 1, node));
     }
@@ -202,6 +212,9 @@ fn single_proxy(profile: &Value) -> Option<ParsedNode> {
             node.sniffing = sniffing(profile);
             proxy = Some(node);
         }
+    }
+    if let Some(node) = &mut proxy {
+        node.tcp_rules = crate::routing::rules(profile, false);
     }
     proxy
 }
@@ -359,6 +372,7 @@ fn group(profile: &Value) -> Option<ParsedNode> {
         },
         outbound,
         sniffing: sniffing(profile),
+        tcp_rules: crate::routing::rules(profile, true),
         dns: None,
         original_link: None,
     })
@@ -629,6 +643,9 @@ fn parse_object(document: &Value, dns: Option<DnsPolicy>) -> Result<Vec<ParsedNo
             "Xray JSON subscription contains no node outbounds (only freedom/blackhole/dns)",
         ));
     }
+    if let [node] = nodes.as_mut_slice() {
+        node.tcp_rules = crate::routing::rules(document, false);
+    }
     Ok(nodes)
 }
 
@@ -668,6 +685,7 @@ fn convert(outbound: &Value, name: &str) -> Result<Option<ParsedNode>, String> {
         endpoint: endpoint_of(address, port),
         outbound: content,
         sniffing: None,
+        tcp_rules: Vec::new(),
         dns: None,
         original_link: None,
     }))

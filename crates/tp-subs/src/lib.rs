@@ -26,12 +26,14 @@
 mod clash;
 mod dns;
 mod hysteria;
+mod routing;
 mod stream;
 mod uri;
 mod vless;
 mod xray_json;
 
 pub use dns::DnsPolicy;
+pub use routing::{parse_ip_target, valid_geoip, valid_geosite};
 pub use xray_json::{member_host, tunnel_endpoints, tunnel_hosts};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -66,6 +68,8 @@ pub struct ParsedNode {
     pub outbound: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sniffing: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tcp_rules: Vec<tp_contract::model::TcpRule>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns: Option<DnsPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -400,6 +404,7 @@ pub(crate) fn assemble(
         protocol: protocol.to_string(),
         endpoint: endpoint_of(host, port),
         sniffing: None,
+        tcp_rules: Vec::new(),
         dns: None,
         original_link: None,
         outbound: serde_json::json!({

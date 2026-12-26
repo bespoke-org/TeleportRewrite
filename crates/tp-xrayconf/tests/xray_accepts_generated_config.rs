@@ -180,7 +180,10 @@ fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
     let parsed = tp_subs::parse(json!(profiles).to_string()).unwrap();
     assert_eq!(parsed.warning, None);
     assert_eq!(parsed.nodes.len(), 6);
-    for (node, profile) in parsed.nodes.into_iter().zip(profiles) {
+    for (mut node, profile) in parsed.nodes.into_iter().zip(profiles) {
+        // Routing belongs to the subscription, outside the portable group fragment.
+        assert_eq!(node.tcp_rules.len(), 1);
+        node.tcp_rules.clear();
         // The saved fragment can be imported again without splitting the group.
         let mut saved = node.outbound.clone();
         saved["remarks"] = json!(node.name);
