@@ -14,6 +14,7 @@ struct RuleTable: View {
     @Binding var selection: Set<RuleSelection>
     let focus: FocusState<Bool>.Binding
     let canAdd: Bool
+    let emptyHint: String?
     let canRemove: Bool
     let add: () -> Void
     let remove: ([LocalRule]) -> Void
@@ -43,7 +44,12 @@ struct RuleTable: View {
             )
             .overlay {
                 if rows.count == 0 && status == nil {
-                    Text("No Rules").foregroundStyle(.secondary)
+                    VStack(spacing: 4) {
+                        Text("No Rules").font(.headline)
+                        if let emptyHint {
+                            Text(emptyHint).font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
             Divider()
@@ -67,8 +73,10 @@ struct RuleTable: View {
                 )
                 .accessibilityLabel("Remove Selected Local Rules")
                 Spacer()
-                Text(status ?? ruleCount(rows.count)).font(.callout).foregroundStyle(.secondary)
-                    .padding(.trailing, 12)
+                if status != nil || rows.count > 0 {
+                    Text(status ?? ruleCount(rows.count)).font(.callout).foregroundStyle(.secondary)
+                        .padding(.trailing, 12)
+                }
             }
             .buttonStyle(.borderless)
             .padding(.leading, 4)
@@ -97,6 +105,13 @@ private struct RulesList: View {
     let active: Bool
     let source: RoutingSource?
     @State private var hovered: RuleSelection?
+    @State private var scrollerStyle = NSScroller.preferredScrollerStyle
+
+    // At the fixed settings width, Target has 254 pt before a persistent scrollbar.
+    private var targetWidth: CGFloat {
+        let gutter = NSScroller.scrollerWidth(for: .regular, scrollerStyle: scrollerStyle)
+        return scrollerStyle == .legacy ? 254 - gutter : 254
+    }
 
     var body: some View {
         Table(of: RuleRows.Row.self, selection: $selection, sortOrder: $sortOrder) {
@@ -109,7 +124,7 @@ private struct RulesList: View {
                 )
                 .font(.system(size: 12, design: .monospaced))
                 .accessibilityLabel(row.description)
-            }
+            }.width(targetWidth)
             TableColumn("Route", value: \.route).width(100)
             TableColumn("Source", value: \.source) { row in
                 Text(row.source).foregroundStyle(.secondary)
@@ -125,13 +140,20 @@ private struct RulesList: View {
                 }
             }
         }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: NSScroller.preferredScrollerStyleDidChangeNotification)
+        ) { _ in
+            scrollerStyle = NSScroller.preferredScrollerStyle
+        }
         .onChange(of: source) { hovered = nil }
         .onChange(of: active) { if !active { hovered = nil } }
         .accessibilityLabel("Rules")
         .focused(focus)
         .alternatingRowBackgrounds(.disabled)
         .scrollContentBackground(.hidden)
-        .frame(height: 200)
+        // Header and top inset (28 + 5 pt), then 8½ rows at 24 pt to hint at scrolling.
+        .frame(height: 237)
         .background {
             RuleTableGlass(
                 index: selection.count == 1 ? rows.index(of: selection.first) : nil,

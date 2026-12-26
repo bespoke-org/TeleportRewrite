@@ -110,7 +110,7 @@ Open the destination list and hover over a subscription to browse its servers. R
 
 ## Provider TCP routing
 
-In **Settings → Routing**, choose a source from **Add provider rules** below the **Rules** table. Teleport saves the selection immediately for every portal, including standalone proxies and portals from another subscription. If a subscription supplies several sets, each appears once with the name of its first portal. Refresh older Xray subscriptions in **Portals** if no rules appear. Older per-subscription approvals do not enable global routing.
+In **Settings → Routing**, choose a source from **Provider Rules** below the **Rules** table. Teleport saves the selection immediately for every portal, including standalone proxies and portals from another subscription. If a subscription supplies several sets, each appears once with the name of its first portal. Refresh older Xray subscriptions in **Portals** if no rules appear. Older per-subscription approvals do not enable global routing.
 
 By default, the **Rules** table shows your own rules first, followed by the selected provider’s rules in their original order. The **Source** column identifies each row as **Local** or **Provider**. Provider rows are read-only. Switching providers replaces just those rows. Choosing **Off** leaves your local rules in place.
 
