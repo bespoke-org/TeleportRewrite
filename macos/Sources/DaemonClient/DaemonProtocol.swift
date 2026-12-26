@@ -18,13 +18,26 @@ struct DaemonRequest: Encodable, Sendable {
         }
     }
 
+    // ListNodes omits an absent filter. SetRoutingSource sends an explicit null for Off.
+    private enum Source: Encodable, Sendable {
+        case destination(Destination.Source)
+        case routing(RoutingSource?)
+
+        func encode(to encoder: Encoder) throws {
+            switch self {
+            case .destination(let source): try source.encode(to: encoder)
+            case .routing(let source): try source.encode(to: encoder)
+            }
+        }
+    }
+
     private struct Body: Encodable, Sendable {
         let op: String
         var clientVersion: String?
         var protocolVersion: UInt32?
         var topics: [String]?
         var nodeIDs: [String]?
-        var source: Destination.Source?
+        var source: Source?
         var patch: Patch?
         var nodeID: String?
         var mode: RunMode?
@@ -32,9 +45,14 @@ struct DaemonRequest: Encodable, Sendable {
         var url: String?
         var id: String?
         var target: PortalTarget?
+        var offset: UInt32?
+        var rule: LocalRule?
+        var rules: [LocalRule]?
+        var domain: String?
 
         private enum CodingKeys: String, CodingKey {
-            case op, topics, target, source, patch, mode, payload, url, id
+            case op, topics, target, source, patch, mode, payload, url, id, offset, rule, rules,
+                domain
             case clientVersion = "client_version"
             case protocolVersion = "protocol_version"
             case nodeID = "node_id"
@@ -54,7 +72,7 @@ struct DaemonRequest: Encodable, Sendable {
     static let listSubscriptions = Self(id: 10, request: Body(op: "list_subscriptions"))
 
     static func listNodes(source: Destination.Source? = nil) -> Self {
-        Self(id: 4, request: Body(op: "list_nodes", source: source))
+        Self(id: 4, request: Body(op: "list_nodes", source: source.map(Source.destination)))
     }
 
     var followsSubscription: Bool { request.op == "status" }
@@ -84,6 +102,30 @@ struct DaemonRequest: Encodable, Sendable {
         case .deleteSubscription(let id):
             Self(id: 15, request: Body(op: "delete_subscription", id: id))
         }
+    }
+
+    static let getRouting = Self(id: 22, request: Body(op: "get_routing"))
+
+    static func setRoutingSource(_ source: RoutingSource?) -> Self {
+        Self(id: 23, request: Body(op: "set_routing_source", source: .routing(source)))
+    }
+
+    static func listProviderRules(source: RoutingSource, offset: UInt32) -> Self {
+        Self(
+            id: 24,
+            request: Body(op: "list_provider_rules", source: .routing(source), offset: offset))
+    }
+
+    static func addLocalRule(_ rule: LocalRule) -> Self {
+        Self(id: 25, request: Body(op: "add_local_rule", rule: rule))
+    }
+
+    static func removeLocalRules(_ rules: [LocalRule]) -> Self {
+        Self(id: 26, request: Body(op: "remove_local_rules", rules: rules))
+    }
+
+    static func checkDomain(_ domain: String, mode: RunMode) -> Self {
+        Self(id: 27, request: Body(op: "check_domain", mode: mode, domain: domain))
     }
 
     static func killSwitch(_ enabled: Bool) -> Self {
@@ -147,14 +189,19 @@ struct IncomingFrame: Decodable {
         case nodes([Destination])
         case probes([ProbeResult])
         case subscriptions([PortalSubscription])
+        case routing(Routing)
+        case providerRules(ProviderRules)
+        case domainCheck(RouteDecision)
         case settings(String?)
         case nodesImported([String])
         case subscriptionAdded(String)
         case shareLink(String)
-        case ok, accepted
+        case ok(hasWarning: Bool)
+        case accepted
 
         private enum CodingKeys: String, CodingKey {
-            case result, sample, link, results, topics, nodes, subscriptions, capabilities, ids, id
+            case result, warning, sample, link, results, topics, nodes, subscriptions, capabilities,
+                ids, id, decision
             case protocolVersion = "protocol_version"
             case selectedNode = "selected_node"
         }
@@ -178,6 +225,10 @@ struct IncomingFrame: Decodable {
             case "subscriptions":
                 self = .subscriptions(
                     try values.decode([PortalSubscription].self, forKey: .subscriptions))
+            case "routing": self = .routing(try Routing(from: decoder))
+            case "provider_rules": self = .providerRules(try ProviderRules(from: decoder))
+            case "domain_check":
+                self = .domainCheck(try values.decode(RouteDecision.self, forKey: .decision))
             case "settings":
                 self = .settings(try values.decodeIfPresent(String.self, forKey: .selectedNode))
             case "nodes_imported":
@@ -186,7 +237,9 @@ struct IncomingFrame: Decodable {
                 self = .subscriptionAdded(try values.decode(String.self, forKey: .id))
             case "share_link":
                 self = .shareLink(try values.decode(String.self, forKey: .link))
-            case "ok": self = .ok
+            case "ok":
+                self = .ok(
+                    hasWarning: try values.decodeIfPresent(String.self, forKey: .warning) != nil)
             case "accepted": self = .accepted
             default:
                 throw DaemonProtocolError.unexpectedFrame

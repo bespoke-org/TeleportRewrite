@@ -122,14 +122,9 @@ package struct DaemonClient: Sendable {
 
     @concurrent
     package func shareLink(_ target: PortalTarget) async throws -> String {
-        let (_, link) = try await open { connection, capabilities in
-            guard capabilities.contains(.portalSharing) else {
-                throw DaemonProtocolError.unsupportedOperation
-            }
-            guard case .shareLink(let link) = try await request(.shareLink(target), on: connection),
-                !link.isEmpty
-            else { throw DaemonProtocolError.unexpectedFrame }
-            return link
+        let reply = try await perform(.shareLink(target), requiring: .portalSharing)
+        guard case .shareLink(let link) = reply, !link.isEmpty else {
+            throw DaemonProtocolError.unexpectedFrame
         }
         return link
     }
@@ -137,35 +132,104 @@ package struct DaemonClient: Sendable {
     @discardableResult
     @concurrent
     package func updatePortals(_ change: PortalChange) async throws -> PortalResult {
-        // A provider fetch can take up to 20 seconds in the daemon.
-        let (_, result) = try await open(timeout: .seconds(25)) { connection, capabilities in
-            guard capabilities.contains(change.requiredCapability) else {
+        // A refresh can spend 20 seconds fetching and another 5 replacing active rules.
+        let timeout: Duration =
+            if case .refreshSubscription = change { .seconds(30) } else { .seconds(25) }
+        let reply = try await perform(
+            .portal(change), requiring: change.requiredCapability, timeout: timeout)
+        switch (change, reply) {
+        case (.importNode, .nodesImported(let ids)): return .nodesImported(ids)
+        case (.addSubscription, .subscriptionAdded(let id)): return .subscriptionAdded(id)
+        case (.refreshSubscription, .ok(let hasWarning)):
+            return .subscriptionRefreshed(hasWarning: hasWarning)
+        case (.deleteNode(let id), .ok): return .nodeDeleted(id)
+        case (.deleteSubscription(let id), .ok): return .subscriptionDeleted(id)
+        default: throw DaemonProtocolError.unexpectedFrame
+        }
+    }
+
+    @concurrent
+    package func getRouting() async throws -> Routing {
+        let (_, routing) = try await open { connection, capabilities in
+            guard capabilities.contains(.getRouting) else {
                 throw DaemonProtocolError.unsupportedOperation
             }
-            try Task.checkCancellation()
-            let reply = try await request(.portal(change), on: connection)
-            switch (change, reply) {
-            case (.importNode, .nodesImported(let ids)): return PortalResult.nodesImported(ids)
-            case (.addSubscription, .subscriptionAdded(let id)): return .subscriptionAdded(id)
-            case (.refreshSubscription, .ok): return .subscriptionRefreshed
-            case (.deleteNode(let id), .ok): return .nodeDeleted(id)
-            case (.deleteSubscription(let id), .ok): return .subscriptionDeleted(id)
-            default: throw DaemonProtocolError.unexpectedFrame
-            }
+            guard case .routing(var routing) = try await request(.getRouting, on: connection)
+            else { throw DaemonProtocolError.unexpectedFrame }
+            routing.capabilities = capabilities
+            return routing
         }
-        return result
+        return routing
+    }
+
+    @concurrent
+    package func setRoutingSource(_ source: RoutingSource?) async throws {
+        try await apply(.setRoutingSource(source), requiring: .setRoutingSource)
+    }
+
+    @concurrent
+    package func listProviderRules(source: RoutingSource, offset: UInt32 = 0) async throws
+        -> ProviderRules
+    {
+        let reply = try await perform(
+            .listProviderRules(source: source, offset: offset), requiring: .listProviderRules)
+        guard case .providerRules(let page) = reply else {
+            throw DaemonProtocolError.unexpectedFrame
+        }
+        return page
+    }
+
+    @concurrent
+    package func addLocalRule(_ rule: LocalRule) async throws {
+        try await apply(.addLocalRule(rule), requiring: .addLocalRule)
+    }
+
+    @concurrent
+    package func removeLocalRules(_ rules: [LocalRule]) async throws {
+        try await apply(.removeLocalRules(rules), requiring: .removeLocalRules)
+    }
+
+    @concurrent
+    package func checkDomain(_ domain: String, mode: RunMode) async throws -> RouteDecision {
+        guard mode != .unknown else { throw DaemonProtocolError.unsupportedOperation }
+        let reply = try await perform(.checkDomain(domain, mode: mode), requiring: .checkDomain)
+        guard case .domainCheck(let decision) = reply else {
+            throw DaemonProtocolError.unexpectedFrame
+        }
+        return decision
     }
 
     @concurrent
     package func setKillSwitch(_ enabled: Bool) async throws {
-        _ = try await open { connection, capabilities in
-            guard capabilities.contains(.killSwitch) else {
+        try await apply(.killSwitch(enabled), requiring: .killSwitch)
+    }
+
+    private func apply(_ command: DaemonRequest, requiring capability: PortalCapability)
+        async throws
+    {
+        // Wait past Xray’s 5-second deadline for a saved-but-not-applied reply.
+        let timeout: Duration =
+            switch capability {
+            case .setRoutingSource, .addLocalRule, .removeLocalRules: .seconds(10)
+            default: .seconds(5)
+            }
+        guard case .ok = try await perform(command, requiring: capability, timeout: timeout) else {
+            throw DaemonProtocolError.unexpectedFrame
+        }
+    }
+
+    private func perform(
+        _ command: DaemonRequest, requiring capability: PortalCapability,
+        timeout: Duration = .seconds(5)
+    ) async throws -> IncomingFrame.Reply {
+        let (_, reply) = try await open(timeout: timeout) { connection, capabilities in
+            guard capabilities.contains(capability) else {
                 throw DaemonProtocolError.unsupportedOperation
             }
-            guard case .ok = try await request(.killSwitch(enabled), on: connection) else {
-                throw DaemonProtocolError.unexpectedFrame
-            }
+            try Task.checkCancellation()
+            return try await request(command, on: connection)
         }
+        return reply
     }
 
     @discardableResult

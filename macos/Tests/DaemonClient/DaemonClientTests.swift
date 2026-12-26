@@ -83,6 +83,136 @@ struct DaemonClientTests {
         }
     }
 
+    @Test func providerPreviewAndApprovalKeepTheExactSourceAndRevision() async throws {
+        let daemon = TestDaemon()
+        daemon.routing = #"""
+            {"result":"routing","sources":[
+              {"source":{"id":"a","fetched_at_ms":123,"policy":1},"portal":"Oslo","selected":false},
+              {"source":{"id":"a","fetched_at_ms":123,"policy":2},"portal":"Warsaw","selected":true},
+              {"source":{"id":"b","fetched_at_ms":456,"policy":1},"portal":null,"selected":false}
+            ],"local_rules":[{"kind":"exact","target":"example.test","route":"block"}]}
+            """#
+        daemon.providerRules = #"""
+            {"result":"provider_rules","total":10,"rules":[
+              {"target":"example.test","kind":"exact","route":"direct"},
+              {"target":"other.test","kind":"subdomains","route":"selected_proxy"},
+              {"target":"sample","kind":"contains","route":"block"},
+              {"target":"category-test","kind":"geosite","route":"direct"},
+              {"target":"private","kind":"geoip","route":"block"},
+              {"target":"192.0.2.1","kind":"ip","route":"direct"},
+              {"target":"2001:db8::/32","kind":"cidr","route":"selected_proxy"},
+              {"target":"bittorrent","kind":"protocol","route":"block"}
+            ]}
+            """#
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let client = daemon.client
+        let routing = try await client.getRouting()
+        #expect(routing.sources.map(\.portal) == ["Oslo", "Warsaw", nil])
+        let source = try #require(routing.sources.first(where: \.selected)?.source)
+        #expect(source == RoutingSource(id: "a", fetchedAtMs: 123, policy: 2))
+        let rule = LocalRule(kind: .exact, target: "example.test", route: .block)
+        #expect(routing.localRules == [rule])
+        let page = try await client.listProviderRules(source: source, offset: 2)
+        #expect(page.total == 10)
+        #expect(
+            page.rules == [
+                ProviderRule(target: rule.target, kind: .exact, route: .direct),
+                ProviderRule(target: "other.test", kind: .subdomains, route: .selectedProxy),
+                ProviderRule(target: "sample", kind: .contains, route: .block),
+                ProviderRule(target: "category-test", kind: .geosite, route: .direct),
+                ProviderRule(target: "private", kind: .geoip, route: .block),
+                ProviderRule(target: "192.0.2.1", kind: .ip, route: .direct),
+                ProviderRule(target: "2001:db8::/32", kind: .cidr, route: .selectedProxy),
+                ProviderRule(target: "bittorrent", kind: .protocol, route: .block),
+            ])
+        try await client.setRoutingSource(source)
+        try await client.setRoutingSource(nil)
+        try await client.removeLocalRules([rule])
+        try await client.addLocalRule(rule)
+        #expect(
+            daemon.commands == [
+                "set_routing_source", "set_routing_source", "remove_local_rules", "add_local_rule",
+            ])
+    }
+
+    @Test func localRulesDoNotRequireAProvider() async throws {
+        let daemon = TestDaemon()
+        daemon.routingCapabilities = ["get_routing"]
+        daemon.routing = #"""
+            {"result":"routing","sources":[],"local_rules":[
+              {"kind":"geoip","target":"private","route":"direct"},
+              {"kind":"geosite","target":"example","route":"block"},
+              {"kind":"geosite","target":"category-test","route":"selected_proxy"},
+              {"kind":"ip","target":"192.0.2.1","route":"block"},
+              {"kind":"cidr","target":"2001:db8::/32","route":"direct"}
+            ]}
+            """#
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let routing = try await daemon.client.getRouting()
+        #expect(
+            routing.localRules == [
+                LocalRule(kind: .geoip, target: "private", route: .direct),
+                LocalRule(kind: .geosite, target: "example", route: .block),
+                LocalRule(kind: .geosite, target: "category-test", route: .selectedProxy),
+                LocalRule(kind: .ip, target: "192.0.2.1", route: .block),
+                LocalRule(kind: .cidr, target: "2001:db8::/32", route: .direct),
+            ])
+    }
+
+    @Test func domainChecksDistinguishProtectedOverridesFromUnknownRoutes() async throws {
+        let daemon = TestDaemon()
+        daemon.routing = #"{"result":"routing","sources":[],"local_rules":[]}"#
+        daemon.domainCheck = #"""
+            {"result":"domain_check","decision":{"origin":"local","route":"selected_proxy",
+            "matched":"example.test","overrides":"block","protected":true,
+            "source":{"id":"sub","fetched_at_ms":20,"policy":2}}}
+            """#
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let decision = try await daemon.client.checkDomain("sub.example.test", mode: .tun)
+        #expect(decision.origin == .local)
+        #expect(decision.route == .selectedProxy)
+        #expect(decision.matched == "example.test")
+        #expect(decision.overrides == .block)
+        #expect(decision.source == RoutingSource(id: "sub", fetchedAtMs: 20, policy: 2))
+        #expect(decision.protected)
+        daemon.domainCheck = #"""
+            {"result":"domain_check","decision":{"origin":"unknown","route":null,
+            "matched":null,"overrides":null,"protected":false}}
+            """#
+        let unknown = try await daemon.client.checkDomain("other.test", mode: .proxy)
+        #expect(unknown.origin == .unknown)
+        #expect(unknown.route == nil)
+        #expect(unknown.protected == false)
+        await #expect(throws: DaemonProtocolError.unsupportedOperation) {
+            try await daemon.client.checkDomain("example.test", mode: .unknown)
+        }
+    }
+
+    @Test func routingOperationsRequireTheirOwnCapability() async throws {
+        let daemon = TestDaemon()
+        daemon.routing = #"{"result":"routing","sources":[],"local_rules":[]}"#
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let client = daemon.client
+        let rule = LocalRule(kind: .exact, target: "example.test", route: .direct)
+        let source = RoutingSource(id: "a", fetchedAtMs: 123, policy: 1)
+        let capabilities = daemon.routingCapabilities
+        let actions: [(String, () async throws -> Void)] = [
+            ("get_routing", { _ = try await client.getRouting() }),
+            ("set_routing_source", { try await client.setRoutingSource(nil) }),
+            ("list_provider_rules", { _ = try await client.listProviderRules(source: source) }),
+            ("add_local_rule", { try await client.addLocalRule(rule) }),
+            ("remove_local_rules", { try await client.removeLocalRules([rule]) }),
+            ("check_domain", { _ = try await client.checkDomain("example.test", mode: .tun) }),
+        ]
+        for (missing, action) in actions {
+            daemon.routingCapabilities = capabilities.filter { $0 != missing }
+            await #expect(throws: DaemonProtocolError.unsupportedOperation, "Missing \(missing)") {
+                try await action()
+            }
+        }
+        #expect(daemon.commands.isEmpty)
+    }
+
     @Test func managementSkipsUnsupportedSubscriptions() async throws {
         let daemon = TestDaemon()
         try await daemon.start(snapshot: #""stage":"disconnected""#)

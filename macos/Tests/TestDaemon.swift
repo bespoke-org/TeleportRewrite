@@ -21,7 +21,18 @@ final class TestDaemon {
     var cachedProbes: String?
     var probeEvents: [String]?
     var probeEventInterval: Duration = .zero
+    var subscriptions: String?
+    var routing: String?
+    var providerRules: String?
+    var domainCheck: String?
+    var routingCapabilities = [
+        "get_routing", "set_routing_source", "list_provider_rules", "add_local_rule",
+        "remove_local_rules", "check_domain",
+    ]
+    var errors: [String: String] = [:]
+    var supportsDeletion = false
     var supportsRefresh = false
+    var refreshWarning = false
     var supportsKillSwitch = false
 
     private var capabilities: String {
@@ -29,7 +40,10 @@ final class TestDaemon {
         if supportsKillSwitch { names.append(#""kill_switch""#) }
         if cachedProbes != nil || probeEvents != nil { names.append(#""probe_cache""#) }
         if probeEvents != nil { names.append(#""probe""#) }
+        if subscriptions != nil { names.append(#""subscriptions""#) }
+        if routing != nil { names += routingCapabilities.map { #""\#($0)""# } }
         if supportsRefresh { names.append(#""subscription_fetch""#) }
+        if supportsDeletion { names.append(#""portal_deletion""#) }
         return names.joined(separator: ",")
     }
 
@@ -65,6 +79,11 @@ final class TestDaemon {
             }
             while true {
                 let (id, op) = try await readTestRequest(connection)
+                if let error = await self?.errors[op] {
+                    await self?.record(op)
+                    try await reply(id, outcome: #"{"status":"error","error":\#(error)}"#)
+                    return
+                }
                 let payload: String
                 switch op {
                 case "hello":
@@ -119,9 +138,25 @@ final class TestDaemon {
                                 #"{"status":"error","error":{"code":"io","message":"private"}}"#)
                         return
                     }
-                    payload = #"{"result":"ok"}"#
-                case "patch_settings":
+                    payload =
+                        await self?.refreshWarning == true
+                        ? #"{"result":"ok","warning":"private"}"# : #"{"result":"ok"}"#
+                case "list_subscriptions":
+                    payload =
+                        #"{"result":"subscriptions","subscriptions":\#(await self?.subscriptions ?? "[]")}"#
+                case "get_routing": payload = try #require(await self?.routing)
+                case "list_provider_rules": payload = try #require(await self?.providerRules)
+                case "check_domain": payload = try #require(await self?.domainCheck)
+                case "patch_settings", "set_routing_source", "add_local_rule", "remove_local_rules":
                     await self?.record(op)
+                    if reject && op == "set_routing_source" {
+                        try await reply(
+                            id,
+                            outcome:
+                                #"{"status":"error","error":{"code":"invalid_request","message":"private"}}"#
+                        )
+                        return
+                    }
                     guard await waitForAcknowledgement() else { return }
                     payload = #"{"result":"ok"}"#
                 case "disconnect", "connect", "switch_node":
