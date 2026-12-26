@@ -22,6 +22,14 @@ New builds default to ad-hoc signing. For local Apple Development signing use `C
 
 If an earlier reinstall left the menu on **Checking connection…** because macOS rejected the services at launch, run `just reinstall` again. For a job that failed to spawn with exit 78 and has no process, the installer checks for outstanding tunnel cleanup and asks the newly installed app to renew that registration. If macOS removes the old job but rejects the replacement, the installer retries once. The menu can still open while the helper needs approval. In **System Settings → General → Login Items**, enable **Teleport.app** under Background Activity. If helper setup is still incomplete, open the Teleport menu and try connecting again.
 
+### Disk image
+
+Run `just dmg` on macOS to build the app and create `macos/.build/Teleport-<version>-<arch>.dmg`. Packaging requires `uv` (`brew install uv`). Only this step uses `uvx` to run a pinned version of `dmgbuild`. The [Finder layout](../macos/DMG/settings.py) uses a 600 × 320 pt background and its `@2x` counterpart. The app and Applications folder are real Finder items, not part of the artwork.
+
+[Packaging](../macos/dmg.sh) verifies the image checksum, mounts it read-only without opening Finder, checks the app signature, Applications link and layout files, then ejects it. CI verifies both formats on pull requests and uploads the DMG and ZIP as separate artifacts on pushes to `main`.
+
+Open the image to preview the layout. For a first install, drag Teleport to Applications and eject the image **before** launching the app. Do not run it from the image or replace a registered installation in Finder. For upgrades, see [Existing installations](#existing-installations).
+
 ### Existing installations
 
 The app ID changed from `dev.bespoke.teleport.rewrite.menubar` to `dev.bespoke.teleport.menubar`. The old app can be named `Teleport.app` or `TeleportRewrite.app`. Check its ID with `plutil -extract CFBundleIdentifier raw /Applications/Teleport.app/Contents/Info.plist`, substituting the installed path. For the new ID, disconnect and use `just reinstall`. For the old ID, follow the steps below. Don't rename the registered bundle or replace it in Finder.
