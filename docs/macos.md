@@ -40,9 +40,11 @@ You can check while connected. To install, disconnect first and finish any pendi
 
 Teleport checks the daemon’s version, executable path and current status. It checks the helper through the daemon if the helper was registered. An exclusive lock on the bundle prevents a new session or probe from racing the checks. The old bundle carries a `dev.bespoke.teleport.updating` extended attribute so the services also refuse new work between the menu exiting and Sparkle replacing the bundle. This requires write access to the app. The installer replaces the whole app, including Xray, the CLI and both services.
 
-Before unregistering the agent and then the helper, Teleport saves the old build number and whether the helper was enabled in `~/Library/Application Support/dev.bespoke.teleport.update.json`. Cancellation or relaunch restores the helper if needed, then the agent, and verifies they respond. Teleport leaves the login item, settings and saved portals alone. **Connect on launch** skips the recovery launch without changing your preference.
+Before unregistering the agent and then the helper, Teleport records whether the helper was enabled in `~/Library/Application Support/dev.bespoke.teleport.update.json`. Cancellation or relaunch restores the helper if needed, then the agent. Teleport checks that the services respond and the bundled Xray is executable. Teleport leaves the login item, settings and saved portals alone. **Connect on launch** skips the recovery launch without changing your preference.
 
-If installation fails after the menu quits, wait for the installer to exit, reopen the installed app and choose **Restore Services**. If macOS needs approval, enable Teleport in **System Settings → General → Login Items & Extensions** and reopen the app. **Continue Without Retrying** stops automatic repair and lets you use the available services or uninstall. It discards only the update receipt, never tunnel recovery records.
+If the menu quits and the old app is still marked for replacement, let Sparkle finish. If installation failed, restart your Mac and reopen Teleport. The marker identifies the boot session: an old copy cannot restart services while the installer might still replace it. A normal update or cancellation needs no reboot.
+
+If Teleport can’t read the update record, it offers to start the agent without changing the helper. If macOS needs approval, enable Teleport in **System Settings → General → Login Items & Extensions** and reopen the app. **Continue Without Retrying** stops automatic repair and lets you use the available services or uninstall. It discards only the update receipt, never tunnel recovery records.
 
 #### Building with Sparkle
 

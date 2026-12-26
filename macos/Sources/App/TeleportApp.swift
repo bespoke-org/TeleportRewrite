@@ -21,11 +21,8 @@ enum TeleportMain {
         } catch is CancellationError {
             return
         } catch {
-            if maintenance {
-                print(UpdateError.recovery.localizedDescription)
-            } else {
-                AppUpdates.report(UpdateError.recovery.localizedDescription)
-            }
+            let message = (error as? UpdateError ?? .recovery).localizedDescription
+            if maintenance { print(message) } else { AppUpdates.report(message) }
             exit(EXIT_FAILURE)
         }
 

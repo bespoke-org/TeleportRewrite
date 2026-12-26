@@ -9,10 +9,15 @@ protocol UpdateServices {
 }
 
 nonisolated enum UpdateError: LocalizedError {
-    case busy, disconnect, unavailable, recovery, incomplete, unsupported, notWritable, approval
+    case busy, disconnect, unavailable, unsupported, notWritable, approval
+    case installerActive, damaged, recovery, incomplete
 
     var errorDescription: String? {
         switch self {
+        case .installerActive:
+            "An update may still be installing. Wait for Teleport to reopen. If the update failed, restart your Mac and open Teleport again."
+        case .damaged:
+            "Teleport couldn’t read the update record. Continue to start the agent without changing the network helper, or quit to keep the record."
         case .busy: "Wait for Teleport to finish its current operation and check for updates again."
         case .disconnect:
             "Disconnect Teleport and finish any pending network recovery before updating."
@@ -34,56 +39,61 @@ nonisolated enum UpdateError: LocalizedError {
 /// The exclusive lock pairs with the daemon and helper's shared session locks. A status
 /// check alone would leave time for `tp connect` between the check and unregistering.
 final class UpdateTransaction {
-    private struct Receipt: Codable {
-        let build: String
-        let helper: Bool
-    }
-
     private let marker = "dev.bespoke.teleport.updating"
     private let services: any UpdateServices
     private let bundle: URL
     private let receipt: URL
-    private var lock: FileHandle?
-    private var pending: Receipt?
-    var prepared: Bool { pending != nil && lock != nil }
+    private var pending: (lock: FileHandle, helper: Bool)?
+    var prepared: Bool { pending != nil }
 
-    init(services: any UpdateServices, bundle: URL, receipt: URL) {
+    init(
+        services: any UpdateServices = InstalledServices(), bundle: URL = Bundle.main.bundleURL,
+        receipt: URL = URL.applicationSupportDirectory.appending(
+            path: "dev.bespoke.teleport.update.json")
+    ) {
         self.services = services
         self.bundle = bundle
         self.receipt = receipt
     }
 
-    private func acquire(_ mode: Int32) throws -> Int32 {
+    private func acquire(_ mode: Int32) throws -> FileHandle {
         let fd = open(bundle.path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
         guard fd >= 0 else { throw UpdateError.unavailable }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         guard flock(fd, mode | LOCK_NB) == 0 else { throw UpdateError.busy }
-        lock = handle
-        return fd
+        return handle
     }
 
-    func prepare(build: String) async throws {
-        guard lock == nil, pending == nil else { throw UpdateError.busy }
-        let fd = try acquire(LOCK_EX)
+    // Sparkle watches the old process, not a second launch of the same bundle. Only a
+    // different boot proves the external installer can no longer replace that bundle.
+    private func bootSession() throws -> String {
+        var bytes = [UInt8](repeating: 0, count: 37)
+        var size = bytes.count
+        guard sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0,
+            size == bytes.count,
+            let id = UUID(uuidString: String(decoding: bytes.dropLast(), as: UTF8.self))
+        else { throw UpdateError.unavailable }
+        return id.uuidString
+    }
+
+    func prepare() async throws {
+        let lock = try acquire(LOCK_EX)
+        let (helper, snapshot) = try await services.preflight()
+        guard snapshot.stage == .disconnected,
+            snapshot.killSwitch == nil || snapshot.killSwitch == .enabled
+        else { throw UpdateError.disconnect }
+        guard !FileManager.default.fileExists(atPath: receipt.path) else {
+            throw UpdateError.recovery
+        }
+        let boot = try bootSession()
+        try JSONEncoder().encode(helper).write(to: receipt, options: .atomic)
+        guard fsetxattr(lock.fileDescriptor, marker, boot, boot.utf8.count, 0, XATTR_CREATE) == 0
+        else {
+            try clearReceipt()
+            throw UpdateError.notWritable
+        }
+        pending = (lock, helper)
         do {
-            let (helper, snapshot) = try await services.preflight()
-            guard snapshot.stage == .disconnected,
-                snapshot.killSwitch == nil || snapshot.killSwitch == .enabled
-            else { throw UpdateError.disconnect }
-            let record = Receipt(build: build, helper: helper)
-            // Write before the first unregister. Even force-quit during download must be recoverable.
-            let data = try JSONEncoder().encode(record)
-            guard !FileManager.default.fileExists(atPath: receipt.path) else {
-                throw UpdateError.recovery
-            }
-            try data.write(to: receipt, options: .atomic)
-            // The menu's flock disappears on exit, before Sparkle replaces this directory.
-            // Mark only the old inode. A non-writable installation must be updated manually.
-            guard fsetxattr(fd, marker, nil, 0, 0, XATTR_CREATE) == 0 else {
-                try clearReceipt()
-                throw UpdateError.notWritable
-            }
-            pending = record
             try await services.stop(.userAgent)
             if helper { try await services.stop(.networkHelper) }
         } catch {
@@ -93,62 +103,53 @@ final class UpdateTransaction {
     }
 
     func cancel() async throws {
-        guard let pending else {
-            lock = nil
-            return
-        }
-        try await restore(pending)
+        guard let pending else { return }
+        self.pending = nil
+        try unmark(pending.lock)
+        try await restore(helper: pending.helper)
     }
 
-    func recover(build: String, maintenance: Bool = false, confirmInterrupted: () -> Bool)
-        async throws -> Bool
-    {
+    func recover(maintenance: Bool = false) async throws -> Bool {
         let data: Data
         do { data = try Data(contentsOf: receipt) } catch CocoaError.fileReadNoSuchFile {
             return false
         }
         guard !maintenance else { throw UpdateError.recovery }
-        let saved = try JSONDecoder().decode(Receipt.self, from: data)
-        // Exclude a live installer, not an already restored daemon serving a session.
-        // Retry registration never restarts an enabled service.
-        let fd = try acquire(LOCK_SH)
-        defer { lock = nil }
-        if saved.build == build, fgetxattr(fd, marker, nil, 0, 0, 0) >= 0, !confirmInterrupted() {
-            throw CancellationError()
+        // A successful swap leaves the marker behind on the old directory.
+        let lock = try acquire(LOCK_SH)
+        var bytes = [UInt8](repeating: 0, count: 36)
+        let count = fgetxattr(lock.fileDescriptor, marker, &bytes, bytes.count, 0, 0)
+        if count >= 0 {
+            let saved = String(decoding: bytes, as: UTF8.self)
+            guard count == bytes.count, let id = UUID(uuidString: saved),
+                try id.uuidString != bootSession()
+            else { throw UpdateError.installerActive }
+            try unmark(lock)
+        } else if errno != ENOATTR {
+            throw UpdateError.recovery
         }
-        try await restore(saved)
+        guard let helper = try? JSONDecoder().decode(Bool.self, from: data) else {
+            throw UpdateError.damaged
+        }
+        try await restore(helper: helper)
         return true
     }
 
-    private func restore(_ saved: Receipt) async throws {
-        // Restored processes need the shared lock for startup recovery. After a successful
-        // replacement the new bundle has never been marked.
-        guard let fd = lock?.fileDescriptor else { throw UpdateError.recovery }
-        if fgetxattr(fd, marker, nil, 0, 0, 0) >= 0 {
-            guard fremovexattr(fd, marker, 0) == 0 else {
-                lock = nil
-                throw UpdateError.recovery
-            }
-        } else if errno != ENOATTR {
-            lock = nil
-            throw UpdateError.recovery
-        }
-        lock = nil
-        // Still try the agent if the helper needs fresh approval.
-        var failed = false
-        if saved.helper {
-            do { try await services.restore(.networkHelper) } catch { failed = true }
-        }
-        do { try await services.restore(.userAgent) } catch { failed = true }
-        guard !failed else { throw UpdateError.incomplete }
-        do { try await services.verifyRestored(helper: saved.helper) } catch {
-            throw UpdateError.incomplete
-        }
-        try clearReceipt()
-        pending = nil
+    private func unmark(_ lock: FileHandle) throws {
+        guard fremovexattr(lock.fileDescriptor, marker, 0) == 0 else { throw UpdateError.recovery }
+        try lock.close()
     }
 
-    func clearReceipt() throws {
-        try FileManager.default.removeItem(at: receipt)
+    private func restore(helper: Bool) async throws {
+        // Still try the agent if the helper needs fresh approval.
+        let helperReady = helper ? (try? await services.restore(.networkHelper)) != nil : true
+        do {
+            try await services.restore(.userAgent)
+            guard helperReady else { throw UpdateError.incomplete }
+            try await services.verifyRestored(helper: helper)
+        } catch { throw UpdateError.incomplete }
+        try clearReceipt()
     }
+
+    func clearReceipt() throws { try FileManager.default.removeItem(at: receipt) }
 }

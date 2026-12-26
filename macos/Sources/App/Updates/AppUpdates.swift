@@ -7,7 +7,6 @@ import Observation
 
 @Observable
 final class AppUpdates {
-    static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
     nonisolated static let version =
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         ?? "Development"
@@ -72,36 +71,17 @@ final class AppUpdates {
         #endif
     }
 
-    static func transaction() -> UpdateTransaction {
-        UpdateTransaction(
-            services: InstalledServices(), bundle: Bundle.main.bundleURL,
-            receipt: URL.applicationSupportDirectory.appending(
-                path: "dev.bespoke.teleport.update.json"))
-    }
-
     static func recoverAtLaunch(maintenance: Bool) async throws -> Bool {
         let external = ProcessInfo.processInfo.environment["TP_SOCKET"] != nil
         if external && !maintenance { return false }
-        let update = transaction()
+        let update = UpdateTransaction()
         do {
-            return try await update.recover(build: build, maintenance: maintenance || !installed) {
-                NSApplication.shared.activate()
-                let alert = NSAlert()
-                alert.messageText = "Restore Teleport’s background services?"
-                alert.informativeText =
-                    "The previous update didn’t finish. If the installer is still running, quit and wait for it to finish."
-                alert.addButton(withTitle: "Quit")
-                alert.addButton(withTitle: "Restore Services")
-                return alert.runModal() == .alertSecondButtonReturn
-            }
-        } catch UpdateError.incomplete {
-            // Replacement has ended. Don’t trap someone who declines helper approval
-            // in a launch loop or prevent them from uninstalling the app.
+            return try await update.recover(maintenance: maintenance || !installed)
+        } catch let error as UpdateError where error == .damaged || error == .incomplete {
             NSApplication.shared.activate()
             let alert = NSAlert()
             alert.messageText = "Teleport couldn’t restore all background services"
-            alert.informativeText =
-                "Quit to retry on the next launch, or continue with the available services and stop retrying. You can enable Teleport in System Settings → Login Items & Extensions."
+            alert.informativeText = error.localizedDescription
             alert.addButton(withTitle: "Quit")
             alert.addButton(withTitle: "Continue Without Retrying")
             guard alert.runModal() == .alertSecondButtonReturn else { throw CancellationError() }
@@ -125,7 +105,7 @@ final class AppUpdates {
     final class UpdateDriver: SPUStandardUserDriver, SPUUpdaterDelegate {
         private(set) var approvedRelaunch = false
         weak var model: ConnectionModel?
-        private let transaction = AppUpdates.transaction()
+        private let transaction = UpdateTransaction()
 
         func updater(
             _ updater: SPUUpdater, shouldProceedWithUpdate item: SUAppcastItem,
@@ -174,7 +154,7 @@ final class AppUpdates {
                             throw UpdateError.busy
                         }
                         try await model.pauseForUpdate()
-                        try await transaction.prepare(build: AppUpdates.build)
+                        try await transaction.prepare()
                         reply(.install)
                     } catch {
                         if model.preparingUpdate { model.resumeAfterUpdate() }
