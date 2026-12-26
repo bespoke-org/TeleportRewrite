@@ -194,6 +194,14 @@ final class AppUpdates {
             return .install
         }
 
+        override func showUpdaterError(_ error: Error) async {
+            // Sparkle waits for the modal alert to be dismissed before finishing the cycle.
+            if transaction.prepared, phase == .installer, phase.canRestore(after: error) {
+                await rollback()
+            }
+            await super.showUpdaterError(error)
+        }
+
         func updater(
             _ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck,
             error: Error?
@@ -207,13 +215,15 @@ final class AppUpdates {
                 NSApp.terminate(nil)
                 return
             }
+            Task { await rollback() }
+        }
+
+        private func rollback() async {
             phase = .downloading
-            Task {
-                do { try await transaction.cancel() } catch {
-                    AppUpdates.report(UpdateError.recovery.localizedDescription)
-                }
-                model.resumeAfterUpdate()
+            do { try await transaction.cancel() } catch {
+                AppUpdates.report((error as? UpdateError ?? .recovery).localizedDescription)
             }
+            model.resumeAfterUpdate()
         }
     }
 #endif

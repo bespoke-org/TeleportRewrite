@@ -9,8 +9,12 @@ final class UpdateTransactionTests {
     private final class Jobs: UpdateServices {
         var helper = true
         var fail: String?
+        var checkLock: () throws -> Void = {}
         var log: [String] = []
-        func verifyRestored(helper: Bool) throws { try record("verify helper=\(helper)") }
+        func verifyRestored(helper: Bool) throws {
+            try checkLock()
+            try record("verify helper=\(helper)")
+        }
 
         var fields = #""stage":"disconnected""#
         func preflight() throws -> (helper: Bool, status: ConnectionSnapshot) {
@@ -20,7 +24,10 @@ final class UpdateTransactionTests {
             )
         }
         func stop(_ role: BundledService.Role) throws { try record("stop \(role)") }
-        func restore(_ role: BundledService.Role) throws { try record("restore \(role)") }
+        func restore(_ role: BundledService.Role) throws {
+            try checkLock()
+            try record("restore \(role)")
+        }
         private func record(_ event: String) throws {
             log.append(event)
             if event == fail { throw UpdateError.unavailable }
@@ -37,6 +44,14 @@ final class UpdateTransactionTests {
 
     init() throws {
         try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        jobs.checkLock = { [bundle] in
+            // Services can start, but another login must not replace the app mid-recovery.
+            let fd = open(bundle.path, O_RDONLY | O_CLOEXEC | O_DIRECTORY)
+            try #require(fd >= 0)
+            defer { close(fd) }
+            #expect(flock(fd, LOCK_EX | LOCK_NB) == -1)
+            #expect(flock(fd, LOCK_SH | LOCK_NB) == 0)
+        }
     }
 
     deinit { try? FileManager.default.removeItem(at: root) }

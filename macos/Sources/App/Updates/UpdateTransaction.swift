@@ -108,8 +108,12 @@ final class UpdateTransaction {
     func cancel() async throws {
         guard let pending else { return }
         self.pending = nil
+        // Let services take shared locks without letting a concurrent reinstall swap the app.
+        guard flock(pending.lock.fileDescriptor, LOCK_SH | LOCK_NB) == 0 else {
+            throw UpdateError.recovery
+        }
         try unmark(pending.lock)
-        try await restore(helper: pending.helper)
+        try await restore(helper: pending.helper, under: pending.lock)
     }
 
     func recover(maintenance: Bool = false) async throws -> Bool {
@@ -138,16 +142,16 @@ final class UpdateTransaction {
         guard let data = try? Data(contentsOf: receipt),
             let helper = try? JSONDecoder().decode(Bool.self, from: data)
         else { throw UpdateError.damaged }
-        try await restore(helper: helper)
+        try await restore(helper: helper, under: lock)
         return true
     }
 
     private func unmark(_ lock: FileHandle) throws {
         guard fremovexattr(lock.fileDescriptor, marker, 0) == 0 else { throw UpdateError.recovery }
-        try lock.close()
     }
 
-    private func restore(helper: Bool) async throws {
+    private func restore(helper: Bool, under lock: FileHandle) async throws {
+        defer { try? lock.close() }
         // Still try the agent if the helper needs fresh approval.
         let helperReady = helper ? (try? await services.restore(.networkHelper)) != nil : true
         do {
