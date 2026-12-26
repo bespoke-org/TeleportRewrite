@@ -360,15 +360,33 @@ impl Session {
         }
         let mut stopping = self.stopping.clone();
         let shared = self.shared.clone();
+        let recovering = recovery.is_some();
+        // A recovery switch needs the same locks. Drop the pending lock requests
+        // before handling commands, retrying the read if the command is rejected.
+        let inputs = loop {
+            tokio::select! {
+                biased;
+                _ = stopping.changed() => return Ok(()),
+                Some(online) = network.changed(), if switching || recovering => {
+                    self.network_changed(online, network, recovery);
+                    return self.teardown(None, commands, recovery).await;
+                }
+                inputs = self.connection_inputs() => break inputs,
+                Some(command) = commands.rx.recv() => {
+                    if commands.interrupt(command, &shared, recovery).await {
+                        return self.teardown(None, commands, recovery).await;
+                    }
+                }
+            }
+        };
         // Hold the startup future across rejected commands. A replacement target or
         // a new path cancels this attempt and leaves recovery pending after rollback.
         let mut path_change = None;
         let cause = {
             let mut attempt = network.clone();
-            let recovering = recovery.is_some();
             let startup = async {
                 let expected = attempt.prepare(recovering).await;
-                self.connect(expected.as_ref()).await?;
+                self.connect(inputs?, expected.as_ref()).await?;
                 Ok(attempt)
             };
             tokio::pin!(startup);

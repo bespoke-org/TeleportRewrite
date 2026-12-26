@@ -162,37 +162,57 @@ struct Tunnel {
     session: SessionRef,
 }
 
+pub(super) struct ConnectionInputs {
+    mode: RunMode,
+    settings: tp_contract::model::SettingsView,
+    source: PortalTarget,
+    selected: OutboundSpec,
+    dns_policy: Option<tp_subs::DnsPolicy>,
+}
+
 impl Session {
-    pub(super) async fn connect(&mut self, expected: Option<&Uplink>) -> Result<(), ErrorBody> {
+    pub(super) async fn connection_inputs(&self) -> Result<ConnectionInputs, ErrorBody> {
         let State::Connecting {
             mode, ref node_id, ..
         } = self.state
         else {
             return Err(internal("Startup requires a connecting session"));
         };
+        let catalog = self.shared.catalog.lock().await;
+        let (source, node) = catalog.connection_entry(node_id)?;
+        let settings = self.shared.settings.lock().await;
+        Ok(ConnectionInputs {
+            mode,
+            settings: settings.view(),
+            source: PortalTarget::for_node(node_id, source),
+            selected: crate::Catalog::outbound(node),
+            dns_policy: node.dns.clone(),
+        })
+    }
+
+    pub(super) async fn connect(
+        &mut self,
+        inputs: ConnectionInputs,
+        expected: Option<&Uplink>,
+    ) -> Result<(), ErrorBody> {
+        let ConnectionInputs {
+            mode,
+            settings,
+            source,
+            selected,
+            dns_policy,
+        } = inputs;
         let started = now_ms();
-        let node_id = node_id.clone();
         self.shared
             .log_daemon(LogLevel::Info, format!("Connecting ({mode:?})"))
             .await;
-        let settings = self.shared.settings_view().await;
         let socks_addr = parse_loopback_addr(&settings.socks_listen, "SOCKS listen address")?;
         let api_addr = api_addr_for(socks_addr)?;
         let xray_bin = self.shared.config.resolve_xray_bin()?;
-        let (selected, source, policy) = {
-            let catalog = self.shared.catalog.lock().await;
-            let (source, node) = catalog.connection_entry(&node_id)?;
-            (
-                crate::catalog::Catalog::outbound(node),
-                PortalTarget::for_node(&node_id, source),
-                node.dns.clone(),
-            )
-        };
-
         let config_path = self.shared.config.active_config_path();
         let (listener, required_addrs, tunnel, dns) = match mode {
             RunMode::Proxy => {
-                let (selected, proxy_dns) = if policy.is_some() {
+                let (selected, proxy_dns) = if dns_policy.is_some() {
                     let (selected, routes) = proxy_routes(&selected, KillSwitch::Off, None).await?;
                     (selected, routes.dns)
                 } else {
@@ -200,7 +220,7 @@ impl Session {
                 };
                 let dns = self
                     .shared
-                    .start_profile_dns(policy, None, &[socks_addr.port(), api_addr.port()])
+                    .start_profile_dns(dns_policy, None, &[socks_addr.port(), api_addr.port()])
                     .await?;
                 let json = tp_xrayconf::generate(&tp_xrayconf::ConfigInputs {
                     dns: session_dns(proxy_dns, dns.as_ref()),
@@ -216,7 +236,7 @@ impl Session {
             }
             RunMode::Tun => {
                 let (tunnel, fd, dns) = self
-                    .prepare_tunnel(selected, api_addr, settings.log_level, expected, policy)
+                    .prepare_tunnel(selected, api_addr, settings.log_level, expected, dns_policy)
                     .await?;
                 (api_addr, vec![], Some((tunnel, fd)), dns)
             }

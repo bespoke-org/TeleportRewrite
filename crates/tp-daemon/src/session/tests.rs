@@ -71,6 +71,7 @@ fn ethernet() -> Uplink {
 const DEADLINE: Duration = Duration::from_secs(8);
 
 struct Fixture {
+    shared: std::sync::Weak<crate::Shared>,
     config: DaemonConfig,
     listener: UnixListener,
     network: watch::Sender<Option<Uplink>>,
@@ -132,6 +133,7 @@ sys.exit(1)
         let daemon = Daemon::bootstrap_with_helper(config.clone(), &socket)
             .await
             .unwrap();
+        let shared = std::sync::Arc::downgrade(&daemon.shared);
         let view = daemon.shared.bus.watch_connection();
         let nodes = daemon
             .shared
@@ -155,6 +157,7 @@ sys.exit(1)
         };
         let initial = client.submit(request).await.unwrap();
         Self {
+            shared,
             config,
             listener,
             network,
@@ -984,6 +987,76 @@ async fn brief_outage_during_startup_recovers_once_on_the_same_network() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_cancels_recovery_even_while_the_catalog_is_locked() {
+    Fixture::recovery("locked-cancel", async |f, old, _tunnel| {
+        let shared = f.shared.upgrade().unwrap();
+        let _catalog = shared.catalog.lock().await;
+        update(&f.network, Some(ethernet()));
+        f.release(old).await;
+        while f.recorded() {
+            tokio::task::yield_now().await;
+        }
+        let mut stop = f.client.submit(Request::Disconnect).await.unwrap();
+        timeout(Duration::from_secs(2), stop.next_reply())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.status().await.stage, Stage::Disconnected);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn network_loss_interrupts_a_switch_waiting_for_the_catalog() {
+    Fixture::recovery("locked-offline", async |f, old, _tunnel| {
+        let target = f.nodes[1].clone();
+        let _switch = f.switch(&target).await;
+        let shared = f.shared.upgrade().unwrap();
+        let _catalog = shared.catalog.lock().await;
+        f.release(old).await;
+        f.wait_for(Stage::Connecting).await;
+        update(&f.network, None);
+        let offline = timeout(Duration::from_secs(2), f.wait_for(Stage::WaitingForNetwork))
+            .await
+            .unwrap();
+        assert_eq!(offline.node_id, Some(target));
+        f.client.request(Request::Disconnect).await.unwrap();
+        f.wait_for(Stage::Disconnected).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_switch_does_not_wait_behind_its_own_startup() {
+    Fixture::recovery("locked-switch", async |f, old, _tunnel| {
+        let shared = f.shared.upgrade().unwrap();
+        let catalog = shared.catalog.lock().await;
+        update(&f.network, Some(ethernet()));
+        f.release(old).await;
+        while f.recorded() {
+            tokio::task::yield_now().await;
+        }
+        let target = f.nodes[1].clone();
+        {
+            let switching = f.switch(&target);
+            tokio::pin!(switching);
+            // The switch needs the same FIFO mutex as the suspended startup.
+            assert!(timeout(Duration::from_millis(100), &mut switching)
+                .await
+                .is_err());
+            drop(catalog);
+            let mut reply = timeout(Duration::from_secs(2), switching).await.unwrap();
+            reply.next_reply().await.unwrap();
+        }
+        let next = session("replacement");
+        let _child = f.connect(&next).await;
+        assert_eq!(f.status().await.node_id, Some(target));
+        f.disconnect(&next).await;
+    })
+    .await;
 }
 
 #[tokio::test]
