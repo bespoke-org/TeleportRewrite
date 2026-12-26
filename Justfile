@@ -17,6 +17,11 @@ version:
 build:
     ./macos/build.sh
 
+# Build and verify a Finder disk image (requires uv).
+[group('Development')]
+dmg: build
+    ./macos/dmg.sh
+
 # Build and launch the development bundle.
 [group('Development')]
 run: build

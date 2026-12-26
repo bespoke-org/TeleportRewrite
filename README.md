@@ -10,9 +10,9 @@
 
 ## Development builds
 
-Sign in to GitHub and open the [latest successful builds from main](https://github.com/bespoke-org/TeleportRewrite/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush+is%3Asuccess). Choose the newest run and download the Teleport ZIP under **Artifacts**. The filename includes the version, Mac architecture and commit.
+Sign in to GitHub and open the [latest successful builds from main](https://github.com/bespoke-org/TeleportRewrite/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush+is%3Asuccess). Choose the newest run and download either the DMG or the ZIP under **Artifacts**. Both contain the same app. The filenames include the version, Mac architecture and commit.
 
-For a first install on macOS 26+, unzip the app and move it to Applications before opening it. These builds use ad-hoc signing and aren't notarized, so macOS may block them.
+For a first install on macOS 26+, open the DMG, drag Teleport to Applications and eject the disk image. If you chose the ZIP, unzip it and move Teleport to Applications. Open Teleport from Applications. These builds use ad-hoc signing and aren't notarized, so macOS may block them.
 
 If Teleport is already installed, disconnect first and follow the [reinstall instructions](docs/macos.md#existing-installations). Replacing the app in Finder skips tunnel cleanup checks and service restarts.
 
