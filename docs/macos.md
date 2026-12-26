@@ -32,6 +32,18 @@ For a first install, drag Teleport to Applications. If you double-click the app 
 
 The app checks for a read-only volume before migrating preferences, managing services or starting the menu. It also refuses maintenance commands from the image. Writable development builds such as `just run` still work. The move never replaces `Teleport.app` or `TeleportRewrite.app`. For upgrades, see [Existing installations](#existing-installations).
 
+### Release drafts
+
+A release PR increments the minor version and resets the patch to zero. Once it merges, fetch `origin/main`, check the merge commit and push its matching tag, for example `v0.8.0`. Tag the merge commit on `main`, not the PR branch. The tag and CI run are public. The DMG is available as an Actions artifact even while the GitHub Release is a draft.
+
+[CI](../.github/workflows/ci.yml) checks the tag and version, reruns the macOS and Linux checks on that commit and builds the release-channel app for Apple silicon. It attaches `Teleport-v0.8.0-arm64.dmg` and `SHA256SUMS` to the draft, downloads both and verifies them. To check a download locally, run `shasum -a 256 -c SHA256SUMS` beside the DMG.
+
+GitHub generates the initial notes from merged PR titles and links since the previous release. Review them in [Releases](https://github.com/bespoke-org/TeleportRewrite/releases). Summarize user-visible changes and any upgrade instructions first. For the first release, replace the project history with a short introduction. No separate changelog is required.
+
+If a step fails, check for a partial draft. CI won't overwrite an existing release or draft. Save any edits, remove only the incomplete draft and rerun the failed job without moving the tag.
+
+**Keep the release in draft.** The app uses ad-hoc signing, has no notarization and supports only manual updates. Developer ID signing, notarization and a clean-Mac install and upgrade test are still pending in [#52](https://github.com/bespoke-org/TeleportRewrite/issues/52).
+
 ### In-app updates
 
 Open **Settings → General → Software Update** to see the installed version. Builds with Sparkle offer **Check for Updates…** here and in the menu bar. Automatic checks are off by default. Turning them on lets Sparkle look for releases while Teleport is running. It still asks before downloading and installing. Ad-hoc builds, copies outside `/Applications/Teleport.app` and sessions with `TP_SOCKET` show **Manual updates only**.
