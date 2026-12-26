@@ -26,14 +26,6 @@ pub(crate) struct Policy {
     mode: RunMode,
 }
 
-impl crate::Shared {
-    pub(super) async fn routing_policy(&self, mode: RunMode, active: Option<KillSwitch>) -> Policy {
-        let catalog = self.catalog.lock().await;
-        let settings = self.settings.lock().await;
-        Policy::from_saved(&catalog, &settings, mode, active)
-    }
-}
-
 impl Policy {
     pub(crate) fn from_saved(
         catalog: &crate::Catalog,

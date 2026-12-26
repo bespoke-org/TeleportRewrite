@@ -89,8 +89,13 @@ impl Session {
     ) -> Operation<Result<RouteDecision, ErrorBody>> {
         let shared = self.shared.clone();
         Box::pin(async move {
-            // Include lock acquisition in the same interruptible deadline as matching.
-            let policy = shared.routing_policy(mode, active).await;
+            // The owner stops polling this query while accepting a switch.
+            // A queued lock here could strand the switch behind its own query.
+            let policy = {
+                let catalog = shared.catalog.try_lock().map_err(|_| busy())?;
+                let settings = shared.settings.try_lock().map_err(|_| busy())?;
+                routing::Policy::from_saved(&catalog, &settings, mode, active)
+            };
             let geo = shared.geo.clone();
             tokio::task::spawn_blocking(move || policy.predict(&domain, &geo))
                 .await

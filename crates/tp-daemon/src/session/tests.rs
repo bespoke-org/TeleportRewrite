@@ -1039,11 +1039,8 @@ async fn routing_contention_cannot_delay_disconnect_or_partially_save_an_edit() 
             domain: "name.test".into(),
             mode: RunMode::Proxy,
         };
-        let error = timeout(Duration::from_secs(2), reader.request(check))
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::DatapathUnavailable);
+        let error = reader.request(check.clone()).await.unwrap_err();
+        assert_eq!(error.detail.unwrap()["reason"], "routing_busy");
         let add = Request::AddLocalRule {
             rule: tp_contract::model::LocalRule {
                 kind: tp_contract::model::LocalKind::Exact,
@@ -1059,11 +1056,53 @@ async fn routing_contention_cannot_delay_disconnect_or_partially_save_an_edit() 
             .is_empty());
         drop(catalog);
         let _settings = shared.settings.lock().await;
+        let error = reader.request(check).await.unwrap_err();
+        assert_eq!(error.detail.unwrap()["reason"], "routing_busy");
         let error = reader.request(Request::GetRouting).await.unwrap_err();
         assert_eq!(error.detail.unwrap()["reason"], "routing_busy");
         timeout(Duration::from_secs(2), f.disconnect(old))
             .await
             .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pending_prediction_cannot_deadlock_a_switch_after_an_import() {
+    Fixture::recovery("locked-check", async |f, old, _tunnel| {
+        let shared = f.shared.upgrade().unwrap();
+        let catalog = shared.catalog.lock().await;
+        let reader = Client::connect(&f.config.socket_path, "routing")
+            .await
+            .unwrap();
+        let check = reader.request(Request::CheckDomain {
+            domain: "name.test".into(),
+            mode: RunMode::Proxy,
+        });
+        // Let the prediction run first. A switch on a second connection
+        // needs the same catalog before the session owner can accept it.
+        let switch = async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            f.switch(&f.nodes[1]).await
+        };
+        let finish_import = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(catalog);
+        };
+        let (result, mut switched, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(check, switch, finish_import)
+        })
+        .await
+        .expect("switch stalled after the import released the catalog");
+        assert_eq!(
+            result.unwrap_err().detail.unwrap()["reason"],
+            "routing_busy"
+        );
+        f.release(old).await;
+        let new = session("replacement");
+        let _new = f.connect(&new).await;
+        switched.next_reply().await.unwrap();
+        f.disconnect(&new).await;
     })
     .await;
 }
