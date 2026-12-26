@@ -28,7 +28,7 @@ mod trust;
 /// Use a platform-specific module so each platform has a single main.
 #[cfg(target_os = "macos")]
 mod app {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::ExitCode;
     use std::sync::Arc;
 
@@ -44,13 +44,18 @@ mod app {
         #[arg(long, default_value = "/var/run/teleport-helper.sock")]
         socket: PathBuf,
 
-        /// Root state directory for helper snapshots. Must fall under an allowed prefix.
-        #[arg(long, default_value = "/Library/Application Support/Teleport")]
-        state_dir: PathBuf,
-
         /// Log level.
         #[arg(long, default_value = "info", value_parser = ["error", "warn", "info", "debug"])]
         log_level: String,
+    }
+
+    #[test]
+    fn changing_the_socket_does_not_allow_a_private_network_owner() {
+        let args = ["tp-helperd", "--socket", "/tmp/helper-test.sock"];
+        assert!(Cli::try_parse_from(args).is_ok());
+        assert!(
+            Cli::try_parse_from(args.into_iter().chain(["--state-dir", "/tmp/other"])).is_err()
+        );
     }
 
     #[tokio::main]
@@ -68,19 +73,15 @@ mod app {
             return ExitCode::FAILURE;
         }
 
-        // Restore stale state before serving. Validate the directory first because the privileged
-        // helper uses its snapshot to change network settings.
-        if let Err(error) = tp_macosnet::validate_state_dir(&cli.state_dir) {
-            eprintln!("Invalid --state-dir {}: {error}", cli.state_dir.display());
-            return ExitCode::FAILURE;
-        }
+        // The tunnel and kill switch are system-wide, even with a custom socket.
+        let state_dir = Path::new(tp_macosnet::DEFAULT_STATE_DIR);
 
         // An older installation might still own the recovery records. Don't
         // touch PF, DNS or routes until we know the helper socket is ours.
         let policy = Arc::new(crate::trust::TrustPolicy::from_build_env());
         tracing::info!(policy = %policy.describe(), "Peer authorization policy");
 
-        let server = match crate::server::Server::bind(&cli.socket, &cli.state_dir, policy).await {
+        let server = match crate::server::Server::bind(&cli.socket, state_dir, policy).await {
             Ok(server) => server,
             Err(error) => {
                 eprintln!("tp-helperd could not bind the socket: {error}");
@@ -91,7 +92,7 @@ mod app {
         if let Err(error) = tp_macosnet::guard::block_if_owned() {
             tracing::error!(%error, "Could not restore kill switch");
         }
-        match tp_macosnet::restore_stale(&cli.state_dir) {
+        match tp_macosnet::restore_stale(state_dir) {
             Ok(Some(interface)) => {
                 tracing::warn!(interface = %interface, "Restored TUN state left by the previous crash");
             }

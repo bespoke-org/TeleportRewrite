@@ -9,6 +9,8 @@ pub mod model;
 #[cfg(any(target_os = "macos", test))]
 mod validate;
 #[cfg(target_os = "macos")]
+pub use imp::DEFAULT_STATE_DIR;
+#[cfg(target_os = "macos")]
 pub use validate::validate_state_dir;
 
 #[cfg_attr(not(target_os = "macos"), path = "stub.rs")]
