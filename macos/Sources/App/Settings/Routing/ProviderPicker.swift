@@ -10,7 +10,7 @@ struct ProviderOption: Equatable {
     static func options(for routing: Routing, list: DestinationList?, names: [String: String])
         -> [Self]
     {
-        var used: Set<String> = ["off", "not available"]
+        var used: Set<String> = ["off"]
         var suffix: [String: Int] = [:]
         return routing.sources.map { provider in
             let source = provider.source
@@ -40,8 +40,13 @@ struct ProviderPicker: View {
     let capabilities: Set<PortalCapability>
     private var current: ProviderOption? { options.first(where: \.selected) }
 
-    var canChooseProvider: Bool {
-        capabilities.contains(.setRoutingSource) && options.contains(where: \.available)
+    var canChangeSource: Bool {
+        // A selected source can still be turned off after its subscription changes.
+        capabilities.contains(.setRoutingSource) && options.contains { $0.selected || $0.available }
+    }
+
+    var menuOptions: [ProviderOption] {
+        current != nil || canChangeSource ? options : []
     }
 
     private var pickerHelp: String {
@@ -49,7 +54,7 @@ struct ProviderPicker: View {
         if let current {
             return "Use TCP rules from \(current.name) for all portals. \(Route.scope)"
         }
-        if !canChooseProvider { return "No provider rules are available." }
+        if !canChangeSource { return "No provider rules are available." }
         return "Provider rules are off. Local rules still apply. \(Route.scope)"
     }
 
@@ -57,11 +62,9 @@ struct ProviderPicker: View {
         HStack(spacing: 8) {
             Text("Provider Rules").fixedSize()
             Spacer()
-            if current != nil || canChooseProvider {
-                picker.disabled(!capabilities.contains(.setRoutingSource))
-            } else {
-                Text("Not Available").foregroundStyle(.secondary)
-            }
+            picker
+                .disabled(!canChangeSource)
+                .opacity(canChangeSource ? 1 : 0.45)
         }
         .routingRowStyle()
         .help(pickerHelp)
@@ -79,7 +82,7 @@ struct ProviderPicker: View {
         .accessibilityHidden(true)
         .glassEffect(.regular, in: .capsule)
         .overlay {
-            ProviderPopUp(options: options) { source in
+            ProviderPopUp(options: menuOptions) { source in
                 Task { await routing.update(.source(source)) }
             }
         }

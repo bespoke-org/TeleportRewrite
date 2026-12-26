@@ -118,7 +118,7 @@ Click **Target**, **Route** or **Source** to sort the table. Click the same head
 
 **Target** shows internationalized domain names in Unicode. Hover over the name to see its Punycode spelling. This only changes how the domain is displayed. `*.example.com` means both `example.com` and its subdomains. The prefixes `geosite:` and `geoip:` identify database groups. Provider rules can also use `keyword:` for a name containing a string or `protocol:` for a protocol match.
 
-Click **+**, choose a **Match** type, enter the **Target**, then select **Selected Proxy**, **Direct** or **Block**. Click **Add** to save. Drag across rows or Shift-click to select a range. Command-click to add or remove individual rows from the selection. Click **−** to remove all selected local rules at once. Provider rules stay in place. To change a rule, remove it and add the replacement. Existing domain rules keep their scope and route after an upgrade.
+Click **Add Rule** in the empty table or **+** below it. Choose a **Match** type, enter the **Target**, then select **Selected Proxy**, **Direct** or **Block**. Click **Add** to save. Drag across rows or Shift-click to select a range. Command-click to add or remove individual rows from the selection. Click **−** to remove all selected local rules at once. Provider rules stay in place. To change a rule, remove it and add the replacement. Existing domain rules keep their scope and route after an upgrade.
 
 - **Exact Domain** matches just the name. **With Subdomains** also matches its descendants.
 - **IP Address** matches one IPv4 or IPv6 address. **CIDR** matches a network. Enter its first address and prefix, for example `192.0.2.0/24` or `2001:db8::/32`.
