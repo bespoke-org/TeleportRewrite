@@ -106,9 +106,21 @@ final class AppUpdates {
                     error.domain == SUSparkleErrorDomain, let raw = Int32(exactly: error.code),
                     let code = SUError(rawValue: raw)
                 else { return false }
-                return [
-                    .installationCanceledError, .installationAuthorizeLaterError, .unarchivingError,
-                ].contains(code)
+                switch code {
+                case .installationCanceledError, .installationAuthorizeLaterError,
+                    .unarchivingError:
+                    return true
+                case .installationError:
+                    // Sparkle 2.11.1 wraps a rejected DMG as installation → installation → validation.
+                    guard let archive = error.userInfo[NSUnderlyingErrorKey] as? NSError,
+                        archive.domain == SUSparkleErrorDomain,
+                        archive.code == SUError.installationError.rawValue,
+                        let cause = archive.userInfo[NSUnderlyingErrorKey] as? NSError
+                    else { return false }
+                    return cause.domain == SUSparkleErrorDomain
+                        && cause.code == SUError.validationError.rawValue
+                default: return false
+                }
             }
         }
         private(set) var phase = Phase.downloading

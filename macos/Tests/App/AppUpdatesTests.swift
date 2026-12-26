@@ -41,6 +41,24 @@ struct AppUpdatesTests {
             #expect(!Phase.relaunch.canRestore(after: nil))
         }
 
+        @Test func onlyConfirmedArchiveRejectionAllowsRollbackAfterInstallerHandoff() {
+            func wrap(_ cause: NSError) -> NSError {
+                NSError(
+                    domain: SUSparkleErrorDomain, code: Int(SUError.installationError.rawValue),
+                    userInfo: [NSUnderlyingErrorKey: cause])
+            }
+            let rejected = NSError(
+                domain: SUSparkleErrorDomain, code: Int(SUError.validationError.rawValue))
+            let foreign = NSError(domain: NSCocoaErrorDomain, code: rejected.code)
+            let phase = UpdateDriver.Phase.installer
+            #expect(phase.canRestore(after: wrap(wrap(rejected))))
+            #expect(!phase.canRestore(after: wrap(wrap(foreign))))
+            #expect(
+                !phase.canRestore(
+                    after: wrap(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))))
+            #expect(!UpdateDriver.Phase.relaunch.canRestore(after: wrap(wrap(rejected))))
+        }
+
         @Test func onlySignedFullDiskImagesAreEligible() {
             func accepts(
                 _ file: String = "https://example.invalid/Teleport.dmg", application: Bool = true,
