@@ -24,7 +24,11 @@ The app ID changed from `dev.bespoke.teleport.rewrite.menubar` to `dev.bespoke.t
 
 ### Upgrading to IPC v17
 
-Disconnect in the old app. Turn off **Connect on launch** first if you don't want the new app to connect as soon as it opens. Check that no unrelated app occupies `/Applications/Teleport.app`. From the current checkout, use a CLI matching the installed daemon for the uninstall checks. For IPC v11:
+Disconnect in the old app. Turn off **Connect on launch** first if you don't want the new app to connect as soon as it opens.
+
+If you registered the old services from **`just run`** rather than an installed copy, quit the disconnected menu and run `macos/.build/Teleport.app/Contents/MacOS/TeleportMenuBar --unregister-services` from that checkout before rebuilding. The build preserves an old development bundle while the previous jobs are loaded. Don't use another copy to unregister them. If you only need a build for testing, use a fresh worktree and [standalone mode](ipc.md#standalone-mode).
+
+For an **installed copy**, check that no unrelated app occupies `/Applications/Teleport.app`. From the current checkout, use a CLI matching the installed daemon for the uninstall checks. For IPC v11:
 
 ```sh
 previous=$(mktemp -d)
@@ -34,7 +38,7 @@ TP_CLI_MANIFEST="$previous/Cargo.toml" just uninstall && just install
 
 For another version, replace `655cce2` with the installed commit. For IPC v12 use `eb1fa5f`, for v10 use `0165625`, for v9 use `72e0a1c`, for v8 use `a8f3e00`, for v7 use `7f31d24`, for v6 use `39f82e2`, for v2 use `c32d8e9`, and for v1 use `4d77ead`. The override only changes the CLI used for status checks. If the app already has the **new** ID but an older protocol, use the same override with `just reinstall` instead. Discard the temporary directory after the upgrade.
 
-The old app unregisters its services and login item. The new app keeps the daemon's existing data. On its first normal launch it copies missing preferences for favorites, custom names, app icon, menu animation, last Settings page and **Connect on launch**. Existing values in the new app take precedence. The old preferences are left intact. Re-enable **Launch at login** in **Settings → General** and [reinstall the CLI link](#command-line-tool) if you used them.
+The old app unregisters its services and login item. The new app keeps the daemon's existing data. On its first normal launch after the old services are removed, it copies missing preferences for favorites, custom names, app icon, menu animation, last Settings page and **Connect on launch**. Existing values in the new app take precedence. The old preferences are left intact. Re-enable **Launch at login** in **Settings → General** and [reinstall the CLI link](#command-line-tool) if you used them.
 
 ### Installing again after uninstall
 

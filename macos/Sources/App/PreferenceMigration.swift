@@ -8,15 +8,18 @@ struct PreferenceMigration {
         in defaults: UserDefaults,
         bundleID: String? = Bundle.main.bundleIdentifier,
         bundleURL: URL = Bundle.main.bundleURL,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) {
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        servicesRemoved: () async -> Bool
+    ) async {
         guard bundleID == newDomain, bundleURL.pathExtension == "app",
             environment["TP_SOCKET"] == nil, environment["XCTestConfigurationFilePath"] == nil
         else { return }
 
         let marker = "didMigrateRewritePreferences"
         let saved = defaults.persistentDomain(forName: newDomain) ?? [:]
-        guard saved[marker] == nil else { return }
+        // The user can still change Connect on Launch in the old app
+        // while a new development build is blocked from registering.
+        guard saved[marker] == nil, await servicesRemoved() else { return }
         let old = defaults.persistentDomain(forName: oldDomain) ?? [:]
 
         func copy(_ key: String, _ value: Any?) {

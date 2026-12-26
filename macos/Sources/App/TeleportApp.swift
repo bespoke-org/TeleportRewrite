@@ -32,10 +32,10 @@ enum TeleportMain {
         case "--repair-helper": role = .networkHelper
         default:
             // ConnectionModel and AppIconSettings read preferences during initialization.
-            PreferenceMigration(
+            await PreferenceMigration(
                 oldDomain: "dev.bespoke.teleport.rewrite.menubar",
                 newDomain: "dev.bespoke.teleport.menubar"
-            ).run(in: .standard)
+            ).run(in: .standard, servicesRemoved: previousServicesRemoved)
             return TeleportApp.main()
         }
 
@@ -47,6 +47,11 @@ enum TeleportMain {
             print("Could not renew the Teleport service registration for \(role).")
             exit(EXIT_FAILURE)
         }
+    }
+
+    @concurrent
+    private static func previousServicesRemoved() async -> Bool {
+        (try? BundledService.requirePreviousServicesRemoved()) != nil
     }
 }
 

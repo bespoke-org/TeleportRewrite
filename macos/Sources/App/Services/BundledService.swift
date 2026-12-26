@@ -93,29 +93,32 @@ actor BundledService: UserAgent {
         registration.check(
             retry: retry, status: { service.status },
             register: {
-                try Self.requirePreviousServicesRemoved { job in
-                    let process = Process()
-                    process.executableURL = URL(filePath: "/bin/launchctl")
-                    process.arguments = ["print", job]
-                    process.standardOutput = FileHandle.nullDevice
-                    process.standardError = FileHandle.nullDevice
-                    try process.run()
-                    process.waitUntilExit()
-                    return process.terminationStatus
-                }
+                try Self.requirePreviousServicesRemoved()
                 try service.register()
             })
     }
 
     // SMAppService only reports this bundle's registrations. A development
     // build can also be opened directly, without the installer’s checks.
-    static func requirePreviousServicesRemoved(status: (String) throws -> Int32) throws {
+    static func requirePreviousServicesRemoved(status: (String) throws -> Int32 = jobStatus) throws
+    {
         for job in [
             "gui/\(getuid())/dev.bespoke.teleport.daemon", "system/dev.bespoke.teleport.helper",
         ] {
             // launchctl: 113 = service not found. Don't assume other failures mean absent.
             guard try status(job) == 113 else { throw PreviousServices() }
         }
+    }
+
+    private static func jobStatus(_ job: String) throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(filePath: "/bin/launchctl")
+        process.arguments = ["print", job]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus
     }
 
     private struct PreviousServices: LocalizedError {

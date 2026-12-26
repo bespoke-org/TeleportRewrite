@@ -8,6 +8,20 @@ bundle="$PWD/.build/Teleport.app"
 contents="$bundle/Contents"
 identity=${CODE_SIGN_IDENTITY:--}
 
+# A previous just run may have registered services from this exact path.
+# Keep the signed owner intact so it can still unregister its jobs.
+if [ -f "$contents/Info.plist" ] &&
+    [ "$(plutil -extract CFBundleIdentifier raw "$contents/Info.plist")" = dev.bespoke.teleport.rewrite.menubar ]; then
+    for job in "gui/$(id -u)/dev.bespoke.teleport.daemon" system/dev.bespoke.teleport.helper; do
+        status=0
+        launchctl print "$job" >/dev/null 2>&1 || status=$?
+        if [ "$status" -ne 113 ]; then
+            echo "Keeping the previous development bundle until its services are removed. See docs/macos.md." >&2
+            exit 1
+        fi
+    done
+fi
+
 # Replace the executable's inode so a running process can finish normally.
 sign_staged() {
     codesign --force --options runtime --sign "$identity" --identifier "$2" "$1.new"
