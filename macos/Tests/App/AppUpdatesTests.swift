@@ -3,6 +3,10 @@ import Testing
 
 @testable import TeleportMenuBar
 
+#if TP_ENABLE_SPARKLE
+    import Sparkle
+#endif
+
 @MainActor
 struct AppUpdatesTests {
     @Test func standaloneBuildDoesNotStartTheUpdater() {
@@ -21,6 +25,20 @@ struct AppUpdatesTests {
             ] {
                 #expect(UpdateDriver.instancesRespond(to: NSSelectorFromString(name)))
             }
+        }
+
+        @Test func aFinishedUpdateCycleDoesNotGuaranteeInstallerExit() {
+            typealias Phase = UpdateDriver.Phase
+            func failure(_ code: SUError) -> NSError {
+                NSError(domain: SUSparkleErrorDomain, code: Int(code.rawValue))
+            }
+            #expect(Phase.downloading.canRestore(after: nil))
+            #expect(Phase.downloading.canRestore(after: failure(.downloadError)))
+            #expect(Phase.installer.canRestore(after: failure(.installationCanceledError)))
+            #expect(Phase.installer.canRestore(after: failure(.unarchivingError)))
+            #expect(!Phase.installer.canRestore(after: nil))
+            #expect(!Phase.installer.canRestore(after: failure(.installationError)))
+            #expect(!Phase.relaunch.canRestore(after: nil))
         }
 
         @Test func onlySignedFullDiskImagesAreEligible() {

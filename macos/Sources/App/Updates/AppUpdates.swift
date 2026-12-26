@@ -49,7 +49,7 @@ final class AppUpdates {
         }
 
         func shouldTerminate() -> NSApplication.TerminateReply {
-            guard let driver, driver.model.preparingUpdate, !driver.approvedRelaunch else {
+            guard let driver, driver.model.preparingUpdate, driver.phase != .relaunch else {
                 return .terminateNow
             }
             check()
@@ -81,11 +81,12 @@ final class AppUpdates {
         }
     }
 
-    static func report(_ message: String) {
+    static func report(_ message: String, button: String = "OK") {
         NSApplication.shared.activate()
         let alert = NSAlert()
         alert.messageText = "Teleport couldn’t complete the update"
         alert.informativeText = message
+        alert.addButton(withTitle: button)
         alert.runModal()
     }
 }
@@ -94,7 +95,23 @@ final class AppUpdates {
     // Sparkle can commit an extracted update on *any* quit. Stop the services before
     // authorizing the download, not in willInstallUpdate or a relaunch callback.
     final class UpdateDriver: SPUStandardUserDriver, SPUUpdaterDelegate {
-        private(set) var approvedRelaunch = false
+        enum Phase {
+            case downloading, installer, relaunch
+
+            func canRestore(after error: Error?) -> Bool {
+                if self == .downloading { return true }
+                // A timeout can end the update cycle while the external installer is still
+                // preparing a swap on quit. Only explicit pre-install failures are safe.
+                guard self == .installer, let error = error as NSError?,
+                    error.domain == SUSparkleErrorDomain, let raw = Int32(exactly: error.code),
+                    let code = SUError(rawValue: raw)
+                else { return false }
+                return [
+                    .installationCanceledError, .installationAuthorizeLaterError, .unarchivingError,
+                ].contains(code)
+            }
+        }
+        private(set) var phase = Phase.downloading
         let model: ConnectionModel
         private let transaction = UpdateTransaction()
 
@@ -152,11 +169,16 @@ final class AppUpdates {
             }
         }
 
+        override func showDownloadDidStartExtractingUpdate() {
+            phase = .installer
+            super.showDownloadDidStartExtractingUpdate()
+        }
+
         override func showReadyToInstallAndRelaunch() async -> SPUUserUpdateChoice {
             guard transaction.prepared else { return .skip }
             let choice = await super.showReadyToInstallAndRelaunch()
             guard choice == .install, transaction.prepared else { return .skip }
-            approvedRelaunch = true
+            phase = .relaunch
             return .install
         }
 
@@ -164,9 +186,16 @@ final class AppUpdates {
             _ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck,
             error: Error?
         ) {
-            // Success terminates this process. A cancelled download or failed check does not.
             guard transaction.prepared else { return }
-            approvedRelaunch = false
+            guard phase.canRestore(after: error) else {
+                AppUpdates.report(
+                    "The installer may still replace Teleport when you quit. Services will stay paused. If Teleport doesn’t reopen, restart your Mac and open Teleport again.",
+                    button: "Quit Teleport")
+                phase = .relaunch
+                NSApp.terminate(nil)
+                return
+            }
+            phase = .downloading
             Task {
                 do { try await transaction.cancel() } catch {
                     AppUpdates.report(UpdateError.recovery.localizedDescription)

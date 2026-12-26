@@ -42,7 +42,7 @@ Teleport checks the daemon’s version, executable path and current status. It c
 
 Before unregistering the agent and then the helper, Teleport records whether the helper was enabled in `~/Library/Application Support/dev.bespoke.teleport.update.json`. Cancellation or relaunch restores the helper if needed, then the agent. Teleport checks that the services respond and the bundled Xray is executable. Teleport leaves the login item, settings and saved portals alone. **Connect on launch** skips the recovery launch without changing your preference.
 
-If the menu quits and the old app is still marked for replacement, let Sparkle finish. If installation failed, restart your Mac and reopen Teleport. The marker identifies the boot session: an old copy cannot restart services while the installer might still replace it. A normal update or cancellation needs no reboot.
+If Sparkle loses contact with the installer, Teleport keeps services paused and warns that quitting may finish the installation. If the menu quits and the old app is still marked for replacement, let Sparkle finish. If installation failed, restart your Mac and reopen Teleport. The marker identifies the boot session: an old copy cannot restart services while the installer might still replace it. A normal update or cancellation needs no reboot.
 
 If Teleport can’t read the update record, it offers to start the agent without changing the helper. If macOS needs approval, enable Teleport in **System Settings → General → Login Items & Extensions** and reopen the app. **Continue Without Retrying** stops automatic repair and lets you use the available services or uninstall. It discards only the update receipt, never tunnel recovery records.
 
