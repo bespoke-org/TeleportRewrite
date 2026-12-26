@@ -10,7 +10,7 @@ protocol UpdateServices {
 
 nonisolated enum UpdateError: LocalizedError {
     case busy, disconnect, unavailable, unsupported, notWritable, approval
-    case installerActive, damaged, recovery, incomplete
+    case installerActive, damaged, recordAccess, recovery, incomplete
 
     var errorDescription: String? {
         switch self {
@@ -18,6 +18,8 @@ nonisolated enum UpdateError: LocalizedError {
             "An update may still be installing. Wait for Teleport to reopen. If the update failed, restart your Mac and open Teleport again."
         case .damaged:
             "Teleport couldn’t read the update record. Continue to start the agent without changing the network helper, or quit to keep the record."
+        case .recordAccess:
+            "Check permissions for ~/Library/Application Support/dev.bespoke.teleport.update.json and its folder, then reopen Teleport."
         case .busy: "Wait for Teleport to finish its current operation and check for updates again."
         case .disconnect:
             "Disconnect Teleport and finish any pending network recovery before updating."
@@ -126,14 +128,16 @@ final class UpdateTransaction {
         } else if errno != ENOATTR {
             throw UpdateError.recovery
         }
-        let data: Data
-        do { data = try Data(contentsOf: receipt) } catch CocoaError.fileReadNoSuchFile {
+        var info = stat()
+        guard lstat(receipt.path, &info) == 0 else {
+            guard errno == ENOENT else { throw UpdateError.recordAccess }
             return count >= 0
         }
         guard !maintenance else { throw UpdateError.recovery }
-        guard let helper = try? JSONDecoder().decode(Bool.self, from: data) else {
-            throw UpdateError.damaged
-        }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw UpdateError.recordAccess }
+        guard let data = try? Data(contentsOf: receipt),
+            let helper = try? JSONDecoder().decode(Bool.self, from: data)
+        else { throw UpdateError.damaged }
         try await restore(helper: helper)
         return true
     }
@@ -154,5 +158,7 @@ final class UpdateTransaction {
         try clearReceipt()
     }
 
-    func clearReceipt() throws { try FileManager.default.removeItem(at: receipt) }
+    func clearReceipt() throws {
+        guard unlink(receipt.path) == 0 else { throw UpdateError.recordAccess }
+    }
 }

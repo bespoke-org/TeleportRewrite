@@ -92,6 +92,29 @@ final class UpdateTransactionTests {
         #expect(jobs.log.isEmpty)
     }
 
+    @Test func unreadableRecordRequiresExplicitRecoveryAndNeverGuessesHelperState() async throws {
+        try Data("true".utf8).write(to: receipt)
+        try #require(chmod(receipt.path, 0) == 0)
+        await #expect(throws: UpdateError.recovery) {
+            _ = try await transaction.recover(maintenance: true)
+        }
+        await #expect(throws: UpdateError.damaged) { _ = try await transaction.recover() }
+        #expect(jobs.log.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: receipt.path))
+        try transaction.clearReceipt()
+        #expect(try await !transaction.recover())
+    }
+
+    @Test func aDirectoryIsNeverTreatedAsADiscardableRecord() async throws {
+        try FileManager.default.createDirectory(at: receipt, withIntermediateDirectories: false)
+        let file = receipt.appending(path: "keep")
+        try Data().write(to: file)
+        await #expect(throws: UpdateError.recordAccess) { _ = try await transaction.recover() }
+        #expect(throws: UpdateError.recordAccess) { try transaction.clearReceipt() }
+        #expect(FileManager.default.fileExists(atPath: file.path))
+        #expect(jobs.log.isEmpty)
+    }
+
     private let restored = [
         "stop userAgent", "stop networkHelper", "restore networkHelper", "restore userAgent",
         "verify helper=true",
