@@ -21,28 +21,24 @@ struct InstalledServicesTests {
         try InstalledServices.requireXray(in: bundle)
     }
 
-    @Test func onlyTheHelperCanBeAbsent() throws {
-        try InstalledServices.validate(.userAgent, state: .enabled, job: 0)
-        try InstalledServices.validate(.networkHelper, state: .enabled, job: 0)
-        try InstalledServices.validate(.networkHelper, state: nil, job: 113)
-        #expect(throws: UpdateError.unavailable) {
-            try InstalledServices.validate(.userAgent, state: nil, job: 113)
-        }
-    }
-
     @Test(arguments: [BundledService.Role.userAgent, .networkHelper])
-    func rejectsUnverifiedServices(_ role: BundledService.Role) {
+    func registrationMustMatchLaunchd(_ role: BundledService.Role) throws {
+        func check(_ state: AgentState?, _ job: Int32) throws {
+            try InstalledServices.validate(role, state: state, job: job)
+        }
+        try check(.enabled, 0)
+        if role == .networkHelper {
+            try check(nil, 113)
+        } else {
+            #expect(throws: UpdateError.unavailable) { try check(nil, 113) }
+        }
         for (state, job): (AgentState?, Int32) in [
             (nil, 0), (.enabled, 113), (.failed, 113), (nil, 1), (.enabled, 1),
         ] {
-            #expect(throws: UpdateError.unavailable) {
-                try InstalledServices.validate(role, state: state, job: job)
-            }
+            #expect(throws: UpdateError.unavailable) { try check(state, job) }
         }
         for job: Int32 in [0, 113] {
-            #expect(throws: UpdateError.approval) {
-                try InstalledServices.validate(role, state: .requiresApproval, job: job)
-            }
+            #expect(throws: UpdateError.approval) { try check(.requiresApproval, job) }
         }
     }
 
@@ -56,9 +52,9 @@ struct InstalledServicesTests {
         defer { try? files.removeItem(at: home) }
         let helper = home.appending(path: "helper-session.json")
         let filter = home.appending(path: "teleport-kill-switch")
-        func check() throws {
+        func check(_ path: String? = nil) throws {
             try InstalledServices.requireNoRecovery(
-                dataHome: customDataHome ? data.path : "", home: home.path,
+                dataHome: path ?? (customDataHome ? data.path : ""), home: home.path,
                 helperRecord: helper.path, filterRecord: filter.path)
         }
 
@@ -71,20 +67,10 @@ struct InstalledServicesTests {
             #expect(throws: UpdateError.disconnect) { try check() }
             try files.removeItem(at: record)
         }
+        #expect(throws: UpdateError.disconnect) { try check("relative") }
+        try Data().write(to: data.appending(path: "not-a-directory"))
+        #expect(throws: UpdateError.disconnect) { try check(data.path + "/not-a-directory") }
         try files.createSymbolicLink(at: helper, withDestinationURL: filter)
         #expect(throws: UpdateError.disconnect) { try check() }
-    }
-
-    @Test func invalidDataDirectoryIsNotEvidenceOfCleanup() throws {
-        let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        try Data().write(to: file)
-        defer { try? FileManager.default.removeItem(at: file) }
-        for path in ["relative", file.path] {
-            #expect(throws: UpdateError.disconnect) {
-                try InstalledServices.requireNoRecovery(
-                    dataHome: path, home: file.path, helperRecord: file.path + ".helper",
-                    filterRecord: file.path + ".filter")
-            }
-        }
     }
 }

@@ -10,11 +10,7 @@ final class UpdateTransactionTests {
         var helper = true
         var fail: String?
         var log: [String] = []
-        var verifiedHelper: Bool?
-        func verifyRestored(helper: Bool) throws {
-            if fail == "verify" { throw UpdateError.unavailable }
-            verifiedHelper = helper
-        }
+        func verifyRestored(helper: Bool) throws { try record("verify helper=\(helper)") }
 
         var fields = #""stage":"disconnected""#
         func preflight() throws -> (helper: Bool, status: ConnectionSnapshot) {
@@ -54,9 +50,7 @@ final class UpdateTransactionTests {
     func rejectsNonIdleStatus(_ fields: String) async throws {
         let update = transaction
         jobs.fields = fields
-        await #expect(throws: UpdateError.disconnect) {
-            try await update.prepare()
-        }
+        await #expect(throws: UpdateError.disconnect) { try await update.prepare() }
         #expect(!update.prepared)
         #expect(jobs.log.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: receipt.path))
@@ -68,9 +62,7 @@ final class UpdateTransactionTests {
         defer { close(fd) }
         try #require(flock(fd, LOCK_SH | LOCK_NB) == 0)
         let update = transaction
-        await #expect(throws: UpdateError.self) {
-            try await update.prepare()
-        }
+        await #expect(throws: UpdateError.busy) { try await update.prepare() }
         #expect(jobs.log.isEmpty)
         try #require(flock(fd, LOCK_UN) == 0)
         try await update.prepare()
@@ -79,35 +71,30 @@ final class UpdateTransactionTests {
         #expect(jobs.log == ["stop userAgent", "stop networkHelper"])
         try await update.cancel()
         #expect(flock(fd, LOCK_SH | LOCK_NB) == 0)
-        #expect(jobs.log.suffix(2) == ["restore networkHelper", "restore userAgent"])
+        #expect(jobs.log == restored)
         #expect(!FileManager.default.fileExists(atPath: receipt.path))
     }
 
     @Test func earlierRecoveryIntentCannotBeReplaced() async throws {
         let earlier = Data("incomplete".utf8)
         try earlier.write(to: receipt)
-        await #expect(throws: UpdateError.recovery) {
-            try await transaction.prepare()
-        }
-        await #expect(throws: UpdateError.damaged) {
-            _ = try await transaction.recover()
-        }
+        await #expect(throws: UpdateError.recovery) { try await transaction.prepare() }
+        await #expect(throws: UpdateError.damaged) { _ = try await transaction.recover() }
         #expect(try Data(contentsOf: receipt) == earlier)
         try transaction.clearReceipt()
         #expect(try await !transaction.recover())
         #expect(jobs.log.isEmpty)
     }
 
+    private let restored = [
+        "stop userAgent", "stop networkHelper", "restore networkHelper", "restore userAgent",
+        "verify helper=true",
+    ]
+
     @Test func failedUnregisterRestoresBothJobs() async throws {
         jobs.fail = "stop networkHelper"
-        await #expect(throws: UpdateError.unavailable) {
-            try await transaction.prepare()
-        }
-        #expect(
-            jobs.log == [
-                "stop userAgent", "stop networkHelper", "restore networkHelper",
-                "restore userAgent",
-            ])
+        await #expect(throws: UpdateError.unavailable) { try await transaction.prepare() }
+        #expect(jobs.log == restored)
         #expect(!FileManager.default.fileExists(atPath: receipt.path))
     }
 
@@ -125,8 +112,7 @@ final class UpdateTransactionTests {
         try #require(
             setxattr(bundle.path, marker, previous, previous.utf8.count, 0, XATTR_REPLACE) == 0)
         #expect(try await transaction.recover())
-        #expect(jobs.log == ["stop userAgent", "restore userAgent"])
-        #expect(jobs.verifiedHelper == false)
+        #expect(jobs.log == ["stop userAgent", "restore userAgent", "verify helper=false"])
         #expect(getxattr(bundle.path, marker, nil, 0, 0, 0) == -1)
     }
 
@@ -134,27 +120,21 @@ final class UpdateTransactionTests {
         try await transaction.prepare()
         try FileManager.default.moveItem(at: bundle, to: root.appending(path: "Old.app"))
         try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: false)
-        jobs.fail = "restore networkHelper"
-        await #expect(throws: UpdateError.incomplete) {
-            _ = try await transaction.recover()
+        for failure in ["restore networkHelper", "verify helper=true"] {
+            jobs.log.removeAll()
+            jobs.fail = failure
+            await #expect(throws: UpdateError.incomplete) { _ = try await transaction.recover() }
+            #expect(jobs.log.prefix(2) == ["restore networkHelper", "restore userAgent"])
+            #expect(FileManager.default.fileExists(atPath: receipt.path))
         }
-        #expect(jobs.log.last == "restore userAgent")
-        #expect(FileManager.default.fileExists(atPath: receipt.path))
-        jobs.fail = "verify"
-        await #expect(throws: UpdateError.incomplete) {
-            _ = try await transaction.recover()
-        }
-        #expect(FileManager.default.fileExists(atPath: receipt.path))
         jobs.fail = nil
         // The agent may already be carrying a session by the time the menu reopens.
         let fd = open(bundle.path, O_RDONLY | O_DIRECTORY)
         try #require(fd >= 0)
         defer { close(fd) }
         try #require(flock(fd, LOCK_SH | LOCK_NB) == 0)
-        let recovered = try await transaction.recover()
-        #expect(recovered)
-        #expect(jobs.verifiedHelper == true)
-        let repeatLaunch = try await transaction.recover()
-        #expect(!repeatLaunch)
+        #expect(try await transaction.recover())
+        #expect(jobs.log.last == "verify helper=true")
+        #expect(try await !transaction.recover())
     }
 }
