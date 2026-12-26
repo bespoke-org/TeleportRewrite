@@ -11,14 +11,18 @@ package struct DaemonClient: Sendable {
     }
 
     @concurrent
-    package func observe(_ publish: @Sendable (DaemonStatus) async -> Void) async {
+    package func observe(
+        _ publish: @Sendable (DaemonStatus) async -> Void,
+        onDatapathWarning: @Sendable () async -> Void = {}
+    ) async {
         let initialDelay = Duration.milliseconds(250)
         var retryDelay = initialDelay
         subscribe: while !Task.isCancelled {
             do {
-                let (connection, snapshot) = try await open(subscribeAndReadStatus)
+                let (connection, (snapshot, warned)) = try await open(subscribeAndReadStatus)
                 retryDelay = initialDelay
                 await publish(.reported(snapshot))
+                if warned { await onDatapathWarning() }
                 var latest = snapshot
                 while !Task.isCancelled {
                     let frame = try await readFrame(connection)
@@ -27,6 +31,7 @@ package struct DaemonClient: Sendable {
                         // Notices have no request ID. Refresh the snapshot in case the
                         // final state was missed, leaving any pending command alone.
                         continue subscribe
+                    case .datapathWarning: await onDatapathWarning()
                     case .state(let update) where update != latest:
                         latest = update
                         await publish(.reported(update))
@@ -306,31 +311,31 @@ package struct DaemonClient: Sendable {
 
     private func subscribeAndReadStatus(
         _ connection: NetworkConnection<TCP>, _: Set<PortalCapability>
-    )
-        async throws
-        -> ConnectionSnapshot
-    {
-        guard case .subscribed = try await request(.subscribe, on: connection),
-            case .status(let snapshot) = try await request(.status, on: connection)
-        else {
+    ) async throws -> (ConnectionSnapshot, Bool) {
+        guard case .subscribed = try await request(.subscribe, on: connection) else {
             throw DaemonProtocolError.unexpectedFrame
         }
-        return snapshot
+        try await connection.send(DaemonRequest.status.frame())
+        var warned = false
+        while true {
+            let frame = try await readFrame(connection)
+            if frame.kind == .event {
+                // Status supersedes queued state events, but doesn't include routing warnings.
+                if case .datapathWarning = try frame.subscriptionEvent() { warned = true }
+                continue
+            }
+            guard case .status(let snapshot) = try frame.reply(to: .status) else {
+                throw DaemonProtocolError.unexpectedFrame
+            }
+            return (snapshot, warned)
+        }
     }
 
     private func request(_ request: DaemonRequest, on connection: NetworkConnection<TCP>)
         async throws -> IncomingFrame.Reply
     {
         try await connection.send(request.frame())
-        while true {
-            let frame = try await readFrame(connection)
-            if frame.kind == .event, request.followsSubscription {
-                // The daemon sends the reply before any events caused by this request.
-                _ = try frame.subscriptionEvent()
-                continue
-            }
-            return try frame.reply(to: request)
-        }
+        return try await readFrame(connection).reply(to: request)
     }
 
     private func readFrame(_ connection: NetworkConnection<TCP>) async throws -> IncomingFrame {

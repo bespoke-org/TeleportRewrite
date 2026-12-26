@@ -15,6 +15,7 @@ struct RoutingSettings: View {
     private struct Refresh: Equatable {
         let catalogRevision: Int
         let connection: ConnectionSnapshot?
+        let datapathWarnings: Int
     }
 
     var body: some View {
@@ -38,8 +39,12 @@ struct RoutingSettings: View {
         .onChange(of: selected && scenePhase == .active, initial: true) { _, active in
             if active { Task { await store.load() } }
         }
-        // A reconnect can clear the warning without changing the saved rules or catalog.
-        .task(id: Refresh(catalogRevision: store.catalogRevision, connection: connection)) {
+        // A statistics timeout sends the same warning. Trust the routing snapshot instead.
+        .task(
+            id: Refresh(
+                catalogRevision: store.catalogRevision, connection: connection,
+                datapathWarnings: routing.datapathWarnings)
+        ) {
             if selected && store.catalogRevision > 0
                 && store.list?.capabilities.contains(.getRouting) != false
             {

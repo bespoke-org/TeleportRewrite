@@ -173,6 +173,38 @@ struct RoutingSettingsTests {
         }
     }
 
+    @Test(arguments: ["conflict", "not_found"])
+    func staleApprovalReloadsSubscriptionMetadataWithoutRetrying(code: String) async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let daemon = TestDaemon()
+        daemon.subscriptions =
+            #"[{"id":"sub","url":"https://north.test","profile_title":"North","node_count":3,"fetched_at_ms":42}]"#
+        daemon.routing = off
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let store = PortalStore(client: daemon.client, defaults: defaults)
+        daemon.savedDestination("oslo")
+        await store.load()
+        await store.routing.load()
+        let original = try #require(store.routing.snapshot?.sources.first?.source)
+
+        daemon.routing = off.replacingOccurrences(of: "42", with: "43")
+        daemon.subscriptions =
+            #"[{"id":"sub","url":"https://north.test","profile_title":"New","node_count":3,"fetched_at_ms":43}]"#
+        daemon.errors["set_routing_source"] = #"{"code":"\#(code)","message":"private"}"#
+        daemon.savedDestination("oslo")
+        #expect(await !store.routing.update(.source(original)))
+        let options = ProviderOption.options(
+            for: try #require(store.routing.snapshot), list: store.list, names: store.names)
+        let option = try #require(options.first)
+        #expect(option.id.fetchedAtMs == 43)
+        #expect(option.available)
+        #expect(option.name == "New")
+        #expect(store.routing.notice == "The provider rules changed. Select the set again.")
+        #expect(daemon.commands == ["set_routing_source"])
+    }
+
     @Test func missingGeoGroupKeepsPreviousProviderAndHidesDiagnostics() async throws {
         let daemon = TestDaemon()
         daemon.routing = #"""
@@ -449,6 +481,52 @@ struct RoutingSettingsTests {
         ] {
             #expect(RuleDraft.domain(invalid) == nil)
         }
+    }
+
+    @Test func checkerClearsPreviousDecisionWhenTheNextCheckStalls() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let daemon = TestDaemon()
+        daemon.routing = off
+        daemon.domainCheck =
+            #"{"result":"domain_check","decision":{"origin":"xray","route":"direct","protected":false}}"#
+        try await daemon.start(
+            snapshot: #""stage":"connected","mode":"tun""#, holdAcknowledgement: true)
+        let store = PortalStore(client: daemon.client, defaults: defaults)
+        let pane = DomainChecker(store: store, connection: nil, provider: nil, active: true)
+            .defaultAppStorage(defaults).transaction { $0.disablesAnimations = true }
+        let host = NSHostingView(rootView: pane)
+        host.frame = NSRect(x: 0, y: 0, width: 440, height: 68)
+        host.layoutSubtreeIfNeeded()
+        func textField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable { return field }
+            return view.subviews.lazy.compactMap { textField(in: $0) }.first
+        }
+        let field = try #require(textField(in: host))
+        func type(_ value: String) {
+            field.stringValue = value
+            field.delegate?.controlTextDidChange?(
+                Notification(name: NSControl.textDidChangeNotification, object: field))
+            host.layoutSubtreeIfNeeded()
+        }
+
+        // The field gives up space to the badge. Compare to its own full width.
+        let fullWidth = field.frame.width
+        func hasBadge() -> Bool {
+            host.layoutSubtreeIfNeeded()
+            return field.frame.width < fullWidth
+        }
+
+        daemon.acknowledge()
+        type("first.test")
+        try await waitUntil { hasBadge() }
+        type("second.test")
+        #expect(hasBadge())
+        try await waitUntil { daemon.domainChecks == 2 }
+        #expect(!hasBadge())
+        daemon.acknowledge()
+        try await waitUntil { hasBadge() }
     }
 
     @Test func checkerDistinguishesProtectionAndUncertainty() {

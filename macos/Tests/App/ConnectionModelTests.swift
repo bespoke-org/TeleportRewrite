@@ -101,6 +101,59 @@ struct ConnectionModelTests {
         }
     }
 
+    @Test func datapathWarningsRefreshOpenRoutingWithoutAConnectionChange() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let daemon = TestDaemon()
+        let confirmed = #"{"result":"routing","sources":[],"local_rules":[]}"#
+        daemon.routing = confirmed
+        try await daemon.start(snapshot: #""stage":"connected","mode":"tun""#)
+        let model = ConnectionModel(client: daemon.client, defaults: defaults)
+        try await waitUntil { model.status.isVPNConnected }
+        let initial = model.status
+        let routing = model.portals.routing
+        daemon.savedDestination("oslo")
+        let pane = RoutingSettings(
+            store: model.portals, selected: true, connection: initial.snapshot
+        ).environment(\.scenePhase, .active).defaultAppStorage(defaults)
+        let host = NSHostingView(rootView: pane)
+        host.frame = NSRect(x: 0, y: 0, width: 520, height: 425)
+        try await waitUntil {
+            host.layoutSubtreeIfNeeded()
+            return routing.snapshot != nil
+        }
+
+        let warning =
+            #"{"event":"notice","notice":{"severity":"warning","code":"datapath_unavailable","message":"private"}}"#
+        daemon.routing =
+            #"{"result":"routing","sources":[],"local_rules":[{"kind":"exact","target":"cdn.test","route":"block"}],"unconfirmed":true}"#
+        daemon.emit(warning.replacingOccurrences(of: "datapath_unavailable", with: "unsupported"))
+        daemon.emit(warning)
+        try await waitUntil {
+            host.layoutSubtreeIfNeeded()
+            return routing.snapshot?.unconfirmed == true
+        }
+        #expect(routing.snapshot?.localRules.first?.target == "cdn.test")
+        #expect(routing.datapathWarnings == 1)
+        #expect(daemon.statusReads == 1)
+
+        // An error causes resubscription. A warning can arrive before its initial status reply.
+        daemon.routing = confirmed
+        daemon.eventBeforeStatus = warning
+        daemon.emit(#"{"event":"notice","notice":{"severity":"error","code":"internal"}}"#)
+        try await waitUntil {
+            host.layoutSubtreeIfNeeded()
+            return routing.snapshot?.localRules == []
+        }
+        #expect(routing.snapshot?.unconfirmed == nil)
+        #expect(routing.notice == nil)
+        #expect(model.status == initial)
+        #expect(model.connectionMessage == nil)
+        #expect(daemon.statusReads == 2)
+        #expect(daemon.commands.isEmpty)
+    }
+
     @Test func refreshWarningReachesMenuWithoutCachedRoutingState() async throws {
         let daemon = TestDaemon()
         daemon.supportsRefresh = true
@@ -1252,19 +1305,6 @@ struct ConnectionModelTests {
         try await waitUntil { model.catalog == .failed(cached) }
         #expect(model.catalog.list?.selectedID(for: model.status) == "oslo")
         #expect(model.powerAction == nil)
-    }
-
-    private func waitUntil(
-        _ condition: () async -> Bool, sourceLocation: SourceLocation = #_sourceLocation
-    ) async throws {
-        let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(8)
-        while await condition() == false {
-            try #require(
-                clock.now < deadline, "Timed out waiting for recovery",
-                sourceLocation: sourceLocation)
-            try await Task.sleep(for: .milliseconds(10))
-        }
     }
 }
 

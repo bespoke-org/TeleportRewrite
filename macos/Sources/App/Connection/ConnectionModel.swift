@@ -87,11 +87,11 @@ final class ConnectionModel {
 
     init(
         client: DaemonClient?, agent: (any UserAgent)? = nil, helper: (any DaemonService)? = nil,
-        connectOnLaunch: Bool = false,
+        connectOnLaunch: Bool = false, defaults: UserDefaults = .standard,
         confirmationTimeout: Duration = .seconds(30), failure: AgentState? = nil
     ) {
         self.client = client
-        portals = PortalStore(client: client)
+        portals = PortalStore(client: client, defaults: defaults)
         destinations = DestinationStore(client: client)
         services = BackgroundServices(agent: agent, helper: helper, failure: failure)
         self.confirmationTimeout = confirmationTimeout
@@ -154,6 +154,9 @@ final class ConnectionModel {
             await client.observe { @MainActor [weak self] status in
                 guard !Task.isCancelled else { return }
                 self?.receive(status)
+            } onDatapathWarning: { @MainActor [weak self] in
+                guard !Task.isCancelled else { return }
+                self?.portals.routing.datapathWarnings += 1
             }
         }
     }

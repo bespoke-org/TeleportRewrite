@@ -23,6 +23,8 @@ final class PortalStore {
         self.defaults = defaults
         favouriteIDs = defaults.stringArray(forKey: "favouriteDestinationIDs") ?? []
         names = defaults.dictionary(forKey: "portalNames") as? [String: String] ?? [:]
+        // The picker only enables sources matching the subscription's fetched revision.
+        routing.onSourceConflict = { [weak self] in await self?.load() }
     }
 
     func toggleFavourite(_ id: String) {

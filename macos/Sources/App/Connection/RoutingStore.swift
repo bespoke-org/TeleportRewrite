@@ -5,6 +5,8 @@ import Observation
 final class RoutingStore {
     private let client: DaemonClient?
     @ObservationIgnored private var revision = 0
+    @ObservationIgnored var onSourceConflict: (() async -> Void)?
+    var datapathWarnings = 0
     private(set) var snapshot: Routing?
     private(set) var saving = false
     var notice: String?
@@ -72,6 +74,7 @@ final class RoutingStore {
                     "The installed Xray data is missing a GeoSite or GeoIP group. Your selection hasn’t changed."
             case (.source, .conflict), (.source, .notFound):
                 failure = "The provider rules changed. Select the set again."
+                await onSourceConflict?()
             case (.remove, .notFound), (.remove, .conflict):
                 failure = "A selected rule changed. Nothing was removed. Check Rules."
             case (.add, _): failure = "Check Rules before retrying."
@@ -79,7 +82,7 @@ final class RoutingStore {
             }
         }
         // A lost reply can hide a successful change. Read back even on failure, repeating
-        // only if a subscription refresh finished while the read was in flight.
+        // only if another refresh was requested while the read was in flight.
         while true {
             let request = revision
             let result = try? await client.getRouting()

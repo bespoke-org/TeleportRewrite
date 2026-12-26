@@ -43,7 +43,7 @@ struct DomainChecker: View {
             .onChange(of: query) { refreshedFor = nil }
             .task(id: check) {
                 failure = nil
-                // Keep the capsule in place across keystrokes, never across policy changes.
+                // Keep the capsule only during the typing debounce, never across policy changes.
                 if check.domain.isEmpty || result?.check.connection != check.connection
                     || result?.check.snapshot != check.snapshot
                 {
@@ -52,8 +52,9 @@ struct DomainChecker: View {
                 guard !check.domain.isEmpty else { return }
                 do {
                     try await Task.sleep(for: .milliseconds(200))
+                    guard !Task.isCancelled else { return }
+                    result = nil
                     guard let name = RuleDraft.domain(check.domain) else {
-                        result = nil
                         failure = "Enter a domain like example.com."
                         return
                     }

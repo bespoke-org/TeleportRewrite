@@ -75,8 +75,6 @@ struct DaemonRequest: Encodable, Sendable {
         Self(id: 4, request: Body(op: "list_nodes", source: source.map(Source.destination)))
     }
 
-    var followsSubscription: Bool { request.op == "status" }
-
     static func probeNodes(_ ids: [String]) -> Self {
         Self(id: 20, request: Body(op: "probe_nodes", nodeIDs: ids))
     }
@@ -250,9 +248,10 @@ struct IncomingFrame: Decodable {
     enum Event: Decodable {
         case state(ConnectionSnapshot)
         case errorNotice
+        case datapathWarning
         case other
 
-        private enum Keys: CodingKey { case event, view, notice, severity }
+        private enum Keys: CodingKey { case event, view, notice, severity, code }
 
         init(from decoder: Decoder) throws {
             let fields = try decoder.container(keyedBy: Keys.self)
@@ -261,9 +260,13 @@ struct IncomingFrame: Decodable {
                 self = .state(try fields.decode(ConnectionSnapshot.self, forKey: .view))
             case "notice":
                 let notice = try fields.nestedContainer(keyedBy: Keys.self, forKey: .notice)
-                self =
-                    try notice.decode(String.self, forKey: .severity) == "error"
-                    ? .errorNotice : .other
+                switch try notice.decode(String.self, forKey: .severity) {
+                case "error": self = .errorNotice
+                case "warning":
+                    let code = try notice.decodeIfPresent(String.self, forKey: .code)
+                    self = code == "datapath_unavailable" ? .datapathWarning : .other
+                default: self = .other
+                }
             default: self = .other
             }
         }

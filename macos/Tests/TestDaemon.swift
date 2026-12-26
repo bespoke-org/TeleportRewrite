@@ -12,6 +12,7 @@ final class TestDaemon {
     private var events: AsyncStream<String>.Continuation?
     private var statusPayload = ""
     private(set) var statusReads = 0
+    var eventBeforeStatus: String?
     private let settings = AsyncStream<String>.makeStream()
     private let acknowledgements = AsyncStream<Void>.makeStream()
     private var completion: AsyncStream<String>.Continuation?
@@ -25,6 +26,7 @@ final class TestDaemon {
     var routing: String?
     var providerRules: String?
     var domainCheck: String?
+    private(set) var domainChecks = 0
     var routingCapabilities = [
         "get_routing", "set_routing_source", "list_provider_rules", "add_local_rule",
         "remove_local_rules", "check_domain",
@@ -111,8 +113,13 @@ final class TestDaemon {
                 case "subscribe": payload = #"{"result":"subscribed","topics":["state","notice"]}"#
                 case "status":
                     guard let (status, stream) = await self?.beginObservation() else { return }
-                    try await reply(id, outcome: #"{"status":"ok","response":\#(status)}"#)
                     var sequence = 0
+                    if let event = await self?.eventBeforeStatus {
+                        sequence += 1
+                        try await connection.send(
+                            wireFrame(#"{"kind":"event","seq":\#(sequence),"event":\#(event)}"#))
+                    }
+                    try await reply(id, outcome: #"{"status":"ok","response":\#(status)}"#)
                     for await event in stream {
                         sequence += 1
                         try await connection.send(
@@ -146,7 +153,9 @@ final class TestDaemon {
                         #"{"result":"subscriptions","subscriptions":\#(await self?.subscriptions ?? "[]")}"#
                 case "get_routing": payload = try #require(await self?.routing)
                 case "list_provider_rules": payload = try #require(await self?.providerRules)
-                case "check_domain": payload = try #require(await self?.domainCheck)
+                case "check_domain":
+                    payload = try #require(await self?.domainReply())
+                    guard await waitForAcknowledgement() else { return }
                 case "patch_settings", "set_routing_source", "add_local_rule", "remove_local_rules":
                     await self?.record(op)
                     if reject && op == "set_routing_source" {
@@ -191,6 +200,11 @@ final class TestDaemon {
                 }
             }
         }
+    }
+
+    private func domainReply() -> String? {
+        domainChecks += 1
+        return domainCheck
     }
 
     private func beginChange(_ op: String) -> AsyncStream<String> {
@@ -280,4 +294,18 @@ func wireFrame(_ json: String) -> Data {
     let data = Data(json.utf8)
     var prefix = UInt32(data.count).bigEndian
     return withUnsafeBytes(of: &prefix) { Data($0) } + data
+}
+
+@MainActor
+func waitUntil(
+    _ condition: () async -> Bool, sourceLocation: SourceLocation = #_sourceLocation
+) async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now + .seconds(8)
+    while await condition() == false {
+        try #require(
+            clock.now < deadline, "Timed out waiting for recovery",
+            sourceLocation: sourceLocation)
+        try await Task.sleep(for: .milliseconds(10))
+    }
 }
