@@ -118,7 +118,7 @@ struct ConnectionModelTests {
             store: model.portals, selected: true, connection: initial.snapshot
         ).environment(\.scenePhase, .active).defaultAppStorage(defaults)
         let host = NSHostingView(rootView: pane)
-        host.frame = NSRect(x: 0, y: 0, width: 520, height: 425)
+        host.frame = NSRect(x: 0, y: 0, width: 520, height: 462)
         try await waitUntil {
             host.layoutSubtreeIfNeeded()
             return routing.snapshot != nil

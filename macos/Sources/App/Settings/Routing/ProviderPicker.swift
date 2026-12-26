@@ -19,7 +19,7 @@ struct ProviderOption: Equatable {
                 names[PortalSubscription.nameKey(source.id)] ?? subscription?.defaultName
                 ?? PortalSubscription.fallbackName(source.id)
             let label = provider.portal.map { "\(title) — \($0)" } ?? title
-            // Display names, including “Off”, need not be unique. Never expose a subscription ID.
+            // Keep names distinct from menu states and each other without exposing IDs.
             var name = label
             var number = suffix[label] ?? 1
             while !used.insert(name.lowercased()).inserted {
@@ -40,38 +40,52 @@ struct ProviderPicker: View {
     let capabilities: Set<PortalCapability>
     private var current: ProviderOption? { options.first(where: \.selected) }
 
+    var canChangeSource: Bool {
+        // A selected source can still be turned off after its subscription changes.
+        capabilities.contains(.setRoutingSource) && options.contains { $0.selected || $0.available }
+    }
+
+    var menuOptions: [ProviderOption] {
+        current != nil || canChangeSource ? options : []
+    }
+
     private var pickerHelp: String {
         if routing.snapshot?.unconfirmed == true { return RoutingStore.savedWarning }
-        if options.isEmpty { return "No subscription provides TCP rules." }
         if let current {
             return "Use TCP rules from \(current.name) for all portals. \(Route.scope)"
         }
+        if !canChangeSource { return "No provider rules are available." }
         return "Provider rules are off. Local rules still apply. \(Route.scope)"
     }
 
     var body: some View {
         HStack(spacing: 8) {
-            Text("Add provider rules").fixedSize()
+            Text("Provider Rules").fixedSize()
             Spacer()
-            HStack(spacing: 8) {
-                Text(verbatim: current?.name ?? "Off").lineLimit(1).truncationMode(.middle)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-                    .frame(width: 16)
-            }
-            .padding(.leading, 18).padding(.trailing, 6)
-            .frame(height: 24)
-            .accessibilityHidden(true)
-            .glassEffect(.regular, in: .capsule)
-            .overlay {
-                ProviderPopUp(options: options) { source in
-                    Task { await routing.update(.source(source)) }
-                }
-            }
-            .disabled(options.isEmpty || !capabilities.contains(.setRoutingSource))
-            .help(pickerHelp)
+            picker
+                .disabled(!canChangeSource)
+                .opacity(canChangeSource ? 1 : 0.45)
         }
         .routingRowStyle()
+        .help(pickerHelp)
+    }
+
+    private var picker: some View {
+        HStack(spacing: 8) {
+            Text(verbatim: current?.name ?? "Off").lineLimit(1).truncationMode(.middle)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                .frame(width: 16)
+        }
+        .padding(.leading, 18).padding(.trailing, 6)
+        .frame(height: 24)
+        .accessibilityHidden(true)
+        .glassEffect(.regular, in: .capsule)
+        .overlay {
+            ProviderPopUp(options: menuOptions) { source in
+                Task { await routing.update(.source(source)) }
+            }
+        }
     }
 }
 
@@ -87,7 +101,7 @@ private struct ProviderPopUp: NSViewRepresentable {
         button.font = .systemFont(ofSize: NSFont.systemFontSize)
         button.lineBreakMode = .byTruncatingMiddle
         button.autoenablesItems = false
-        button.setAccessibilityLabel("Add provider rules")
+        button.setAccessibilityLabel("Provider Rules")
         button.menu?.delegate = button
         button.target = button
         button.action = #selector(Button.choose)

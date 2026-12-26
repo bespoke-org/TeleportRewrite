@@ -168,7 +168,7 @@ struct RuleTableGlass: NSViewRepresentable {
             {
                 let solid = NSColor.black.cgColor
                 func edge(_ hidden: CGFloat) -> CGColor {
-                    NSColor.black.withAlphaComponent(1 - 0.88 * min(1, max(0, hidden / 12))).cgColor
+                    NSColor.black.withAlphaComponent(1 - 0.55 * min(1, max(0, hidden / 12))).cgColor
                 }
                 fade.frame = visible
                 fade.startPoint = CGPoint(x: 0.5, y: 0)
