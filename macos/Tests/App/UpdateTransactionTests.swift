@@ -105,6 +105,9 @@ final class UpdateTransactionTests {
             _ = try await transaction.recover(maintenance: true)
         }
         await #expect(throws: UpdateError.installerActive) { _ = try await transaction.recover() }
+        let otherLogin = UpdateTransaction(
+            services: jobs, bundle: bundle, receipt: root.appending(path: "other"))
+        await #expect(throws: UpdateError.installerActive) { _ = try await otherLogin.recover() }
         #expect(jobs.log == ["stop userAgent"])
         // Simulate an interrupted update from an earlier boot.
         let marker = "dev.bespoke.teleport.updating"

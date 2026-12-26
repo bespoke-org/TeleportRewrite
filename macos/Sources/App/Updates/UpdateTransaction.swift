@@ -82,7 +82,8 @@ final class UpdateTransaction {
         guard snapshot.stage == .disconnected,
             snapshot.killSwitch == nil || snapshot.killSwitch == .enabled
         else { throw UpdateError.disconnect }
-        guard !FileManager.default.fileExists(atPath: receipt.path) else {
+        var info = stat()
+        guard lstat(receipt.path, &info) == -1, errno == ENOENT else {
             throw UpdateError.recovery
         }
         let boot = try bootSession()
@@ -110,16 +111,13 @@ final class UpdateTransaction {
     }
 
     func recover(maintenance: Bool = false) async throws -> Bool {
-        let data: Data
-        do { data = try Data(contentsOf: receipt) } catch CocoaError.fileReadNoSuchFile {
-            return false
-        }
-        guard !maintenance else { throw UpdateError.recovery }
-        // A successful swap leaves the marker behind on the old directory.
+        // The marker is shared across logins; the receipt belongs to just one user.
+        // Check the installed directory even when this user has no receipt.
         let lock = try acquire(LOCK_SH)
         var bytes = [UInt8](repeating: 0, count: 36)
         let count = fgetxattr(lock.fileDescriptor, marker, &bytes, bytes.count, 0, 0)
         if count >= 0 {
+            guard !maintenance else { throw UpdateError.recovery }
             let saved = String(decoding: bytes, as: UTF8.self)
             guard count == bytes.count, let id = UUID(uuidString: saved),
                 try id.uuidString != bootSession()
@@ -128,6 +126,11 @@ final class UpdateTransaction {
         } else if errno != ENOATTR {
             throw UpdateError.recovery
         }
+        let data: Data
+        do { data = try Data(contentsOf: receipt) } catch CocoaError.fileReadNoSuchFile {
+            return count >= 0
+        }
+        guard !maintenance else { throw UpdateError.recovery }
         guard let helper = try? JSONDecoder().decode(Bool.self, from: data) else {
             throw UpdateError.damaged
         }
