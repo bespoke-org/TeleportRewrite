@@ -22,7 +22,7 @@ use crate::helper::tests::{
 use crate::network::{update, Network, Path, Uplink};
 use crate::{Daemon, DaemonConfig};
 
-// A switch reopens both listeners. Keep their ports outside the default
+// A switch reopens the SOCKS listener. Keep its port outside the default
 // ephemeral range so other loopback connections cannot take them mid-switch.
 pub(super) fn socks_listen() -> String {
     use std::sync::atomic::{AtomicU16, Ordering};
@@ -31,14 +31,11 @@ pub(super) fn socks_listen() -> String {
         let pair = (std::process::id() + u32::from(NEXT.fetch_add(1, Ordering::Relaxed))) % 5000;
         let port = 20000 + 2 * pair as u16;
         let addr = ("127.0.0.1", port);
-        if std::net::TcpListener::bind(addr).is_ok()
-            && std::net::UdpSocket::bind(addr).is_ok()
-            && std::net::TcpListener::bind((addr.0, port + 1)).is_ok()
-        {
+        if std::net::TcpListener::bind(addr).is_ok() && std::net::UdpSocket::bind(addr).is_ok() {
             return format!("127.0.0.1:{port}");
         }
     }
-    panic!("No free SOCKS and API port pair");
+    panic!("No free SOCKS port");
 }
 
 fn wifi() -> Uplink {
@@ -71,6 +68,7 @@ fn ethernet() -> Uplink {
 const DEADLINE: Duration = Duration::from_secs(8);
 
 struct Fixture {
+    shared: std::sync::Weak<crate::Shared>,
     config: DaemonConfig,
     listener: UnixListener,
     network: watch::Sender<Option<Uplink>>,
@@ -105,13 +103,18 @@ impl Fixture {
             &config.xray_bin,
             r#"#!/bin/sh
 if [ "$1" = version ]; then echo fake-xray; exit 0; fi
+if [ "$1" = api ]; then
+    cat > "$0.routing"
+    if test -f "$0.stall"; then exec sleep 15; fi
+    test ! -f "$0.reject"
+    exit $?
+fi
 if [ "$5" = stdin: ]; then cat > probe-input.json; exit 1; fi
 exec python3 -c '
 import json, os, socket, sys
-api = next(i for i in json.load(open(sys.argv[1]))["inbounds"] if i["tag"] == "api")
-s = socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind((api["listen"], api["port"]))
+api = json.load(open(sys.argv[1]))["api"]
+s = socket.socket(socket.AF_UNIX)
+s.bind(api["listen"])
 s.listen()
 os.read(int(os.environ["XRAY_TUN_FD"]), 1)
 sys.exit(1)
@@ -132,6 +135,7 @@ sys.exit(1)
         let daemon = Daemon::bootstrap_with_helper(config.clone(), &socket)
             .await
             .unwrap();
+        let shared = std::sync::Arc::downgrade(&daemon.shared);
         let view = daemon.shared.bus.watch_connection();
         let nodes = daemon
             .shared
@@ -155,6 +159,7 @@ sys.exit(1)
         };
         let initial = client.submit(request).await.unwrap();
         Self {
+            shared,
             config,
             listener,
             network,
@@ -987,6 +992,172 @@ async fn brief_outage_during_startup_recovers_once_on_the_same_network() {
 }
 
 #[tokio::test]
+async fn disconnect_cancels_recovery_even_while_the_catalog_is_locked() {
+    Fixture::recovery("locked-cancel", async |f, old, _tunnel| {
+        let shared = f.shared.upgrade().unwrap();
+        let _catalog = shared.catalog.lock().await;
+        update(&f.network, Some(ethernet()));
+        f.release(old).await;
+        while f.recorded() {
+            tokio::task::yield_now().await;
+        }
+        let reader = Client::connect(&f.config.socket_path, "routing")
+            .await
+            .unwrap();
+        for read in [
+            Request::GetRouting,
+            Request::CheckDomain {
+                domain: "test.example".into(),
+                mode: RunMode::Tun,
+            },
+        ] {
+            let error = timeout(Duration::from_secs(1), reader.request(read))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.detail.unwrap()["reason"], "routing_busy");
+        }
+        let mut stop = f.client.submit(Request::Disconnect).await.unwrap();
+        timeout(Duration::from_secs(2), stop.next_reply())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.status().await.stage, Stage::Disconnected);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn routing_contention_cannot_delay_disconnect_or_partially_save_an_edit() {
+    Fixture::recovery("locked-routing", async |f, old, _tunnel| {
+        let shared = f.shared.upgrade().unwrap();
+        let catalog = shared.catalog.lock().await;
+        let reader = Client::connect(&f.config.socket_path, "routing")
+            .await
+            .unwrap();
+        let check = Request::CheckDomain {
+            domain: "name.test".into(),
+            mode: RunMode::Proxy,
+        };
+        let error = reader.request(check.clone()).await.unwrap_err();
+        assert_eq!(error.detail.unwrap()["reason"], "routing_busy");
+        let add = Request::AddLocalRule {
+            rule: tp_contract::model::LocalRule {
+                kind: tp_contract::model::LocalKind::Exact,
+                target: "name.test".into(),
+                route: tp_contract::model::Route::Block,
+            },
+        };
+        let error = reader.request(add).await.unwrap_err();
+        assert_eq!(error.detail.unwrap()["reason"], "routing_busy");
+        assert!(tp_settings::load(&f.config.settings_path())
+            .unwrap()
+            .local_rules
+            .is_empty());
+        drop(catalog);
+        let _settings = shared.settings.lock().await;
+        let error = reader.request(check).await.unwrap_err();
+        assert_eq!(error.detail.unwrap()["reason"], "routing_busy");
+        let error = reader.request(Request::GetRouting).await.unwrap_err();
+        assert_eq!(error.detail.unwrap()["reason"], "routing_busy");
+        timeout(Duration::from_secs(2), f.disconnect(old))
+            .await
+            .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pending_prediction_cannot_deadlock_a_switch_after_an_import() {
+    Fixture::recovery("locked-check", async |f, old, _tunnel| {
+        let shared = f.shared.upgrade().unwrap();
+        let catalog = shared.catalog.lock().await;
+        let reader = Client::connect(&f.config.socket_path, "routing")
+            .await
+            .unwrap();
+        let check = reader.request(Request::CheckDomain {
+            domain: "name.test".into(),
+            mode: RunMode::Proxy,
+        });
+        // Let the prediction run first. A switch on a second connection
+        // needs the same catalog before the session owner can accept it.
+        let switch = async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            f.switch(&f.nodes[1]).await
+        };
+        let finish_import = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(catalog);
+        };
+        let (result, mut switched, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(check, switch, finish_import)
+        })
+        .await
+        .expect("switch stalled after the import released the catalog");
+        assert_eq!(
+            result.unwrap_err().detail.unwrap()["reason"],
+            "routing_busy"
+        );
+        f.release(old).await;
+        let new = session("replacement");
+        let _new = f.connect(&new).await;
+        switched.next_reply().await.unwrap();
+        f.disconnect(&new).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn network_loss_interrupts_a_switch_waiting_for_the_catalog() {
+    Fixture::recovery("locked-offline", async |f, old, _tunnel| {
+        let target = f.nodes[1].clone();
+        let _switch = f.switch(&target).await;
+        let shared = f.shared.upgrade().unwrap();
+        let _catalog = shared.catalog.lock().await;
+        f.release(old).await;
+        f.wait_for(Stage::Connecting).await;
+        update(&f.network, None);
+        let offline = timeout(Duration::from_secs(2), f.wait_for(Stage::WaitingForNetwork))
+            .await
+            .unwrap();
+        assert_eq!(offline.node_id, Some(target));
+        f.client.request(Request::Disconnect).await.unwrap();
+        f.wait_for(Stage::Disconnected).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_switch_does_not_wait_behind_its_own_startup() {
+    Fixture::recovery("locked-switch", async |f, old, _tunnel| {
+        let shared = f.shared.upgrade().unwrap();
+        let catalog = shared.catalog.lock().await;
+        update(&f.network, Some(ethernet()));
+        f.release(old).await;
+        while f.recorded() {
+            tokio::task::yield_now().await;
+        }
+        let target = f.nodes[1].clone();
+        {
+            let switching = f.switch(&target);
+            tokio::pin!(switching);
+            // The switch needs the same FIFO mutex as the suspended startup.
+            assert!(timeout(Duration::from_millis(100), &mut switching)
+                .await
+                .is_err());
+            drop(catalog);
+            let mut reply = timeout(Duration::from_secs(2), switching).await.unwrap();
+            reply.next_reply().await.unwrap();
+        }
+        let next = session("replacement");
+        let _child = f.connect(&next).await;
+        assert_eq!(f.status().await.node_id, Some(target));
+        f.disconnect(&next).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn offline_switch_waits_for_one_settled_path_and_uses_the_new_portal() {
     Fixture::recovery("offline-switch", async |f, old, _tunnel| {
         let new = session("new");
@@ -1296,6 +1467,7 @@ async fn protected_switch_checks_aliases_among_selected_pins() {
     let mut spec = tp_xrayconf::OutboundSpec {
         node_id: NodeId::new("group"),
         sniffing: None,
+        tcp_rules: Vec::new(),
         outbound: json!({"outbounds":[member("portal.test"), member("portal.test.")]}),
     };
     let pins = crate::protection::Pins::from([
@@ -1522,4 +1694,314 @@ async fn protected_recovery_can_switch_back_to_a_pinned_hostname_during_commit()
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn local_direct_uses_the_selected_portal_on_a_protected_switch() {
+    use tp_contract::model::{LocalRule, Route};
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start_with("route-guard", "127.0.0.1", true).await;
+        let first = session("initial");
+        let (_helper, _child) = f.protected_connection(&first).await;
+        let config = || std::fs::read(f.config.active_config_path()).unwrap();
+        let before = config();
+        f.client
+            .request(Request::AddLocalRule {
+                rule: LocalRule {
+                    target: "allowed.test".into(),
+                    kind: tp_contract::model::LocalKind::Exact,
+                    route: Route::Direct,
+                },
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            f.client.request(Request::GetRouting).await.unwrap(),
+            Response::Routing {
+                unconfirmed: false,
+                ..
+            }
+        ));
+        let replacement: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(f.config.xray_bin.with_extension("routing")).unwrap(),
+        )
+        .unwrap();
+        let live = replacement["routing"]["rules"].as_array().unwrap();
+        let added = live
+            .iter()
+            .find(|r| r["domain"][0] == "full:allowed.test")
+            .unwrap();
+        assert_eq!(added["outboundTag"], live.last().unwrap()["outboundTag"]);
+        assert_ne!(added["outboundTag"], tp_xrayconf::DIRECT_TAG);
+        assert!(live
+            .iter()
+            .any(|r| r["network"] == "udp" && r["port"] == 443));
+        let Response::DomainCheck { decision } = f
+            .client
+            .request(Request::CheckDomain {
+                domain: "allowed.test".into(),
+                mode: RunMode::Proxy,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(!decision.protected);
+        assert_eq!(decision.route, Some(Route::Direct));
+        assert_eq!(before, config());
+        let mut switch = f.switch(&f.nodes[1]).await;
+        f.release(&first).await;
+        f.confirm_block().await;
+        let next = session("next");
+        let (_helper, _child) = f.protected_connection(&next).await;
+        switch.next_reply().await.unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(f.config.active_config_path()).unwrap()).unwrap();
+        let rules = json["routing"]["rules"].as_array().unwrap();
+        let local = rules
+            .iter()
+            .find(|r| r["domain"][0] == "full:allowed.test")
+            .unwrap();
+        assert_eq!(local["network"], "tcp");
+        assert_eq!(local["outboundTag"], rules.last().unwrap()["outboundTag"]);
+        assert_ne!(local["outboundTag"], tp_xrayconf::DIRECT_TAG);
+        let mut release = f.client.submit(Request::Disconnect).await.unwrap();
+        f.release(&next).await;
+        f.confirm_block().await;
+        f.allow_direct(Reply::Ok).await;
+        release.next_reply().await.unwrap();
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_replacement_preserves_the_tunnel_and_marks_saved_rules_unconfirmed() {
+    use tp_contract::model::{LocalKind, LocalRule, Route};
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("live-failure").await;
+        let rule = LocalRule {
+            kind: LocalKind::Exact,
+            target: "example.test".into(),
+            route: Route::Block,
+        };
+        let add = Request::AddLocalRule { rule: rule.clone() };
+        let invalid = f
+            .client
+            .request(Request::CheckDomain {
+                domain: "https://bad.test".into(),
+                mode: RunMode::Tun,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(invalid.code, ErrorCode::InvalidRequest);
+        let snapshot = f.client.request(Request::GetRouting).await.unwrap_err();
+        assert_eq!(snapshot.detail.unwrap()["reason"], "routing_busy");
+        let busy = f.client.request(add.clone()).await.unwrap_err();
+        assert_eq!(busy.detail.unwrap()["reason"], "routing_busy");
+        assert!(tp_settings::load(&f.config.settings_path())
+            .unwrap()
+            .local_rules
+            .is_empty());
+        let first = session("first");
+        let _child = f.connect(&first).await;
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(f.config.active_config_path()).unwrap()).unwrap();
+        let socket = std::path::Path::new(config["api"]["listen"].as_str().unwrap());
+        assert_eq!(
+            socket
+                .parent()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let before = f.status().await;
+        let flag = f.config.xray_bin.with_extension("reject");
+        std::fs::write(&flag, []).unwrap();
+        let failed = f.client.request(add).await.unwrap_err();
+        assert!(matches!(
+            f.client.request(Request::GetRouting).await.unwrap(),
+            Response::Routing {
+                unconfirmed: true,
+                ..
+            }
+        ));
+        assert_eq!(failed.detail.unwrap()["reason"], "routing_not_applied");
+        assert_eq!(
+            tp_settings::load(&f.config.settings_path())
+                .unwrap()
+                .local_rules,
+            std::slice::from_ref(&rule)
+        );
+        let check = f
+            .client
+            .request(Request::CheckDomain {
+                domain: rule.target.clone(),
+                mode: RunMode::Tun,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(check.detail.unwrap()["reason"], "routing_not_applied");
+        std::fs::remove_file(flag).unwrap();
+        f.client
+            .request(Request::RemoveLocalRules { rules: vec![rule] })
+            .await
+            .unwrap();
+        assert!(matches!(
+            f.client.request(Request::GetRouting).await.unwrap(),
+            Response::Routing {
+                unconfirmed: false,
+                ..
+            }
+        ));
+        let replacement: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(f.config.xray_bin.with_extension("routing")).unwrap(),
+        )
+        .unwrap();
+        let rules = replacement["routing"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["port"] == 53));
+        assert!(!rules
+            .iter()
+            .any(|r| r["domain"].is_array() || r["port"] == 443));
+        let after = f.status().await;
+        assert_eq!(after.stage, Stage::Connected);
+        assert_eq!(after.datapath.pid, before.datapath.pid);
+        f.disconnect(&first).await;
+        assert!(!socket.exists());
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stalled_route_check_times_out_and_a_new_edit_cancels_it() {
+    Fixture::recovery("check-cancel", async |f, owned, _tunnel| {
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(f.config.active_config_path()).unwrap()).unwrap();
+        // Accept connections on the private fixture socket without replying.
+        let socket = config["api"]["listen"].as_str().unwrap();
+        std::fs::remove_file(socket).unwrap();
+        let api = UnixListener::bind(socket).unwrap();
+        let client = Client::connect(&f.config.socket_path, "check")
+            .await
+            .unwrap();
+        let request = Request::CheckDomain {
+            domain: "name.test".into(),
+            mode: RunMode::Tun,
+        };
+        let error = timeout(Duration::from_secs(2), client.request(request.clone()))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::DatapathUnavailable);
+        drop(api.accept().await.unwrap());
+
+        let check = tokio::spawn(async move { client.request(request).await });
+        let _unanswered = api.accept().await.unwrap();
+        let busy = f
+            .client
+            .request(Request::CheckDomain {
+                domain: "another.test".into(),
+                mode: RunMode::Proxy,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(busy.detail.unwrap()["reason"], "routing_busy");
+        f.client
+            .request(Request::SetRoutingSource { source: None })
+            .await
+            .unwrap();
+        assert_eq!(
+            check.await.unwrap().unwrap_err().detail.unwrap()["reason"],
+            "routing_busy"
+        );
+        assert_eq!(f.status().await.stage, Stage::Connected);
+        f.disconnect(owned).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stalled_routing_update_does_not_delay_disconnect_or_queue_more_edits() {
+    use tp_contract::model::{LocalKind, LocalRule, Route};
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("live-stall").await;
+        let first = session("first");
+        let _child = f.connect(&first).await;
+        let edit = Client::connect(&f.config.socket_path, "edit")
+            .await
+            .unwrap();
+        std::fs::write(f.config.xray_bin.with_extension("stall"), []).unwrap();
+        let request = Request::AddLocalRule {
+            rule: LocalRule {
+                kind: LocalKind::Exact,
+                target: "test.example".into(),
+                route: Route::Block,
+            },
+        };
+        let update = tokio::spawn(async move { edit.request(request).await });
+        while !f.config.xray_bin.with_extension("routing").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        timeout(Duration::from_secs(2), async {
+            let snapshot = f.client.request(Request::GetRouting).await.unwrap();
+            assert!(matches!(
+                snapshot,
+                Response::Routing {
+                    unconfirmed: true,
+                    ..
+                }
+            ));
+            for req in [
+                Request::SetRoutingSource { source: None },
+                Request::CheckDomain {
+                    domain: "test.example".into(),
+                    mode: RunMode::Tun,
+                },
+            ] {
+                let error = f.client.request(req).await.unwrap_err();
+                assert_eq!(error.detail.unwrap()["reason"], "routing_busy");
+            }
+            f.disconnect(&first).await;
+            let error = update.await.unwrap().unwrap_err();
+            assert_eq!(error.detail.unwrap()["reason"], "routing_not_applied");
+            let after = f.client.request(Request::GetRouting).await.unwrap();
+            assert!(
+                matches!(after, Response::Routing { unconfirmed: false, local_rules, .. }
+                if local_rules.len() == 1)
+            );
+        })
+        .await
+        .unwrap();
+        f.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn tunnel_without_tls_visibility_does_not_apply_domain_blocks() {
+    use tp_contract::model::{Route, RuleOrigin, TcpAction, TcpMatch, TcpRule};
+    let mut rules = vec![TcpRule {
+        matcher: TcpMatch::Domains(vec!["full:example.test".into()]),
+        action: TcpAction::Block,
+    }];
+    assert_eq!(
+        super::check::ip_only(&rules).route,
+        Some(Route::SelectedProxy)
+    );
+    rules.push(TcpRule {
+        matcher: TcpMatch::Ips(vec!["192.0.2.1".into()]),
+        action: TcpAction::Direct,
+    });
+    let decision = super::check::ip_only(&rules);
+    assert_eq!(decision.origin, RuleOrigin::DependsOnIp);
+    assert_eq!(decision.route, None);
 }

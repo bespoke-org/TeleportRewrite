@@ -77,6 +77,26 @@ struct BundledServiceTests {
         #expect(attempts == 2)
     }
 
+    @Test func onlyRegisterAfterBothPreviousJobsAreGone() throws {
+        let agent = "gui/\(getuid())/dev.bespoke.teleport.daemon"
+        let helper = "system/dev.bespoke.teleport.helper"
+        var checked: [String] = []
+        try BundledService.requirePreviousServicesRemoved { job in
+            checked.append(job)
+            return 113
+        }
+        #expect(checked == [agent, helper])
+        for blocking in [agent, helper] {
+            for status: Int32 in [0, 1] {
+                #expect(throws: (any Error).self) {
+                    try BundledService.requirePreviousServicesRemoved {
+                        $0 == blocking ? status : 113
+                    }
+                }
+            }
+        }
+    }
+
     @Test func userDenialShowsApprovalAction() {
         var registration = AgentRegistration()
         let result = registration.check(

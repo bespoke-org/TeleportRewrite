@@ -35,6 +35,7 @@ struct DaemonIntegrationTests {
         let binary = try #require(ProcessInfo.processInfo.environment["TP_TEST_DAEMON"])
         daemon.executableURL = URL(filePath: binary)
         daemon.arguments = [
+            "--xray", directory.appending(path: "missing-xray").path,
             "--socket", socket, "--state-dir", directory.path, "--probe-url", "http://127.0.0.1:1/",
         ]
         try daemon.run()
@@ -59,6 +60,8 @@ struct DaemonIntegrationTests {
         let enabled = try #require(
             await updates.first(where: { @Sendable in $0.snapshot?.killSwitch == .enabled }))
         #expect(enabled.stage == .disconnected)
+        try await checkRoutingWithKillSwitchEnabled(client)
+        try await checkLocalRulesWithoutGeoData(client)
         try await client.setKillSwitch(false)
         let disabled = try #require(
             await updates.first(where: { @Sendable in
@@ -182,5 +185,61 @@ struct DaemonIntegrationTests {
         await store.update(.importNode(batch), name: "Only new node")
         #expect(store.names == [Destination.nameKey(secondID): "Only new node"])
         #expect(store.notice == nil)
+    }
+
+    private func checkLocalRulesWithoutGeoData(_ client: DaemonClient) async throws {
+        for kind in [LocalKind.geosite, .geoip] {
+            await #expect(throws: DaemonFailure.self) {
+                try await client.addLocalRule(
+                    LocalRule(kind: kind, target: "missing", route: .block))
+            }
+        }
+        let rules = [
+            LocalRule(kind: .ip, target: "2001:db8::1", route: .block),
+            LocalRule(kind: .cidr, target: "192.0.2.0/24", route: .selectedProxy),
+        ]
+        for rule in rules { try await client.addLocalRule(rule) }
+        #expect(try await client.getRouting().localRules == rules)
+        let stale = LocalRule(kind: .cidr, target: rules[1].target, route: .block)
+        let error = await #expect(throws: DaemonFailure.self) {
+            try await client.removeLocalRules([rules[0], stale])
+        }
+        #expect(error?.code == .notFound)
+        #expect(try await client.getRouting().localRules == rules)
+        try await client.removeLocalRules(rules)
+        #expect(try await client.getRouting().localRules.isEmpty)
+    }
+
+    private func checkRoutingWithKillSwitchEnabled(_ client: DaemonClient) async throws {
+        let direct = LocalRule(kind: .subdomains, target: "example.test", route: .direct)
+        try await client.addLocalRule(direct)
+        try await client.setRoutingSource(nil)
+        #expect(try await client.getRouting().localRules == [direct])
+
+        let vpn = try await client.checkDomain("sub.example.test", mode: .tun)
+        #expect(vpn.origin == .local)
+        #expect(vpn.route == .selectedProxy)
+        #expect(vpn.protected)
+        #expect(vpn.matched == direct.target)
+        let proxy = try await client.checkDomain("sub.example.test", mode: .proxy)
+        #expect(proxy.route == .direct)
+        #expect(proxy.protected == false)
+
+        let other = LocalRule(kind: .subdomains, target: direct.target, route: .block)
+        let duplicate = await #expect(throws: DaemonFailure.self) {
+            try await client.addLocalRule(other)
+        }
+        #expect(duplicate?.code == .conflict)
+        let invalid = await #expect(throws: DaemonFailure.self) {
+            try await client.addLocalRule(
+                LocalRule(kind: .subdomains, target: "https://example.test", route: .block))
+        }
+        #expect(invalid?.code == .invalidRequest)
+        let stale = await #expect(throws: DaemonFailure.self) {
+            try await client.removeLocalRules([other])
+        }
+        #expect(stale?.code == .notFound)
+        try await client.removeLocalRules([direct])
+        #expect(try await client.checkDomain(direct.target, mode: .tun).origin == .default)
     }
 }

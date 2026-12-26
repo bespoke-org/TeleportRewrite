@@ -19,6 +19,7 @@ package struct DaemonFailure: Equatable, Decodable, LocalizedError, Sendable {
     // Only codes with dedicated handling in the app need a case.
     package enum Code: String, Sendable {
         case conflict
+        case invalidRequest = "invalid_request"
         case notFound = "not_found"
         case permissionDenied = "permission_denied"
         case coreExitedEarly = "core_exited_early"
@@ -29,10 +30,12 @@ package struct DaemonFailure: Equatable, Decodable, LocalizedError, Sendable {
     package var code: Code? { rawCode.flatMap(Code.init(rawValue:)) }
     package let message: String
     private let reason: String?
+    package let missingLocalGroup: String?
+    package var missingProviderGroup: Bool { reason == "missing_provider_group" }
     package var errorDescription: String? { message }
 
     private enum CodingKeys: CodingKey { case code, message, detail }
-    private enum DetailKeys: CodingKey { case reason }
+    private enum DetailKeys: CodingKey { case reason, kind, target }
 
     package init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -41,6 +44,15 @@ package struct DaemonFailure: Equatable, Decodable, LocalizedError, Sendable {
         // The protocol also permits diagnostic details with other JSON shapes.
         let detail = try? values.nestedContainer(keyedBy: DetailKeys.self, forKey: .detail)
         reason = try? detail?.decode(String.self, forKey: .reason)
+        if reason == "missing_local_group",
+            let kind = try? detail?.decode(LocalKind.self, forKey: .kind),
+            kind == .geosite || kind == .geoip,
+            let target = try? detail?.decode(String.self, forKey: .target)
+        {
+            missingLocalGroup = "\(kind == .geosite ? "GeoSite" : "GeoIP") “\(target)”"
+        } else {
+            missingLocalGroup = nil
+        }
     }
 
     package var isConnectionInterrupted: Bool {
@@ -50,6 +62,12 @@ package struct DaemonFailure: Equatable, Decodable, LocalizedError, Sendable {
     package var isXrayUnavailable: Bool {
         rawCode == "datapath_unavailable" && reason == "xray_unavailable"
     }
+
+    package var isRoutingNotApplied: Bool {
+        rawCode == "datapath_unavailable" && reason == "routing_not_applied"
+    }
+
+    package var isRoutingBusy: Bool { code == .conflict && reason == "routing_busy" }
 
     package var isProtectionFailure: Bool { reason == "kill_switch_setup" }
 
@@ -192,6 +210,7 @@ package struct PortalSubscription: Identifiable, Equatable, Decodable, Sendable 
     package var profileTitle: String?
     package var supportURL: URL?
     package var accountURL: URL?
+    package var fetchedAtMs: UInt64?
 }
 
 extension PortalSubscription {
@@ -224,8 +243,8 @@ extension PortalSubscription {
         usage = try fields.decodeIfPresent(SubscriptionUsage.self, forKey: .usage)
         announcement = try fields.decodeIfPresent(String.self, forKey: .announcement)
         nodeCount = try fields.decode(Int.self, forKey: .nodeCount)
-        updated = try fields.decodeIfPresent(Double.self, forKey: .fetchedAt)
-            .map { Date(timeIntervalSince1970: $0 / 1000) }
+        fetchedAtMs = try fields.decodeIfPresent(UInt64.self, forKey: .fetchedAt)
+        updated = fetchedAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000) }
     }
 }
 
@@ -235,6 +254,12 @@ package enum PortalCapability: String, Sendable {
     case nodeImport = "node_import"
     case subscriptions
     case subscriptionFetch = "subscription_fetch"
+    case getRouting = "get_routing"
+    case setRoutingSource = "set_routing_source"
+    case listProviderRules = "list_provider_rules"
+    case addLocalRule = "add_local_rule"
+    case removeLocalRules = "remove_local_rules"
+    case checkDomain = "check_domain"
     case portalSharing = "portal_sharing"
     case killSwitch = "kill_switch"
     case portalDeletion = "portal_deletion"
@@ -257,7 +282,7 @@ package struct PortalTarget: Encodable, Sendable {
 package enum PortalResult: Equatable, Sendable {
     case nodesImported([String])
     case subscriptionAdded(String)
-    case subscriptionRefreshed
+    case subscriptionRefreshed(hasWarning: Bool)
     case nodeDeleted(String)
     case subscriptionDeleted(String)
 }

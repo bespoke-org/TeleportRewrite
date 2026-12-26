@@ -1,9 +1,12 @@
 //! One task owns the session. Clients submit changes and read the latest published view.
 //! A separate shutdown signal can wake the owner even during a teardown retry.
 
+mod check;
 mod cleanup;
 mod connect;
 mod doh;
+mod live;
+pub(super) use live::RoutingEdit;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +20,7 @@ use tp_contract::model::{
 };
 use tp_contract::protocol::{Event, PortalTarget};
 use tp_state::{apply, begin_connect, begin_switch, Signal, State};
-use tp_xray::{RunningDatapath, StatsClient};
+use tp_xray::{RunningDatapath, XrayClient};
 
 use crate::{helper::TunCleanup, ipc::Completion, network::Network, now_ms, Shared};
 
@@ -35,7 +38,16 @@ enum Command {
         accepted: oneshot::Sender<Result<(), ErrorBody>>,
     },
     Configure(SettingsPatch, oneshot::Sender<Result<(), ErrorBody>>),
-    Delete(PortalTarget, oneshot::Sender<Result<(), ErrorBody>>),
+    Snapshot(oneshot::Sender<Result<tp_contract::protocol::Response, ErrorBody>>),
+    Edit(
+        RoutingEdit,
+        oneshot::Sender<Result<tp_contract::protocol::Response, ErrorBody>>,
+    ),
+    Check(
+        String,
+        RunMode,
+        oneshot::Sender<Result<tp_contract::model::RouteDecision, ErrorBody>>,
+    ),
     Disconnect(Completion),
     Sample(oneshot::Sender<ConnectionView>),
 }
@@ -66,14 +78,6 @@ impl Handle {
             .map_err(|_| internal("Session stopped before acknowledging request"))?
     }
 
-    // Serialize deletion with session intents so even the gap between switch stages is protected.
-    pub(super) async fn delete(&self, target: PortalTarget) -> Result<(), ErrorBody> {
-        let (tx, rx) = oneshot::channel();
-        self.send(Command::Delete(target, tx)).await?;
-        rx.await
-            .map_err(|_| internal("Session stopped before acknowledging deletion"))?
-    }
-
     pub(super) async fn configure(&self, patch: SettingsPatch) -> Result<(), ErrorBody> {
         let (tx, rx) = oneshot::channel();
         self.send(Command::Configure(patch, tx)).await?;
@@ -94,7 +98,7 @@ impl Handle {
 
     pub(super) async fn status(&self) -> ConnectionView {
         let view = self.view.borrow().clone();
-        // Only proxy mode has a stats client. All other views are ready to read.
+        // Only proxy mode samples traffic counters. All other views are ready to read.
         if view.stage != Stage::Connected || view.mode != Some(RunMode::Proxy) {
             return view;
         }
@@ -129,10 +133,15 @@ struct Core {
     // Preserve the actual origin even if a refresh changes the catalog while connected.
     source: PortalTarget,
     process: RunningDatapath,
+    api_dir: tempfile::TempDir,
+    xray_bin: std::path::PathBuf,
+    routing: tp_xrayconf::LiveRouting,
+    // None after an unconfirmed replacement: a lost reply doesn't tell us which set won.
+    rules: Option<Arc<[tp_contract::model::TcpRule]>>,
     dns: Option<doh::Forwarder>,
     helper: Option<crate::helper::HelperClient>,
     logs: JoinHandle<()>,
-    stats: Option<StatsClient>,
+    stats: Option<XrayClient>,
     sample: Option<(StatsView, Instant)>,
 }
 
@@ -180,6 +189,7 @@ impl Session {
         commands: &mut Commands,
         observe: impl Fn() -> Network + Send,
     ) -> Result<(), ErrorBody> {
+        let mut pending = None;
         let mut network = Network::default();
         let mut recovery: Option<Recovery> = None;
         while !*self.stopping.borrow() {
@@ -206,6 +216,9 @@ impl Session {
                 _ = self.stopping.changed() => break,
                 Some(online) = network.changed() => {
                     self.network_changed(online, &network, &mut recovery);
+                    if recovery.is_some() {
+                        live::cancel(&mut pending);
+                    }
                     // The login page may need the service's own DNS before the path is usable.
                     if !online && recovery.is_some() && self.core.is_some() {
                         self.teardown(None, commands, &mut recovery).await?;
@@ -213,7 +226,12 @@ impl Session {
                     continue;
                 }
                 error = wait_for_exit(&mut self.core) => {
+                    live::cancel(&mut pending);
                     self.teardown(recovery.is_none().then_some(error), commands, &mut recovery).await?;
+                    continue;
+                }
+                result = live::complete(&mut pending) => {
+                    self.finish_routing(result).await;
                     continue;
                 }
                 command = commands.rx.recv() => command,
@@ -228,6 +246,10 @@ impl Session {
             };
             match command {
                 None => break,
+                Some(Command::Snapshot(reply)) => {
+                    let unconfirmed = self.core.as_ref().is_some_and(|core| core.rules.is_none());
+                    let _ = reply.send(live::snapshot(&self.shared, unconfirmed));
+                }
                 Some(command) if recovery.is_some() => {
                     if commands
                         .interrupt(command, &self.shared, &mut recovery)
@@ -263,21 +285,30 @@ impl Session {
                     };
                     let _ = reply.send(result);
                 }
-                Some(Command::Delete(target, reply)) => {
-                    let result = if self.core.as_ref().is_some_and(|core| core.source == target) {
-                        Err(conflict(
-                            "Switch destinations or disconnect before deleting the active portal",
-                        ))
+                Some(Command::Edit(edit, reply)) => {
+                    if live::updating(&pending) {
+                        let _ = reply.send(Err(live::busy()));
                     } else {
-                        self.shared.delete(target).await
-                    };
-                    let _ = reply.send(result);
+                        live::cancel(&mut pending);
+                        pending = self.edit(edit, reply).await;
+                    }
+                }
+                Some(Command::Check(domain, mode, reply)) => {
+                    if pending.is_some() {
+                        let _ = reply.send(Err(live::busy()));
+                    } else {
+                        pending = self.live_check(domain, mode, reply);
+                    }
                 }
                 Some(Command::Disconnect(completion)) => {
+                    live::cancel(&mut pending);
                     commands.wait_for_disconnect(completion);
                     if self.state.stage() != Stage::Disconnected {
                         self.teardown(None, commands, &mut recovery).await?;
                     }
+                }
+                Some(Command::Start { accepted, .. }) if live::updating(&pending) => {
+                    let _ = accepted.send(Err(live::busy()));
                 }
                 Some(Command::Start {
                     node,
@@ -286,6 +317,7 @@ impl Session {
                     completion,
                 }) => match self.accept(&node, intent, &network).await {
                     Ok(next) => {
+                        live::cancel(&mut pending);
                         let _ = accepted.send(Ok(()));
                         if matches!(intent, Intent::Connect(RunMode::Tun)) {
                             network = observe();
@@ -360,15 +392,33 @@ impl Session {
         }
         let mut stopping = self.stopping.clone();
         let shared = self.shared.clone();
+        let recovering = recovery.is_some();
+        // A recovery switch needs the same locks. Drop the pending lock requests
+        // before handling commands, retrying the read if the command is rejected.
+        let inputs = loop {
+            tokio::select! {
+                biased;
+                _ = stopping.changed() => return Ok(()),
+                Some(online) = network.changed(), if switching || recovering => {
+                    self.network_changed(online, network, recovery);
+                    return self.teardown(None, commands, recovery).await;
+                }
+                inputs = self.connection_inputs() => break inputs,
+                Some(command) = commands.rx.recv() => {
+                    if commands.interrupt(command, &shared, recovery).await {
+                        return self.teardown(None, commands, recovery).await;
+                    }
+                }
+            }
+        };
         // Hold the startup future across rejected commands. A replacement target or
         // a new path cancels this attempt and leaves recovery pending after rollback.
         let mut path_change = None;
         let cause = {
             let mut attempt = network.clone();
-            let recovering = recovery.is_some();
             let startup = async {
                 let expected = attempt.prepare(recovering).await;
-                self.connect(expected.as_ref()).await?;
+                self.connect(inputs?, expected.as_ref()).await?;
                 Ok(attempt)
             };
             tokio::pin!(startup);
@@ -618,7 +668,7 @@ impl Core {
         {
             return;
         }
-        self.sample = match client.sample().await {
+        self.sample = match client.sample(self.routing.direct_ip_tag()).await {
             Ok(view) => Some((view, Instant::now())),
             Err(error) => {
                 tracing::warn!(%error, "Could not sample traffic statistics");
@@ -740,13 +790,15 @@ impl Commands {
                 let _ = accepted.send(result);
                 return changed;
             }
-            (
-                Command::Start { accepted, .. }
-                | Command::Delete(_, accepted)
-                | Command::Configure(_, accepted),
-                _,
-            ) => {
+            (Command::Start { accepted, .. } | Command::Configure(_, accepted), _) => {
                 let _ = accepted.send(Err(conflict("A connection change is already in progress")));
+            }
+            // Keep reads and edits outside an incomplete connection change.
+            (Command::Edit(_, reply) | Command::Snapshot(reply), _) => {
+                let _ = reply.send(Err(live::busy()));
+            }
+            (Command::Check(_, _, reply), _) => {
+                let _ = reply.send(Err(live::busy()));
             }
             (Command::Sample(reply), _) => {
                 let _ = reply.send(shared.bus.connection());

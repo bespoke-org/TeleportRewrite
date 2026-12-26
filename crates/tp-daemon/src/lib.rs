@@ -27,6 +27,7 @@ mod logs;
 mod network;
 mod probe;
 mod protection;
+mod routing;
 mod session;
 mod storage;
 mod subs;
@@ -112,6 +113,7 @@ struct Shared {
     config: DaemonConfig,
     bus: Bus,
     catalog: Mutex<Catalog>,
+    geo: Arc<tp_xray::GeoData>,
     settings: Mutex<Settings>,
     logs: Mutex<VecDeque<LogLine>>,
     probe_lock: Mutex<()>,
@@ -157,8 +159,21 @@ impl Shared {
     // Callers hold the catalog lock when saving a selected node.
     async fn save_settings_patch(&self, patch: &SettingsPatch) -> Result<(), ErrorBody> {
         let mut settings = self.settings.lock().await;
+        self.update_settings(&mut settings, |settings| {
+            settings.apply_patch(patch);
+            Ok(())
+        })
+    }
+
+    // Publish the edited copy only after atomic replacement. Callers needing the
+    // catalog must lock it first and keep it locked until the write completes.
+    fn update_settings(
+        &self,
+        settings: &mut Settings,
+        edit: impl FnOnce(&mut Settings) -> Result<(), ErrorBody>,
+    ) -> Result<(), ErrorBody> {
         let mut next = settings.clone();
-        next.apply_patch(patch);
+        edit(&mut next)?;
         tp_settings::save(&self.config.settings_path(), &next)?;
         *settings = next;
         Ok(())
@@ -181,6 +196,7 @@ impl Daemon {
 
         let settings_path = config.settings_path();
         let mut settings = tp_settings::load(&settings_path)?;
+        routing::validate_saved(&settings.local_rules)?;
         if !settings_path.exists() {
             // Use the command-line log level on first launch. Existing persistent settings take
             // precedence.
@@ -201,6 +217,12 @@ impl Daemon {
         let diagnostic_helper = None;
         let shared = Arc::new(Shared {
             _state_dir_lock: directory,
+            geo: Arc::new(
+                config
+                    .resolve_xray_bin()
+                    .map(|bin| tp_xray::GeoData::for_binary(&bin))
+                    .unwrap_or_default(),
+            ),
             diagnostic_helper,
             #[cfg(test)]
             doh_test_root: None,

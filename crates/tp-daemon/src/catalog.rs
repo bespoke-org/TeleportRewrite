@@ -14,12 +14,16 @@ use tp_subs::ParsedNode;
 
 pub(super) async fn load(config: &DaemonConfig) -> (Catalog, Option<&'static str>) {
     let mut catalog = Catalog::default();
-    let mut subscriptions = load_at_startup(&config.subscriptions_path()).await;
+    let subscriptions = load_at_startup(&config.subscriptions_path()).await;
+    catalog.subscriptions_unreadable = subscriptions.is_none();
+    let mut subscriptions = subscriptions.unwrap_or_default();
     let warning = load_subscription(config, &mut subscriptions).await;
     for record in subscriptions {
         catalog.add_subscription(record);
     }
-    let manual = load_at_startup(&config.imported_nodes_path()).await;
+    let manual = load_at_startup(&config.imported_nodes_path())
+        .await
+        .unwrap_or_default();
     if !manual.is_empty() {
         catalog.set_manual(manual);
     }
@@ -27,11 +31,13 @@ pub(super) async fn load(config: &DaemonConfig) -> (Catalog, Option<&'static str
 }
 
 // Keep other sources usable. Before adding to an empty list we retry the read under its lock.
-async fn load_at_startup<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
-    read_records(path).await.unwrap_or_else(|error| {
-        tracing::error!(%error, "Could not load saved portals");
-        Vec::new()
-    })
+async fn load_at_startup<T: serde::de::DeserializeOwned>(path: &Path) -> Option<Vec<T>> {
+    read_records(path)
+        .await
+        .inspect_err(|error| {
+            tracing::error!(%error, "Could not load saved portals");
+        })
+        .ok()
 }
 
 impl Shared {
@@ -120,8 +126,12 @@ impl Shared {
     }
 
     /// The session owner locks the catalog before settings, as in patch_settings.
-    pub(super) async fn delete(&self, target: PortalTarget) -> Result<(), ErrorBody> {
-        let mut catalog = self.catalog.lock().await;
+    pub(super) fn delete(
+        &self,
+        catalog: &mut Catalog,
+        settings: &mut tp_settings::Settings,
+        target: PortalTarget,
+    ) -> Result<(), ErrorBody> {
         match &target {
             PortalTarget::Portal(id) => {
                 let manual = catalog.manual();
@@ -129,9 +139,8 @@ impl Shared {
                 if remaining.len() == manual.len() {
                     return Err(not_found("Standalone portal not found"));
                 }
-                self.clear_selection_if_last_source(&catalog, &target)
-                    .await?;
-                self.save_manual_nodes(&mut catalog, remaining)?;
+                self.clear_selection_if_last_source(catalog, settings, &target)?;
+                self.save_manual_nodes(catalog, remaining)?;
             }
             PortalTarget::Subscription(id) => {
                 if id.as_str() == "local" {
@@ -140,8 +149,7 @@ impl Shared {
                     ));
                 }
                 let index = catalog.unique_index(id)?;
-                self.clear_selection_if_last_source(&catalog, &target)
-                    .await?;
+                self.clear_selection_if_last_source(catalog, settings, &target)?;
                 catalog.remove_subscription(index, &self.config.subscriptions_path())?;
             }
         }
@@ -150,12 +158,12 @@ impl Shared {
 
     // Clear the selection first. If the catalog write fails, the portal remains available
     // to select again. A successful deletion never leaves a dangling selection.
-    async fn clear_selection_if_last_source(
+    fn clear_selection_if_last_source(
         &self,
         catalog: &Catalog,
+        settings: &mut tp_settings::Settings,
         target: &PortalTarget,
     ) -> Result<(), ErrorBody> {
-        let mut settings = self.settings.lock().await;
         let should_clear = settings.selected_node.as_ref().is_some_and(|id| {
             let mut entries = catalog.entries_for(id);
             let Some((source, _)) = entries.next() else {
@@ -164,10 +172,10 @@ impl Shared {
             entries.next().is_none() && &PortalTarget::for_node(id, source) == target
         });
         if should_clear {
-            let mut next = settings.clone();
-            next.selected_node = None;
-            tp_settings::save(&self.config.settings_path(), &next)?;
-            *settings = next;
+            self.update_settings(settings, |settings| {
+                settings.selected_node = None;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -192,6 +200,15 @@ impl Shared {
             if catalog.subscriptions().iter().all(|r| r.id == "local") {
                 saved = read_records::<SubscriptionRecord>(&path).await?;
                 saved.retain(|r| r.id != "local");
+                // A retry can restore a global approval, unlike a fresh import.
+                // Startup publishes Connecting before taking this catalog lock.
+                if saved.iter().any(|r| r.approved_policy.is_some())
+                    && self.bus.connection().stage != tp_contract::model::Stage::Disconnected
+                {
+                    return Err(tp_contract::error::conflict(
+                        "Saved routing rules became available again. Disconnect before retrying the import.",
+                    ));
+                }
             }
             saved.push(record);
             let next: Vec<_> = catalog.subscriptions().iter().chain(&saved).collect();
@@ -199,6 +216,7 @@ impl Shared {
             for record in saved {
                 catalog.add_subscription(record);
             }
+            catalog.subscriptions_unreadable = false;
         }
         self.report_skipped_profiles(warning.as_deref()).await;
         self.log_daemon(
@@ -213,11 +231,11 @@ impl Shared {
         Ok((id, warning))
     }
 
-    /// Fetch a subscription again and replace its nodes.
-    pub(super) async fn refresh_subscription(
+    /// Keep network I/O out of the session owner. Only the commit can change live routing.
+    pub(super) async fn fetch_refresh(
         &self,
-        id: SubscriptionId,
-    ) -> Result<Option<String>, ErrorBody> {
+        id: &SubscriptionId,
+    ) -> Result<(String, tp_subs::Subscription), ErrorBody> {
         if id.as_str() == "local" {
             return Err(bad_request(
                 "Local file subscriptions reload from --subscription-file at startup and cannot be refreshed remotely",
@@ -227,27 +245,24 @@ impl Shared {
         // ListSubscriptions.
         let url = {
             let catalog = self.catalog.lock().await;
-            catalog.subscriptions()[catalog.unique_index(&id)?]
+            catalog.subscriptions()[catalog.unique_index(id)?]
                 .url
                 .clone()
         };
         let parsed = subs::fetch(&url).await?;
-        let (node_count, warning) = self.catalog.lock().await.refresh(
-            &id,
-            &url,
-            parsed,
-            &self.config.subscriptions_path(),
-        )?;
-        self.report_skipped_profiles(warning.as_deref()).await;
+        Ok((url, parsed))
+    }
+
+    pub(super) async fn report_refresh(&self, url: &str, node_count: usize, warning: Option<&str>) {
+        self.report_skipped_profiles(warning).await;
         self.log_daemon(
             LogLevel::Info,
             format!(
                 "Refreshed subscription {} with {node_count} nodes",
-                subs::redact_url(&url)
+                subs::redact_url(url)
             ),
         )
         .await;
-        Ok(warning)
     }
 }
 

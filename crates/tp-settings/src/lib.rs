@@ -16,10 +16,11 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tp_contract::error::{bad_request, internal, ErrorBody, ErrorCode};
-use tp_contract::model::{LogLevel, NodeId, SettingsPatch, SettingsView};
+use tp_contract::model::{
+    LocalKind, LocalRule, LogLevel, NodeId, Route, SettingsPatch, SettingsView,
+};
 
-/// On-disk representation. The fields correspond to SettingsView, but the persistence type can evolve
-/// independently of the wire type and future UI-specific fields.
+/// On disk, local rules share the atomic settings file. IPC exposes them through GetRouting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -28,6 +29,41 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_node: Option<NodeId>,
     pub log_level: LogLevel,
+    #[serde(default, deserialize_with = "read_local_rules")]
+    pub local_rules: Vec<LocalRule>,
+}
+
+// Migrate saved domain rules on the next settings write, not in the IPC decoder.
+fn read_local_rules<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<LocalRule>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum SavedRule {
+        Current(LocalRule),
+        Domain {
+            domain: String,
+            include_subdomains: bool,
+            route: Route,
+        },
+    }
+    Ok(Vec::<SavedRule>::deserialize(de)?
+        .into_iter()
+        .map(|rule| match rule {
+            SavedRule::Current(rule) => rule,
+            SavedRule::Domain {
+                domain,
+                include_subdomains,
+                route,
+            } => LocalRule {
+                target: domain,
+                kind: if include_subdomains {
+                    LocalKind::Subdomains
+                } else {
+                    LocalKind::Exact
+                },
+                route,
+            },
+        })
+        .collect())
 }
 
 impl Default for Settings {
@@ -38,6 +74,7 @@ impl Default for Settings {
             socks_listen: view.socks_listen,
             selected_node: view.selected_node,
             log_level: view.log_level,
+            local_rules: Vec::new(),
         }
     }
 }
@@ -207,6 +244,67 @@ mod tests {
     }
 
     #[test]
+    fn only_missing_local_rules_default_to_empty() {
+        let path = tmp_dir("local").join("settings.json");
+        let mut json = serde_json::json!({"socks_listen":"127.0.0.1:2080", "log_level":"info"});
+        std::fs::write(&path, json.to_string()).unwrap();
+        assert!(load(&path).unwrap().local_rules.is_empty());
+
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!([{"domain":"example.test"}]),
+        ] {
+            json["local_rules"] = invalid;
+            let original = json.to_string();
+            std::fs::write(&path, &original).unwrap();
+            assert_eq!(load(&path).unwrap_err().code, ErrorCode::InvalidRequest);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn saved_domain_rules_keep_their_scope_route_and_order() {
+        let path = tmp_dir("upgrade").join("settings.json");
+        let original = serde_json::json!({
+            "socks_listen": "127.0.0.1:2080", "log_level": "info", "kill_switch": true,
+            "local_rules": [
+                {"domain":"a.test","include_subdomains":true,"route":"block"},
+                {"domain":"a.test","include_subdomains":false,"route":"selected_proxy"}
+            ]
+        })
+        .to_string();
+        std::fs::write(&path, &original).unwrap();
+        let mut settings = load(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(settings.kill_switch);
+        assert_eq!(
+            settings.local_rules,
+            [
+                LocalRule {
+                    target: "a.test".into(),
+                    kind: LocalKind::Subdomains,
+                    route: Route::Block
+                },
+                LocalRule {
+                    target: "a.test".into(),
+                    kind: LocalKind::Exact,
+                    route: Route::SelectedProxy
+                },
+            ]
+        );
+        settings.local_rules.push(LocalRule {
+            target: "private".into(),
+            kind: LocalKind::Geoip,
+            route: Route::Direct,
+        });
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap(), settings);
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("include_subdomains"));
+    }
+
+    #[test]
     fn valid_file_round_trips_without_loss() {
         let dir = tmp_dir("roundtrip");
         let path = dir.join("settings.json");
@@ -215,6 +313,11 @@ mod tests {
             socks_listen: "127.0.0.1:2080".into(),
             selected_node: Some(NodeId::new("aGVsbG8")),
             log_level: LogLevel::Debug,
+            local_rules: vec![LocalRule {
+                target: "example.test".into(),
+                kind: LocalKind::Subdomains,
+                route: tp_contract::model::Route::Block,
+            }],
         };
         save(&path, &settings).expect("save");
         assert_eq!(load(&path).expect("read back"), settings);

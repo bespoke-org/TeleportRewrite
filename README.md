@@ -34,7 +34,7 @@ Quitting the app leaves the tunnel open. Use the power button to disconnect.
 
 Use `--proxy` to start a local SOCKS5 and HTTP proxy. Only apps configured to use it send traffic through Teleport. System routes and DNS stay unchanged, and the proxy doesn’t arm the VPN kill switch.
 
-Configure your apps to use `127.0.0.1:1080`. Both protocols share one unauthenticated loopback port that other local users can also access. Check the configured address with `tp settings get`. Changes apply on the next connection.
+Configure your apps to use `127.0.0.1:1080`. Both protocols share one unauthenticated loopback port that other local users can also access. Check the configured address with `tp settings get`. Address changes apply on the next connection.
 
 On macOS, use `tp connect --proxy Berlin` and `tp switch --proxy Paris`. The menu shows **Proxy only**. The app and CLI share one session and one saved portal, so your choice also becomes the default for the next VPN connection, including on launch. Plain `tp connect` and `tp switch` still request a VPN. Disconnect before changing modes. A switch in the wrong mode leaves the current session and saved portal unchanged.
 
@@ -100,6 +100,40 @@ For automation, `tp status --json` includes the current portal, duration and cac
 Run `tp doctor` to check the local daemon, protocol, Xray executable and network helper. It reports the portal count and connection state without contacting providers or changing your connection.
 
 Use `tp daemon info` to check the background service, `tp daemon logs` to read the last 50 lines and `tp daemon events --json` to stream one JSON event per line. See the [command changes](docs/ipc.md#cli-command-changes) when updating scripts.
+
+### TCP routing
+
+Run `tp routing get` to see your local rules, the available provider rule sets and which set is selected. Rules apply to **every portal**, even one from a different subscription. Edits take effect for new TCP connections without restarting the VPN or local proxy. Existing connections can keep their old route.
+
+If `tp routing get` warns **Active rules unconfirmed** or reports `"unconfirmed": true` in JSON, it shows the saved rules. Reconnect to apply them. In VPN mode, active local or provider rules also [block UDP/443](docs/macos.md#provider-tcp-routing) so browsers can retry over TCP. An existing UDP flow can keep its earlier route.
+
+Copy the three flags for a set into `tp routing preview`. It lists the rules in order without enabling them. Provider rules can match domains, GeoSite and GeoIP groups, IPv4 and IPv6 addresses, CIDR ranges and BitTorrent. Direct connections expose your IP address. The VPN kill switch sends Direct traffic through the tunnel instead. Local proxy mode has no kill switch.
+
+```sh
+tp routing get
+tp routing preview --id s1 --revision 1800000000000 --policy 2
+```
+
+To approve the set you reviewed, run `tp routing approve` with the same `--id`, `--revision` and `--policy`. If the subscription changed, preview the new revision first. `tp routing off` disables only provider rules.
+
+Local rules take precedence and work even with provider rules off. Choose `selected-proxy`, `direct` or `block`. Use `--kind` to match an exact domain (default), a domain with subdomains, an IP address, a CIDR network, a GeoSite list or a GeoIP group. `--include-subdomains` is shorthand for `--kind subdomains`. Remove a rule with the same kind, target and route.
+
+Use the bare group name, without `geosite:` or `geoip:`. See [match priority](docs/macos.md#provider-tcp-routing) before adding overlapping rules.
+
+```sh
+tp routing add --kind geosite category-ru --route selected-proxy
+tp routing add --kind geoip private --route block
+tp routing add --kind ip 192.0.2.1 --route selected-proxy
+tp routing add --kind cidr 2001:db8::/32 --route block
+tp routing add example.invalid --route block --include-subdomains
+tp routing check www.example.invalid
+tp routing check www.example.invalid --proxy
+tp routing remove example.invalid --route block --include-subdomains
+```
+
+`tp routing check` predicts the VPN route for HTTPS over TCP/443. Use `--proxy` for a proxy request that supplies only a hostname. It checks the active rules if connected in that mode, or the saved rules otherwise. Like [Route Check](docs/macos.md#route-check) on macOS, it makes no DNS lookup or connection to the site.
+
+**Depends on IP** means a destination address could change the VPN route. **Unknown** means the checker couldn't settle the route, for example because of a GeoSite regular expression. Both return `"route": null` with `--json`.
 
 ### Shell completions
 

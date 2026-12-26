@@ -87,6 +87,11 @@ async fn tab_reads_only_the_requested_catalog_and_never_uses_saved_links() {
             &["sub-1"],
         ),
         (
+            &["routing", "preview", "--id", ""],
+            &[&subscriptions],
+            &["sub-1"],
+        ),
+        (
             &["subscription", "refresh", ""],
             &[&subscriptions],
             &["My Network"],

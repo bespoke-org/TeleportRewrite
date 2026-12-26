@@ -11,7 +11,7 @@ For a standalone daemon, pass `--socket` before or after the command. The CLI on
 Each Unix stream carries UTF-8 JSON frames prefixed by a four-byte unsigned big-endian payload length. The maximum payload is 1 MiB. The first request on every connection must be a hello.
 
 ```json
-{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":11}}
+{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":17}}
 ```
 
 1. Match each response to its request ID on the same socket. Keep each ID unique until its terminal reply. A protocol version mismatch ends the connection. The hello response advertises capabilities. Clients should offer only supported operations.
@@ -62,11 +62,13 @@ During a TUN session the daemon watches the primary interface and each family’
 
 ## Portal management
 
-Teleport accepts an Xray JSON object with an outbound list or an array of independent profiles. Each array entry describes one proxy or one automatic group. Teleport uses `remarks` for the portal name, falling back to a useful tag or the endpoint. Teleport controls listeners and API routing. It uses [profile DNS](macos.md#profile-dns) when supplied and its default DNS behavior otherwise. Provider split routing rules are currently ignored.
+Teleport accepts an Xray JSON object with an outbound list or an array of independent profiles. Each array entry describes one proxy or one automatic group. Teleport uses `remarks` for the portal name, falling back to a useful tag or the endpoint. Teleport controls listeners and API routing. It uses [profile DNS](macos.md#profile-dns) when supplied and its default DNS behavior otherwise. Remote subscriptions can supply [provider TCP routing](#provider-tcp-routing).
 
-In proxy mode, SOCKS and HTTP clients (including CONNECT) share `socks_listen`, which defaults to `127.0.0.1:1080`. Xray accepts both protocols on the same loopback port, with no authentication and UDP enabled for SOCKS. TUN mode opens no local proxy. Teleport assigns inbound tags (`socks` or `tun-in`), user level 0 and the local log level. The loopback StatsService uses tag `api` and the next port. Imported listener settings cannot override these choices. Teleport allocates any additional loopback ports for profile DNS.
+In proxy mode, SOCKS and HTTP clients (including CONNECT) share `socks_listen`, which defaults to `127.0.0.1:1080`. Xray accepts both protocols on the same loopback port, with no authentication and UDP enabled for SOCKS. TUN mode opens no local proxy. Teleport assigns inbound tags (`socks` or `tun-in`), user level 0 and the local log level. Xray exposes `StatsService` and `RoutingService` on a Unix socket in a private per-session directory with mode `0700`. The API no longer uses the next TCP port. Keep it private because it can replace routing rules. Imported listener settings cannot override these choices. Teleport allocates any additional loopback ports for profile DNS.
 
-Both modes use the first SOCKS inbound’s `sniffing.enabled`, HTTP/TLS entries in `destOverride` and `routeOnly`. With `routeOnly: true`, Xray can route by the HTTP Host or TLS server name while keeping the original destination. With `false` (the default), Xray also forwards the detected name as the destination. Teleport disables sniffing when the policy uses nonstandard capitalization for these keys, requests metadata only or excludes domains or IPs. Without an explicit sniffing policy, TUN uses HTTP/TLS destination overrides and proxy mode leaves sniffing off. Probes and the API never inherit sniffing.
+Both modes use the destination profile's first SOCKS inbound for `sniffing.enabled` and HTTP/TLS entries in `destOverride`. Teleport disables sniffing when the policy uses nonstandard capitalization for these keys, requests metadata only or excludes domains or IPs. Without an explicit policy, TUN sniffs HTTP and TLS and proxy mode leaves sniffing off. Probes and the API never inherit sniffing.
+
+When sniffing is enabled, Teleport forces `routeOnly: true` at startup, even with no rules or an explicit `false` in the profile. A live edit can add IP rules but can't change the inbound. Keeping the original destination lets Xray match both an IP and a detected HTTP Host or TLS server name. The tradeoff is that Xray no longer substitutes the detected name for the original dial target.
 
 A group has one balancer and a final `tcp,udp` rule pointing to it. The picker shows one portal with protocol `balancer` and a server count. Xray chooses among up to 64 tagged proxies using `leastLoad`, `leastPing`, `random` or `roundRobin`. Prefix selectors, cost rules, fallback and observer settings stay local to the group. The daemon probes each group in its own Xray process. Teleport saves the burst `connectivity` URL but disables the direct network request at runtime. Member health checks still go through their respective proxies. A group ID uses the name and sorted member endpoints, so changing the member addresses can require selecting the updated portal again.
 
@@ -88,13 +90,13 @@ Single-port [Hysteria 2 links](https://v2.hysteria.network/docs/developers/URI-S
 
 The `import_nodes` reply is `{"result":"nodes_imported","ids":["n1","n2"]}`. It lists only newly added standalone IDs in input order. A duplicate-only import with matching DNS policies returns an empty array. A different DNS policy for an existing manual ID rejects the entire import. The app applies a custom name when there is exactly one new ID.
 
-The `add_subscription` reply is `{"result":"subscription_added","id":"1ac6d581-4eed-478a-983a-94b2666dd89d"}`, regardless of how many nodes it contains. The daemon generates a fresh UUID for each new subscription. Use the returned ID for refresh and deletion. Refreshing a subscription returns `ok`.
+The `add_subscription` reply is `{"result":"subscription_added","id":"1ac6d581-4eed-478a-983a-94b2666dd89d"}`, regardless of how many nodes it contains. The daemon generates a fresh UUID for each new subscription. If a previously unreadable file contains a routing approval, retry the import while disconnected. Otherwise the daemon returns `conflict` without writing the file. Use the returned ID for refresh and deletion. A refresh normally returns `ok`. See [live routing errors](#provider-tcp-routing) for changes saved before an error.
 
-Each `list_subscriptions` entry can include an optional `announcement`. Display it as untrusted plain text. The daemon prefers the final response’s `announce` header and falls back to a `#announce:` line in a plain or Base64-encoded link list or a leading Clash YAML comment. Both accept UTF-8 text or a `base64:` value. A successful refresh replaces the message or clears it if no valid notice remains. A failed refresh returns the error to the caller and leaves the saved portals, metadata and last successful fetch time unchanged. The daemon ignores legacy subscription errors and drops them on the next successful write to the subscription file.
+Each `list_subscriptions` entry can include an optional `announcement`. Display it as untrusted plain text. The daemon prefers the final response’s `announce` header and falls back to a `#announce:` line in a plain or Base64-encoded link list or a leading Clash YAML comment. Both accept UTF-8 text or a `base64:` value. Saving a refresh replaces the message or clears it if no valid notice remains. A failure before saving leaves the portals, metadata and last successful fetch time unchanged. The daemon ignores legacy subscription errors and drops them on the next successful write to the subscription file.
 
-The optional `profile_title` field names the subscription as a whole. The daemon reads the final response’s `profile-title` header as plain UTF-8 or `base64:` text. A successful refresh clears a missing or invalid title. Failed refreshes preserve the last valid title.
+The optional `profile_title` field names the subscription as a whole. The daemon reads the final response’s `profile-title` header as plain UTF-8 or `base64:` text. Saving a refresh clears a missing or invalid title. A failure before saving preserves the last valid title.
 
-The optional `support_url` and `profile_web_page_url` fields come from the final response’s `support-url` and `profile-web-page-url` headers. Each must be an absolute HTTP or HTTPS URL with a host, no embedded credentials and at most 4096 bytes. A successful refresh clears each missing or invalid link independently. Failed refreshes preserve both. Treat these links as private, untrusted input. Never log them or open them without an explicit user action.
+The optional `support_url` and `profile_web_page_url` fields come from the final response’s `support-url` and `profile-web-page-url` headers. Each must be an absolute HTTP or HTTPS URL with a host, no embedded credentials and at most 4096 bytes. Saving a refresh clears each missing or invalid link independently. A failure before saving preserves both. Treat these links as private, untrusted input. Never log them or open them without an explicit user action.
 
 The optional `usage` object reflects account-wide figures from the last successful fetch’s `subscription-userinfo` header. `used_bytes` sums upload and download when both are valid. A zero `total_bytes` means unlimited. A missing or null value means unknown. `expires_at_ms` converts positive Unix seconds to milliseconds. Invalid fields are ignored independently, and a successful refresh without data clears earlier figures.
 
@@ -102,11 +104,73 @@ The picker uses `list_nodes` without a `source` to show each destination once. S
 
 IPC v8 adds the `portal_sharing` capability. The standalone list includes `"shareable":true` for portals with a saved original link. It omits the redundant `source` field to stay within the frame limit. The unfiltered picker list keeps `source` and omits sharing hints. Only request the link when the user chooses Share. Send `{"op":"share_link","target":{"kind":"portal","id":"…"}}` for a standalone import or use `"kind":"subscription"` with a remote subscription ID for the entire provider URL. The daemon looks up standalone portals only in manual imports, even if a subscription contains the same node ID. Local files have no shareable subscription URL. The `{"result":"share_link","link":"…"}` response returns the original URL unchanged and can contain credentials. Keep it out of logs and persistent UI state.
 
-Use `delete_node` with `node_id` for manual imports and `delete_subscription` with `id` for remote subscriptions. Both return `ok` after saving. The CLI exposes them as `just cli portal delete <id>` and `just cli subscription delete <name-or-id>`. The daemon rejects deletion during connection changes or when the target supplies the active connection. The `local` subscription belongs to the external file and cannot be deleted through IPC.
+Use `delete_node` with `node_id` for manual imports and `delete_subscription` with `id` for remote subscriptions. Both return `ok` on success. The CLI exposes them as `just cli portal delete <id>` and `just cli subscription delete <name-or-id>`. The daemon rejects deletion during connection changes or when the target supplies the active connection. The `local` subscription belongs to the external file and cannot be deleted through IPC.
+
+### Provider TCP routing
+
+In IPC v17 each routing request has its own capability named after its `op`. The daemon saves changes first. While connected, it replaces the running Xray policy if needed before returning `ok`. This includes changes caused by refreshing or deleting a subscription. New TCP connections use the new rules without a restart. Open connections can keep their previous route. The destination portal, DNS configuration and sniffing settings stay fixed for the session. The [daemon](../crates/tp-daemon/src/session/live.rs) sends the complete routing section through `xray api adrules` on stdin. It rebuilds from saved rules on startup rather than rewriting the running session's `xray.json`.
+
+Read `get_routing` after an edit or a lost reply. Don't replay an edit just because the reply was lost.
+
+- `conflict` with `detail.reason: "routing_busy"` means the session couldn't accept the operation during a connection change, another routing operation or a catalog or settings update. No routing edit was saved. Wait and retry.
+- `datapath_unavailable` with `detail.reason: "routing_not_applied"` means the change **was saved** but the daemon couldn't confirm the active rules. Don't assume either policy is live. A check in the active mode also returns this error while the rules remain unconfirmed. Reconnect to load the saved policy.
+- `get_routing` reports `unconfirmed: true` while a replacement is pending or couldn't be confirmed. The field is omitted when false. Show a warning next to the saved rules even if this client didn't make the edit. The flag survives truncation of the source list. A successful replacement or fresh connection clears the warning.
+
+#### Routing operations
+
+- `get_routing` returns `routing` with `local_rules` in insertion order and `sources` in subscription order. Each source has a `source` key, a `selected` boolean and a nullable `portal`. Use subscription names from `list_subscriptions`; append the first portal name only for a subscription with multiple distinct ordered policies. Two policies with identical rules but different sniffing settings count as distinct for approval. If the list exceeds the frame limit, `sources_omitted: true` means only the selected source, if any, and all local rules were returned.
+- `list_provider_rules` takes the source and a zero-based row offset. The `provider_rules` response contains ordered `rules` with `kind`, `target`, `route` and a separate `total` row count. Kinds are `exact`, `subdomains`, `contains`, `geosite`, `geoip`, `ip`, `cidr` and `protocol`. For GeoSite and GeoIP rows, `target` contains just the group name. Increment the offset by the number returned. Listing rules is independent of selecting a set.
+- `set_routing_source` replaces the global selection. Pass the exact source key, or explicit `null` to disable provider rules only. The one-based policy number is valid only for the indicated fetch. A stale preview or approval returns `conflict`. A missing GeoIP or GeoSite group returns `invalid_request` without changing the saved selection. Refresh carries approval forward by matching ordered policy and sniffing settings, never by position. A lost match clears approval with a warning. Deleting the provider clears approval as well. If the daemon couldn't read the saved subscriptions at startup, even Off returns an I/O error until the catalog loads successfully. An empty list in memory doesn't prove that a saved exception has been revoked.
+- `add_local_rule` takes a row with `kind`, `target` and `route`. Local kinds are `exact`, `subdomains`, `ip`, `cidr`, `geosite` and `geoip`. The daemon converts international names to ASCII, folds case and strips a final dot. Supply bare GeoSite or GeoIP codes, an IPv4 or IPv6 address, or a network with a decimal prefix length (0–32 or 0–128). CIDRs must start on a network boundary. Mapped IPv6 addresses and zero-padded prefixes are invalid.
+- A duplicate normalized kind and target returns `conflict` regardless of route. A single address and its /32 or /128 network also conflict. Adding an unavailable group returns `invalid_request` with `detail.reason: "missing_local_group"`, `kind` and `target`. Removing it still works. Local rules are limited to 4,096 rows and 512 KiB of compact JSON.
+- `remove_local_rules` takes a nonempty `rules` array of distinct local rows, including their routes. If any row is missing or changed, the daemon returns `not_found` without removing any rules.
+- Local match order is exact domain, longest domain suffix, single IP, longest CIDR prefix, GeoSite, then GeoIP. Within each group type, the first added match wins. Provider rules follow all local rules, in their original order.
+- `check_domain` takes a bare domain and a `mode` of `tun` or `proxy`. It predicts HTTPS over TCP/443 without a DNS lookup or connection to the site. See [Route Check](#route-check) for the response.
+
+```json
+{"op":"get_routing"}
+{"op":"add_local_rule","rule":{"kind":"geosite","target":"category-ru","route":"selected_proxy"}}
+{"op":"add_local_rule","rule":{"kind":"geoip","target":"private","route":"block"}}
+{"op":"list_provider_rules","source":{"id":"s1","fetched_at_ms":1800000000000,"policy":1},"offset":0}
+{"op":"set_routing_source","source":{"id":"s1","fetched_at_ms":1800000000000,"policy":1}}
+{"op":"set_routing_source","source":null}
+{"op":"add_local_rule","rule":{"kind":"subdomains","target":"example.test","route":"block"}}
+{"op":"check_domain","domain":"www.example.test","mode":"tun"}
+{"op":"remove_local_rules","rules":[{"kind":"subdomains","target":"example.test","route":"block"},{"kind":"geoip","target":"private","route":"block"}]}
+```
+
+#### Route Check
+
+If `mode` matches a connected session, the daemon checks confirmed active rules. A TUN session without TLS sniffing uses only IP rules and the fallback. Otherwise the daemon calls Xray's `TestRoute` for a single portal or evaluates automatic groups locally to avoid advancing the balancer. Without a matching session it uses saved rules locally.
+
+TUN checks assume an unknown destination IP and, when TLS sniffing is available or the check is offline, a visible TLS name. Proxy checks always model a hostname-only request, even offline, so IP rules don't participate.
+
+The `domain_check` reply contains a `decision`. Use `route` for the effective action after VPN kill switch remapping: `selected_proxy`, `direct`, `block` or `null` if undecided. Interpret `origin` separately:
+
+- `xray` identifies a live Xray result. Xray returns an outbound, not a matching rule. Don't infer the source, match or kill switch state from this reply.
+- `local`, `provider` and `default` identify a rule or fallback. Local evaluation can include a `source` key, `matched` target, `overrides` provider action and `protected: true` for a known Direct remap. Show a provider name only for a matching source key.
+- `depends_on_ip` means a possible IP match could change the action. `route` is `null`.
+- `unknown` can mean a GeoSite match is unresolved. If all possible matches yield the same action, `route` still reports it. Otherwise `route` is `null`.
+
+See [the checker and its limits](domain-check.md) for examples. The CLI prints the `decision` object directly with `tp routing check --json`.
+
+#### Provider rule formats
+
+Teleport accepts up to 256 ordered rules per profile with a single proxy or automatic group. A TCP rule matches one of these fields:
+
+- `domain`: exact names (`full:`), domains and subdomains (`domain:`), plain substrings or a bundled `geosite:` group. GeoSite attribute filters and provider-supplied regular expressions aren’t supported.
+- `ip`: IPv4 or IPv6 addresses, CIDR ranges or a bundled `geoip:` group such as `geoip:private` or `geoip:ru`. Negated ranges, IPv4-mapped IPv6 addresses and external files aren’t supported. IP rules use the original destination address when available. They don’t force DNS resolution for a proxy client that supplied only a domain.
+- `protocol`: BitTorrent.
+
+Teleport accepts the default (omitted) routing strategy or `IPIfNonMatch`. Actions use the selected portal, Freedom with one resolution strategy (`AsIs` or `UseIP`) or Blackhole with no response or an HTTP response. Teleport builds these outbounds itself. Tunnel DNS interception takes precedence. Probes ignore split routing.
+
+Teleport skips provider UDP-only rules. In TUN mode with at least one compiled TCP rule, Teleport adds its own silent UDP/443 block for the TUN inbound after DNS handling. Proxy mode and probes omit this block. Adding the first rule or removing the last updates the block for new flows. Xray can reuse an existing UDP route across edits or destinations, including for DNS.
+
+Unsupported TCP conditions, unknown tags and conflicting policies for otherwise identical portals cause Teleport to discard the affected policy as a unit. The portal remains usable as a destination. See [settings and limitations](macos.md#provider-tcp-routing).
 
 ## CLI command changes
 
-The CLI now groups portal, subscription, settings and daemon commands. Upgrade the daemon, CLI and app together for IPC version 11. Update scripts to use the commands below and review the JSON and exit code changes. The old command names have no aliases.
+The CLI now groups portal, subscription, settings and daemon commands. Upgrade the daemon, CLI and app together for IPC version 17. Update scripts to use the commands below and review the JSON and exit code changes. The old command names have no aliases.
 
 | Previous command | Current command |
 | --- | --- |
@@ -151,7 +215,7 @@ Use `tp settings set --portal "New York"` to save a name or ID without changing 
 - `tp status --json` retains the raw snapshot, including `stage`. While connected it adds `duration_seconds` and, when available, `portal`, `latency_ms` and `latency_tested_at_ms`. A saved selection while disconnected appears as `next_portal`. Other stages use `target_portal`. Portal details include ID, name, protocol, source and endpoint. These extra lookups have a one-second budget.
 - `tp portal list --json` and `tp portal search --json <query>` return arrays of portal records. `tp portal show --json <name>` returns one record. Each adds `source_name`, `connected` (null if unavailable), `latency_ms` and `latency_tested_at_ms`. A timestamp with null latency means the last test failed.
 - Subscription list and show JSON include `name` and omit `url`, `support_url` and `profile_web_page_url` by default. Scripts that need URLs must use `tp subscription list --json --include-urls`. Full URLs can contain access tokens. Subscription listings omit `last_error`, including when the daemon still sends it. The CLI omits raw input snippets (`detail.raw` and `detail.head`) and the submitted listener address from command errors. Treat provider metadata and logs as private even when the URL field is absent.
-- If an Xray array contains both usable and skipped profiles, `tp portal add`, `tp subscription add` and `tp subscription refresh` save the usable profiles and exit successfully. They report the skipped positions on stderr in text mode or in the optional `warning` field of the JSON result. IPC replies carry the same field.
+- On a partial Xray import, `tp portal add`, `tp subscription add` and `tp subscription refresh` save the usable profiles. Skipping invalid profiles alone does not cause a nonzero exit. They report the skipped positions on stderr in text mode or in the optional `warning` field of the JSON result. IPC replies carry the same field.
 - `tp subscription refresh --json --id <id>` and `tp settings set --json …` now return `{"result":"ok"}` on success. If already disconnected with no outstanding kill switch, `tp disconnect --json` returns the current connection snapshot and sends no disconnect request.
 - `tp daemon events --json` writes one compact JSON object per line. When the daemon disconnects, the CLI drains queued events and exits with an I/O error. `tp daemon logs` defaults to 50 lines. Use `--verbose` for epoch milliseconds in text logs. An unreadable or malformed local subscription file produces a startup warning without the file path or contents.
 - `tp portal test` returns success once all requested measurements have results. Check each result’s `error` or `ttfb_ms` to distinguish a failed measurement from a successful one. A timeout or lost stream still fails the command.

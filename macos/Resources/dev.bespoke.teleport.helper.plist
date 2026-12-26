@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>dev.bespoke.teleport.helper</string>
+    <string>dev.bespoke.teleport.menubar.helper</string>
     <key>BundleProgram</key>
     <string>Contents/MacOS/tp-helperd</string>
     <key>KeepAlive</key>

@@ -20,9 +20,8 @@ use tp_contract::model::{SessionRef, TunUpArgs};
 use crate::model::{Cidr, DnsBackup, InstalledRoute, RouteVia, SessionState, Snapshot};
 use crate::validate;
 
-/// Root helper state directory for session snapshots. Session functions use this default; restore_stale
-/// accepts the helper's configured state_dir.
-pub(crate) const DEFAULT_STATE_DIR: &str = "/Library/Application Support/Teleport";
+/// All helpers must lock the same directory that owns the system tunnel snapshot.
+pub const DEFAULT_STATE_DIR: &str = "/Library/Application Support/Teleport";
 
 /// Absolute paths for external commands; no PATH lookup.
 pub(crate) mod tools {

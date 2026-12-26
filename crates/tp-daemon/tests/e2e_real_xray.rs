@@ -14,8 +14,9 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::broadcast::error::RecvError;
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::{
-    Capability, ConnectionView, LogLevel, NodeId, NodeSource, NodeView, ProbeResult, RunMode,
-    SettingsPatch, Stage, SubscriptionId, SubscriptionUsage, SubscriptionView,
+    Capability, ConnectionView, LocalKind, LocalRule, LogLevel, NodeId, NodeSource, NodeView,
+    ProbeResult, ProviderSource, Route, RuleKind, RuleOrigin, RunMode, SettingsPatch, Stage,
+    SubscriptionId, SubscriptionUsage, SubscriptionView,
 };
 use tp_contract::protocol::{Event, PortalTarget, Request, Response};
 use tp_daemon::{Daemon, DaemonConfig};
@@ -46,36 +47,30 @@ fn xray_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("xray"))
 }
 
+// Keep IPC and Xray socket paths short even on macOS.
+fn private_dir(tag: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix(tag)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("tp-daemon-e2e-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temporary directory");
-    dir
+    private_dir(tag).keep()
 }
 
 fn expected_payload() -> Vec<u8> {
     (0..PAYLOAD_LEN).map(|i| (i % 251) as u8).collect()
 }
 
-/// Find consecutive free ports for SOCKS and API (SOCKS port + 1).
-/// Bind and release the ports to confirm availability. Try another pair on conflict.
-fn free_port_pair() -> u16 {
-    for _ in 0..200 {
-        let Ok(first) = std::net::TcpListener::bind("127.0.0.1:0") else {
-            continue;
-        };
-        let port = first.local_addr().expect("local address").port();
-        if port >= u16::MAX - 1 {
-            continue;
-        }
-        let Ok(second) = std::net::TcpListener::bind(("127.0.0.1", port + 1)) else {
-            continue;
-        };
-        drop(second);
-        drop(first);
-        return port;
-    }
-    panic!("Could not find a pair of free ports");
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 /// Local HTTP origin with a deterministic payload and Connection: close.
@@ -410,6 +405,7 @@ async fn controlled_member() -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<
             let delay = latency.load(Ordering::Relaxed);
             tokio::spawn(async move {
                 let mut stream = BufReader::new(stream);
+                let mut target = String::new();
                 for connect in [true, false] {
                     let mut line = String::new();
                     while let Ok(n) = stream.read_line(&mut line).await {
@@ -418,6 +414,9 @@ async fn controlled_member() -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<
                         }
                         if line == "\r\n" {
                             break;
+                        }
+                        if line.starts_with("CONNECT ") {
+                            target = line.split_ascii_whitespace().nth(1).unwrap().to_owned();
                         }
                         if line.starts_with("GET /health") || line.starts_with("HEAD /health") {
                             tokio::time::sleep(Duration::from_millis(delay as u64)).await;
@@ -428,11 +427,10 @@ async fn controlled_member() -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<
                         stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
                     }
                 }
-                let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npool",
-                    )
-                    .await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nX-Target: {target}\r\nContent-Length: 4\r\nConnection: close\r\n\r\npool"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
             });
         }
     });
@@ -503,6 +501,20 @@ impl ControlHarness {
     async fn shutdown(self) {
         let dir = self.stop().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Reopen just the durable files, as in the other catalog restart tests.
+    // Parallel tests can briefly retain the old directory lock after shutdown.
+    async fn restart_dir(self) -> PathBuf {
+        let old = self.stop().await;
+        let saved = temp_dir("restart");
+        for file in ["subscription.txt", "settings.json", "subscriptions.json"] {
+            if old.join(file).try_exists().unwrap() {
+                std::fs::copy(old.join(file), saved.join(file)).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(old).unwrap();
+        saved
     }
 
     async fn stop(self) -> PathBuf {
@@ -699,7 +711,7 @@ async fn list_subscriptions(client: &tp_ipc::Client) -> Vec<SubscriptionView> {
 #[ignore = "requires Xray, run just test-xray"]
 async fn probe_measures_through_xray_with_logging_disabled() {
     let (origin, server) = start_origin().await;
-    let port = free_port_pair();
+    let port = free_port();
     let plan = tp_xray::probe::ProbePlan {
         xray_bin: which::which(xray_bin()).unwrap(),
         working_dir: temp_dir("probe-quiet"),
@@ -782,8 +794,7 @@ fn test_certificate() -> serde_json::Value {
 async fn start_server(
     dir: &Path,
     config: serde_json::Value,
-    port: u16,
-    additional_ports: &[u16],
+    tcp_ports: &[u16],
 ) -> tp_xray::RunningDatapath {
     let config_path = dir.join("server.json");
     std::fs::write(&config_path, config.to_string()).unwrap();
@@ -791,8 +802,8 @@ async fn start_server(
     let mut server = tp_xray::start(&DatapathSpec {
         xray_bin: which::which(xray_bin()).expect("locate the test Xray server executable"),
         config_path,
-        socks_addr: local(port),
-        required_addrs: additional_ports.iter().copied().map(local).collect(),
+        api_socket: config["api"]["listen"].as_str().map(Path::new),
+        required_addrs: tcp_ports.iter().copied().map(local).collect(),
         log_level: LogLevel::Info,
         tun_fd: None,
     })
@@ -803,7 +814,7 @@ async fn start_server(
 }
 
 fn write_proxy_settings(dir: &Path) -> SocketAddr {
-    let socks: SocketAddr = ([127, 0, 0, 1], free_port_pair()).into();
+    let socks: SocketAddr = ([127, 0, 0, 1], free_port()).into();
     std::fs::write(
         dir.join("settings.json"),
         json!({"socks_listen":socks,"log_level":"info"}).to_string(),
@@ -898,7 +909,7 @@ async fn real_xray_end_to_end() {
         .unwrap()
         .port();
     // 2. Start the loopback Xray server with VLESS and Hysteria 2 inbounds.
-    let server_port = free_port_pair();
+    let server_port = free_port();
     let server_addr = SocketAddr::from(([127, 0, 0, 1], server_port));
     let server_config = serde_json::json!({
         "log": { "loglevel": "warning" },
@@ -931,7 +942,7 @@ async fn real_xray_end_to_end() {
             ] }
         }]
     });
-    let server = start_server(&dir, server_config, server_port, &[]).await;
+    let server = start_server(&dir, server_config, &[server_port]).await;
     eprintln!("[e2e] VLESS server ready at {server_addr}");
 
     // 3. Start the daemon with two nodes from the local subscription file.
@@ -1348,7 +1359,7 @@ async fn real_xray_end_to_end() {
     // The listener can become ready before the first burst observation. A dead
     // fallback must not poison the cache while a healthy member is warming up.
     delay.store(300, Ordering::Relaxed);
-    let mut cold = balanced_profile(port, free_port_pair(), origin_addr);
+    let mut cold = balanced_profile(port, free_port(), origin_addr);
     cold.as_object_mut().unwrap().remove("observatory");
     cold["remarks"] = json!("Cold start");
     cold["routing"]["balancers"][0]["strategy"]["settings"]["maxRTT"] = json!("2s");
@@ -1481,9 +1492,9 @@ async fn advanced_vless_subscription() {
     let (origin, http) = start_origin().await;
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp_addr = udp.local_addr().unwrap();
-    let ws = free_port_pair();
-    let xhttp = free_port_pair();
-    let target = free_port_pair();
+    let ws = free_port();
+    let xhttp = free_port();
+    let target = free_port();
     let cert = test_certificate();
     let inbound = |port: u16, stream: serde_json::Value| {
         json!({
@@ -1517,7 +1528,7 @@ async fn advanced_vless_subscription() {
         ]
     });
     let dir = temp_dir("vless");
-    let server = start_server(&dir, config, ws, &[xhttp, target]).await;
+    let server = start_server(&dir, config, &[ws, xhttp, target]).await;
 
     let extra = json!({"xPaddingBytes":"50-150","xmux":{"maxConcurrency":"4-8","maxConnections":0,
         "cMaxReuseTimes":0,"hKeepAlivePeriod":0,"hMaxReusableSecs":"60-120"}});
@@ -1610,7 +1621,7 @@ async fn advanced_vless_subscription() {
         expected["tag"] = json!(tp_xrayconf::node_tag(&node.id));
         assert_eq!(active["outbounds"][0], expected);
         assert_eq!(
-            active["routing"]["rules"][1]["outboundTag"],
+            active["routing"]["rules"][0]["outboundTag"],
             expected["tag"]
         );
         let body = tokio::time::timeout(
@@ -2560,14 +2571,14 @@ async fn check_tunnel_dns(protocol: &str) {
     // DNS needs the same port on both transports. A free TCP port may have a UDP owner.
     let dns_port = || {
         (0..100)
-            .map(|_| free_port_pair())
+            .map(|_| free_port())
             .find(|port| std::net::UdpSocket::bind(("127.0.0.1", *port)).is_ok())
             .expect("free TCP and UDP port")
     };
     let resolver = SocketAddr::from(([127, 0, 0, 1], dns_port()));
     let udp = UdpSocket::bind(resolver).await.unwrap();
     let tcp = TcpListener::bind(resolver).await.unwrap();
-    let port = free_port_pair();
+    let port = free_port();
     let tcp_only = matches!(protocol, "http" | "socks");
     let (listener, proxy) = if tcp_only {
         (
@@ -2597,8 +2608,7 @@ async fn check_tunnel_dns(protocol: &str) {
                 "finalRules":[{"action":"allow","ip":["127.0.0.1"],"port":resolver.port()}]
             }}]
         }),
-        port,
-        &[],
+        &[port],
     )
     .await;
 
@@ -2606,6 +2616,7 @@ async fn check_tunnel_dns(protocol: &str) {
     let selected = tp_xrayconf::OutboundSpec {
         node_id: NodeId::new("dns-test"),
         sniffing: None,
+        tcp_rules: Vec::new(),
         outbound: json!({
             "outbounds":[{"tag":"pool-1","protocol":protocol,"settings":proxy,
                 "streamsettings":{"SockOpt":{"domainstrategy":"AsIs"}}}],
@@ -2617,7 +2628,7 @@ async fn check_tunnel_dns(protocol: &str) {
             profile: None,
             pins: [("server.test.".into(), vec!["127.0.0.1".parse().unwrap()])].into(),
         },
-        api_listen: ([127, 0, 0, 1], listen + 1).into(),
+        api_socket: dir.join("dns.sock"),
         selected,
         log_level: tp_contract::model::SettingsView::default().log_level,
         addresses: vec!["198.18.0.1/15".into()],
@@ -2638,7 +2649,7 @@ async fn check_tunnel_dns(protocol: &str) {
         .as_array_mut()
         .unwrap()
         .insert(0, json!({"tag":"deny","protocol":"blackhole"}));
-    let client = start_server(&dir, config, listen, &[listen + 1]).await;
+    let client = start_server(&dir, config, &[listen]).await;
     let mut logs = client.logs();
     let address = SocketAddr::from(([127, 0, 0, 1], listen));
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2769,4 +2780,934 @@ async fn check_tunnel_dns(protocol: &str) {
             );
         }
     }
+}
+
+fn tcp_profile(port: u16, group: bool) -> serde_json::Value {
+    let mut profile = json!({
+        "remarks":if group {"Balanced"} else {"Single"},
+        "inbounds":[{"protocol":"socks","sniffing":{"enabled":true,"routeOnly":true,"destOverride":["http","tls"]}}],
+        "outbounds":[
+            {"protocol":"http","tag":"pool-1","settings":{"servers":[{"address":"127.0.0.1","port":port}]}},
+            {"protocol":"freedom","tag":"outside","settings":{"domainStrategy":"UseIP"}},
+            {"protocol":"blackhole","tag":"reject","settings":{"response":{"type":"http"}}}
+        ],
+        "routing":{"domainStrategy":"IPIfNonMatch","domainMatcher":"hybrid","rules":[
+            {"type":"field","network":"udp","port":"443","outboundTag":"reject"},
+            {"type":"field","domain":["full:blocked.direct.test"],"outboundTag":"reject"},
+            {"type":"field","domain":["domain:direct.test"],"outboundTag":"outside"}
+        ]}
+    });
+    if group {
+        profile["routing"]["balancers"] = json!([{"tag":"auto","selector":["pool-"]}]);
+        profile["routing"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"network":"tcp,udp","balancerTag":"auto"}));
+    }
+    profile
+}
+
+async fn routing_sources(client: &tp_ipc::Client) -> Vec<ProviderSource> {
+    let Response::Routing { sources, .. } = client.request(Request::GetRouting).await.unwrap()
+    else {
+        panic!("expected routing sources")
+    };
+    sources
+}
+
+#[tokio::test]
+async fn routing_sources_follow_content_not_position_and_off_keeps_local_rules() {
+    let (addr, _) = subscription_responses(|index| {
+        let one = tcp_profile(18443, false);
+        let mut other = tcp_profile(18444, false);
+        other["remarks"] = json!("Other");
+        other["routing"]["rules"][2]["domain"] = json!(["full:other.test"]);
+        let same = tcp_profile(18445, true);
+        let body = if index == 0 {
+            json!([one, same, other])
+        } else {
+            json!([other, same, one])
+        };
+        format!("200 OK\r\n\r\n{body}")
+    });
+    let h = ControlHarness::start("routing-sets", None).await;
+    let client = &h.client;
+    let id = add_subscription(client, &format!("http://{addr}")).await;
+    let sources = routing_sources(client).await;
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0].portal.as_deref(), Some("Single"));
+    assert_eq!(sources[1].portal.as_deref(), Some("Other"));
+    assert!(sources.iter().all(|s| !s.selected));
+    let source = sources[1].source.clone();
+    let preview = Request::ListProviderRules {
+        source: source.clone(),
+        offset: 1,
+    };
+    let Response::ProviderRules { rules, total } = client.request(preview.clone()).await.unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(total, 2);
+    assert_eq!(rules[0].target, "other.test");
+    assert_eq!(rules[0].kind, RuleKind::Exact);
+    assert_eq!(rules[0].route, Route::Direct);
+    client
+        .request(Request::SetRoutingSource {
+            source: Some(source),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::RefreshSubscription { id: id.clone() })
+        .await
+        .unwrap();
+    assert_eq!(
+        client.request(preview).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    let sources = routing_sources(client).await;
+    assert!(sources[0].selected && !sources[1].selected);
+    assert_eq!(sources[0].portal.as_deref(), Some("Other"));
+
+    let local = LocalRule {
+        kind: LocalKind::Exact,
+        target: "OTHER.TEST.".into(),
+        route: Route::Block,
+    };
+    let add = Request::AddLocalRule {
+        rule: local.clone(),
+    };
+    client.request(add.clone()).await.unwrap();
+    assert_eq!(
+        client.request(add).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    let check = Request::CheckDomain {
+        domain: "other.test".into(),
+        mode: RunMode::Proxy,
+    };
+    let Response::DomainCheck { decision } = client.request(check.clone()).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(decision.origin, RuleOrigin::Local);
+    assert_eq!(decision.route, Some(Route::Block));
+    assert_eq!(decision.overrides, Some(Route::Direct));
+    assert_eq!(decision.source.as_ref(), Some(&sources[0].source));
+    client
+        .request(Request::SetRoutingSource { source: None })
+        .await
+        .unwrap();
+    let Response::DomainCheck { decision } = client.request(check.clone()).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(decision.route, Some(Route::Block));
+    assert_eq!(decision.overrides, None);
+    assert_eq!(decision.source, None);
+    client
+        .request(Request::SetRoutingSource {
+            source: Some(sources[0].source.clone()),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::DeleteSubscription { id })
+        .await
+        .unwrap();
+    let h = ControlHarness::start_in(h.restart_dir().await).await;
+    assert!(routing_sources(&h.client).await.is_empty());
+    let Response::DomainCheck { decision } = h.client.request(check.clone()).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(decision.route, Some(Route::Block));
+    h.client
+        .request(Request::RemoveLocalRules { rules: vec![local] })
+        .await
+        .unwrap();
+    let Response::DomainCheck { decision } = h.client.request(check).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(decision.origin, RuleOrigin::Default);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_rule_save_keeps_memory_unchanged_and_allows_retry() {
+    let h = ControlHarness::start("rule-save", None).await;
+    let path = h.dir.join("settings.json");
+    let add = Request::AddLocalRule {
+        rule: LocalRule {
+            kind: LocalKind::Exact,
+            target: "bücher.test".into(),
+            route: Route::Block,
+        },
+    };
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(
+        h.client.request(add.clone()).await.unwrap_err().code,
+        ErrorCode::Io
+    );
+    assert!(matches!(
+        h.client.request(Request::GetRouting).await.unwrap(),
+        Response::Routing { local_rules, unconfirmed: false, .. } if local_rules.is_empty()
+    ));
+    std::fs::remove_dir(&path).unwrap();
+    h.client.request(add).await.unwrap();
+    check_proxy_route(
+        &h.client,
+        " BÜCHER。Test. ",
+        RuleOrigin::Local,
+        Route::Block,
+    )
+    .await;
+    let saved = tp_settings::load(&path).unwrap();
+    assert_eq!(saved.local_rules[0].target, "xn--bcher-kva.test");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_local_geo_groups_can_be_removed_but_not_added() {
+    let dir = temp_dir("missing-geo");
+    let settings = tp_settings::Settings {
+        local_rules: [LocalKind::Geosite, LocalKind::Geoip]
+            .map(|kind| LocalRule {
+                kind,
+                target: "missing".into(),
+                route: Route::Block,
+            })
+            .into(),
+        ..Default::default()
+    };
+    tp_settings::save(&dir.join("settings.json"), &settings).unwrap();
+    let h = ControlHarness::start_in(dir).await;
+    let client = &h.client;
+    assert!(client
+        .hello()
+        .capabilities
+        .contains(&Capability::RemoveLocalRules));
+    let mut stale = settings.local_rules.clone();
+    stale[1].route = Route::Direct;
+    let error = client
+        .request(Request::RemoveLocalRules { rules: stale })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::NotFound);
+    let Response::Routing { local_rules, .. } = client.request(Request::GetRouting).await.unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(local_rules, settings.local_rules);
+    assert_eq!(
+        tp_settings::load(&h.dir.join("settings.json"))
+            .unwrap()
+            .local_rules,
+        settings.local_rules
+    );
+    client
+        .request(Request::RemoveLocalRules { rules: local_rules })
+        .await
+        .unwrap();
+    for rule in settings.local_rules {
+        let error = client
+            .request(Request::AddLocalRule { rule })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+    }
+    assert!(tp_settings::load(&h.dir.join("settings.json"))
+        .unwrap()
+        .local_rules
+        .is_empty());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn routing_preview_lists_ip_targets_but_domain_check_cannot_resolve_them() {
+    let mut profile = tcp_profile(18443, false);
+    profile["routing"]["rules"] = json!([
+        {"ip":["127.0.0.1", "127.0.0.0/30"], "outboundTag":"outside"}
+    ]);
+    let (addr, _) = start_subscription_server(json!([profile]).to_string());
+    let h = ControlHarness::start("routing-ip", None).await;
+    add_subscription(&h.client, &format!("http://{addr}")).await;
+    let source = routing_sources(&h.client).await.pop().unwrap().source;
+    let preview = Request::ListProviderRules {
+        source: source.clone(),
+        offset: 0,
+    };
+    let Response::ProviderRules { rules, total } = h.client.request(preview).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(total, 2);
+    assert_eq!(rules[0].kind, RuleKind::Ip);
+    assert_eq!(rules[0].target, "127.0.0.1");
+    assert_eq!(rules[1].kind, RuleKind::Cidr);
+    assert_eq!(rules[1].target, "127.0.0.0/30");
+    h.client
+        .request(Request::SetRoutingSource {
+            source: Some(source),
+        })
+        .await
+        .unwrap();
+    let check = Request::CheckDomain {
+        domain: "example.test".into(),
+        mode: RunMode::Tun,
+    };
+    let Response::DomainCheck { decision } = h.client.request(check).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(decision.origin, RuleOrigin::DependsOnIp);
+    assert_eq!(decision.route, None);
+    // A proxy request for a hostname supplies no destination IP.
+    check_proxy_route(
+        &h.client,
+        "example.test",
+        RuleOrigin::Default,
+        Route::SelectedProxy,
+    )
+    .await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn routing_preview_pages_preserve_order_and_all_targets() {
+    let mut profile = tcp_profile(18443, false);
+    let names: Vec<_> = (0..3842).map(|i| format!("domain:host-{i}.test")).collect();
+    profile["routing"]["rules"][2]["domain"] = json!(names);
+    let (addr, _) = start_subscription_server(json!([profile]).to_string());
+    let h = ControlHarness::start("routing-pages", None).await;
+    add_subscription(&h.client, &format!("http://{addr}")).await;
+    let source = routing_sources(&h.client).await.pop().unwrap().source;
+    let mut offset = 0;
+    while offset < 3843 {
+        let Response::ProviderRules { rules, total } = h
+            .client
+            .request(Request::ListProviderRules {
+                source: source.clone(),
+                offset,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(total, 3843);
+        assert!(!rules.is_empty());
+        for rule in rules {
+            if offset == 0 {
+                assert_eq!(rule.route, Route::Block);
+            } else {
+                assert_eq!(rule.target, format!("host-{}.test", offset - 1));
+                assert_eq!(rule.kind, RuleKind::Subdomains);
+            }
+            offset += 1;
+        }
+    }
+    assert_eq!(offset, 3843);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn off_cannot_confirm_a_revocation_while_the_saved_catalog_is_unreadable() {
+    let h = ControlHarness::start("off-restore", Some("trojan://test@a.test:443")).await;
+    let (feed, _) = start_subscription_server(tcp_profile(1, false).to_string());
+    add_subscription(&h.client, &format!("http://{feed}")).await;
+    let source = routing_sources(&h.client).await.pop().unwrap().source;
+    h.client
+        .request(Request::SetRoutingSource {
+            source: Some(source),
+        })
+        .await
+        .unwrap();
+    let dir = h.restart_dir().await;
+    let path = dir.join("subscriptions.json");
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "[").unwrap();
+    let h = ControlHarness::start_in(dir).await;
+    let off = Request::SetRoutingSource { source: None };
+    assert_eq!(
+        h.client.request(off.clone()).await.unwrap_err().code,
+        ErrorCode::Io
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"[");
+    std::fs::write(&path, &saved).unwrap();
+    assert_eq!(
+        h.client.request(off.clone()).await.unwrap_err().code,
+        ErrorCode::Io
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    add_subscription(&h.client, &format!("http://{feed}/new")).await;
+    assert!(routing_sources(&h.client).await[0].selected);
+    h.client.request(off).await.unwrap();
+    let h = ControlHarness::start_in(h.restart_dir().await).await;
+    assert!(routing_sources(&h.client).await.iter().all(|s| !s.selected));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn tcp_routing_approval_follows_rules_across_refresh_and_restart() {
+    let (addr, _) = subscription_responses(|index| {
+        let mut profile = tcp_profile(18443, false);
+        let mut other = tcp_profile(18444, false);
+        other["remarks"] = json!("Other");
+        other["inbounds"][0]["sniffing"]["enabled"] = json!(false);
+        if index >= 2 {
+            profile["routing"]["rules"][2]["domain"] = json!(["full:changed.test"]);
+        }
+        let body = if index == 0 {
+            json!([profile, other])
+        } else {
+            json!([other, profile])
+        };
+        format!("200 OK\r\n\r\n{body}")
+    });
+    let mut h = ControlHarness::start("tcp-approval", None).await;
+    let id = add_subscription(&h.client, &format!("http://{addr}")).await;
+    let sources = routing_sources(&h.client).await;
+    assert_eq!(sources.len(), 2);
+    let initial = &sources[0];
+    assert!(!initial.selected);
+    assert_eq!(initial.portal.as_deref(), Some("Single"));
+    let enable = Request::SetRoutingSource {
+        source: Some(initial.source.clone()),
+    };
+    h.client.request(enable.clone()).await.unwrap();
+    let refresh = Request::RefreshSubscription { id };
+    for expected in [true, false] {
+        let Response::Ok { warning } = h.client.request(refresh.clone()).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(warning.is_some(), !expected);
+        h = ControlHarness::start_in(h.restart_dir().await).await;
+        let sources = routing_sources(&h.client).await;
+        assert_eq!(sources.len(), 2);
+        assert!(!sources[0].selected);
+        assert_eq!(sources[1].selected, expected);
+    }
+    assert_eq!(
+        h.client.request(enable).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn tunnel_split_rules_drop_udp_443_but_keep_tcp_and_other_udp() {
+    use tp_contract::model::{TcpAction, TcpMatch, TcpRule};
+    let temp = private_dir("tunnel-udp443");
+    let dir = temp.path();
+    let (origin, http) = start_origin().await;
+    let udp = UdpSocket::bind(origin).await.unwrap();
+    for split in [false, true] {
+        let port = free_port();
+        let socks = SocketAddr::from(([127, 0, 0, 1], port));
+        // Redirect the selected portal to loopback so we can exercise port 443
+        // without privileged listeners or contacting a real destination.
+        let selected = tp_xrayconf::OutboundSpec {
+            node_id: NodeId::new("loopback"),
+            outbound: json!({"protocol":"freedom","settings":{"redirect":origin}}),
+            sniffing: None,
+            tcp_rules: if split {
+                vec![TcpRule {
+                    action: TcpAction::Direct,
+                    matcher: TcpMatch::Domains(vec!["full:direct.test".into()]),
+                }]
+            } else {
+                vec![]
+            },
+        };
+        let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
+            dns: Default::default(),
+            api_socket: dir.join(format!("api-{split}.sock")),
+            selected,
+            log_level: LogLevel::Info,
+            addresses: vec!["198.18.0.1/15".into()],
+            gateway: "198.18.0.1".into(),
+            mtu: 1420,
+            dns_server_addr: [127, 0, 0, 2].into(),
+            dns_upstream: [127, 0, 0, 2].into(),
+            physical_interface: "lo0".into(),
+        })
+        .unwrap();
+        let mut config: serde_json::Value = serde_json::from_str(&config).unwrap();
+        // Keep the tunnel tag and routing, substituting SOCKS for the utun descriptor.
+        config["inbounds"][0] = json!({"tag":tp_xrayconf::TUN_TAG,"protocol":"socks",
+            "listen":"127.0.0.1","port":port,"settings":{"udp":true}});
+        let client = start_server(dir, config, &[port]).await;
+        tokio::time::timeout(CONNECT_DEADLINE, async {
+            udp_round_trip(socks, &udp).await;
+            assert_eq!(
+                socks5_get(socks, "127.0.0.1", 443, "/").await,
+                expected_payload()
+            );
+            if split {
+                let (_control, _client) = send_udp(socks, 443).await;
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(1), udp.recv(&mut [0; 128]))
+                        .await
+                        .is_err(),
+                    "UDP/443 reached the portal with split routing enabled"
+                );
+            } else {
+                udp_round_trip_to(socks, &udp, 443).await;
+            }
+        })
+        .await
+        .unwrap();
+        client.stop().await.unwrap();
+    }
+    http.abort();
+}
+
+async fn routing_request(socks: SocketAddr, origin: SocketAddr, host: &str) -> TcpStream {
+    assert!(origin.ip().is_loopback());
+    let mut socket = socks_session(socks).await;
+    let mut request = vec![5, 1, 0];
+    match origin {
+        SocketAddr::V4(addr) => {
+            request.push(1);
+            request.extend_from_slice(&addr.ip().octets());
+        }
+        SocketAddr::V6(addr) => {
+            request.push(4);
+            request.extend_from_slice(&addr.ip().octets());
+        }
+    }
+    request.extend_from_slice(&origin.port().to_be_bytes());
+    socket.write_all(&request).await.unwrap();
+    let mut reply = [0; 10];
+    socket.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+    socket
+        .write_all(
+            format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    socket
+}
+
+async fn routing_get(socks: SocketAddr, origin: SocketAddr, host: &str) -> String {
+    let mut socket = routing_request(socks, origin, host).await;
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(5), socket.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    response
+}
+
+async fn check_proxy_route(
+    client: &tp_ipc::Client,
+    host: &str,
+    origin: RuleOrigin,
+    expected: Route,
+) {
+    let check = Request::CheckDomain {
+        domain: host.into(),
+        mode: RunMode::Proxy,
+    };
+    let Response::DomainCheck { decision } = client.request(check).await.unwrap() else {
+        panic!("expected a domain check")
+    };
+    assert_eq!(decision.origin, origin);
+    assert_eq!(decision.route, Some(expected));
+    if origin == RuleOrigin::Xray {
+        assert_eq!(decision.matched, None);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn restoring_approved_rules_requires_an_idle_session() {
+    let (feed, _) = start_subscription_server(tcp_profile(1, false).to_string());
+    let url = format!("http://{feed}");
+    let first = ControlHarness::start("restore-policy", None).await;
+    add_subscription(&first.client, &url).await;
+    let source = routing_sources(&first.client).await.pop().unwrap().source;
+    first
+        .client
+        .request(Request::SetRoutingSource {
+            source: Some(source),
+        })
+        .await
+        .unwrap();
+    let dir = first.restart_dir().await;
+    let path = dir.join("subscriptions.json");
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "[").unwrap();
+    let (port, _, member) = controlled_member().await;
+    std::fs::write(
+        dir.join("subscription.txt"),
+        tcp_profile(port, true).to_string(),
+    )
+    .unwrap();
+    let (h, socks) = start_proxy(&dir, feed).await;
+    let client = &h.client;
+    let mut events = client.events();
+    let node = list_nodes(client).await.pop().unwrap();
+    assert_eq!(node.protocol, "balancer");
+    client
+        .request(Request::Connect {
+            node_id: node.id,
+            mode: RunMode::Proxy,
+        })
+        .await
+        .unwrap();
+    wait_for_stage(&mut events, Stage::Connected, CONNECT_DEADLINE).await;
+    std::fs::write(&path, &saved).unwrap();
+    let rejected = client
+        .request(Request::AddSubscription { url: url.clone() })
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code, ErrorCode::Conflict);
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert!(matches!(client.request(Request::GetRouting).await.unwrap(),
+        Response::Routing { sources, unconfirmed: false, .. } if sources.is_empty()));
+    let host = "blocked.direct.test";
+    check_proxy_route(client, host, RuleOrigin::Default, Route::SelectedProxy).await;
+    assert!(routing_get(socks, feed, host).await.ends_with("pool"));
+    client.request(Request::Disconnect).await.unwrap();
+    wait_for_stage(&mut events, Stage::Disconnected, STOP_DEADLINE).await;
+    add_subscription(client, &url).await;
+    check_proxy_route(client, host, RuleOrigin::Provider, Route::Block).await;
+    h.shutdown().await;
+    member.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn tcp_routing_edits_keep_the_group_process_and_open_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let (port, _, member) = controlled_member().await;
+    let mut group = tcp_profile(port, true);
+    // A missing balancer rule falls back to the first outbound, not the pool.
+    let fallback = profile("Unused", UUID_1, free_port())["outbounds"][0].take();
+    group["outbounds"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, fallback);
+    let (feed, _) = start_subscription_server(group.to_string());
+    let (h, socks) = start_proxy(&temp_dir("hot-group"), origin).await;
+    let client = &h.client;
+    add_subscription(client, &format!("http://{feed}")).await;
+    let node = list_nodes(client).await.pop().unwrap();
+    assert_eq!(node.protocol, "balancer");
+    let source = routing_sources(client).await.pop().unwrap().source;
+    let mut events = client.events();
+    client
+        .request(Request::Connect {
+            node_id: node.id.clone(),
+            mode: RunMode::Proxy,
+        })
+        .await
+        .unwrap();
+    let connected = wait_for_stage(&mut events, Stage::Connected, CONNECT_DEADLINE).await;
+    let pid = connected.datapath.pid.unwrap();
+    let edit = async |request| {
+        let response = client.request(request).await.unwrap();
+        assert!(
+            matches!(response, Response::Ok { warning: None }),
+            "{response:?}"
+        );
+        let Response::Status(view) = client.request(Request::Status).await.unwrap() else {
+            panic!("expected status")
+        };
+        assert_eq!(view.stage, Stage::Connected);
+        assert_eq!(view.datapath.pid, Some(pid));
+        assert_eq!(view.node_id.as_ref(), Some(&node.id));
+    };
+    let host = "blocked.direct.test";
+    let get = || routing_get(socks, origin, host);
+    assert!(get().await.ends_with("pool"));
+    edit(Request::SetRoutingSource {
+        source: Some(source),
+    })
+    .await;
+    assert!(get().await.starts_with("HTTP/1.1 403"));
+
+    // Confirm Xray opened the direct connection before changing the policy.
+    let mut open = routing_request(socks, origin, "direct.test").await;
+    let (mut peer, _) = tokio::time::timeout(CONNECT_DEADLINE, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // A TestRoute RPC would advance the balancer. Groups use the confirmed rules instead.
+    check_proxy_route(client, "direct.test", RuleOrigin::Provider, Route::Direct).await;
+    let rule = LocalRule {
+        kind: LocalKind::Exact,
+        target: host.into(),
+        route: Route::SelectedProxy,
+    };
+    edit(Request::AddLocalRule { rule: rule.clone() }).await;
+    assert!(get().await.ends_with("pool"));
+    check_proxy_route(client, host, RuleOrigin::Local, Route::SelectedProxy).await;
+    edit(Request::RemoveLocalRules { rules: vec![rule] }).await;
+    assert!(get().await.starts_with("HTTP/1.1 403"));
+    check_proxy_route(client, host, RuleOrigin::Provider, Route::Block).await;
+    edit(Request::SetRoutingSource { source: None }).await;
+    assert!(get().await.ends_with("pool"));
+    check_proxy_route(client, host, RuleOrigin::Default, Route::SelectedProxy).await;
+    assert!(routing_get(socks, origin, "direct.test")
+        .await
+        .ends_with("pool"));
+    peer.write_all(b"ok").await.unwrap();
+    let mut reply = [0; 2];
+    tokio::time::timeout(CONNECT_DEADLINE, open.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"ok");
+
+    client.request(Request::Disconnect).await.unwrap();
+    wait_for_stage(&mut events, Stage::Disconnected, STOP_DEADLINE).await;
+    h.shutdown().await;
+    member.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn tcp_routing_matches_ip_then_cidr_then_private_network() {
+    let (origin, _) = start_subscription_server("direct".into());
+    let (port, _, member) = controlled_member().await;
+    let mut profile = tcp_profile(port, false);
+    // A sniffed Host must not hide an IP exception. Without routeOnly all
+    // three requests would hit the last portal rule instead.
+    profile["inbounds"][0]["sniffing"]["routeOnly"] = json!(false);
+    // Standalone builds need not ship the GeoIP database.
+    let private = if xray_bin().ends_with("Contents/MacOS/xray") {
+        "geoip:private"
+    } else {
+        "127.0.0.0/8"
+    };
+    profile["routing"]["rules"] = json!([
+        {"ip":["127.0.0.1"], "outboundTag":"outside"},
+        {"ip":["127.0.0.0/30"], "outboundTag":"pool-1"},
+        {"ip":[private], "outboundTag":"reject"},
+        {"domain":["full:origin.test"], "outboundTag":"pool-1"}
+    ]);
+    let (feed, _) = start_subscription_server(json!([profile]).to_string());
+    let (h, socks) = start_proxy(&temp_dir("tcp-ip"), origin).await;
+    let client = &h.client;
+    add_subscription(client, &format!("http://{feed}")).await;
+    let source = routing_sources(client).await.pop().unwrap().source;
+    client
+        .request(Request::SetRoutingSource {
+            source: Some(source),
+        })
+        .await
+        .unwrap();
+    let mut events = client.events();
+    client
+        .request(Request::Connect {
+            node_id: list_nodes(client).await.pop().unwrap().id,
+            mode: RunMode::Proxy,
+        })
+        .await
+        .unwrap();
+    wait_for_stage(&mut events, Stage::Connected, CONNECT_DEADLINE).await;
+    // Only the direct destination needs a listener. The portal answers CONNECT locally.
+    let destination = |last| ([127, 0, 0, last], origin.port()).into();
+    let get = |last| routing_get(socks, destination(last), "origin.test");
+    assert!(get(1).await.ends_with("direct"));
+    assert!(get(2).await.ends_with("pool"));
+    assert!(get(4).await.starts_with("HTTP/1.1 403"));
+    client.request(Request::Disconnect).await.unwrap();
+    wait_for_stage(&mut events, Stage::Disconnected, STOP_DEADLINE).await;
+    h.shutdown().await;
+    member.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn tcp_routing_local_networks_and_geo_groups_work_with_provider_off() {
+    let (origin, _) = start_subscription_server("direct".into());
+    let (port, _, member) = controlled_member().await;
+    let (feed, _) = start_subscription_server(tcp_profile(port, false).to_string());
+    let (h, socks) = start_proxy(&temp_dir("local-geo"), origin).await;
+    let client = &h.client;
+    add_subscription(client, &format!("http://{feed}")).await;
+    assert!(!routing_sources(client).await[0].selected);
+
+    let add = async |kind, target: &str, route| {
+        client
+            .request(Request::AddLocalRule {
+                rule: LocalRule {
+                    kind,
+                    target: target.into(),
+                    route,
+                },
+            })
+            .await
+            .unwrap();
+    };
+    let bundled = xray_bin().ends_with("Contents/MacOS/xray");
+    if bundled {
+        add(LocalKind::Geoip, "private", Route::Block).await;
+        add(LocalKind::Geosite, "google", Route::SelectedProxy).await;
+        let check = Request::CheckDomain {
+            domain: "www.google.com".into(),
+            mode: RunMode::Proxy,
+        };
+        let Response::DomainCheck { decision } = client.request(check).await.unwrap() else {
+            panic!("expected offline match")
+        };
+        assert_eq!(decision.origin, RuleOrigin::Local);
+        assert_eq!(decision.route, Some(Route::SelectedProxy));
+        assert_eq!(decision.matched.as_deref(), Some("geosite:google"));
+        assert_eq!(decision.source, None);
+    } else {
+        // Standalone Xray need not ship either database.
+        add(LocalKind::Cidr, "127.0.0.0/8", Route::Block).await;
+    }
+    add(LocalKind::Cidr, "127.0.0.0/30", Route::SelectedProxy).await;
+    add(LocalKind::Ip, "127.0.0.1", Route::Direct).await;
+    add(LocalKind::Cidr, "::/127", Route::Block).await;
+    add(LocalKind::Ip, "::1", Route::SelectedProxy).await;
+
+    let mut events = client.events();
+    client
+        .request(Request::Connect {
+            node_id: list_nodes(client).await.pop().unwrap().id,
+            mode: RunMode::Proxy,
+        })
+        .await
+        .unwrap();
+    wait_for_stage(&mut events, Stage::Connected, CONNECT_DEADLINE).await;
+    let get = |last, host| routing_get(socks, ([127, 0, 0, last], origin.port()).into(), host);
+    assert!(get(1, "origin.test").await.ends_with("direct"));
+    assert!(get(2, "origin.test").await.ends_with("pool"));
+    assert!(get(4, "origin.test").await.is_empty());
+    if bundled {
+        // Same loopback IP. Only the sniffed Host changes, so GeoSite must beat GeoIP.
+        assert!(get(4, "www.google.com").await.ends_with("pool"));
+    }
+    let v6 = (std::net::Ipv6Addr::LOCALHOST, origin.port()).into();
+    assert!(routing_get(socks, v6, "origin.test")
+        .await
+        .ends_with("pool"));
+    client.request(Request::Disconnect).await.unwrap();
+    wait_for_stage(&mut events, Stage::Disconnected, STOP_DEADLINE).await;
+    h.shutdown().await;
+    member.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires Xray, run just test-xray"]
+async fn tcp_routing_reaches_direct_block_and_portal_through_switch() {
+    let (origin, hits) = start_subscription_server("direct".into());
+    let (port, _, member) = controlled_member().await;
+    // The connected portals supply no policy. Only the independent provider
+    // below can route these hosts, and its proxy is never used.
+    let mut group = tcp_profile(port, true);
+    let mut single = tcp_profile(port, false);
+    single["routing"]["rules"] = json!([]);
+    single["inbounds"][0]["sniffing"]["routeOnly"] = json!(false);
+    group["routing"]["rules"].as_array_mut().unwrap().drain(..3);
+    let (feed, _) = start_subscription_server(json!([single, group]).to_string());
+    let (h, socks) = start_proxy(&temp_dir("tcp-routing"), origin).await;
+    let get = |host| routing_get(socks, origin, host);
+    let client = &h.client;
+    add_subscription(client, &format!("http://{feed}")).await;
+    let nodes = list_nodes(client).await;
+    assert_eq!(nodes.len(), 2);
+    let mut provider = tcp_profile(1, false);
+    let bundled = xray_bin().ends_with("Contents/MacOS/xray");
+    if bundled {
+        provider["routing"]["rules"][1]["domain"] =
+            json!(["full:blocked.direct.test", "geosite:google", "geosite:aws"]);
+        provider["routing"]["rules"][2]["domain"] =
+            json!(["domain:direct.test", "geosite:category-ru"]);
+    }
+    let (rules_feed, _) = start_subscription_server(json!([provider]).to_string());
+    add_subscription(client, &format!("http://{rules_feed}")).await;
+    let source = routing_sources(client).await.pop().unwrap().source;
+    let mut events = client.events();
+    client
+        .request(Request::Connect {
+            node_id: nodes[0].id.clone(),
+            mode: RunMode::Proxy,
+        })
+        .await
+        .unwrap();
+    wait_for_stage(&mut events, Stage::Connected, CONNECT_DEADLINE).await;
+    // Even before the first rule, sniffing must not replace the SOCKS destination with Host.
+    let proxied = get("direct.test").await;
+    assert!(proxied.ends_with("pool"));
+    assert!(
+        proxied.contains(&format!("X-Target: {origin}\r\n")),
+        "{proxied}"
+    );
+    check_proxy_route(
+        client,
+        "direct.test",
+        RuleOrigin::Xray,
+        Route::SelectedProxy,
+    )
+    .await;
+    client
+        .request(Request::SetRoutingSource {
+            source: Some(source),
+        })
+        .await
+        .unwrap();
+    check_proxy_route(client, "direct.test", RuleOrigin::Xray, Route::Direct).await;
+    if bundled {
+        // The offline matcher cannot decide GeoSite regexes. Only TestRoute sees these names.
+        check_proxy_route(client, "a.awsdns-42.com", RuleOrigin::Xray, Route::Block).await;
+        check_proxy_route(
+            client,
+            "a.awsdns-xx.com",
+            RuleOrigin::Xray,
+            Route::SelectedProxy,
+        )
+        .await;
+    }
+    for (domain, route) in [
+        ("override.direct.test", Route::SelectedProxy),
+        ("outside.test", Route::Direct),
+    ] {
+        client
+            .request(Request::AddLocalRule {
+                rule: LocalRule {
+                    kind: LocalKind::Exact,
+                    target: domain.into(),
+                    route,
+                },
+            })
+            .await
+            .unwrap();
+    }
+    assert!(get("direct.test").await.ends_with("direct"));
+    for node in nodes.iter().rev() {
+        client
+            .request(Request::SwitchNode {
+                node_id: node.id.clone(),
+                mode: RunMode::Proxy,
+            })
+            .await
+            .unwrap();
+        wait_for_state(
+            &mut events,
+            "switched",
+            |view| view.stage == Stage::Connected && view.node_id.as_ref() == Some(&node.id),
+            CONNECT_DEADLINE,
+        )
+        .await;
+        assert!(get("sub.direct.test").await.ends_with("direct"));
+        assert!(get("blocked.direct.test").await.starts_with("HTTP/1.1 403"));
+        if bundled {
+            // Sniff the Host only. SOCKS still targets the loopback origin.
+            assert!(get("www.google.com").await.starts_with("HTTP/1.1 403"));
+        }
+        assert!(get("indirect.test").await.ends_with("pool"));
+        assert!(get("override.direct.test").await.ends_with("pool"));
+        assert!(get("outside.test").await.ends_with("direct"));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
+    client.request(Request::Disconnect).await.unwrap();
+    wait_for_stage(&mut events, Stage::Disconnected, STOP_DEADLINE).await;
+    h.shutdown().await;
+    member.abort();
 }

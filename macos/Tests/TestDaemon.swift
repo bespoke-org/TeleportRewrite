@@ -12,6 +12,7 @@ final class TestDaemon {
     private var events: AsyncStream<String>.Continuation?
     private var statusPayload = ""
     private(set) var statusReads = 0
+    var eventBeforeStatus: String?
     private let settings = AsyncStream<String>.makeStream()
     private let acknowledgements = AsyncStream<Void>.makeStream()
     private var completion: AsyncStream<String>.Continuation?
@@ -21,7 +22,19 @@ final class TestDaemon {
     var cachedProbes: String?
     var probeEvents: [String]?
     var probeEventInterval: Duration = .zero
+    var subscriptions: String?
+    var routing: String?
+    var providerRules: String?
+    var domainCheck: String?
+    private(set) var domainChecks = 0
+    var routingCapabilities = [
+        "get_routing", "set_routing_source", "list_provider_rules", "add_local_rule",
+        "remove_local_rules", "check_domain",
+    ]
+    var errors: [String: String] = [:]
+    var supportsDeletion = false
     var supportsRefresh = false
+    var refreshWarning = false
     var supportsKillSwitch = false
 
     private var capabilities: String {
@@ -29,7 +42,10 @@ final class TestDaemon {
         if supportsKillSwitch { names.append(#""kill_switch""#) }
         if cachedProbes != nil || probeEvents != nil { names.append(#""probe_cache""#) }
         if probeEvents != nil { names.append(#""probe""#) }
+        if subscriptions != nil { names.append(#""subscriptions""#) }
+        if routing != nil { names += routingCapabilities.map { #""\#($0)""# } }
         if supportsRefresh { names.append(#""subscription_fetch""#) }
+        if supportsDeletion { names.append(#""portal_deletion""#) }
         return names.joined(separator: ",")
     }
 
@@ -65,13 +81,18 @@ final class TestDaemon {
             }
             while true {
                 let (id, op) = try await readTestRequest(connection)
+                if let error = await self?.errors[op] {
+                    await self?.record(op)
+                    try await reply(id, outcome: #"{"status":"error","error":\#(error)}"#)
+                    return
+                }
                 let payload: String
                 switch op {
                 case "hello":
                     if await self?.shouldDropHello() == true { return }
                     let capabilities = await self?.capabilities ?? ""
                     payload =
-                        #"{"result":"hello","protocol_version":11,"capabilities":[\#(capabilities)]}"#
+                        #"{"result":"hello","protocol_version":17,"capabilities":[\#(capabilities)]}"#
                 case "cached_probes":
                     payload = #"{"result":"probes","results":\#(await self?.cachedProbes ?? "[]")}"#
                 case "probe_nodes":
@@ -92,8 +113,13 @@ final class TestDaemon {
                 case "subscribe": payload = #"{"result":"subscribed","topics":["state","notice"]}"#
                 case "status":
                     guard let (status, stream) = await self?.beginObservation() else { return }
-                    try await reply(id, outcome: #"{"status":"ok","response":\#(status)}"#)
                     var sequence = 0
+                    if let event = await self?.eventBeforeStatus {
+                        sequence += 1
+                        try await connection.send(
+                            wireFrame(#"{"kind":"event","seq":\#(sequence),"event":\#(event)}"#))
+                    }
+                    try await reply(id, outcome: #"{"status":"ok","response":\#(status)}"#)
                     for await event in stream {
                         sequence += 1
                         try await connection.send(
@@ -119,9 +145,27 @@ final class TestDaemon {
                                 #"{"status":"error","error":{"code":"io","message":"private"}}"#)
                         return
                     }
-                    payload = #"{"result":"ok"}"#
-                case "patch_settings":
+                    payload =
+                        await self?.refreshWarning == true
+                        ? #"{"result":"ok","warning":"private"}"# : #"{"result":"ok"}"#
+                case "list_subscriptions":
+                    payload =
+                        #"{"result":"subscriptions","subscriptions":\#(await self?.subscriptions ?? "[]")}"#
+                case "get_routing": payload = try #require(await self?.routing)
+                case "list_provider_rules": payload = try #require(await self?.providerRules)
+                case "check_domain":
+                    payload = try #require(await self?.domainReply())
+                    guard await waitForAcknowledgement() else { return }
+                case "patch_settings", "set_routing_source", "add_local_rule", "remove_local_rules":
                     await self?.record(op)
+                    if reject && op == "set_routing_source" {
+                        try await reply(
+                            id,
+                            outcome:
+                                #"{"status":"error","error":{"code":"invalid_request","message":"private"}}"#
+                        )
+                        return
+                    }
                     guard await waitForAcknowledgement() else { return }
                     payload = #"{"result":"ok"}"#
                 case "disconnect", "connect", "switch_node":
@@ -156,6 +200,11 @@ final class TestDaemon {
                 }
             }
         }
+    }
+
+    private func domainReply() -> String? {
+        domainChecks += 1
+        return domainCheck
     }
 
     private func beginChange(_ op: String) -> AsyncStream<String> {
@@ -245,4 +294,18 @@ func wireFrame(_ json: String) -> Data {
     let data = Data(json.utf8)
     var prefix = UInt32(data.count).bigEndian
     return withUnsafeBytes(of: &prefix) { Data($0) } + data
+}
+
+@MainActor
+func waitUntil(
+    _ condition: () async -> Bool, sourceLocation: SourceLocation = #_sourceLocation
+) async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now + .seconds(8)
+    while await condition() == false {
+        try #require(
+            clock.now < deadline, "Timed out waiting for recovery",
+            sourceLocation: sourceLocation)
+        try await Task.sleep(for: .milliseconds(10))
+    }
 }

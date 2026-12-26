@@ -310,13 +310,7 @@ async fn probe_and_switch() {
             }));
     }
     drop((listeners, udp));
-    let server = start_server(
-        &dir,
-        config,
-        ports.vision,
-        &[target, ports.xhttp, ports.ws, ports.shadowsocks],
-    )
-    .await;
+    let server = start_server(&dir, config, &tcp).await;
     let feed = profiles(
         &ports,
         json!([{"usage":"verify","certificate":cert["certificate"]}]),
@@ -343,8 +337,8 @@ async fn probe_and_switch() {
         let sample = results.iter().find(|r| r.node_id == node.id).unwrap();
         assert!(sample.ttfb_ms.is_some(), "{}: {sample:?}", node.name);
     }
-    // Choose the listener pair after the probe connections have used their ephemeral ports.
-    let socks: SocketAddr = ([127, 0, 0, 1], free_port_pair()).into();
+    // Choose the SOCKS port after the probe connections have used their ephemeral ports.
+    let socks: SocketAddr = ([127, 0, 0, 1], free_port()).into();
     client
         .request(Request::PatchSettings {
             patch: SettingsPatch {
@@ -407,13 +401,13 @@ async fn generated_configs() {
         ConfigInputs, DohDestination, OutboundSpec, ProfileDns, RelayPorts, SessionDns,
         TunConfigInputs,
     };
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = private_dir("mixed-configs");
     let path = temp.path().join("config.json");
     let feed = offline_feed();
     let parsed = tp_subs::parse(serde_json::to_vec(&feed).unwrap()).unwrap();
     assert_eq!(parsed.warning, None);
     assert_eq!(parsed.nodes.len(), 37);
-    for (node, input) in parsed.nodes.into_iter().zip(feed) {
+    for (i, (node, input)) in parsed.nodes.into_iter().zip(feed).enumerate() {
         let mut expected = proxies(&input);
         if expected.len() == 1 {
             expected[0]["tag"] = json!(tp_xrayconf::node_tag(&node.id));
@@ -425,6 +419,7 @@ async fn generated_configs() {
             node_id: node.id,
             outbound: node.outbound,
             sniffing: node.sniffing,
+            tcp_rules: Vec::new(),
         };
         let destinations = node
             .dns
@@ -446,12 +441,11 @@ async fn generated_configs() {
                 destinations,
             }),
         };
-        let api_listen = "127.0.0.1:1091".parse().unwrap();
         let proxy = tp_xrayconf::generate(&ConfigInputs {
             selected: selected.clone(),
             dns: dns.clone(),
             listen_socks: "127.0.0.1:1090".parse().unwrap(),
-            api_listen,
+            api_socket: temp.path().join(format!("proxy-{i}.sock")),
             log_level: LogLevel::Info,
         })
         .unwrap();
@@ -462,7 +456,7 @@ async fn generated_configs() {
         let tun = tp_xrayconf::generate_tun(&TunConfigInputs {
             selected,
             dns,
-            api_listen,
+            api_socket: temp.path().join(format!("tun-{i}.sock")),
             log_level: LogLevel::Info,
             addresses: vec!["198.18.0.1/15".into()],
             gateway: "198.18.0.1".into(),

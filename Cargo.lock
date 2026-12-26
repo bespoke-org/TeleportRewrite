@@ -1782,6 +1782,7 @@ dependencies = [
  "tp-xrayconf",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "which",
 ]
@@ -1795,6 +1796,7 @@ dependencies = [
  "libc",
  "security-framework",
  "security-framework-sys",
+ "tempfile",
  "tokio",
  "tp-contract",
  "tp-helperproto",

@@ -8,6 +8,7 @@ mod catalog;
 mod completion;
 mod connection;
 mod diagnostics;
+mod routing;
 mod status;
 
 fn parse(args: &[&str]) -> Cli {

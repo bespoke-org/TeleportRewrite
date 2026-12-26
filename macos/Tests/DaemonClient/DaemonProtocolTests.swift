@@ -5,8 +5,16 @@ import Testing
 
 struct DaemonProtocolTests {
     @Test func requestFramesMatchTheWireProtocol() throws {
+        let source = RoutingSource(id: "a", fetchedAtMs: 1_700_000_000_123, policy: 2)
+        let sourceJSON: [String: Any] = [
+            "id": "a", "fetched_at_ms": 1_700_000_000_123, "policy": 2,
+        ]
+        let rule = LocalRule(kind: .subdomains, target: "example.test", route: .selectedProxy)
+        let ruleJSON: [String: Any] = [
+            "kind": "subdomains", "target": "example.test", "route": "selected_proxy",
+        ]
         let requests: [(DaemonRequest, UInt64, [String: Any])] = [
-            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 11]),
+            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 17]),
             (.subscribe, 2, ["op": "subscribe", "topics": ["state", "notice"]]),
             (.probeNodes(["a", "b"]), 20, ["op": "probe_nodes", "node_ids": ["a", "b"]]),
             (.cachedProbes(["a"]), 17, ["op": "cached_probes", "node_ids": ["a"]]),
@@ -26,6 +34,23 @@ struct DaemonProtocolTests {
                 .portal(.refreshSubscription("sub-1")), 13,
                 ["op": "refresh_subscription", "id": "sub-1"]
             ),
+            (.getRouting, 22, ["op": "get_routing"]),
+            (.setRoutingSource(source), 23, ["op": "set_routing_source", "source": sourceJSON]),
+            (.setRoutingSource(nil), 23, ["op": "set_routing_source", "source": NSNull()]),
+            (
+                .listProviderRules(source: source, offset: 27), 24,
+                ["op": "list_provider_rules", "source": sourceJSON, "offset": 27]
+            ),
+            (.addLocalRule(rule), 25, ["op": "add_local_rule", "rule": ruleJSON]),
+            (.removeLocalRules([rule]), 26, ["op": "remove_local_rules", "rules": [ruleJSON]]),
+            (
+                .checkDomain("example.test", mode: .proxy), 27,
+                ["op": "check_domain", "mode": "proxy", "domain": "example.test"]
+            ),
+            (
+                .checkDomain("example.test", mode: .tun), 27,
+                ["op": "check_domain", "mode": "tun", "domain": "example.test"]
+            ),
             (.portal(.deleteNode("a")), 14, ["op": "delete_node", "node_id": "a"]),
             (
                 .portal(.deleteSubscription("sub-1")), 15,
@@ -42,6 +67,18 @@ struct DaemonProtocolTests {
             let json = try #require(
                 JSONSerialization.jsonObject(with: frame.dropFirst(4)) as? NSDictionary)
             #expect(json == ["kind": "request", "id": id, "request": expected] as NSDictionary)
+        }
+    }
+
+    @Test(arguments: [
+        #"{"result":"routing","sources":[{"source":{"id":"a","policy":1},"selected":true}],"local_rules":[]}"#,
+        #"{"result":"routing","sources":[],"local_rules":[{"kind":"contains","target":"test","route":"block"}]}"#,
+        #"{"result":"provider_rules","rules":[{"kind":"exact","target":"test","route":"future"}],"total":1}"#,
+        #"{"result":"domain_check","decision":{"origin":"provider","route":"direct"}}"#,
+    ])
+    func rejectsIncompleteOrUnrecognizedRoutingReplies(json: String) {
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(IncomingFrame.Reply.self, from: Data(json.utf8))
         }
     }
 
@@ -206,8 +243,8 @@ struct DaemonProtocolTests {
 
     @Test func invalidHandshake() throws {
         for body in [
-            #"{"result":"hello","protocol_version":9,"capabilities":[]}"#,
-            #"{"result":"hello","protocol_version":12,"capabilities":[]}"#,
+            #"{"result":"hello","protocol_version":16,"capabilities":[]}"#,
+            #"{"result":"hello","protocol_version":18,"capabilities":[]}"#,
             #"{"result":"subscribed","topics":["log"]}"#,
         ] {
             let frame = #"{"kind":"response","id":1,"outcome":{"status":"ok","response":\#(body)}}"#

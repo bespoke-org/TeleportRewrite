@@ -155,8 +155,8 @@ async fn respond(
     stream.shutdown().await.unwrap();
 }
 
-fn test_addresses() -> [std::net::SocketAddr; 3] {
-    let sockets = [(); 3].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+fn test_addresses() -> [std::net::SocketAddr; 2] {
+    let sockets = [(); 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
     sockets
         .each_ref()
         .map(|socket| socket.local_addr().unwrap())
@@ -221,15 +221,17 @@ async fn loopback() {
     })
     .await
     .unwrap();
-    let [api, listen, route] = (0..100)
+    let [listen, route] = (0..100)
         .map(|_| test_addresses())
-        .find(|addresses| std::net::UdpSocket::bind(addresses[1]).is_ok())
+        .find(|addresses| std::net::UdpSocket::bind(addresses[0]).is_ok())
         .unwrap();
+    let api = dns._dir.path().join("api");
     let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
-        api_listen: api,
+        api_socket: api.clone(),
         selected: tp_xrayconf::OutboundSpec {
             node_id: NodeId::new("group"),
             sniffing: None,
+            tcp_rules: Vec::new(),
             outbound: json!({
                 "outbounds":[{"protocol":"http","tag":"member","settings":{
                     "servers":[{"address":"portal.test","port":port}]
@@ -288,8 +290,8 @@ async fn loopback() {
     let mut process = tp_xray::start(&tp_xray::DatapathSpec {
         xray_bin: xray_bin(),
         config_path: path,
-        socks_addr: listen,
-        required_addrs: vec![api],
+        api_socket: Some(&api),
+        required_addrs: vec![listen],
         log_level: LogLevel::Info,
         tun_fd: None,
     })
@@ -662,7 +664,7 @@ async fn switch_profiles() {
     let mut check_resolver = async |host: &str, name: &str| {
         let data: Value =
             serde_json::from_slice(&std::fs::read(config.active_config_path()).unwrap()).unwrap();
-        let socket = std::path::PathBuf::from(data["inbounds"][2]["listen"].as_str().unwrap());
+        let socket = std::path::PathBuf::from(data["inbounds"][1]["listen"].as_str().unwrap());
         assert!(socket.exists());
         let addr: std::net::SocketAddr = data["dns"]["servers"][0]
             .as_str()

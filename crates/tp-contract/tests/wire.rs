@@ -29,8 +29,8 @@ fn round_trip(wire: &str) {
 #[test]
 fn request_shapes() {
     for wire in [
-        r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":11}}"#,
-        r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":11,"diagnostics":true}}"#,
+        r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":17}}"#,
+        r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":17,"diagnostics":true}}"#,
         r#"{"kind":"request","id":2,"request":{"op":"subscribe","topics":["state","log","probe","notice"]}}"#,
         r#"{"kind":"request","id":3,"request":{"op":"status"}}"#,
         r#"{"kind":"request","id":4,"request":{"op":"connect","node_id":"n1","mode":"proxy"}}"#,
@@ -51,7 +51,19 @@ fn request_shapes() {
         r#"{"kind":"request","id":17,"request":{"op":"list_nodes","source":{"kind":"manual"}}}"#,
         r#"{"kind":"request","id":18,"request":{"op":"list_nodes","source":{"kind":"subscription","id":"sub-2"}}}"#,
         r#"{"kind":"request","id":20,"request":{"op":"share_link","target":{"kind":"portal","id":"n1"}}}"#,
+        r#"{"kind":"request","id":30,"request":{"op":"add_local_rule","rule":{"kind":"geoip","target":"private","route":"block"}}}"#,
+        r#"{"kind":"request","id":22,"request":{"op":"get_routing"}}"#,
+        r#"{"kind":"request","id":23,"request":{"op":"set_routing_source","source":{"id":"s1","fetched_at_ms":123,"policy":2}}}"#,
+        r#"{"kind":"request","id":24,"request":{"op":"set_routing_source","source":null}}"#,
+        r#"{"kind":"request","id":25,"request":{"op":"list_provider_rules","source":{"id":"s1","fetched_at_ms":123,"policy":1},"offset":0}}"#,
+        r#"{"kind":"request","id":26,"request":{"op":"add_local_rule","rule":{"target":"a.test","kind":"subdomains","route":"direct"}}}"#,
+        r#"{"kind":"request","id":27,"request":{"op":"remove_local_rules","rules":[{"target":"a.test","kind":"subdomains","route":"direct"},{"target":"private","kind":"geoip","route":"block"}]}}"#,
+        r#"{"kind":"request","id":28,"request":{"op":"check_domain","domain":"a.test","mode":"tun"}}"#,
         r#"{"kind":"request","id":21,"request":{"op":"share_link","target":{"kind":"subscription","id":"s1"}}}"#,
+        r#"{"kind":"response","id":22,"outcome":{"status":"ok","response":{"result":"routing","sources":[{"source":{"id":"s1","fetched_at_ms":123,"policy":2},"portal":null,"selected":true}],"local_rules":[]}}}"#,
+        r#"{"kind":"response","id":22,"outcome":{"status":"ok","response":{"result":"routing","sources":[],"local_rules":[],"unconfirmed":true}}}"#,
+        r#"{"kind":"response","id":25,"outcome":{"status":"ok","response":{"result":"provider_rules","rules":[{"target":"a.test","kind":"subdomains","route":"selected_proxy"},{"target":"private","kind":"geoip","route":"block"},{"target":"192.0.2.1","kind":"ip","route":"direct"},{"target":"2001:db8::/32","kind":"cidr","route":"block"}],"total":4}}}"#,
+        r#"{"kind":"response","id":28,"outcome":{"status":"ok","response":{"result":"domain_check","decision":{"route":null,"origin":"unknown","matched":null,"overrides":null,"protected":false}}}}"#,
     ] {
         round_trip(wire);
     }
@@ -102,8 +114,8 @@ fn response_shapes() {
         r#"{"kind":"response","id":12,"outcome":{"status":"ok","response":{"result":"subscription_added","id":"sub-2"}}}"#,
         r#"{"kind":"response","id":4,"outcome":{"status":"ok","response":{"result":"status","stage":"connected","datapath":{}}}}"#,
         r#"{"kind":"response","id":5,"outcome":{"status":"ok","response":{"result":"status","stage":"connecting","phase":"starting_core","datapath":{"pid":4242}}}}"#,
-        r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":11,"capabilities":["proxy_mode","stats"],"pid":1,"started_at_ms":1}}}"#,
-        r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":11,"capabilities":["proxy_mode","stats"],"pid":1,"started_at_ms":1,"diagnostics":{"portal_count":42,"xray_available":true,"helper_available":null}}}}"#,
+        r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":17,"capabilities":["proxy_mode","stats","remove_local_rules"],"pid":1,"started_at_ms":1}}}"#,
+        r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":17,"capabilities":["proxy_mode","stats","remove_local_rules"],"pid":1,"started_at_ms":1,"diagnostics":{"portal_count":42,"xray_available":true,"helper_available":null}}}}"#,
         r#"{"kind":"response","id":7,"outcome":{"status":"ok","response":{"result":"subscribed","topics":["state"]}}}"#,
         r#"{"kind":"response","id":8,"outcome":{"status":"ok","response":{"result":"settings","socks_listen":"127.0.0.1:1080","log_level":"info"}}}"#,
         r#"{"kind":"response","id":21,"outcome":{"status":"ok","response":{"result":"share_link","link":"https://demo.example/sub"}}}"#,
@@ -196,9 +208,17 @@ fn serde_rejects_sequence_newtype_under_internal_tag() {
 }
 
 #[test]
+fn omission_is_not_an_explicit_request_to_disable_provider_rules() {
+    assert!(serde_json::from_str::<Frame>(
+        r#"{"kind":"request","id":23,"request":{"op":"set_routing_source"}}"#
+    )
+    .is_err());
+}
+
+#[test]
 fn protocol_version_is_declared() {
     assert_eq!(
-        PROTOCOL_VERSION, 11,
+        PROTOCOL_VERSION, 17,
         "update this test and the documentation when changing the protocol version"
     );
 }

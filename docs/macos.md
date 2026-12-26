@@ -20,27 +20,31 @@ If an earlier reinstall left the menu on **Checking connection…** because macO
 
 ### Existing installations
 
-If you already have `/Applications/TeleportRewrite.app`, `just reinstall` updates it at its current path and `just uninstall` removes it. This keeps registered services and the CLI link pointing to the right bundle during updates. A different app named `Teleport.app` is left alone.
+The app ID changed from `dev.bespoke.teleport.rewrite.menubar` to `dev.bespoke.teleport.menubar`. The old app can be named `Teleport.app` or `TeleportRewrite.app`. Check its ID with `plutil -extract CFBundleIdentifier raw /Applications/Teleport.app/Contents/Info.plist`, substituting the installed path. For the new ID, disconnect and use `just reinstall`. For the old ID, follow the steps below. Don't rename the registered bundle or replace it in Finder.
 
-To switch to the new filename, first make sure `/Applications/Teleport.app` is free. Disconnect, run `just uninstall`, then `just install`. Your preferences, subscriptions and destinations carry over. If you linked `tp` from Settings, [install the link again](#command-line-tool). Avoid renaming a registered app in Finder.
+### Upgrading to IPC v17
 
-### Upgrading to IPC v11
+Disconnect in the old app. Turn off **Connect on launch** first if you don't want the new app to connect as soon as it opens.
 
-The installer checks that the running daemon is disconnected before replacing it. If you see `Protocol version 11 does not match daemon version 10`, disconnect Teleport and run the following from the current checkout.
+If you registered the old services from **`just run`** rather than an installed copy, quit the disconnected menu and run `macos/.build/Teleport.app/Contents/MacOS/TeleportMenuBar --unregister-services` from that checkout before rebuilding. The build preserves an old development bundle while the previous jobs are loaded. Don't use another copy to unregister them. If you only need a build for testing, use a fresh worktree and [standalone mode](ipc.md#standalone-mode).
+
+For an **installed copy**, check that no unrelated app occupies `/Applications/Teleport.app`. From the current checkout, use a CLI matching the installed daemon for the uninstall checks. For IPC v11:
 
 ```sh
 previous=$(mktemp -d)
-git archive 0165625 | tar -x -C "$previous"
-TP_CLI_MANIFEST="$previous/Cargo.toml" just reinstall
+git archive 655cce2 | tar -x -C "$previous"
+TP_CLI_MANIFEST="$previous/Cargo.toml" just uninstall && just install
 ```
 
-For other versions, replace `0165625` with the commit used to build the installed daemon. For IPC v9 use `72e0a1c`, for v8 use `a8f3e00`, for v7 use `7f31d24`, for v6 use `39f82e2`, for v2 use `c32d8e9`, and for v1 use `4d77ead`. Only the status checks use the previous CLI. The app, daemon and helper build from the current checkout. Once the upgrade succeeds, you can discard the temporary directory and use `just reinstall` normally. To remove an older installation instead, use the same override with `just uninstall`.
+For another version, replace `655cce2` with the installed commit. For IPC v12 use `eb1fa5f`, for v10 use `0165625`, for v9 use `72e0a1c`, for v8 use `a8f3e00`, for v7 use `7f31d24`, for v6 use `39f82e2`, for v2 use `c32d8e9`, and for v1 use `4d77ead`. The override only changes the CLI used for status checks. If the app already has the **new** ID but an older protocol, use the same override with `just reinstall` instead. Discard the temporary directory after the upgrade.
+
+The old app unregisters its services and login item. The new app keeps the daemon's existing data. On its first normal launch after the old services are removed, it copies missing preferences for favorites, custom names, app icon, menu animation, last Settings page and **Connect on launch**. Existing values in the new app take precedence. The old preferences are left intact. Re-enable **Launch at login** in **Settings → General** and [reinstall the CLI link](#command-line-tool) if you used them.
 
 ### Installing again after uninstall
 
 `just install` reuses your settings, selected destination, imported nodes and subscriptions. Uninstall saves the signing team in the app preferences so the next install can verify the same team unless you override `CODE_SIGN_IDENTITY`. macOS may ask you to approve background activity again when the services register. The helper registers on demand.
 
-If the installed version predates `just uninstall`, run `just reinstall` once before uninstalling.
+If the installed version predates `just uninstall`, first update it from a checkout with the same app ID that supports uninstall. Never bypass a failed disconnect or recovery check.
 
 ## App icon
 
@@ -102,7 +106,47 @@ Open the destination list and hover over a subscription to browse its servers. R
 - **Copy Address** copies the server host and port. Groups with multiple endpoints have no single address to copy.
 - **Refresh Subscription** retrieves the latest list from a remote subscription.
 
+## Provider TCP routing
+
+In **Settings → Routing**, choose a source from **Add provider rules** below the **Rules** table. Teleport saves the selection immediately for every portal, including standalone proxies and portals from another subscription. If a subscription supplies several sets, each appears once with the name of its first portal. Refresh older Xray subscriptions in **Portals** if no rules appear. Older per-subscription approvals do not enable global routing.
+
+By default, the **Rules** table shows your own rules first, followed by the selected provider’s rules in their original order. The **Source** column identifies each row as **Local** or **Provider**. Provider rows are read-only. Switching providers replaces just those rows. Choosing **Off** leaves your local rules in place.
+
+Click **Target**, **Route** or **Source** to sort the table. Click the same heading again to reverse the order. Sorting doesn't change which rule wins. Sorting by **Source** with **Local** first restores the original order.
+
+**Target** shows internationalized domain names in Unicode. Hover over the name to see its Punycode spelling. This only changes how the domain is displayed. `*.example.com` means both `example.com` and its subdomains. The prefixes `geosite:` and `geoip:` identify database groups. Provider rules can also use `keyword:` for a name containing a string or `protocol:` for a protocol match.
+
+Click **+**, choose a **Match** type, enter the **Target**, then select **Selected Proxy**, **Direct** or **Block**. Click **Add** to save. Drag across rows or Shift-click to select a range. Command-click to add or remove individual rows from the selection. Click **−** to remove all selected local rules at once. Provider rules stay in place. To change a rule, remove it and add the replacement. Existing domain rules keep their scope and route after an upgrade.
+
+- **Exact Domain** matches just the name. **With Subdomains** also matches its descendants.
+- **IP Address** matches one IPv4 or IPv6 address. **CIDR** matches a network. Enter its first address and prefix, for example `192.0.2.0/24` or `2001:db8::/32`.
+- **GeoSite** matches a list of domain names. **GeoIP** matches a group of IP ranges. Enter the group name in **Target** without the `geosite:` or `geoip:` prefix. Teleport checks it against the installed data when you click **Add**. For example, `category-ru` is a GeoSite list and `ru` is a GeoIP group. Selecting one doesn’t add the other.
+
+When you change a rule or switch providers, new TCP connections use the changes immediately. You don't need to restart the VPN or local proxy. A browser can reuse an open connection and keep its old route. If **Active rules unconfirmed** appears beside **Rules**, the table shows what Teleport saved. Reconnect to apply those rules rather than repeating the edit.
+
+After Teleport's DNS handling, the first match wins: exact local name, most specific domain suffix, individual IP address, most specific CIDR range, GeoSite, GeoIP, then provider rules in their original order. If several local GeoSite groups match, the first one added wins. The same applies to GeoIP. Unmatched TCP uses the selected proxy or group. Direct exposes your IP address. When the [kill switch](#kill-switch) protects a VPN connection, Direct matches use the tunnel instead. Proxy mode has no kill switch.
+
+The destination portal controls DNS and whether Xray can read HTTP or TLS names. Selecting another provider's rules doesn't change those settings. When sniffing is enabled, Teleport sets `routeOnly: true` even before you add a rule. Xray can match a detected name but still connects to the original destination. This keeps the IP available for rules you add later, at the cost of ignoring any profile request to replace the destination with the detected name. A proxy client that supplies only a hostname provides no IP to match. Teleport doesn't look one up for routing.
+
+The app includes `geosite.dat` and `geoip.dat` from its Xray release. Available groups can change with app updates. Standalone users should place the matching files next to Xray or set `XRAY_LOCATION_ASSET` and restart the daemon after replacing them. If a group is missing, Teleport rejects the selection without changing your previous rules. If an update removes a group used by a saved rule, Teleport stops the connection rather than silently skipping the rule. Remove the affected local rule or change the provider selection before reconnecting.
+
+A refresh keeps the selected set if its ordered rules and sniffing settings still match. Otherwise, provider rules turn off until you select a set again. Removing the subscription also turns provider rules off. Neither action removes local rules. [Unsupported sets](ipc.md#provider-tcp-routing) are not offered.
+
+With any local or provider rules active, VPN mode blocks UDP port 443 for all destinations, including those outside the rules. Browsers can then retry HTTP/3 requests over TCP, where domain rules apply. Apps that require UDP/443 may stop working. Turning off provider rules and removing all local rules lifts the block for new flows. Local proxy mode is unaffected.
+
+TCP rules don't otherwise control UDP. When an app reuses a UDP socket, Xray can [reuse the first route](https://github.com/bespoke-org/TeleportRewrite/issues/99) across edits and destination ports. Traffic to port 443 can then get through, traffic to another port can be dropped, or a DNS query can [bypass profile DoH](#profile-dns). Don't rely on this block for UDP isolation.
+
+### Route Check
+
+In **Settings → Routing → Route Check**, type a domain such as `example.com`, without a URL or wildcard. Hover over the result or warning for details. Teleport predicts the route for a new HTTPS connection over TCP/443. It uses the current mode and active rules when connected, or saved VPN rules when disconnected. It doesn't look up the domain, contact the site or inspect browser traffic.
+
+In VPN mode the check assumes a visible TLS name unless the active portal disables TLS sniffing. In that case only IP rules and the default route can apply. **Depends on IP** means the destination address could change the result. In local proxy mode the check assumes the app supplied a hostname alone. A client that sends an IP instead can get a different route.
+
+For a single connected portal, Xray can report the route but not the exact rule. Teleport checks automatic groups locally so it won't advance the group's server selection. The local checker also handles disconnected checks. It can show **Unknown** when it can't resolve a GeoSite match. See [how Route Check works](domain-check.md) for examples and limitations.
+
 ## Service ownership
+
+Before registering either service, the app checks for the previous LaunchAgent and helper, including when launched with `just run`. If either old job is still registered, [uninstall the previous app](#upgrading-to-ipc-v17) first. Use [standalone mode](ipc.md#standalone-mode) to test without registering services.
 
 The app registers the [LaunchAgent](../macos/Resources/dev.bespoke.teleport.daemon.plist) using SMAppService. The agent runs as the logged-in user and uses `Contents/MacOS/xray` inside the app for both connections and latency checks. A standalone daemon still accepts `--xray` or `TP_XRAY_BIN` and otherwise looks up `xray` on PATH.
 
@@ -140,7 +184,7 @@ With the [kill switch](#kill-switch) active, Teleport keeps direct traffic block
 
 ## Tunnel setup and recovery
 
-1. The helper restores outstanding network changes before serving requests. Once it binds `/var/run/teleport-helper.sock` and sets permissions, it posts a [Darwin notification](../crates/tp-helperproto/src/ready.rs). When opening a new tunnel the daemon can wait up to ten seconds for this signal. It repeats only the socket open. The helper still [verifies the peer](../crates/tp-helperd/src/trust.rs) using its audit token and the embedded signing requirement.
+1. The helper locks the system tunnel directory (`/Library/Application Support/Teleport`) and claims `/var/run/teleport-helper.sock` before recovering network settings. The helper won't replace a live listener. Only the user daemon accepts `--state-dir`. Changing the helper socket cannot isolate system routes or the kill switch. After recovery it starts serving requests and posts a [Darwin notification](../crates/tp-helperproto/src/ready.rs). When opening a new tunnel the daemon can wait up to ten seconds for this signal. It repeats only the socket open. The helper still [verifies the peer](../crates/tp-helperd/src/trust.rs) using its audit token and the embedded signing requirement.
 2. Before accepting a tunnel connection or switch, the daemon checks that each proxy has one dial destination. This includes switches during network recovery. It rejects chained proxies, conflicting addresses, separate downloads on active XHTTP transports, XDrive storage endpoints and UDP masks that contact additional servers (XDNS and Realm). Hostname endpoints with TXT or SRV overrides and TLS connections that fetch ECH settings from a URL can trigger DNS lookups before the proxy is ready. Teleport rejects these profiles. Static ECH data is supported, and the ECH check skips inactive TLS settings. For literal IP addresses, the temporary tunnel configuration omits the unused TXT/SRV override. Saving a destination while disconnected checks that it exists. DNS checks run when connecting or switching.
 3. At startup the daemon checks the latest profile again and resolves each server hostname once before changing routes or DNS. Names that differ only in ASCII case share a lookup. Xray uses the resolved addresses for the session and retains the original hostname for TLS and REALITY. The daemon checks the [helper protocol](../crates/tp-helperproto/src/lib.rs) with Status and discovers the physical uplink. TunUp checks that the interface and both default routers still match discovery before creating the tunnel. TakeTunFd transfers the descriptor with SCM_RIGHTS. Closing the socket discards an unclaimed session.
 4. [tp-xray](../crates/tp-xray/src/process.rs) makes the descriptor inheritable by Xray. Xray validates the TUN configuration during startup. Only after readiness does the daemon request CommitRoutes. The helper checks for more-specific unscoped routes into `2000::/3`, allowing local traffic and directly connected LANs. A conflict stops setup before any route or DNS changes. Otherwise the helper routes both IPv4 and IPv6 through utun using two /1 routes per family. IPv4 host routes and an interface-scoped IPv6 default keep Xray connected to the portal. The helper also requests a scoped IPv4 default for probes. It records the routes it adds and the previous DNS settings for teardown.
@@ -169,7 +213,7 @@ If two sources give the same portal ID different DNS settings, Teleport refuses 
 }
 ```
 
-The [daemon](../crates/tp-daemon/src/session/doh.rs) starts a DNS forwarder for the active profile in proxy and tunnel modes. Proxy mode leaves system DNS alone. Xray uses the forwarder for internal lookups, including routing decisions. In tunnel mode the same forwarder also handles system queries, including TXT and HTTPS records. The address shown in Wi-Fi settings is the destination Xray intercepts. The profile chooses the upstream resolvers.
+The [daemon](../crates/tp-daemon/src/session/doh.rs) starts a DNS forwarder for the active profile in proxy and tunnel modes. Proxy mode leaves system DNS alone. Xray uses the forwarder for internal lookups. Route Check does not query it. In tunnel mode the same forwarder also handles system queries, including TXT and HTTPS records. The address shown in Wi-Fi settings is the destination Xray intercepts. The profile chooses the upstream resolvers.
 
 Xray 26.11.9 chooses a tunnel UDP route on the first packet from a source address and port. If an app reuses that port for DNS while an ordinary UDP flow is active, the query can go through the portal to the original DNS destination, bypassing profile DoH. This limitation does not affect TCP DNS or fresh UDP flows.
 
@@ -190,7 +234,7 @@ The forwarder tries the next configured resolver on timeout, transport failure, 
 The user daemon owns `$XDG_DATA_HOME/teleport` or `~/.local/share/teleport`. A standalone instance can override this with `--state-dir`. Only one daemon may own a state directory.
 
 - `settings.json`, `subscriptions.json`, `imported-nodes.json` and optional `subscription.txt` contain settings or provider data. Standalone imports and cached subscriptions retain original portal links when available.
-- `xray.json` is the generated connection configuration. Probe configurations go over stdin.
+- `xray.json` records the configuration at connection startup. Live rule changes do not rewrite it. Use `tp routing get` to see the saved rules and any warning about the active rules. Probe configurations go over stdin.
 - `tun-session.json` identifies a session whose teardown must be confirmed. The helper keeps the system rollback snapshot in `/Library/Application Support/Teleport/helper-session.json`.
 
 Teleport creates new state directories with mode `0700` and replaces each JSON file atomically using a new `0600` temporary file. The data remains unencrypted. Startup leaves existing permissions unchanged. Keep your state directory and any local subscription files private.

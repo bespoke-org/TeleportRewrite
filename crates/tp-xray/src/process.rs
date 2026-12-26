@@ -10,6 +10,7 @@
 //! and bound the wait for exit confirmation so the daemon can still restore networking.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -42,6 +43,8 @@ const VERSION_DEADLINE: Duration = Duration::from_secs(10);
 /// Bound the xray run -test preflight, which must also terminate.
 const CONFIG_TEST_DEADLINE: Duration = Duration::from_secs(20);
 
+const REPLACE_DEADLINE: Duration = Duration::from_secs(5);
+
 /// Number of recent lines retained for CoreExitedEarly diagnostics.
 const RECENT_LINES: usize = 20;
 
@@ -58,11 +61,9 @@ pub struct DatapathSpec<'fd> {
     /// Absolute path to the Xray executable.
     pub xray_bin: PathBuf,
     pub config_path: PathBuf,
-    /// Required SOCKS listener for proxy-mode readiness.
-    pub socks_addr: SocketAddr,
-    /// Additional listeners required for readiness, including the proxy-mode StatsService API.
-    /// Xray listeners can become ready at different times. Waiting only for SOCKS can allow an
-    /// initial stats connection to fail, leaving the entire session without measurements.
+    /// Private Xray API listener. The caller owns its directory and cleanup.
+    pub api_socket: Option<&'fd Path>,
+    /// All TCP listeners must accept connections before the session is ready.
     pub required_addrs: Vec<SocketAddr>,
     /// The chosen verbosity controls forwarding core output to tracing. tp-xrayconf writes Xray's
     /// own loglevel to its configuration.
@@ -85,7 +86,7 @@ pub(super) struct XrayProcess {
     child: Child,
     _proxy_guard: Option<Child>,
     pid: u32,
-    ready_addrs: Vec<SocketAddr>,
+    listeners: Vec<Listener>,
     recent: Arc<Mutex<VecDeque<String>>>,
     readers: JoinSet<()>,
 }
@@ -104,15 +105,17 @@ pub async fn start(spec: &DatapathSpec<'_>) -> Result<RunningDatapath, ErrorBody
 
     let version = read_version(&spec.xray_bin).await?;
 
-    // Check SOCKS first, then the remaining distinct listener addresses.
-    let mut ready_addrs = vec![spec.socks_addr];
-    for addr in &spec.required_addrs {
-        if !ready_addrs.contains(addr) {
-            ready_addrs.push(*addr);
-        }
+    let mut listeners: Vec<_> = spec
+        .required_addrs
+        .iter()
+        .copied()
+        .map(Listener::Tcp)
+        .collect();
+    if let Some(path) = spec.api_socket {
+        listeners.push(Listener::Api(path.to_owned()));
     }
 
-    let mut cmd = Command::new(&spec.xray_bin);
+    let mut cmd = core_command(&spec.xray_bin);
     cmd.arg("run").arg("-c").arg(&spec.config_path);
     cmd.stdin(Stdio::null());
     // Use the configuration directory as Xray's working directory so it can find relative assets
@@ -125,7 +128,7 @@ pub async fn start(spec: &DatapathSpec<'_>) -> Result<RunningDatapath, ErrorBody
 
     let (log_tx, _) = broadcast::channel(LOG_CHANNEL_CAPACITY);
     let logs = (log_tx.clone(), spec.log_level);
-    let process = launch(cmd, ready_addrs, spec.tun_fd, Some(logs))?;
+    let process = launch(cmd, listeners, spec.tun_fd, Some(logs))?;
     Ok(RunningDatapath {
         process,
         version,
@@ -147,6 +150,7 @@ pub(super) async fn start_probe(
     cmd.args(["run", "-format", "json", "-c", "stdin:"])
         .current_dir(dir)
         .stdin(Stdio::piped());
+    let listeners = listeners.into_iter().map(Listener::Tcp).collect();
     let mut process = launch(cmd, listeners, None, None)?;
     if let Err(mut error) = process.wait_for_startup(Some(config), timeout).await {
         process.kill().await;
@@ -163,21 +167,16 @@ type SessionLogs = (broadcast::Sender<LogLine>, LogLevel);
 
 fn launch(
     mut cmd: Command,
-    ready_addrs: Vec<SocketAddr>,
+    listeners: Vec<Listener>,
     tun_fd: Option<BorrowedFd<'_>>,
     logs: Option<SessionLogs>,
 ) -> Result<XrayProcess, ErrorBody> {
-    if ready_addrs.is_empty() {
+    if listeners.is_empty() {
         return Err(tp_contract::error::bad_request("Missing Xray listeners"));
     }
     // A pre-existing listener would satisfy the first probe before Xray can report a bind error.
-    for addr in &ready_addrs {
-        std::net::TcpListener::bind(addr).map_err(|error| {
-            ErrorBody::new(
-                ErrorCode::DatapathUnavailable,
-                format!("Cannot bind Xray listener {addr}: {error}"),
-            )
-        })?;
+    for listener in &listeners {
+        listener.check_available()?;
     }
 
     let proxy_guard = if let Some(tunnel) = tun_fd {
@@ -243,7 +242,7 @@ fn launch(
         child,
         _proxy_guard: proxy_guard,
         pid,
-        ready_addrs,
+        listeners,
         recent,
         readers,
     })
@@ -255,7 +254,7 @@ fn launch(
 pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), ErrorBody> {
     let output = tokio::time::timeout(
         CONFIG_TEST_DEADLINE,
-        Command::new(xray_bin)
+        core_command(xray_bin)
             .arg("run")
             .arg("-test")
             .arg("-c")
@@ -284,6 +283,9 @@ pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), 
 
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if geo_failure(&stderr) || geo_failure(&stdout) {
+        return Err(geo_error());
+    }
     let reason = if !stderr.is_empty() { stderr } else { stdout };
     Err(ErrorBody::new(
         ErrorCode::ConfigInvalid,
@@ -294,6 +296,74 @@ pub async fn validate_config(xray_bin: &Path, config_path: &Path) -> Result<(), 
         "stderr": String::from_utf8_lossy(&output.stderr).trim(),
         "config_path": config_path.display().to_string(),
     })))
+}
+
+fn geo_failure(line: &str) -> bool {
+    line.contains("geosite.dat") || line.contains("geoip.dat")
+}
+
+fn geo_error() -> ErrorBody {
+    ErrorBody::new(ErrorCode::ConfigInvalid,
+        "Xray could not load routing data. Restore geosite.dat and geoip.dat or remove the affected routing rules.")
+}
+
+pub(crate) fn asset_dir(binary: &Path) -> Option<PathBuf> {
+    let dir = binary.parent()?;
+    if dir.ends_with("Contents/MacOS") {
+        return Some(dir.parent()?.join("Resources"));
+    }
+    // The session core runs in the configuration directory, unlike preflight.
+    let path = std::env::var_os("XRAY_LOCATION_ASSET")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.to_owned());
+    std::path::absolute(path).ok()
+}
+
+fn core_command(binary: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    if let Some(dir) = asset_dir(binary) {
+        cmd.env("XRAY_LOCATION_ASSET", dir);
+    }
+    cmd
+}
+
+/// Replace the running core's rules. The JSON can contain private provider data,
+/// so it must not appear in argv, child output forwarded to logs, or diagnostics.
+pub async fn replace_rules(binary: &Path, socket: &Path, config: &str) -> Result<(), ErrorBody> {
+    if !socket.is_absolute() {
+        return Err(tp_contract::error::bad_request(
+            "Expected an absolute Xray API socket path",
+        ));
+    }
+    let mut server = OsString::from("--server=unix://");
+    server.push(socket);
+    let update = async {
+        let mut child = core_command(binary)
+            .args(["api", "adrules"])
+            .arg(server)
+            .arg("stdin:")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped Xray stdin");
+        stdin.write_all(config.as_bytes()).await?;
+        drop(stdin);
+        child.wait().await
+    };
+    match tokio::time::timeout(REPLACE_DEADLINE, update).await {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(_) => Err(ErrorBody::new(
+            ErrorCode::DatapathUnavailable,
+            "Could not replace Xray routing rules",
+        )),
+        Err(_) => Err(ErrorBody::new(
+            ErrorCode::DatapathUnavailable,
+            "Timed out replacing Xray routing rules",
+        )),
+    }
 }
 
 impl RunningDatapath {
@@ -392,7 +462,7 @@ impl XrayProcess {
         timeout: Duration,
     ) -> Result<(), ErrorBody> {
         let deadline = Instant::now() + timeout;
-        let mut pending = self.ready_addrs.clone();
+        let mut pending = self.listeners.clone();
         // Take stdin before racing Child::wait, which closes any attached input.
         let stdin = self.child.stdin.take();
         let setup = async {
@@ -474,25 +544,24 @@ impl XrayProcess {
     }
 
     fn exited_early_error(&self, code: Option<i32>) -> ErrorBody {
+        if self.recent_tail().iter().any(|line| geo_failure(line)) {
+            return geo_error();
+        }
         let code_text = code
             .map(|c| c.to_string())
             .unwrap_or_else(|| "unknown".to_string());
         ErrorBody::new(
             ErrorCode::CoreExitedEarly,
-            format!(
-                "Core exited during startup on {} (exit code {code_text})",
-                self.ready_addrs[0]
-            ),
+            format!("Core exited during startup (exit code {code_text})"),
         )
         .with_detail(serde_json::json!({
             "exit_code": code,
             "pid": self.pid,
-            "socks_addr": self.ready_addrs[0].to_string(),
             "recent_output": self.recent_tail(),
         }))
     }
 
-    fn not_ready_error(&self, deadline: Duration, pending: &[SocketAddr]) -> ErrorBody {
+    fn not_ready_error(&self, deadline: Duration, pending: &[Listener]) -> ErrorBody {
         let pending_text = pending
             .iter()
             .map(|addr| addr.to_string())
@@ -508,7 +577,6 @@ impl XrayProcess {
         .with_detail(serde_json::json!({
             "timeout_ms": deadline.as_millis() as u64,
             "pending_addrs": pending_text,
-            "socks_addr": self.ready_addrs[0].to_string(),
             "pid": self.pid,
             "recent_output": self.recent_tail(),
         }))
@@ -532,11 +600,67 @@ fn send_sigterm(pid: u32) {
     }
 }
 
+#[derive(Clone)]
+enum Listener {
+    Tcp(SocketAddr),
+    Api(PathBuf),
+}
+
+impl std::fmt::Display for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tcp(addr) => addr.fmt(f),
+            Self::Api(_) => f.write_str("private API socket"),
+        }
+    }
+}
+
+impl Listener {
+    fn check_available(&self) -> Result<(), ErrorBody> {
+        match self {
+            Self::Tcp(addr) => {
+                std::net::TcpListener::bind(addr).map_err(|error| {
+                    ErrorBody::new(
+                        ErrorCode::DatapathUnavailable,
+                        format!("Cannot bind Xray listener {addr}: {error}"),
+                    )
+                })?;
+            }
+            Self::Api(path) => {
+                // Never remove an existing socket, file or symlink on behalf of the caller.
+                if !path.is_absolute()
+                    || !path
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Err(ErrorBody::new(
+                        ErrorCode::DatapathUnavailable,
+                        "Xray API socket path is unavailable",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn is_connectable(&self) -> bool {
+        let connect = async {
+            match self {
+                Self::Tcp(addr) => tokio::net::TcpStream::connect(*addr).await.is_ok(),
+                Self::Api(path) => tokio::net::UnixStream::connect(path).await.is_ok(),
+            }
+        };
+        tokio::time::timeout(CONNECT_ATTEMPT_DEADLINE, connect)
+            .await
+            .unwrap_or(false)
+    }
+}
+
 /// Retain pending addresses across attempts, including when the deadline interrupts a probe.
-async fn wait_for_listeners(pending: &mut Vec<SocketAddr>) {
+async fn wait_for_listeners(pending: &mut Vec<Listener>) {
     while !pending.is_empty() {
         for i in (0..pending.len()).rev() {
-            if addr_is_connectable(pending[i]).await {
+            if pending[i].is_connectable().await {
                 pending.remove(i);
             }
         }
@@ -544,17 +668,6 @@ async fn wait_for_listeners(pending: &mut Vec<SocketAddr>) {
             tokio::time::sleep(READY_RETRY).await;
         }
     }
-}
-
-async fn addr_is_connectable(addr: SocketAddr) -> bool {
-    matches!(
-        tokio::time::timeout(
-            CONNECT_ATTEMPT_DEADLINE,
-            tokio::net::TcpStream::connect(addr)
-        )
-        .await,
-        Ok(Ok(_))
-    )
 }
 
 async fn read_output(
@@ -749,8 +862,8 @@ mod tests {
         DatapathSpec {
             xray_bin: bin,
             config_path: config,
-            socks_addr: socks,
-            required_addrs: Vec::new(),
+            api_socket: None,
+            required_addrs: vec![socks],
             log_level: LogLevel::Info,
             tun_fd: None,
         }
@@ -772,6 +885,7 @@ mod tests {
     fn silent_core(
         dir: &Path,
         ports: &[SocketAddr],
+        api: bool,
     ) -> (PathBuf, std::sync::MutexGuard<'static, ()>) {
         let ports: Vec<u16> = ports.iter().map(SocketAddr::port).collect();
         fake_core(
@@ -790,8 +904,14 @@ for port in {ports:?}:
     listener.bind(("127.0.0.1", port))
     listener.listen()
     listeners.append(listener)
+if {api}:
+    time.sleep(0.1)
+    api = socket.socket(socket.AF_UNIX)
+    api.bind("api.sock")
+    api.listen()
 signal.pause()
-'"#
+'"#,
+                api = u8::from(api)
             ),
         )
     }
@@ -799,19 +919,20 @@ signal.pause()
     #[tokio::test]
     async fn quiet_core_can_open_required_listeners_at_different_times() {
         let dir = temp_dir("silent");
-        let (socks, api) = free_pair();
-        let (bin, _serial) = silent_core(&dir, &[socks, api]);
+        let socks = free_addr();
+        let api = dir.join("api.sock");
+        let (bin, _serial) = silent_core(&dir, &[socks], true);
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
         let mut spec = spec(bin, cfg, socks);
-        spec.required_addrs.push(api);
+        spec.api_socket = Some(&api);
         let mut dp = start(&spec).await.unwrap();
         let at = dp.wait_ready_within(Duration::from_secs(5)).await.unwrap();
         assert!(at > 1_700_000_000_000);
         assert_eq!(dp.wait_ready().await.unwrap(), at);
         assert!(dp.version().starts_with("fake-xray"));
-        assert!(addr_is_connectable(api).await);
-        assert!(addr_is_connectable(socks).await);
+        assert!(Listener::Api(api).is_connectable().await);
+        assert!(Listener::Tcp(socks).is_connectable().await);
 
         // Simulate the daemon disappearing. Closing the pipe must interrupt startup
         // even when the core is idle and never writes to stdout or stderr.
@@ -826,6 +947,30 @@ signal.pause()
             dp.wait_ready().await.unwrap_err().code,
             ErrorCode::CoreExitedEarly
         );
+        dp.stop().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn api_alone_is_sufficient_and_existing_sockets_are_not_reused() {
+        let dir = temp_dir("unix");
+        let api = dir.join("api.sock");
+        let (bin, _serial) = silent_core(&dir, &[], true);
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        let spec = DatapathSpec {
+            xray_bin: bin,
+            config_path: cfg,
+            api_socket: Some(&api),
+            required_addrs: Vec::new(),
+            log_level: LogLevel::Info,
+            tun_fd: None,
+        };
+        let mut dp = start(&spec).await.unwrap();
+        dp.wait_ready_within(Duration::from_secs(5)).await.unwrap();
+        let err = start(&spec).await.err().expect("occupied socket");
+        assert_eq!(err.code, ErrorCode::DatapathUnavailable);
+        assert!(Listener::Api(api).is_connectable().await);
         dp.stop().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -875,7 +1020,7 @@ signal.pause()
     async fn probe_waits_for_staggered_listeners_even_after_output_eof() {
         let dir = temp_dir("probe-eof");
         let (first, second) = free_pair();
-        let (bin, _serial) = silent_core(&dir, &[first, second]);
+        let (bin, _serial) = silent_core(&dir, &[first, second], false);
         let core = start_probe(
             &bin,
             &dir,
@@ -885,7 +1030,10 @@ signal.pause()
         )
         .await
         .unwrap();
-        assert!(addr_is_connectable(first).await && addr_is_connectable(second).await);
+        assert!(
+            Listener::Tcp(first).is_connectable().await
+                && Listener::Tcp(second).is_connectable().await
+        );
         let pid = core.pid;
         // Automatic probes can be cancelled by a session change during a measurement.
         drop(core);
@@ -903,7 +1051,7 @@ signal.pause()
     async fn probe_releases_its_listener_when_the_daemon_pipe_closes() {
         let dir = temp_dir("probe-crash");
         let addr = free_addr();
-        let (bin, _serial) = silent_core(&dir, &[addr]);
+        let (bin, _serial) = silent_core(&dir, &[addr], false);
         let mut core = start_probe(&bin, &dir, "{}", vec![addr], Duration::from_secs(5))
             .await
             .unwrap();
@@ -913,7 +1061,7 @@ signal.pause()
             .await
             .expect("probe survived the daemon")
             .unwrap();
-        assert!(!addr_is_connectable(addr).await);
+        assert!(!Listener::Tcp(addr).is_connectable().await);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -948,7 +1096,7 @@ signal.pause()
         let _serial = serialize_process_spawning();
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "echo 'malformed config' >&2; exit 23"]);
-        let mut core = launch(cmd, vec![free_addr()], None, None).unwrap();
+        let mut core = launch(cmd, vec![Listener::Tcp(free_addr())], None, None).unwrap();
         assert_eq!(core.wait_exit().await.unwrap(), Some(23));
         while core.readers.join_next().await.is_some() {}
         // Stand in for a descendant holding an output pipe open after Xray exits.
@@ -969,19 +1117,24 @@ signal.pause()
     #[tokio::test]
     async fn ready_requires_every_required_addr_to_accept() {
         let dir = temp_dir("multi");
-        let (socks, api) = free_pair();
-        let (bin, _serial) = silent_core(&dir, &[socks]);
+        let (socks, second) = free_pair();
+        let api = dir.join("api.sock");
+        let (bin, _serial) = silent_core(&dir, &[socks], false);
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
         let mut spec = spec(bin, cfg, socks);
-        spec.required_addrs.push(api);
+        spec.required_addrs.push(second);
+        spec.api_socket = Some(&api);
         let mut dp = start(&spec).await.unwrap();
         let err = dp
             .wait_ready_within(Duration::from_secs(2))
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::DatapathUnavailable);
-        assert_eq!(err.detail.unwrap()["pending_addrs"], api.to_string());
+        assert_eq!(
+            err.detail.unwrap()["pending_addrs"],
+            format!("{second}, private API socket")
+        );
         dp.stop().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -996,7 +1149,7 @@ signal.pause()
         std::fs::write(&cfg, "{}").unwrap();
         let mut spec = spec(bin, cfg, free_addr());
         spec.required_addrs.push(addr);
-        let error = start(&spec).await.err().expect("occupied API address");
+        let error = start(&spec).await.err().expect("occupied TCP address");
         assert_eq!(error.code, ErrorCode::DatapathUnavailable);
         assert!(error.message.contains(&addr.to_string()));
         std::fs::remove_dir_all(dir).unwrap();
@@ -1186,6 +1339,54 @@ signal.pause()
             "SIGTERM was ignored, so forced stop must wait for the deadline, elapsed {spent:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn replacement_passes_json_only_on_stdin_and_redacts_child_failures() {
+        let dir = temp_dir("rules");
+        let api = dir.join("private api.sock");
+        let (bin, _serial) = fake_core(
+            &dir,
+            "fake-xray",
+            r#"
+set -eu
+[ "$#" = 4 ] && [ "$1" = api ] && [ "$2" = adrules ] || exit 1
+[ "$3" = "--server=unix://${0%/*}/private api.sock" ] && [ "$4" = stdin: ] || exit 1
+input=$(cat)
+echo "$input"
+echo "$input" >&2
+[ "$input" = '{"routing":{"rules":[]}}' ]
+"#,
+        );
+        replace_rules(&bin, &api, r#"{"routing":{"rules":[]}}"#)
+            .await
+            .unwrap();
+        let err = replace_rules(&bin, &api, "private-example")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::DatapathUnavailable);
+        assert!(err.detail.is_none());
+        assert!(!err.message.contains("private-example"));
+        assert!(replace_rules(&bin, Path::new("relative.sock"), "{}")
+            .await
+            .is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn replacement_deadline_covers_stalled_stdin_and_wait() {
+        let dir = temp_dir("stalled");
+        let api = dir.join("api.sock");
+        let (bin, _serial) = fake_core(&dir, "fake-xray", "exec sleep 60");
+        let large = " ".repeat(2 * 1024 * 1024);
+        let (write, wait) = tokio::join!(
+            replace_rules(&bin, &api, &large),
+            replace_rules(&bin, &api, "{}")
+        );
+        for result in [write, wait] {
+            assert!(result.unwrap_err().message.contains("Timed out"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Invalid configurations must yield ConfigInvalid and preserve Xray's own diagnostic.

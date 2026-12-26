@@ -67,6 +67,14 @@ enum ConnectionMessage: Equatable {
             case .disconnect, .save: break
             }
         }
+        if let group = failure?.missingLocalGroup {
+            return .text("\(group) is unavailable. Remove this local rule in Settings → Routing.")
+        }
+        if failure?.missingProviderGroup == true {
+            return .text(
+                "A provider group is unavailable. Change or turn off provider rules in Settings → Routing."
+            )
+        }
         if failure?.isRouteUnavailable == true {
             return .text(
                 "Teleport couldn’t find a network route. Check your connection and try again.")

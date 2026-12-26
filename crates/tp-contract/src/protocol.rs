@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ErrorBody;
 use crate::model::{
-    ConnectionView, DaemonHello, LogLine, NodeId, NodeSource, NodeView, Notice, ProbeResult,
-    RunMode, SettingsPatch, SettingsView, SubscriptionId, SubscriptionView, Topic,
+    ConnectionView, DaemonHello, LocalRule, LogLine, NodeId, NodeSource, NodeView, Notice,
+    ProbeResult, ProviderRule, ProviderSource, RouteDecision, RoutingSource, RunMode,
+    SettingsPatch, SettingsView, SubscriptionId, SubscriptionView, Topic,
 };
 
 pub type RequestId = u64;
@@ -92,6 +93,26 @@ pub enum Request {
     AddSubscription {
         url: String,
     },
+    GetRouting,
+    SetRoutingSource {
+        // A missing field must never mean Off.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        source: Option<RoutingSource>,
+    },
+    ListProviderRules {
+        source: RoutingSource,
+        offset: u32,
+    },
+    AddLocalRule {
+        rule: LocalRule,
+    },
+    RemoveLocalRules {
+        rules: Vec<LocalRule>,
+    },
+    CheckDomain {
+        domain: String,
+        mode: RunMode,
+    },
     RefreshSubscription {
         id: SubscriptionId,
     },
@@ -137,6 +158,22 @@ pub enum Response {
         results: Vec<ProbeResult>,
     },
     Settings(SettingsView),
+    Routing {
+        sources: Vec<ProviderSource>,
+        local_rules: Vec<LocalRule>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sources_omitted: bool,
+        /// The saved rules may differ from the active session’s rules.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unconfirmed: bool,
+    },
+    ProviderRules {
+        rules: Vec<ProviderRule>,
+        total: u32,
+    },
+    DomainCheck {
+        decision: RouteDecision,
+    },
     Subscriptions {
         subscriptions: Vec<SubscriptionView>,
     },

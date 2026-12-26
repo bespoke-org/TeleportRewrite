@@ -1,7 +1,7 @@
 //! Local client protocol and event delivery.
 use crate::subs;
 use crate::{
-    session::{Handle, Intent},
+    session::{Handle, Intent, RoutingEdit},
     Shared,
 };
 use std::sync::Arc;
@@ -9,7 +9,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tp_bus::EventStream;
 use tp_contract::error::{bad_request, conflict, ErrorBody};
-use tp_contract::model::{Capability, ConnectionView, DaemonDiagnostics, DaemonHello, RunMode};
+use tp_contract::model::{
+    Capability, ConnectionView, DaemonDiagnostics, DaemonHello, LocalRule, ProviderSource, RunMode,
+};
 use tp_contract::protocol::{Event, Frame, Outcome, PortalTarget, Request, RequestId, Response};
 use tp_ipc::Connection;
 
@@ -26,6 +28,12 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Subscriptions,
     Capability::NodeImport,
     Capability::SubscriptionFetch,
+    Capability::GetRouting,
+    Capability::SetRoutingSource,
+    Capability::ListProviderRules,
+    Capability::AddLocalRule,
+    Capability::RemoveLocalRules,
+    Capability::CheckDomain,
     Capability::PortalDeletion,
     Capability::PortalSharing,
 ];
@@ -271,23 +279,26 @@ async fn dispatch(
             }
             Response::ShareLink { link }
         }
-        Request::ListSubscriptions { summary } => Response::Subscriptions {
-            subscriptions: shared
+        Request::ListSubscriptions { summary } => {
+            let subscriptions = shared
                 .catalog
                 .lock()
                 .await
                 .subscriptions()
                 .iter()
                 .map(|record| subs::view(record, summary))
-                .collect(),
-        },
+                .collect();
+            Response::Subscriptions { subscriptions }
+        }
         Request::DeleteNode { node_id } => {
-            session.delete(PortalTarget::Portal(node_id)).await?;
-            Response::Ok { warning: None }
+            session
+                .edit(RoutingEdit::Delete(PortalTarget::Portal(node_id)))
+                .await?
         }
         Request::DeleteSubscription { id } => {
-            session.delete(PortalTarget::Subscription(id)).await?;
-            Response::Ok { warning: None }
+            session
+                .edit(RoutingEdit::Delete(PortalTarget::Subscription(id)))
+                .await?
         }
         Request::ImportNodes { payload } => {
             let (ids, warning) = shared.import_nodes(payload).await?;
@@ -297,13 +308,53 @@ async fn dispatch(
             let (id, warning) = shared.add_subscription(url).await?;
             Response::SubscriptionAdded { id, warning }
         }
-        Request::RefreshSubscription { id } => Response::Ok {
-            warning: shared.refresh_subscription(id).await?,
+        Request::GetRouting => session.routing_snapshot().await?,
+        Request::ListProviderRules { source, offset } => {
+            let (rules, total) = shared.catalog.lock().await.provider_page(&source, offset)?;
+            Response::ProviderRules { rules, total }
+        }
+        Request::SetRoutingSource { source } => session.edit(RoutingEdit::Source(source)).await?,
+        Request::AddLocalRule { rule } => session.edit(RoutingEdit::Add(rule)).await?,
+        Request::RemoveLocalRules { rules } => session.edit(RoutingEdit::Remove(rules)).await?,
+        Request::CheckDomain { domain, mode } => Response::DomainCheck {
+            decision: session.live_check(&domain, mode).await?,
         },
+        Request::RefreshSubscription { id } => {
+            let (url, parsed) = shared.fetch_refresh(&id).await?;
+            session
+                .edit(RoutingEdit::Refresh {
+                    id,
+                    url,
+                    parsed: Box::new(parsed),
+                })
+                .await?
+        }
         Request::TailLogs { lines } => Response::Logs {
             logs: shared.tail_logs(lines).await,
         },
     })
+}
+
+pub(super) fn routing_snapshot(
+    mut sources: Vec<ProviderSource>,
+    local_rules: Vec<LocalRule>,
+    unconfirmed: bool,
+) -> Response {
+    // Keep the current exceptions visible and revocable even in an oversized
+    // catalog. Local rules are bounded separately to half a frame.
+    let sources_omitted = serde_json::to_vec(&sources).unwrap().len()
+        + 256
+        + serde_json::to_vec(&local_rules).unwrap().len()
+        > tp_contract::MAX_FRAME_BYTES as usize;
+    if sources_omitted {
+        sources.retain(|s| s.selected);
+    }
+    Response::Routing {
+        sources,
+        local_rules,
+        sources_omitted,
+        unconfirmed,
+    }
 }
 
 #[cfg(test)]
@@ -311,6 +362,40 @@ mod tests {
     use super::*;
     use crate::helper::tests::{accept_status, daemon_config};
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn oversized_catalog_keeps_active_provider_and_local_controls() {
+        use tp_contract::model::{Route, RoutingSource, SubscriptionId};
+        let source = ProviderSource {
+            source: RoutingSource {
+                id: SubscriptionId::new("s"),
+                policy: 1,
+                fetched_at_ms: 7,
+            },
+            portal: Some("p".repeat(512)),
+            selected: false,
+        };
+        let mut sources = vec![source.clone(); 2048];
+        let active = ProviderSource {
+            selected: true,
+            ..source
+        };
+        sources.push(active.clone());
+        let rule = LocalRule {
+            target: "a.test".into(),
+            kind: tp_contract::model::LocalKind::Exact,
+            route: Route::Block,
+        };
+        assert_eq!(
+            routing_snapshot(sources, vec![rule.clone()], true),
+            Response::Routing {
+                sources: vec![active],
+                local_rules: vec![rule],
+                sources_omitted: true,
+                unconfirmed: true,
+            }
+        );
+    }
 
     #[tokio::test]
     async fn diagnostics_check_the_executable_and_only_request_helper_status() {

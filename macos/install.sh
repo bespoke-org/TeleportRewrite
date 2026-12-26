@@ -4,10 +4,10 @@ cd "$(dirname "$0")/.."
 
 app=/Applications/Teleport.app
 legacy_app=/Applications/TeleportRewrite.app
-# Keep the preference domain and registered service owner across the rename.
-bundle_id=dev.bespoke.teleport.rewrite.menubar
-agent="gui/$(id -u)/dev.bespoke.teleport.daemon"
-helper=system/dev.bespoke.teleport.helper
+bundle_id=dev.bespoke.teleport.menubar
+agent="gui/$(id -u)/dev.bespoke.teleport.menubar.agent"
+helper=system/dev.bespoke.teleport.menubar.helper
+old_id=dev.bespoke.teleport.rewrite.menubar
 helper_dir="/Library/Application Support/Teleport"
 helper_socket=/var/run/teleport-helper.sock
 socket="$(getconf DARWIN_USER_TEMP_DIR)dev.bespoke.teleport.sock"
@@ -18,15 +18,25 @@ fail() { echo "$*" >&2; exit 1; }
 
 is_teleport() {
     [[ -d "$1" && ! -L "$1" ]] &&
-        [[ $(plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist" 2>/dev/null) == "$bundle_id" ]]
+        [[ $(plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist" 2>/dev/null) == "${2:-$bundle_id}" ]]
 }
 
-# Existing service registrations and the CLI link refer to the installed path.
-if is_teleport "$legacy_app"; then
-    if is_teleport "$app"; then
-        fail "Found two Teleport installations. Check $app and $legacy_app before continuing."
+# Old launchd labels can still resolve to a removed bundle. Never start a
+# second daemon on the same socket or replace a registered owner in place.
+if is_teleport "$legacy_app" "$old_id" || is_teleport "$app" "$old_id"; then
+    if is_teleport "$legacy_app" "$old_id"; then
+        if is_teleport "$app" || is_teleport "$app" "$old_id"; then
+            fail "Found two Teleport installations. Check $app and $legacy_app before continuing."
+        fi
+        app=$legacy_app
     fi
-    app=$legacy_app
+    [[ ${1:-} == uninstall ]] || fail "Disconnect and uninstall the previous Teleport before installing. Saved settings and destinations are kept."
+    bundle_id=$old_id
+    agent="gui/$(id -u)/dev.bespoke.teleport.daemon"
+    helper=system/dev.bespoke.teleport.helper
+elif launchctl print "gui/$(id -u)/dev.bespoke.teleport.daemon" >/dev/null 2>&1 ||
+    launchctl print system/dev.bespoke.teleport.helper >/dev/null 2>&1; then
+    fail "Previous Teleport services are still registered. Resolve the old installation before continuing."
 fi
 menu="$app/Contents/MacOS/TeleportMenuBar"
 
@@ -159,7 +169,7 @@ install_app() {
     local team=
     check_install_path
     if [[ -z "${CODE_SIGN_IDENTITY:-}" ]]; then
-        team=$(defaults read "$bundle_id" InstallerSigningTeam 2>/dev/null || true)
+        team=$(defaults read "$bundle_id" InstallerSigningTeam 2>/dev/null || defaults read "$old_id" InstallerSigningTeam 2>/dev/null || true)
     fi
     stage_build "$team"
     check_install_path

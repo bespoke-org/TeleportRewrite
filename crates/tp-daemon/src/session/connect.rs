@@ -3,10 +3,12 @@
 use super::{doh, Core, Session};
 use crate::network::Uplink;
 use crate::protection::Pins;
-use crate::{helper::HelperClient, logs, now_ms};
+use crate::{helper::HelperClient, logs, now_ms, routing::Policy};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tp_contract::error::{bad_request, internal, ErrorBody, ErrorCode};
@@ -14,11 +16,11 @@ use tp_contract::model::{KillSwitch, LogLevel, NoticeSeverity, RunMode, TunnelPe
 use tp_contract::protocol::PortalTarget;
 use tp_helperproto::{SessionRef, TunUpArgs};
 use tp_state::{Signal, State};
-use tp_xray::{DatapathSpec, StatsClient};
+use tp_xray::{DatapathSpec, XrayClient};
 use tp_xrayconf::{OutboundSpec, SessionDns};
 
 /// Maximum wait for the statistics service at startup.
-/// After TCP becomes ready, give the gRPC service a short window to respond. If it cannot, leave
+/// After the private socket becomes ready, give the gRPC service a short window to respond. If it cannot, leave
 /// SOCKS usable and report the counters as unavailable.
 const STATS_WARMUP_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -162,37 +164,69 @@ struct Tunnel {
     session: SessionRef,
 }
 
+pub(super) struct ConnectionInputs {
+    mode: RunMode,
+    settings: tp_contract::model::SettingsView,
+    source: PortalTarget,
+    selected: OutboundSpec,
+    dns_policy: Option<tp_subs::DnsPolicy>,
+    routing: Policy,
+}
+
 impl Session {
-    pub(super) async fn connect(&mut self, expected: Option<&Uplink>) -> Result<(), ErrorBody> {
+    pub(super) async fn connection_inputs(&self) -> Result<ConnectionInputs, ErrorBody> {
         let State::Connecting {
             mode, ref node_id, ..
         } = self.state
         else {
             return Err(internal("Startup requires a connecting session"));
         };
+        let catalog = self.shared.catalog.lock().await;
+        let (source, node) = catalog.connection_entry(node_id)?;
+        let settings = self.shared.settings.lock().await;
+        Ok(ConnectionInputs {
+            mode,
+            settings: settings.view(),
+            source: PortalTarget::for_node(node_id, source),
+            selected: crate::Catalog::outbound(node),
+            dns_policy: node.dns.clone(),
+            routing: Policy::from_saved(&catalog, &settings, mode, Some(self.tun.protection.state)),
+        })
+    }
+
+    pub(super) async fn connect(
+        &mut self,
+        inputs: ConnectionInputs,
+        expected: Option<&Uplink>,
+    ) -> Result<(), ErrorBody> {
+        let ConnectionInputs {
+            mode,
+            settings,
+            source,
+            mut selected,
+            dns_policy,
+            routing,
+        } = inputs;
         let started = now_ms();
-        let node_id = node_id.clone();
         self.shared
             .log_daemon(LogLevel::Info, format!("Connecting ({mode:?})"))
             .await;
-        let settings = self.shared.settings_view().await;
         let socks_addr = parse_loopback_addr(&settings.socks_listen, "SOCKS listen address")?;
-        let api_addr = api_addr_for(socks_addr)?;
+        // RoutingService can mutate the entire policy. Never publish it on a TCP listener.
+        let api_dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .map_err(|_| internal("Could not create the private Xray API directory"))?;
+        let api_socket = api_dir.path().join("api");
         let xray_bin = self.shared.config.resolve_xray_bin()?;
-        let (selected, source, policy) = {
-            let catalog = self.shared.catalog.lock().await;
-            let (source, node) = catalog.connection_entry(&node_id)?;
-            (
-                crate::catalog::Catalog::outbound(node),
-                PortalTarget::for_node(&node_id, source),
-                node.dns.clone(),
-            )
-        };
-
+        // An update can remove a group. Never skip a saved exception.
+        routing.validate_groups(&self.shared.geo)?;
+        selected.tcp_rules = routing.compile();
         let config_path = self.shared.config.active_config_path();
-        let (listener, required_addrs, tunnel, dns) = match mode {
+        let rules = Arc::from(selected.tcp_rules.as_slice());
+        let (required_addrs, tunnel, dns, routing) = match mode {
             RunMode::Proxy => {
-                let (selected, proxy_dns) = if policy.is_some() {
+                let (selected, proxy_dns) = if dns_policy.is_some() {
                     let (selected, routes) = proxy_routes(&selected, KillSwitch::Off, None).await?;
                     (selected, routes.dns)
                 } else {
@@ -200,33 +234,39 @@ impl Session {
                 };
                 let dns = self
                     .shared
-                    .start_profile_dns(policy, None, &[socks_addr.port(), api_addr.port()])
+                    .start_profile_dns(dns_policy, None, &[socks_addr.port()])
                     .await?;
-                let json = tp_xrayconf::generate(&tp_xrayconf::ConfigInputs {
+                let (json, routing) = tp_xrayconf::generate_live(&tp_xrayconf::ConfigInputs {
                     dns: session_dns(proxy_dns, dns.as_ref()),
                     listen_socks: socks_addr,
-                    api_listen: api_addr,
+                    api_socket: api_socket.to_owned(),
                     selected,
                     log_level: settings.log_level,
                 })?;
                 self.shared.config.write_xray_config(&json)?;
                 tp_xray::validate_config(&xray_bin, &config_path).await?;
                 self.advance(Signal::ConfigReady)?;
-                (socks_addr, vec![api_addr], None, dns)
+                (vec![socks_addr], None, dns, routing)
             }
             RunMode::Tun => {
-                let (tunnel, fd, dns) = self
-                    .prepare_tunnel(selected, api_addr, settings.log_level, expected, policy)
+                let (tunnel, fd, dns, routing) = self
+                    .prepare_tunnel(
+                        selected,
+                        &api_socket,
+                        settings.log_level,
+                        expected,
+                        dns_policy,
+                    )
                     .await?;
-                (api_addr, vec![], Some((tunnel, fd)), dns)
+                (vec![], Some((tunnel, fd)), dns, routing)
             }
         };
 
         // Store the child before any further fallible work. Only Xray keeps the TUN fd.
         let process = tp_xray::start(&DatapathSpec {
-            xray_bin,
+            xray_bin: xray_bin.clone(),
             config_path,
-            socks_addr: listener,
+            api_socket: Some(&api_socket),
             required_addrs,
             log_level: settings.log_level,
             tun_fd: tunnel.as_ref().map(|(_, fd)| fd.as_fd()),
@@ -236,6 +276,10 @@ impl Session {
         let logs = tokio::spawn(logs::pump_logs(Arc::clone(&self.shared), process.logs()));
         let core = self.core.insert(Core {
             source,
+            api_dir,
+            xray_bin,
+            routing,
+            rules: Some(rules),
             helper: None,
             dns,
             process,
@@ -275,7 +319,7 @@ impl Session {
         } else {
             let shared = Arc::clone(&self.shared);
             let core = self.core_mut()?;
-            let warmup = warm_up_stats(&shared, api_addr);
+            let warmup = warm_up_stats(&shared, &api_socket, core.routing.direct_ip_tag());
             core.stats =
                 doh::during_startup(&mut core.dns, core.process.during_startup(warmup)).await?;
             self.advance(signal)?;
@@ -303,11 +347,19 @@ impl Session {
     async fn prepare_tunnel(
         &mut self,
         selected: OutboundSpec,
-        api_addr: SocketAddr,
+        api_socket: &Path,
         log_level: LogLevel,
         expected: Option<&Uplink>,
         policy: Option<tp_subs::DnsPolicy>,
-    ) -> Result<(Tunnel, OwnedFd, Option<super::doh::Forwarder>), ErrorBody> {
+    ) -> Result<
+        (
+            Tunnel,
+            OwnedFd,
+            Option<super::doh::Forwarder>,
+            tp_xrayconf::LiveRouting,
+        ),
+        ErrorBody,
+    > {
         let mut delays = [2, 5].into_iter();
         let ((selected, proxy), mut helper, physical) = loop {
             let discovery = async {
@@ -371,11 +423,11 @@ impl Session {
         let protection = proxy.peers.map(|peers| (peers, pins.clone()));
         let dns = self
             .shared
-            .start_profile_dns(policy, Some(&proxy.dns), &[api_addr.port()])
+            .start_profile_dns(policy, Some(&proxy.dns), &[])
             .await?;
-        let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
+        let (config, routing) = tp_xrayconf::generate_tun_live(&tp_xrayconf::TunConfigInputs {
             dns: session_dns(proxy.dns, dns.as_ref()),
-            api_listen: api_addr,
+            api_socket: api_socket.to_owned(),
             selected,
             log_level,
             addresses: addresses.clone(),
@@ -417,15 +469,19 @@ impl Session {
         }
         // Probe cores have no TUN inbound to select the physical uplink for them.
         *self.shared.probe_interface.lock().await = Some(physical_interface);
-        Ok((Tunnel { helper, session }, fd, dns))
+        Ok((Tunnel { helper, session }, fd, dns, routing))
     }
 }
 
-async fn warm_up_stats(shared: &crate::Shared, api_addr: SocketAddr) -> Option<StatsClient> {
+async fn warm_up_stats(
+    shared: &crate::Shared,
+    api_socket: &Path,
+    direct_ip_tag: &str,
+) -> Option<XrayClient> {
     let warmup = async {
         loop {
-            if let Ok(client) = StatsClient::connect(api_addr).await {
-                if client.sample().await.is_ok() {
+            if let Ok(client) = XrayClient::connect(api_socket).await {
+                if client.sample(direct_ip_tag).await.is_ok() {
                     return client;
                 }
             }
@@ -459,16 +515,6 @@ fn parse_loopback_addr(raw: &str, what: &str) -> Result<SocketAddr, ErrorBody> {
     Ok(addr)
 }
 
-/// Derive the API listener port as SOCKS port + 1 to avoid two ports that can be configured
-/// inconsistently.
-fn api_addr_for(socks: SocketAddr) -> Result<SocketAddr, ErrorBody> {
-    let port = socks
-        .port()
-        .checked_add(1)
-        .ok_or_else(|| bad_request("SOCKS port + 1 overflows. Choose a lower port."))?;
-    Ok(SocketAddr::new(socks.ip(), port))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,6 +533,7 @@ mod tests {
         let mut spec = OutboundSpec {
             node_id: NodeId::new("test"),
             sniffing: None,
+            tcp_rules: Vec::new(),
             outbound: json!({
                 "outbounds":[member("pool-0","192.0.2.1"), member("pool-1","192.0.2.1"),
                     member("pool-2","192.0.2.2"),member("pool-3","localhost"),
@@ -565,6 +612,7 @@ mod tests {
             node_id: node.id,
             outbound: node.outbound,
             sniffing: node.sniffing,
+            tcp_rules: Vec::new(),
         };
         assert!(
             matches!(proxy_routes(&spec, KillSwitch::Off, None).await, Err(e) if e.code == ErrorCode::InvalidRequest)

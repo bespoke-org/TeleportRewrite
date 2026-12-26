@@ -35,6 +35,13 @@ use tp_subs::{ParsedNode, MAX_BODY_BYTES};
 /// redact_url for all logs and errors.
 #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SubscriptionRecord {
+    // Keep the single approval in the same atomic write as its reviewed rules.
+    // A legacy per-subscription opt-in never grants a global exception.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_policy: Option<tp_contract::model::NodeId>,
+    /// Rebuilt once per fetch/load. Paging must not rehash every domain in the subscription.
+    #[serde(skip)]
+    pub policy_nodes: Vec<usize>,
     pub id: String,
     /// Original user-supplied URL, including any tokens.
     pub url: String,
@@ -59,6 +66,8 @@ pub(crate) struct SubscriptionRecord {
 impl SubscriptionRecord {
     pub fn fetched(id: &SubscriptionId, url: &str, parsed: tp_subs::Subscription) -> Self {
         Self {
+            approved_policy: None,
+            policy_nodes: Vec::new(),
             id: id.to_string(),
             url: url.to_owned(),
             fetched_at_ms: Some(crate::now_ms()),

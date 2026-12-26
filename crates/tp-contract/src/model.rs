@@ -5,6 +5,30 @@
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TcpRule {
+    pub matcher: TcpMatch,
+    pub action: TcpAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpMatch {
+    Domains(Vec<String>),
+    Ips(Vec<String>),
+    BitTorrent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpAction {
+    Portal,
+    Direct,
+    DirectIp,
+    Block,
+    BlockHttp,
+}
+
 /// Epoch milliseconds, clamped to meet the positive sample timestamp requirement.
 pub fn timestamp_ms(time: std::time::SystemTime) -> u64 {
     time.duration_since(std::time::UNIX_EPOCH)
@@ -372,6 +396,104 @@ pub struct SubscriptionUsage {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingSource {
+    pub id: SubscriptionId,
+    pub fetched_at_ms: u64,
+    /// One-based and meaningful only at this subscription revision.
+    pub policy: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSource {
+    pub source: RoutingSource,
+    /// First portal in a set. Omitted from the label for single-policy providers.
+    pub portal: Option<String>,
+    pub selected: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Route {
+    SelectedProxy,
+    Direct,
+    Block,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalRule {
+    pub kind: LocalKind,
+    pub target: String,
+    pub route: Route,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalKind {
+    Exact,
+    Subdomains,
+    Geosite,
+    Geoip,
+    Ip,
+    Cidr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleKind {
+    Exact,
+    Subdomains,
+    Contains,
+    Geosite,
+    Geoip,
+    Ip,
+    Cidr,
+    Protocol,
+}
+
+impl From<LocalKind> for RuleKind {
+    fn from(kind: LocalKind) -> Self {
+        match kind {
+            LocalKind::Exact => Self::Exact,
+            LocalKind::Subdomains => Self::Subdomains,
+            LocalKind::Geosite => Self::Geosite,
+            LocalKind::Geoip => Self::Geoip,
+            LocalKind::Ip => Self::Ip,
+            LocalKind::Cidr => Self::Cidr,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderRule {
+    pub target: String,
+    pub kind: RuleKind,
+    pub route: Route,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleOrigin {
+    Xray,
+    DependsOnIp,
+    Local,
+    Provider,
+    Default,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteDecision {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<RoutingSource>,
+    pub route: Option<Route>,
+    pub origin: RuleOrigin,
+    pub matched: Option<String>,
+    pub overrides: Option<Route>,
+    pub protected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionView {
     pub id: SubscriptionId,
     /// Keep the supplied URL, including its token, in the local file. Do not log it.
@@ -395,7 +517,7 @@ pub struct SubscriptionView {
 pub struct SettingsView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kill_switch: bool,
-    /// Loopback proxy address. Xray's local API uses the next port in both modes.
+    /// Loopback address for the SOCKS and HTTP proxy.
     pub socks_listen: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_node: Option<NodeId>,
@@ -463,6 +585,12 @@ pub enum Capability {
     /// Local parsing and remote refresh are separate user actions. Independent flags let the UI expose each
     /// one accurately.
     SubscriptionFetch,
+    GetRouting,
+    SetRoutingSource,
+    ListProviderRules,
+    AddLocalRule,
+    RemoveLocalRules,
+    CheckDomain,
     /// Parse pasted subscription text or share links and save them to the local catalog via
     /// `Request::ImportNodes`.
     ///
