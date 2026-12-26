@@ -395,6 +395,33 @@ pub struct SubscriptionUsage {
     pub expires_at_ms: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Route {
+    SelectedProxy,
+    Direct,
+    Block,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalRule {
+    pub kind: LocalKind,
+    pub target: String,
+    pub route: Route,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalKind {
+    Exact,
+    Subdomains,
+    Geosite,
+    Geoip,
+    Ip,
+    Cidr,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionView {
     pub id: SubscriptionId,

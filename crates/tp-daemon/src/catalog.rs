@@ -164,10 +164,10 @@ impl Shared {
             entries.next().is_none() && &PortalTarget::for_node(id, source) == target
         });
         if should_clear {
-            let mut next = settings.clone();
-            next.selected_node = None;
-            tp_settings::save(&self.config.settings_path(), &next)?;
-            *settings = next;
+            self.update_settings(&mut settings, |settings| {
+                settings.selected_node = None;
+                Ok(())
+            })?;
         }
         Ok(())
     }

@@ -157,8 +157,21 @@ impl Shared {
     // Callers hold the catalog lock when saving a selected node.
     async fn save_settings_patch(&self, patch: &SettingsPatch) -> Result<(), ErrorBody> {
         let mut settings = self.settings.lock().await;
+        self.update_settings(&mut settings, |settings| {
+            settings.apply_patch(patch);
+            Ok(())
+        })
+    }
+
+    // Publish the edited copy only after atomic replacement. Callers needing the
+    // catalog must lock it first and keep it locked until the write completes.
+    fn update_settings(
+        &self,
+        settings: &mut Settings,
+        edit: impl FnOnce(&mut Settings) -> Result<(), ErrorBody>,
+    ) -> Result<(), ErrorBody> {
         let mut next = settings.clone();
-        next.apply_patch(patch);
+        edit(&mut next)?;
         tp_settings::save(&self.config.settings_path(), &next)?;
         *settings = next;
         Ok(())
