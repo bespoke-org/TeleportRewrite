@@ -1796,6 +1796,7 @@ dependencies = [
  "libc",
  "security-framework",
  "security-framework-sys",
+ "tempfile",
  "tokio",
  "tp-contract",
  "tp-helperproto",

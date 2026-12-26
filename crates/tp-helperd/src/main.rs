@@ -80,7 +80,7 @@ mod app {
         let policy = Arc::new(crate::trust::TrustPolicy::from_build_env());
         tracing::info!(policy = %policy.describe(), "Peer authorization policy");
 
-        let server = match crate::server::Server::bind(&cli.socket, policy).await {
+        let server = match crate::server::Server::bind(&cli.socket, &cli.state_dir, policy).await {
             Ok(server) => server,
             Err(error) => {
                 eprintln!("tp-helperd could not bind the socket: {error}");

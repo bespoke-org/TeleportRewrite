@@ -1,7 +1,7 @@
 //! macOS socket permissions and peer authentication.
 
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,9 +24,29 @@ pub struct Server {
     path: PathBuf,
     /// Read-only peer authorization policy chosen at startup.
     policy: Arc<TrustPolicy>,
+    _state_lock: std::fs::File,
 }
 
 impl Server {
+    fn lock_state(dir: &Path) -> Result<std::fs::File, ErrorBody> {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| io_error("Could not create helper state directory", e))?;
+        let file = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)
+            .map_err(|e| io_error("Could not open helper state directory", e))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(tp_contract::error::conflict(
+                "A network helper already owns the recovery records",
+            )),
+            Err(std::fs::TryLockError::Error(e)) => {
+                Err(io_error("Could not lock helper state directory", e))
+            }
+        }
+    }
+
     /// Refuse to replace live sockets, symlinks, directories and regular files.
     async fn bind_listener(path: &Path) -> Result<UnixListener, ErrorBody> {
         match std::fs::symlink_metadata(path) {
@@ -75,7 +95,14 @@ impl Server {
             .map_err(|e| io_error(format!("Could not bind {}", path.display()), e))
     }
 
-    pub async fn bind(path: &Path, policy: Arc<TrustPolicy>) -> Result<Server, ErrorBody> {
+    pub async fn bind(
+        path: &Path,
+        state_dir: &Path,
+        policy: Arc<TrustPolicy>,
+    ) -> Result<Server, ErrorBody> {
+        // Serialize stale-socket removal as well as recovery. The socket
+        // probe is still needed for older helpers that don't take this lock.
+        let state_lock = Self::lock_state(state_dir)?;
         let listener = Self::bind_listener(path).await?;
         restrict_socket_permissions(path)?;
 
@@ -83,6 +110,7 @@ impl Server {
             listener,
             path: path.to_path_buf(),
             policy,
+            _state_lock: state_lock,
         })
     }
 
@@ -200,8 +228,23 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
 
     #[tokio::test]
+    async fn a_second_helper_cannot_claim_the_same_recovery_state_even_on_another_socket() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let state = dir.path().join("state");
+        let first = Server::lock_state(&state).unwrap();
+        let socket = dir.path().join("other");
+        let policy = Arc::new(TrustPolicy::from_build_env());
+        let result = Server::bind(&socket, &state, policy).await;
+        assert!(matches!(result, Err(e) if e.code == ErrorCode::Conflict));
+        assert!(!socket.exists());
+        first.unlock().unwrap();
+        Server::lock_state(&state).unwrap();
+    }
+
+    #[tokio::test]
     async fn only_a_stale_helper_socket_can_be_replaced() {
-        let path = PathBuf::from(format!("/tmp/tp-helper-{}.sock", std::process::id()));
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("helper");
         let owner = UnixListener::bind(&path).unwrap();
         let inode = std::fs::metadata(&path).unwrap().ino();
         assert_eq!(
@@ -210,7 +253,19 @@ mod tests {
         );
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
         drop(owner);
+        // A parallel codesign test can briefly hold inherited descriptors
+        // until exec. Wait for refusal before testing the stale socket.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while UnixStream::connect(&path).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         let _replacement = Server::bind_listener(&path).await.unwrap();
-        std::fs::remove_file(path).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(Server::bind_listener(&link).await.is_err());
+        assert!(link.is_symlink());
     }
 }
