@@ -10,16 +10,19 @@ struct RuleTable: View {
     let source: RoutingSource?
     let routing: RoutingStore
     let active: Bool
-    let canList: Bool
+    let capabilities: Set<PortalCapability>
+    let busy: Bool
     @Binding var selection: Set<RuleSelection>
     let focus: FocusState<Bool>.Binding
-    let canAdd: Bool
-    let canRemove: Bool
+    let canChooseProvider: Bool
     let add: () -> Void
     let remove: ([LocalRule]) -> Void
 
     @State private var sortOrder: [KeyPathComparator<RuleRows.Row>] = []
     @State private var loaded: (source: RoutingSource, rules: [ProviderRule]?)?
+
+    private var canList: Bool { capabilities.contains(.listProviderRules) }
+    private var canAdd: Bool { capabilities.contains(.addLocalRule) && !busy }
 
     private var provider: [ProviderRule] {
         guard canList, loaded?.source == source else { return [] }
@@ -43,7 +46,35 @@ struct RuleTable: View {
             )
             .overlay {
                 if rows.count == 0 && status == nil {
-                    Text("No Rules").foregroundStyle(.secondary)
+                    VStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 28, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                            .padding(.bottom, 4)
+                        Text("No Rules Yet").font(.headline)
+                        Text(
+                            "Choose which websites use your proxy,\nconnect directly, or stay blocked."
+                        )
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        if capabilities.contains(.addLocalRule) {
+                            Button("Add Rule", systemImage: "plus", action: add)
+                                .labelStyle(.titleAndIcon)
+                                .buttonStyle(.glass)
+                                .buttonBorderShape(.capsule)
+                                .controlSize(.regular)
+                                .disabled(!canAdd)
+                                .help("Add a local rule")
+                                .padding(.top, 8)
+                        } else if canChooseProvider {
+                            Text("Choose a provider below.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 28)  // Center below the table header.
                 }
             }
             Divider()
@@ -59,7 +90,7 @@ struct RuleTable: View {
                     Image(systemName: "minus").frame(width: 28, height: 24).contentShape(
                         Rectangle())
                 }
-                .disabled(selected.isEmpty || !canRemove)
+                .disabled(selected.isEmpty || busy || !capabilities.contains(.removeLocalRules))
                 .help(
                     selected.count > 1
                         ? "Remove \(selected.count) selected local rules"
@@ -67,8 +98,10 @@ struct RuleTable: View {
                 )
                 .accessibilityLabel("Remove Selected Local Rules")
                 Spacer()
-                Text(status ?? ruleCount(rows.count)).font(.callout).foregroundStyle(.secondary)
-                    .padding(.trailing, 12)
+                if status != nil || rows.count > 0 {
+                    Text(status ?? ruleCount(rows.count)).font(.callout).foregroundStyle(.secondary)
+                        .padding(.trailing, 12)
+                }
             }
             .buttonStyle(.borderless)
             .padding(.leading, 4)
@@ -97,6 +130,13 @@ private struct RulesList: View {
     let active: Bool
     let source: RoutingSource?
     @State private var hovered: RuleSelection?
+    @State private var scrollerStyle = NSScroller.preferredScrollerStyle
+
+    // At the fixed settings width, Target has 254 pt before a persistent scrollbar.
+    private var targetWidth: CGFloat {
+        let gutter = NSScroller.scrollerWidth(for: .regular, scrollerStyle: scrollerStyle)
+        return scrollerStyle == .legacy ? 254 - gutter : 254
+    }
 
     var body: some View {
         Table(of: RuleRows.Row.self, selection: $selection, sortOrder: $sortOrder) {
@@ -109,7 +149,7 @@ private struct RulesList: View {
                 )
                 .font(.system(size: 12, design: .monospaced))
                 .accessibilityLabel(row.description)
-            }
+            }.width(targetWidth)
             TableColumn("Route", value: \.route).width(100)
             TableColumn("Source", value: \.source) { row in
                 Text(row.source).foregroundStyle(.secondary)
@@ -125,13 +165,20 @@ private struct RulesList: View {
                 }
             }
         }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: NSScroller.preferredScrollerStyleDidChangeNotification)
+        ) { _ in
+            scrollerStyle = NSScroller.preferredScrollerStyle
+        }
         .onChange(of: source) { hovered = nil }
         .onChange(of: active) { if !active { hovered = nil } }
         .accessibilityLabel("Rules")
         .focused(focus)
         .alternatingRowBackgrounds(.disabled)
         .scrollContentBackground(.hidden)
-        .frame(height: 200)
+        // Header and top inset (28 + 5 pt), then 8½ rows at 24 pt to hint at scrolling.
+        .frame(height: 237)
         .background {
             RuleTableGlass(
                 index: selection.count == 1 ? rows.index(of: selection.first) : nil,

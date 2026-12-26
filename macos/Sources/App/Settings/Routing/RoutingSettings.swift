@@ -34,7 +34,7 @@ struct RoutingSettings: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 385)
+        .frame(maxWidth: .infinity, minHeight: 422)
         .padding(20)
         .onChange(of: selected && scenePhase == .active, initial: true) { _, active in
             if active { Task { await store.load() } }
@@ -77,7 +77,8 @@ struct RoutingSettings: View {
     private func pane(_ snapshot: Routing) -> some View {
         let options = ProviderOption.options(for: snapshot, list: store.list, names: store.names)
         let provider = options.first(where: \.selected)
-        let canAdd = snapshot.capabilities.contains(.addLocalRule)
+        let picker = ProviderPicker(
+            routing: routing, options: options, capabilities: snapshot.capabilities)
         let busy = store.busy || routing.saving
         return VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 12) {
@@ -94,10 +95,9 @@ struct RoutingSettings: View {
                     RuleTable(
                         local: snapshot.localRules, source: provider?.id,
                         routing: routing, active: selected,
-                        canList: snapshot.capabilities.contains(.listProviderRules),
+                        capabilities: snapshot.capabilities, busy: busy,
                         selection: $selection, focus: $focused,
-                        canAdd: canAdd && !busy,
-                        canRemove: !busy && snapshot.capabilities.contains(.removeLocalRules),
+                        canChooseProvider: provider == nil && picker.canChangeSource,
                         add: {
                             selection = []
                             addingRule = true
@@ -106,10 +106,7 @@ struct RoutingSettings: View {
                             Task { await routing.update(.remove(rules)) }
                         })
                 }
-                ProviderPicker(
-                    routing: routing, options: options, capabilities: snapshot.capabilities
-                )
-                .disabled(busy)
+                picker.disabled(busy)
             }
             if snapshot.sourcesOmitted == true {
                 Text("Too many provider sets to display. Only the selected set is shown.")

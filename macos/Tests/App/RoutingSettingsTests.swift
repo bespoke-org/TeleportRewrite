@@ -58,7 +58,7 @@ struct RoutingSettingsTests {
             host.appearance = NSAppearance(named: appearance)
             host.setFrameSize(host.fittingSize)
             host.layoutSubtreeIfNeeded()
-            #expect((424...426).contains(host.frame.height))
+            #expect((461...463).contains(host.frame.height))
             #expect(host.frame.width == 520)
         }
     }
@@ -269,6 +269,26 @@ struct RoutingSettingsTests {
         #expect(options.map(\.name) == ["Home — East", "Home — East (2)", "Off (2)"])
         #expect(options.map(\.available) == [true, true, false])
         #expect(options.first(where: \.selected)?.id.policy == 2)
+    }
+
+    @Test func providerPickerOffersOnlyOffWithoutUsableSources() {
+        let store = RoutingStore(client: nil)
+        let option = ProviderOption(id: source, name: "North", selected: false, available: true)
+        let stale = ProviderOption(id: source, name: "South", selected: false, available: false)
+        let selected = ProviderOption(id: source, name: "South", selected: true, available: false)
+        func picker(_ options: [ProviderOption], writable: Bool = true) -> ProviderPicker {
+            ProviderPicker(
+                routing: store, options: options, capabilities: writable ? [.setRoutingSource] : [])
+        }
+        for view in [picker([]), picker([stale]), picker([option], writable: false)] {
+            #expect(!view.canChangeSource)
+            #expect(view.menuOptions.isEmpty)
+        }
+        #expect(picker([option]).canChangeSource)
+        #expect(picker([selected]).canChangeSource)
+        let readOnly = picker([selected], writable: false)
+        #expect(!readOnly.canChangeSource)
+        #expect(readOnly.menuOptions == [selected])
     }
 
     @Test func tableShowsMatchSyntaxWithoutChangingTheStoredTargets() {
