@@ -24,7 +24,7 @@ mod server;
 #[cfg(target_os = "macos")]
 mod trust;
 
-/// macOS entry point: parse arguments, initialize logging, restore stale state, bind and serve.
+/// macOS entry point: parse arguments, initialize logging, bind, restore stale state and serve.
 /// Use a platform-specific module so each platform has a single main.
 #[cfg(target_os = "macos")]
 mod app {
@@ -74,6 +74,20 @@ mod app {
             eprintln!("Invalid --state-dir {}: {error}", cli.state_dir.display());
             return ExitCode::FAILURE;
         }
+
+        // An older installation might still own the recovery records. Don't
+        // touch PF, DNS or routes until we know the helper socket is ours.
+        let policy = Arc::new(crate::trust::TrustPolicy::from_build_env());
+        tracing::info!(policy = %policy.describe(), "Peer authorization policy");
+
+        let server = match crate::server::Server::bind(&cli.socket, policy).await {
+            Ok(server) => server,
+            Err(error) => {
+                eprintln!("tp-helperd could not bind the socket: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+
         if let Err(error) = tp_macosnet::guard::block_if_owned() {
             tracing::error!(%error, "Could not restore kill switch");
         }
@@ -89,17 +103,6 @@ mod app {
             }
         }
 
-        // Log the build-time peer authorization policy at startup for diagnostics.
-        let policy = Arc::new(crate::trust::TrustPolicy::from_build_env());
-        tracing::info!(policy = %policy.describe(), "Peer authorization policy");
-
-        let server = match crate::server::Server::bind(&cli.socket, policy).await {
-            Ok(server) => server,
-            Err(error) => {
-                eprintln!("tp-helperd could not bind the socket: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
         tp_helperproto::ready::announce();
         let state = Arc::new(tp_helperd::State::default());
 

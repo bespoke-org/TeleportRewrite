@@ -27,12 +27,21 @@ pub struct Server {
 }
 
 impl Server {
-    /// Bind the listener and set the socket owner and mode to root:admin 0660.
-    /// Remove a stale socket before bind to avoid EADDRINUSE. Refuse to replace symlinks,
-    /// directories, and regular files.
-    pub async fn bind(path: &Path, policy: Arc<TrustPolicy>) -> Result<Server, ErrorBody> {
+    /// Refuse to replace live sockets, symlinks, directories and regular files.
+    async fn bind_listener(path: &Path) -> Result<UnixListener, ErrorBody> {
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_socket() => {
+                // Never assume a socket belongs to a crashed helper just because
+                // the new launchd label is available.
+                match UnixStream::connect(path).await {
+                    Ok(_) => {
+                        return Err(tp_contract::error::conflict(
+                            "A network helper is already running",
+                        ))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                    Err(e) => return Err(io_error("Could not check the helper socket", e)),
+                }
                 std::fs::remove_file(path).map_err(|e| {
                     io_error(
                         format!("Could not remove stale socket {}", path.display()),
@@ -62,8 +71,12 @@ impl Server {
             }
         }
 
-        let listener = UnixListener::bind(path)
-            .map_err(|e| io_error(format!("Could not bind {}", path.display()), e))?;
+        UnixListener::bind(path)
+            .map_err(|e| io_error(format!("Could not bind {}", path.display()), e))
+    }
+
+    pub async fn bind(path: &Path, policy: Arc<TrustPolicy>) -> Result<Server, ErrorBody> {
+        let listener = Self::bind_listener(path).await?;
         restrict_socket_permissions(path)?;
 
         Ok(Server {
@@ -179,4 +192,25 @@ fn admin_gid() -> Option<libc::gid_t> {
 
 fn io_error(what: impl std::fmt::Display, error: std::io::Error) -> ErrorBody {
     ErrorBody::new(ErrorCode::Io, format!("{what}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[tokio::test]
+    async fn only_a_stale_helper_socket_can_be_replaced() {
+        let path = PathBuf::from(format!("/tmp/tp-helper-{}.sock", std::process::id()));
+        let owner = UnixListener::bind(&path).unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        assert_eq!(
+            Server::bind_listener(&path).await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        drop(owner);
+        let _replacement = Server::bind_listener(&path).await.unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 }
