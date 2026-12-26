@@ -10,6 +10,7 @@ struct MenuBarView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.dismiss) private var dismiss
     @AppStorage("settingsPage") private var settingsPage = SettingsPage.general
+    @Environment(AppUpdates.self) private var updates: AppUpdates?
     @State private var confirmingReset = false
 
     var body: some View {
@@ -73,6 +74,17 @@ struct MenuBarView: View {
                         .buttonStyle(.link)
                 }
                 command("Settings…", key: ",", action: showSettings)
+                if let updates, updates.available {
+                    Button {
+                        dismiss()
+                        updates.check()
+                    } label: {
+                        Text("Check for Updates…")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 12)
+                    }
+                    .buttonStyle(.menuRow(height: Self.rowHeight))
+                }
                 command("Quit Teleport", key: "q") { NSApp.terminate(nil) }
             }
             .padding(.top, 6)

@@ -4,6 +4,8 @@ Teleport includes Rust code derived from the `xraytun-next/` subtree of [XrayTun
 
 The macOS app includes [Xray-core](https://github.com/XTLS/Xray-core) from the official macOS release archives. Teleport signs the executable and runs it as a separate process. Xray-core is available under the Mozilla Public License 2.0, included in the app as `Contents/Resources/Xray-LICENSE`. The app also includes `geosite.dat` and `geoip.dat` from the same archive for provider TCP routing. See [XTLS/Xray-rules-dat](https://github.com/XTLS/Xray-rules-dat) for the data sources and GPL-3.0 license.
 
+Builds with in-app updates include [Sparkle 2.11.1](https://github.com/sparkle-project/Sparkle/tree/2.11.1). The app includes [Sparkle’s MIT license and the notices for its bundled components](https://github.com/sparkle-project/Sparkle/blob/2.11.1/LICENSE) in `Contents/Resources/Sparkle-LICENSE`.
+
 The source tree’s `Cargo.lock` records the versions of the Rust dependencies. The macOS build collects license and notice files from the resolved Rust dependencies, including nested notices for bundled code and data, in `Contents/Resources/Rust-Notices.txt`. The macOS helper uses `security-framework` and `security-framework-sys` (MIT OR Apache-2.0) for code signing checks.
 
 Profile DNS uses `domain` (BSD-3-Clause) for DNS wire messages, `reqwest` (MIT OR Apache-2.0) with rustls (Apache-2.0 OR ISC OR MIT) for HTTPS, `rustls-pki-types` (MIT OR Apache-2.0) for server names, and `tempfile` (MIT OR Apache-2.0) for private socket directories. The loopback tests use `rcgen` and `tokio-rustls` (both MIT OR Apache-2.0) to serve synthetic HTTPS responses.

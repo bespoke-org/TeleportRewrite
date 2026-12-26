@@ -52,6 +52,8 @@ failed_to_launch() {
 # Read one snapshot of the installed team and both launchd jobs.
 inspect_installation() {
     local job required
+    [[ ! -e "$HOME/Library/Application Support/dev.bespoke.teleport.update.json" ]] ||
+        fail "Finish the in-app update or reopen Teleport to restore services first."
     [[ -d "$app" && ! -L "$app" ]] || fail "No installed app. Use just install."
     is_teleport "$app" || fail "Unexpected app at $app"
 

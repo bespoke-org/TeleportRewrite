@@ -74,6 +74,11 @@ final class BackgroundServices {
         }
     }
 
+    func pauseRegistrationChecks() async {
+        serviceChecks?.cancel()
+        await serviceChecks?.value
+    }
+
     func refreshHelperStatus() async {
         guard let helper, helperSetup == nil else { return }
         let previous = helperState

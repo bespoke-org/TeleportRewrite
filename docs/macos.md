@@ -32,6 +32,30 @@ For a first install, drag Teleport to Applications. If you double-click the app 
 
 The app checks for a read-only volume before migrating preferences, managing services or starting the menu. It also refuses maintenance commands from the image. Writable development builds such as `just run` still work. The move never replaces `Teleport.app` or `TeleportRewrite.app`. For upgrades, see [Existing installations](#existing-installations).
 
+### In-app updates
+
+Open **Settings → General → Software Update** to see the installed version. Builds with Sparkle offer **Check for Updates…** here and in the menu bar. Automatic checks are off by default. Turning them on lets Sparkle look for releases while Teleport is running. It still asks before downloading and installing. Ad-hoc builds, copies outside `/Applications/Teleport.app` and sessions with `TP_SOCKET` show **Manual updates only**.
+
+You can check while connected. To install, disconnect first and finish any pending tunnel or kill switch recovery. Teleport won’t disconnect for you. If another operation or a latency probe is running, wait for it to finish and try again. Once you choose to install, the background services pause during the download. Use **Show Update** to return to the progress window. When the update is ready, choose **Install and Relaunch**.
+
+Teleport checks the daemon’s version, executable path and current status. It checks the helper through the daemon if the helper was registered. An exclusive lock on the bundle prevents a new session or probe from racing the checks. The old bundle carries a `dev.bespoke.teleport.updating` extended attribute so the services also refuse new work between the menu exiting and Sparkle replacing the bundle. This requires write access to the app. The installer replaces the whole app, including Xray, the CLI and both services.
+
+Before unregistering the agent and then the helper, Teleport saves the old build number and whether the helper was enabled in `~/Library/Application Support/dev.bespoke.teleport.update.json`. Cancellation or relaunch restores the helper if needed, then the agent, and verifies they respond. Teleport leaves the login item, settings and saved portals alone. **Connect on launch** skips the recovery launch without changing your preference.
+
+If installation fails after the menu quits, wait for the installer to exit, reopen the installed app and choose **Restore Services**. If macOS needs approval, enable Teleport in **System Settings → General → Login Items & Extensions** and reopen the app. **Continue Without Retrying** stops automatic repair and lets you use the available services or uninstall. It discards only the update receipt, never tunnel recovery records.
+
+#### Building with Sparkle
+
+Set all three variables for `just build` or `just dmg`:
+
+- `CODE_SIGN_IDENTITY`: an Apple signing identity with a team. Hardened Runtime library validation requires the same team on the app and Sparkle. Signing the framework ad hoc doesn’t work.
+- `TP_UPDATE_FEED_URL`: the public HTTPS address of the signed appcast for this architecture.
+- `TP_UPDATE_PUBLIC_KEY`: the base64-encoded 32-byte Sparkle EdDSA **public** key. Keep the private key out of the app and the repository.
+
+The feed must identify `dev.bespoke.teleport.menubar` and offer a signed, full HTTPS DMG with a higher `CFBundleVersion`. Teleport rejects unsigned feeds, delta updates and installer packages. Sparkle verifies the archive before extraction. `sh scripts/test-updates.sh` exercises the build settings and enabled Swift code without an identity, app launch or live services.
+
+Building doesn’t publish anything. Before distributing an update, verify the signing team matches the previous release, notarize and staple the release, sign the final DMG and appcast, and test the upgrade and cancellation with registered services on a disposable Mac.
+
 ### Existing installations
 
 The app ID changed from `dev.bespoke.teleport.rewrite.menubar` to `dev.bespoke.teleport.menubar`. The old app can be named `Teleport.app` or `TeleportRewrite.app`. Check its ID with `plutil -extract CFBundleIdentifier raw /Applications/Teleport.app/Contents/Info.plist`, substituting the installed path. For the new ID, disconnect and use `just reinstall`. For the old ID, follow the steps below. Don't rename the registered bundle or replace it in Finder.

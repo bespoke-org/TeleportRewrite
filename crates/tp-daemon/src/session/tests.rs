@@ -132,9 +132,14 @@ sys.exit(1)
             },
         )
         .unwrap();
-        let daemon = Daemon::bootstrap_with_helper(config.clone(), &socket)
+        let mut daemon = Daemon::bootstrap_with_helper(config.clone(), &socket)
             .await
             .unwrap();
+        let app = config.state_dir.join("Synthetic.app");
+        std::fs::create_dir(&app).unwrap();
+        let exe = app.join("Contents/Resources/tp-daemon");
+        std::sync::Arc::get_mut(&mut daemon.shared).unwrap().bundle =
+            tp_helperproto::AppBundle::for_executable(&exe).unwrap();
         let shared = std::sync::Arc::downgrade(&daemon.shared);
         let view = daemon.shared.bus.watch_connection();
         let nodes = daemon
@@ -395,6 +400,62 @@ fn failed_dns() -> Reply {
     Reply::Error {
         error: ErrorBody::new(ErrorCode::Io, "DNS restore failed"),
     }
+}
+
+#[tokio::test]
+async fn bundle_update_excludes_connect_and_waits_for_network_recovery_to_stop() {
+    use std::fs::{File, TryLockError};
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("bundle").await;
+        let app = f.config.state_dir.join("Synthetic.app");
+        let updater = File::open(&app).unwrap();
+        let blocked = || assert!(matches!(updater.try_lock(), Err(TryLockError::WouldBlock)));
+        blocked(); // Connect accepted, still preparing the TUN.
+        let owned = session("old");
+        let _child = f.connect(&owned).await;
+        blocked();
+        f.offline().await;
+        f.release(&owned).await;
+        while f.recorded() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(f.status().await.stage, Stage::WaitingForNetwork);
+        blocked();
+        let mut disconnect = f.client.submit(Request::Disconnect).await.unwrap();
+        disconnect.next_reply().await.unwrap();
+        updater.try_lock().unwrap();
+        for mode in [RunMode::Tun, RunMode::Proxy] {
+            let request = Request::Connect {
+                node_id: f.nodes[1].clone(),
+                mode,
+            };
+            assert_eq!(
+                f.client.request(request).await.unwrap_err().code,
+                ErrorCode::Conflict
+            );
+        }
+        assert_eq!(
+            tp_settings::load(&f.config.settings_path())
+                .unwrap()
+                .selected_node
+                .as_ref(),
+            Some(&f.nodes[0])
+        );
+        std::fs::rename(&app, f.config.state_dir.join("Previous.app")).unwrap();
+        std::fs::create_dir(&app).unwrap();
+        drop(updater);
+        let request = Request::Connect {
+            node_id: f.nodes[0].clone(),
+            mode: RunMode::Proxy,
+        };
+        assert_eq!(
+            f.client.request(request).await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        f.finish().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -800,6 +861,7 @@ async fn shutdown_during_route_commit_reaps_core_before_cleanup() {
         let owned = session("first");
         let (_unanswered, control) = f.prepare(&owned).await;
         let pid = f.status().await.datapath.pid.unwrap();
+        let updater = std::fs::File::open(f.config.state_dir.join("Synthetic.app")).unwrap();
         f.stop.send(()).unwrap();
 
         let mut cleanup = accept_status(&f.listener, Some(&owned)).await;
@@ -807,6 +869,10 @@ async fn shutdown_during_route_commit_reaps_core_before_cleanup() {
             read_request_frame(&mut cleanup).await,
             Call::TunDown { session: owned }
         );
+        assert!(matches!(
+            updater.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
         // Check the child at the cleanup boundary. Socket EOF can arrive later.
         // SAFETY: signal zero only checks whether the fixture's process still exists.
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
@@ -819,6 +885,7 @@ async fn shutdown_during_route_commit_reaps_core_before_cleanup() {
         assert_eq!(control.read(&mut [0]).await.unwrap(), 0);
         write_response_frame(&mut cleanup, &Reply::Ok).await;
         f.task.await.unwrap().unwrap();
+        updater.try_lock().unwrap();
         assert!(!f.config.state_dir.join("tun-session.json").exists());
         std::fs::remove_dir_all(f.config.state_dir).unwrap();
     })
@@ -1617,10 +1684,19 @@ async fn protected_switch_crash_retry_and_explicit_release() {
             f.wait_for(Stage::Disconnected).await.kill_switch,
             KillSwitch::Armed
         );
+        let updater = std::fs::File::open(f.config.state_dir.join("Synthetic.app")).unwrap();
+        assert!(matches!(
+            updater.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
         let mut failed = f.client.submit(Request::Disconnect).await.unwrap();
         f.allow_direct(failed_dns()).await;
         assert!(failed.next_reply().await.is_err());
         assert_eq!(f.status().await.kill_switch, KillSwitch::Unknown);
+        assert!(matches!(
+            updater.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
         let mut released = f.client.submit(Request::Disconnect).await.unwrap();
         f.allow_direct(Reply::Ok).await;
         let Response::Status(view) = released.next_reply().await.unwrap() else {
@@ -1629,6 +1705,7 @@ async fn protected_switch_crash_retry_and_explicit_release() {
         assert_eq!(view.kill_switch, KillSwitch::Enabled);
         assert!(view.last_error.is_none());
         assert!(!f.config.state_dir.join("kill-switch.json").exists());
+        updater.try_lock().unwrap();
         f.finish().await;
     })
     .await

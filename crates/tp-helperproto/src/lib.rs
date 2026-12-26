@@ -19,6 +19,9 @@
 //! `cmd` or `result` tags. This crate defines the wire vocabulary. The helper enforces the allowlist
 //! for datapath executable paths at runtime.
 
+mod bundle;
+pub use bundle::AppBundle;
+
 mod fd;
 pub use fd::{recv_fd_once, send_fd};
 

@@ -53,6 +53,18 @@ struct DaemonIntegrationTests {
         let status = try #require(await updates.first(where: { @Sendable in $0.isAvailable }))
         #expect(status.stage == .disconnected)
 
+        let version = try #require(ProcessInfo.processInfo.environment["TP_TEST_VERSION"])
+        let matching = DaemonClient(path: socket, clientVersion: version)
+        let expected = URL(filePath: binary)
+        let fresh = try await matching.updateStatus(daemon: expected)
+        #expect(fresh.stage == .disconnected)
+        await #expect(throws: Error.self) { try await client.updateStatus(daemon: expected) }
+        // Standalone diagnostics must never report the system helper as ready.
+        await #expect(throws: Error.self) {
+            try await matching.updateStatus(daemon: expected, requireHelper: true)
+        }
+        await #expect(throws: Error.self) { try await matching.updateStatus(daemon: directory) }
+
         let list = try await client.destinationList()
         #expect(list.savedNodeID == nil)
         #expect(list.capabilities.contains(.killSwitch))

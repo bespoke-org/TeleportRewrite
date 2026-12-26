@@ -82,6 +82,13 @@ mod app {
         let policy = Arc::new(crate::trust::TrustPolicy::from_build_env());
         tracing::info!(policy = %policy.describe(), "Peer authorization policy");
 
+        let (bundle, startup) = match tp_helperproto::AppBundle::startup() {
+            Ok(guard) => guard,
+            Err(error) => {
+                eprintln!("tp-helperd could not start: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
         let server = match crate::server::Server::bind(&cli.socket, state_dir, policy).await {
             Ok(server) => server,
             Err(error) => {
@@ -105,8 +112,9 @@ mod app {
             }
         }
 
+        drop(startup);
         tp_helperproto::ready::announce();
-        let state = Arc::new(tp_helperd::State::default());
+        let state = Arc::new(tp_helperd::State::new(bundle));
 
         let mut code = ExitCode::SUCCESS;
         // An interrupt wakes the select branch and stops the server.

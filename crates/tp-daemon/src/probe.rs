@@ -188,6 +188,11 @@ impl Shared {
         specs: &[OutboundSpec],
         replies: Option<&mpsc::Sender<ProbeResult>>,
     ) -> Result<(), ErrorBody> {
+        // An update is a local failure, not a bad result to cache for this portal.
+        let _bundle_lock = self
+            .bundle
+            .try_lock_shared()
+            .map_err(|error| ErrorBody::new(ErrorCode::DatapathUnavailable, error.message))?;
         let base = (21000..22000)
             .step_by(BATCH)
             .find(|base| {

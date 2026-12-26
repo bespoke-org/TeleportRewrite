@@ -111,5 +111,5 @@ test-swift:
 [private]
 test-integration:
     cargo build --locked -p tp-daemon
-    @target=$(cargo metadata --locked --no-deps --format-version 1 | plutil -extract target_directory raw -o - -- -); \
-        TP_TEST_DAEMON="$target/debug/tp-daemon" swift test {{swift_flags}} --filter DaemonIntegrationTests
+    @. ./scripts/version.sh; target=$(cargo metadata --locked --no-deps --format-version 1 | plutil -extract target_directory raw -o - -- -); \
+        TP_TEST_VERSION="$version" TP_TEST_DAEMON="$target/debug/tp-daemon" swift test {{swift_flags}} --filter DaemonIntegrationTests

@@ -117,7 +117,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn split_and_consecutive_requests_keep_their_boundaries() {
         let (mut client, server) = UnixStream::pair().unwrap();
-        let state = State::default();
+        let state = State::new(tp_helperproto::AppBundle::startup().unwrap().0);
         let serve = serve_authorized(server, &state);
         let send = async {
             let frame = tp_helperproto::encode_request(&Request::Status).unwrap();

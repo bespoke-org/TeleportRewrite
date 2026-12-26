@@ -24,6 +24,7 @@ jobs:
           fetch-depth: 0
       - run: brew install just uv
       - run: sh scripts/test-version.sh
+      - run: sh scripts/test-updates.sh
       - run: just lint
       - run: just test
       - run: just test-xray
@@ -42,6 +43,8 @@ jobs:
           test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$version"
           test "$(plutil -extract CFBundleVersion raw "$plist")" = "$(git rev-list --count HEAD)"
           test "$(plutil -extract TeleportBuildChannel raw "$plist")" = development
+          test ! -e "$app/Contents/Frameworks/Sparkle.framework"
+          if otool -L "$app/Contents/MacOS/TeleportMenuBar" | grep -q Sparkle.framework; then exit 1; fi
           test "$(plutil -extract TeleportCommit raw "$plist")" = "$commit"
           for bin in MacOS/tp Resources/tp-daemon MacOS/tp-helperd; do
             test "$("$app/Contents/$bin" --version)" = "${bin##*/} $version"

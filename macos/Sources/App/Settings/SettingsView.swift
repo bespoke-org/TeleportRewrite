@@ -187,6 +187,7 @@ private struct AnimatedWindowHeight: ViewModifier, Animatable {
 private struct GeneralSettings: View {
     let model: ConnectionModel
     let tool: CommandLineTool
+    @Environment(AppUpdates.self) private var updates: AppUpdates?
     @State private var toolChangeFailed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("connectOnLaunch") private var connectOnLaunch = false
@@ -231,6 +232,26 @@ private struct GeneralSettings: View {
                 AppIconPicker()
             }
 
+            if let updates {
+                Section("Software Update") {
+                    if updates.available {
+                        @Bindable var updates = updates
+                        LabeledContent("Teleport \(AppUpdates.version)") {
+                            Button("Check for Updates…", action: updates.check)
+                        }
+                        Toggle("Automatically check for updates", isOn: $updates.automatic)
+                    } else {
+                        LabeledContent("Teleport \(AppUpdates.version)") {
+                            Text(
+                                updates.failedToStart
+                                    ? "Updater unavailable" : "Manual updates only"
+                            )
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
             Section("Command Line") {
                 HStack {
                     Text("Use `tp` in Terminal")
@@ -260,7 +281,7 @@ private struct GeneralSettings: View {
         .formStyle(.grouped)
         .toggleStyle(.switch)
         .scrollContentBackground(.hidden)
-        .frame(maxHeight: 480)
+        .frame(maxHeight: 620)
         .scrollBounceBehavior(.basedOnSize)
         .alert("Couldn’t change “Launch at login”", isPresented: $services.loginItemChangeFailed) {
             Button("Open Login Items", action: SMAppService.openSystemSettingsLoginItems)
