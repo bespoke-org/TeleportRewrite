@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use tp_contract::error::{conflict, internal, not_found, ErrorBody};
-use tp_helperproto::{Request, Response, SessionRef, HELPER_PROTOCOL_VERSION};
+use tp_helperproto::{AppBundle, Request, Response, SessionRef, HELPER_PROTOCOL_VERSION};
 use tp_macosnet as network;
 
 /// The helper's record of the active session.
@@ -16,11 +16,13 @@ struct ActiveSession {
     fd: Arc<OwnedFd>,
     claimed: bool,
     policy: Option<String>,
+    _bundle_lock: Option<std::fs::File>,
 }
 
 /// In-process state for the single active TUN session.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct State {
+    bundle: AppBundle,
     // Serialize mutations, but let a stopping daemon complete Status and queue
     // TunDown while a slow route or DNS change is still running.
     changes: Mutex<()>,
@@ -28,6 +30,14 @@ pub struct State {
 }
 
 impl State {
+    pub fn new(bundle: AppBundle) -> Self {
+        Self {
+            bundle,
+            changes: Mutex::new(()),
+            active: Mutex::new(None),
+        }
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Option<ActiveSession>>, ErrorBody> {
         self.active
             .lock()
@@ -51,6 +61,27 @@ impl State {
             self.release(session, network::tun_down)?;
         }
         Ok(())
+    }
+
+    fn prepare(
+        &self,
+        up: impl FnOnce() -> Result<(SessionRef, OwnedFd), ErrorBody>,
+    ) -> Result<SessionRef, ErrorBody> {
+        if self.lock()?.is_some() {
+            return Err(conflict("a TUN session is already active"));
+        }
+        // A different daemon may be using this system helper. Acquire before creating
+        // the snapshot and keep through rollback, even if the peer goes away.
+        let bundle_lock = self.bundle.try_lock_shared()?;
+        let (session, fd) = up()?;
+        *self.lock()? = Some(ActiveSession {
+            session: session.clone(),
+            fd: Arc::new(fd),
+            claimed: false,
+            policy: None,
+            _bundle_lock: bundle_lock,
+        });
+        Ok(session)
     }
 
     fn release(
@@ -114,16 +145,7 @@ fn dispatch_with(
             network::guard::check_owner(owner.as_deref())?;
             #[cfg(not(target_os = "macos"))]
             let _ = owner;
-            if state.lock()?.is_some() {
-                return Err(conflict("a TUN session is already active"));
-            }
-            let (session, fd) = network::tun_up(&args)?;
-            *state.lock()? = Some(ActiveSession {
-                session: session.clone(),
-                fd: Arc::new(fd),
-                claimed: false,
-                policy: None,
-            });
+            let session = state.prepare(|| network::tun_up(&args))?;
             tracing::info!(id = %session.id, interface = %session.interface, "TUN session created");
             Ok(Outcome::reply(Response::TunUp { session }))
         }
@@ -214,20 +236,72 @@ mod tests {
     use super::*;
     use tp_contract::error::ErrorCode;
 
-    fn prepared() -> (State, SessionRef) {
-        let state = State::default();
+    fn fake_tun() -> (SessionRef, OwnedFd) {
         let session = SessionRef {
             id: "fake".into(),
             interface: "utun-example".into(),
         };
-        let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
-        *state.lock().unwrap() = Some(ActiveSession {
-            session: session.clone(),
-            fd: Arc::new(fd),
-            claimed: false,
-            policy: None,
-        });
+        (session, std::fs::File::open("/dev/null").unwrap().into())
+    }
+
+    fn prepared() -> (State, SessionRef) {
+        let state = State::new(AppBundle::startup().unwrap().0);
+        let session = state.prepare(|| Ok(fake_tun())).unwrap();
         (state, session)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundle_lock_covers_tun_creation_and_failed_rollback() {
+        use std::fs::{File, TryLockError};
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("Contents/MacOS/tp-helperd");
+        let state = State::new(AppBundle::for_executable(&exe).unwrap());
+        let updater = File::open(dir.path()).unwrap();
+        let expect_conflict = || {
+            let error = state
+                .prepare(|| panic!("started while updating"))
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict);
+        };
+        updater.try_lock().unwrap();
+        expect_conflict();
+        updater.unlock().unwrap();
+
+        // The menu exits before Sparkle replaces the bundle. Any marker blocks a new TUN.
+        let marker = c"dev.bespoke.teleport.updating".as_ptr();
+        let boot = b"12345678-1234-1234-1234-123456789abc";
+        let fd = updater.as_raw_fd();
+        for value in [boot.as_slice(), &[]] {
+            updater.try_lock().unwrap();
+            // SAFETY: the directory is open, the name is static, and value lives through the call.
+            let result =
+                unsafe { libc::fsetxattr(fd, marker, value.as_ptr().cast(), value.len(), 0, 0) };
+            assert_eq!(result, 0);
+            updater.unlock().unwrap();
+            expect_conflict();
+        }
+        // SAFETY: same open directory and static name as above.
+        assert_eq!(unsafe { libc::fremovexattr(fd, marker, 0) }, 0);
+
+        let blocked = || assert!(matches!(updater.try_lock(), Err(TryLockError::WouldBlock)));
+        let session = state
+            .prepare(|| {
+                blocked();
+                Ok(fake_tun())
+            })
+            .unwrap();
+        assert!(state
+            .release(&session, |_| Err(internal("failed")))
+            .is_err());
+        blocked();
+        state
+            .release(&session, |_| {
+                blocked();
+                Ok(true)
+            })
+            .unwrap();
+        updater.try_lock().unwrap();
     }
 
     #[test]

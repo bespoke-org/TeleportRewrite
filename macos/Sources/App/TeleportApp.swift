@@ -2,15 +2,28 @@ import SwiftUI
 
 @main
 enum TeleportMain {
+    private(set) static var restoredServices = false
+
     static func main() async {
         let bundle = Bundle.main.bundleURL
+        let maintenance = CommandLine.arguments.dropFirst().first?.hasPrefix("--") == true
         if DiskImageLaunch.requiresInstallation(at: bundle) {
-            if CommandLine.arguments.dropFirst().first?.hasPrefix("--") == true {
+            if maintenance {
                 print("Run Teleport maintenance commands from the installed app.")
                 exit(EXIT_FAILURE)
             }
             await DiskImageLaunch(source: bundle, applications: .applicationDirectory).prompt()
             return
+        }
+
+        do {
+            restoredServices = try await AppUpdates.recoverAtLaunch(maintenance: maintenance)
+        } catch is CancellationError {
+            return
+        } catch {
+            let message = (error as? UpdateError ?? .recovery).localizedDescription
+            if maintenance { print(message) } else { AppUpdates.report(message) }
+            exit(EXIT_FAILURE)
         }
 
         // Manage SMAppService registrations from their owning bundle.
@@ -65,13 +78,34 @@ enum TeleportMain {
     }
 }
 
+private final class AppDelegate: NSObject, NSApplicationDelegate {
+    let model = ConnectionModel(allowAutoConnect: !TeleportMain.restoredServices)
+    let updates = AppUpdates()
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        updates.shouldTerminate()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        updates.start(model: model)
+    }
+}
+
 struct TeleportApp: App {
-    @State private var model = ConnectionModel()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    private var model: ConnectionModel { delegate.model }
     private let appIcon = AppIconSettings()
 
     var body: some Scene {
         MenuBarExtra {
-            MenuBarView(model: model)
+            if model.preparingUpdate {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Button("Show Update", action: delegate.updates.check)
+                }.padding()
+            } else {
+                MenuBarView(model: model).environment(delegate.updates)
+            }
         } label: {
             MenuBarLabel(connected: model.status.isVPNConnected, warning: model.protectionWarning)
         }
@@ -80,6 +114,8 @@ struct TeleportApp: App {
         Settings {
             SettingsView(model: model)
                 .environment(appIcon)
+                .environment(delegate.updates)
+                .disabled(model.preparingUpdate)
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
                     // Finish dismissing the menu bar popover before requesting focus.

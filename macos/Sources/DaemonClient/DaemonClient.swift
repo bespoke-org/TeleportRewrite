@@ -261,8 +261,23 @@ package struct DaemonClient: Sendable {
         }
     }
 
+    // A subscription snapshot can be stale. Require a live reply from this installation.
+    @concurrent
+    package func updateStatus(daemon: URL, requireHelper: Bool = false) async throws
+        -> ConnectionSnapshot
+    {
+        let (_, reply) = try await open(expectedDaemon: daemon, requireHelper: requireHelper) {
+            connection, _ in
+            try await request(.status, on: connection)
+        }
+        guard case .status(let status) = reply else { throw DaemonProtocolError.unexpectedFrame }
+        return status
+    }
+
     private func open<Value: Sendable>(
         timeout: Duration = .seconds(5),
+        expectedDaemon: URL? = nil,
+        requireHelper: Bool = false,
         _ read:
             @escaping @Sendable (NetworkConnection<TCP>, Set<PortalCapability>) async throws ->
             Value
@@ -278,10 +293,22 @@ package struct DaemonClient: Sendable {
         defer { signal.finish() }
         let result = try await withTimeout(timeout, failures: failures) {
             guard
-                case .hello(let capabilities) = try await request(
-                    .hello(clientVersion), on: connection)
+                case .hello(let capabilities, let version, let pid, let helperReady) =
+                    try await request(
+                        .hello(clientVersion, diagnostics: requireHelper), on: connection)
             else {
                 throw DaemonProtocolError.unexpectedFrame
+            }
+            if let expectedDaemon {
+                var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+                guard !requireHelper || helperReady == true, version == clientVersion, let pid,
+                    pid > 0,
+                    proc_pidpath(pid, &path, UInt32(path.count)) > 0,
+                    URL(
+                        fileURLWithFileSystemRepresentation: path, isDirectory: false,
+                        relativeTo: nil)
+                        == expectedDaemon.resolvingSymlinksInPath()
+                else { throw DaemonProtocolError.unexpectedFrame }
             }
             return try await read(connection, capabilities)
         }

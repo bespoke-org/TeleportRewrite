@@ -35,6 +35,7 @@ struct DaemonRequest: Encodable, Sendable {
         let op: String
         var clientVersion: String?
         var protocolVersion: UInt32?
+        var diagnostics: Bool?
         var topics: [String]?
         var nodeIDs: [String]?
         var source: Source?
@@ -51,7 +52,8 @@ struct DaemonRequest: Encodable, Sendable {
         var domain: String?
 
         private enum CodingKeys: String, CodingKey {
-            case op, topics, target, source, patch, mode, payload, url, id, offset, rule, rules,
+            case op, diagnostics, topics, target, source, patch, mode, payload, url, id, offset,
+                rule, rules,
                 domain
             case clientVersion = "client_version"
             case protocolVersion = "protocol_version"
@@ -60,11 +62,12 @@ struct DaemonRequest: Encodable, Sendable {
         }
     }
 
-    static func hello(_ version: String) -> Self {
+    static func hello(_ version: String, diagnostics: Bool = false) -> Self {
         Self(
             id: 1,
             request: Body(
-                op: "hello", clientVersion: version, protocolVersion: DaemonProtocol.version))
+                op: "hello", clientVersion: version, protocolVersion: DaemonProtocol.version,
+                diagnostics: diagnostics ? true : nil))
     }
     static let subscribe = Self(id: 2, request: Body(op: "subscribe", topics: ["state", "notice"]))
     static let status = Self(id: 3, request: Body(op: "status"))
@@ -180,7 +183,7 @@ struct IncomingFrame: Decodable {
     }
 
     enum Reply: Decodable {
-        case hello(Set<PortalCapability>)
+        case hello(Set<PortalCapability>, version: String?, pid: Int32?, helperReady: Bool?)
         case subscribed
         case probe(ProbeResult)
         case status(ConnectionSnapshot)
@@ -201,6 +204,9 @@ struct IncomingFrame: Decodable {
             case result, warning, sample, link, results, topics, nodes, subscriptions, capabilities,
                 ids, id, decision
             case protocolVersion = "protocol_version"
+            case daemonVersion = "daemon_version"
+            case pid, diagnostics
+            case helperAvailable = "helper_available"
             case selectedNode = "selected_node"
         }
 
@@ -210,7 +216,15 @@ struct IncomingFrame: Decodable {
             case "hello"
             where try values.decode(UInt32.self, forKey: .protocolVersion) == DaemonProtocol.version:
                 let capabilities = try values.decode([String].self, forKey: .capabilities)
-                self = .hello(Set(capabilities.compactMap(PortalCapability.init(rawValue:))))
+                let diagnostics =
+                    try values.contains(.diagnostics)
+                    ? values.nestedContainer(keyedBy: CodingKeys.self, forKey: .diagnostics) : nil
+                self = .hello(
+                    Set(capabilities.compactMap(PortalCapability.init(rawValue:))),
+                    version: try values.decodeIfPresent(String.self, forKey: .daemonVersion),
+                    pid: try values.decodeIfPresent(Int32.self, forKey: .pid),
+                    helperReady: try diagnostics?.decodeIfPresent(
+                        Bool.self, forKey: .helperAvailable))
             case "subscribed"
             where try values.decode([String].self, forKey: .topics).contains("state"):
                 self = .subscribed

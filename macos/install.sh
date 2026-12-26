@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 
 app=/Applications/Teleport.app
 legacy_app=/Applications/TeleportRewrite.app
+receipt="$HOME/Library/Application Support/dev.bespoke.teleport.update.json"
 bundle_id=dev.bespoke.teleport.menubar
 agent="gui/$(id -u)/dev.bespoke.teleport.menubar.agent"
 helper=system/dev.bespoke.teleport.menubar.helper
@@ -54,6 +55,7 @@ inspect_installation() {
     local job required
     [[ -d "$app" && ! -L "$app" ]] || fail "No installed app. Use just install."
     is_teleport "$app" || fail "Unexpected app at $app"
+    installation=$(swift macos/Resources/InstalledApp.swift "$app" "$receipt")
 
     # A broken reinstall can leave an ad-hoc app on disk while launchd still requires
     # the original team. Check both jobs before selecting a development identity.
@@ -107,20 +109,13 @@ prepare_change() {
     check_disconnected
 }
 
-cleanup_stage() {
-    if [[ -d "$stage/previous.app" && ! -e "$app" ]]; then
-        mv "$stage/previous.app" "$app"
-    fi
-    trash "$stage"
-}
-
 stage_build() {
     local team=$1 component identity=${CODE_SIGN_IDENTITY:-}
     if [[ -n "$team" && -z "$identity" ]]; then identity="Apple Development"; fi
     CODE_SIGN_IDENTITY="$identity" ./macos/build.sh
 
     stage=$(mktemp -d /Applications/.Teleport.XXXXXXXX)
-    trap cleanup_stage EXIT
+    trap 'trash "$stage"' EXIT
     ditto macos/.build/Teleport.app "$stage/new.app"
     codesign --verify --deep --strict "$stage/new.app"
     [[ -n "$team" ]] || return 0
@@ -178,15 +173,15 @@ install_app() {
 }
 
 reinstall_app() {
-    local build_team result=0
+    local build_team original result=0
     inspect_installation
+    original=$installation
     build_team=$team
     stage_build "$build_team"
 
     prepare_change
     [[ "$team" == "$build_team" ]] || fail "Signing team changed during the build. Retry just reinstall."
-    mv "$app" "$stage/previous.app"
-    mv "$stage/new.app" "$app"
+    swift macos/Resources/InstalledApp.swift "$app" "$receipt" "$original" "$stage/new.app"
 
     # A failed launch can refer to a stale registration that kickstart would reuse.
     if failed_to_launch "$helper_job"; then

@@ -6,6 +6,26 @@ import Testing
 
 @MainActor
 struct ConnectionModelTests {
+    @Test func preparingAnUpdatePausesCommandsAndRegistrationUntilCancelled() async throws {
+        let daemon = TestDaemon()
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let agent = TestService(.enabled)
+        let model = ConnectionModel(client: daemon.client, agent: agent)
+        try await waitUntil { model.status.stage == .disconnected }
+        try await model.pauseForUpdate()
+        model.panelOpened()
+        model.retryRegistration()
+        model.restartAgent()
+        model.toggleConnection()
+        #expect(model.preparingUpdate)
+        #expect(model.powerAction == nil)
+        #expect(await agent.restarts == 0)
+        #expect(daemon.commands.isEmpty)
+        model.resumeAfterUpdate()
+        try await waitUntil { daemon.statusReads == 2 }
+        #expect(!model.preparingUpdate)
+    }
+
     @Test func killSwitchRestoresWarningAndWaitsForRelease() async throws {
         let daemon = TestDaemon()
         daemon.supportsKillSwitch = true

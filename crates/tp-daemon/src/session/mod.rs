@@ -124,6 +124,7 @@ struct Session {
     shared: Arc<Shared>,
     state: State,
     tun: TunCleanup,
+    bundle_lock: Option<std::fs::File>,
     core: Option<Core>,
     stopping: watch::Receiver<bool>,
 }
@@ -146,20 +147,20 @@ struct Core {
 }
 
 pub(super) fn spawn(
-    shared: Arc<Shared>,
-    tun: TunCleanup,
+    daemon: crate::Daemon,
     stopping: watch::Receiver<bool>,
     observe: impl Fn() -> Network + Send + 'static,
 ) -> (Handle, JoinHandle<Result<(), ErrorBody>>) {
     let (commands, rx) = mpsc::channel(COMMAND_CAPACITY);
     let handle = Handle {
         commands,
-        view: shared.bus.watch_connection(),
+        view: daemon.shared.bus.watch_connection(),
     };
     let session = Session {
-        shared,
+        shared: daemon.shared,
         state: State::disconnected(),
-        tun,
+        tun: daemon.tun,
+        bundle_lock: daemon.bundle_lock,
         core: None,
         stopping,
     };
@@ -206,6 +207,11 @@ impl Session {
                         self.state = State::disconnected();
                     }
                     self.publish();
+                }
+                // Switches and network recovery can be between cores without being idle.
+                // Keep the lock even after a crash until the user releases protection.
+                if !self.tun.protection.state.requires_release() {
+                    self.bundle_lock = None;
                 }
                 for completion in commands.disconnects.drain(..) {
                     completion.finish(result.clone().map(|_| self.shared.bus.connection()));
@@ -530,6 +536,9 @@ impl Session {
             return Err(conflict(
                 "The active session uses a different mode. Check `tp status` before switching.",
             ));
+        }
+        if self.bundle_lock.is_none() {
+            self.bundle_lock = self.shared.bundle.try_lock_shared()?;
         }
         if mode == RunMode::Proxy && self.tun.protection.state.requires_release() {
             return Err(conflict(

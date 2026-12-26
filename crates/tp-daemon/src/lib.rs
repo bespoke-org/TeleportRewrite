@@ -105,11 +105,13 @@ fn resolve_xray_in(
 pub struct Daemon {
     shared: Arc<Shared>,
     tun: helper::TunCleanup,
+    bundle_lock: Option<File>,
 }
 
 /// Services shared by IPC clients, the session owner and independent probes.
 struct Shared {
     _state_dir_lock: File,
+    bundle: tp_helperproto::AppBundle,
     config: DaemonConfig,
     bus: Bus,
     catalog: Mutex<Catalog>,
@@ -190,6 +192,7 @@ impl Daemon {
         config: DaemonConfig,
         helper_socket: &Path,
     ) -> Result<Self, ErrorBody> {
+        let (bundle, bundle_lock) = tp_helperproto::AppBundle::startup()?;
         let directory = storage::lock_directory(&config.state_dir)?;
         let mut tun = helper::TunCleanup::new(&config.state_dir, helper_socket);
         tun.release().await?;
@@ -217,6 +220,7 @@ impl Daemon {
         let diagnostic_helper = None;
         let shared = Arc::new(Shared {
             _state_dir_lock: directory,
+            bundle,
             geo: Arc::new(
                 config
                     .resolve_xray_bin()
@@ -254,7 +258,11 @@ impl Daemon {
             tracing::warn!("{message}");
             shared.log_daemon(LogLevel::Warn, message).await;
         }
-        Ok(Daemon { shared, tun })
+        Ok(Daemon {
+            shared,
+            tun,
+            bundle_lock,
+        })
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -307,12 +315,10 @@ impl BoundDaemon {
         shutdown: impl std::future::Future,
         observe: impl Fn() -> network::Network + Send + 'static,
     ) -> Result<(), ErrorBody> {
-        let BoundDaemon {
-            daemon: Daemon { shared, tun },
-            server,
-        } = self;
+        let BoundDaemon { daemon, server } = self;
+        let shared = Arc::clone(&daemon.shared);
         let (stop, stopping) = tokio::sync::watch::channel(false);
-        let (session, mut task) = session::spawn(Arc::clone(&shared), tun, stopping, observe);
+        let (session, mut task) = session::spawn(daemon, stopping, observe);
         tokio::pin!(shutdown);
         let mut clients = tokio::task::JoinSet::new();
         clients.spawn(shared.clone().schedule_probes());

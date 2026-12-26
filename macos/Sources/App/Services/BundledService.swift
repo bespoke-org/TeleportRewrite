@@ -110,14 +110,24 @@ actor BundledService: UserAgent {
         }
     }
 
-    private static func jobStatus(_ job: String) throws -> Int32 {
+    static func jobStatus(_ job: String) throws -> Int32 {
+        try launchctl(["print", job])
+    }
+
+    static func launchctl(_ arguments: [String], output: Pipe? = nil) throws -> Int32 {
         let process = Process()
         process.executableURL = URL(filePath: "/bin/launchctl")
-        process.arguments = ["print", job]
-        process.standardOutput = FileHandle.nullDevice
+        process.arguments = arguments
+        process.standardOutput = output ?? FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
         try process.run()
-        process.waitUntilExit()
+        guard finished.wait(timeout: .now() + 3) == .success else {
+            process.terminate()
+            throw POSIXError(.ETIMEDOUT)
+        }
+        guard process.terminationReason == .exit else { throw POSIXError(.EIO) }
         return process.terminationStatus
     }
 

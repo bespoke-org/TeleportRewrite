@@ -1,6 +1,7 @@
 //! Exercise the real client, owner and child process with an isolated helper socket.
 //! A socket pair stands in for utun. Closing the test end makes the child exit.
 
+use std::fs::{File, TryLockError};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as Tunnel;
@@ -132,9 +133,14 @@ sys.exit(1)
             },
         )
         .unwrap();
-        let daemon = Daemon::bootstrap_with_helper(config.clone(), &socket)
+        let mut daemon = Daemon::bootstrap_with_helper(config.clone(), &socket)
             .await
             .unwrap();
+        let app = config.state_dir.join("Synthetic.app");
+        std::fs::create_dir(&app).unwrap();
+        let exe = app.join("Contents/Resources/tp-daemon");
+        std::sync::Arc::get_mut(&mut daemon.shared).unwrap().bundle =
+            tp_helperproto::AppBundle::for_executable(&exe).unwrap();
         let shared = std::sync::Arc::downgrade(&daemon.shared);
         let view = daemon.shared.bus.watch_connection();
         let nodes = daemon
@@ -395,6 +401,69 @@ fn failed_dns() -> Reply {
     Reply::Error {
         error: ErrorBody::new(ErrorCode::Io, "DNS restore failed"),
     }
+}
+
+fn assert_update_blocked(updater: &File) {
+    assert!(matches!(updater.try_lock(), Err(TryLockError::WouldBlock)));
+}
+
+// A concurrent child spawn can inherit the descriptor briefly before exec.
+// Each caller bounds this wait with the test deadline.
+async fn acquire_update(updater: &File) {
+    loop {
+        match updater.try_lock() {
+            Ok(()) => return,
+            Err(TryLockError::WouldBlock) => tokio::task::yield_now().await,
+            Err(TryLockError::Error(error)) => panic!("{error}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn bundle_update_excludes_connect_and_waits_for_network_recovery_to_stop() {
+    timeout(DEADLINE, async {
+        let mut f = Fixture::start("bundle").await;
+        let app = f.config.state_dir.join("Synthetic.app");
+        let updater = File::open(&app).unwrap();
+        assert_update_blocked(&updater); // Connect accepted, still preparing the TUN.
+        let owned = session("old");
+        let _child = f.connect(&owned).await;
+        assert_update_blocked(&updater);
+        f.offline().await;
+        f.release(&owned).await;
+        while f.recorded() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(f.status().await.stage, Stage::WaitingForNetwork);
+        assert_update_blocked(&updater);
+        let mut disconnect = f.client.submit(Request::Disconnect).await.unwrap();
+        disconnect.next_reply().await.unwrap();
+        acquire_update(&updater).await;
+        let expect_conflict = async |mode, node: &NodeId| {
+            let request = Request::Connect {
+                node_id: node.clone(),
+                mode,
+            };
+            let error = f.client.request(request).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict);
+        };
+        expect_conflict(RunMode::Tun, &f.nodes[1]).await;
+        expect_conflict(RunMode::Proxy, &f.nodes[1]).await;
+        assert_eq!(
+            tp_settings::load(&f.config.settings_path())
+                .unwrap()
+                .selected_node
+                .as_ref(),
+            Some(&f.nodes[0])
+        );
+        std::fs::rename(&app, f.config.state_dir.join("Previous.app")).unwrap();
+        std::fs::create_dir(&app).unwrap();
+        drop(updater);
+        expect_conflict(RunMode::Proxy, &f.nodes[0]).await;
+        f.finish().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -800,6 +869,7 @@ async fn shutdown_during_route_commit_reaps_core_before_cleanup() {
         let owned = session("first");
         let (_unanswered, control) = f.prepare(&owned).await;
         let pid = f.status().await.datapath.pid.unwrap();
+        let updater = File::open(f.config.state_dir.join("Synthetic.app")).unwrap();
         f.stop.send(()).unwrap();
 
         let mut cleanup = accept_status(&f.listener, Some(&owned)).await;
@@ -807,6 +877,7 @@ async fn shutdown_during_route_commit_reaps_core_before_cleanup() {
             read_request_frame(&mut cleanup).await,
             Call::TunDown { session: owned }
         );
+        assert_update_blocked(&updater);
         // Check the child at the cleanup boundary. Socket EOF can arrive later.
         // SAFETY: signal zero only checks whether the fixture's process still exists.
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
@@ -819,6 +890,7 @@ async fn shutdown_during_route_commit_reaps_core_before_cleanup() {
         assert_eq!(control.read(&mut [0]).await.unwrap(), 0);
         write_response_frame(&mut cleanup, &Reply::Ok).await;
         f.task.await.unwrap().unwrap();
+        acquire_update(&updater).await;
         assert!(!f.config.state_dir.join("tun-session.json").exists());
         std::fs::remove_dir_all(f.config.state_dir).unwrap();
     })
@@ -1617,10 +1689,13 @@ async fn protected_switch_crash_retry_and_explicit_release() {
             f.wait_for(Stage::Disconnected).await.kill_switch,
             KillSwitch::Armed
         );
+        let updater = File::open(f.config.state_dir.join("Synthetic.app")).unwrap();
+        assert_update_blocked(&updater);
         let mut failed = f.client.submit(Request::Disconnect).await.unwrap();
         f.allow_direct(failed_dns()).await;
         assert!(failed.next_reply().await.is_err());
         assert_eq!(f.status().await.kill_switch, KillSwitch::Unknown);
+        assert_update_blocked(&updater);
         let mut released = f.client.submit(Request::Disconnect).await.unwrap();
         f.allow_direct(Reply::Ok).await;
         let Response::Status(view) = released.next_reply().await.unwrap() else {
@@ -1629,6 +1704,7 @@ async fn protected_switch_crash_retry_and_explicit_release() {
         assert_eq!(view.kill_switch, KillSwitch::Enabled);
         assert!(view.last_error.is_none());
         assert!(!f.config.state_dir.join("kill-switch.json").exists());
+        acquire_update(&updater).await;
         f.finish().await;
     })
     .await

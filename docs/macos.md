@@ -8,7 +8,7 @@
 
 - `just build` creates `macos/.build/Teleport.app`. `just run` opens that development bundle.
 - `just install` installs and opens `/Applications/Teleport.app`. It refuses to overwrite an existing app.
-- `just reinstall` replaces the installed copy, restarts registered jobs and opens the updated menu. Disconnect Teleport first. The installer checks the connection again after any sudo prompt and after quitting the menu. If a service restart fails, it still attempts the other service and opens the menu before returning an error.
+- `just reinstall` replaces the installed copy, restarts registered jobs and opens the updated menu. Disconnect Teleport first. The installer checks the connection again after any sudo prompt and after quitting the menu. It locks the installed app and checks for a pending in-app update, even one started by another login, before swapping the two copies. If a service restart fails, it still attempts the other service and opens the menu before returning an error.
 - `just uninstall` quits the menu, unregisters the agent and helper, and moves Teleport to the Trash. It removes stale sockets, the generated `xray.json`, app caches and the empty helper directory. Disconnect Teleport first. Uninstall stops if tunnel recovery is pending. It can ask for sudo to clean up the system helper's files.
 - Pick one location for registration. If you have been running the installed copy, use `just reinstall` to test an update. Opening a second development bundle does not replace running services.
 
@@ -31,6 +31,32 @@ Run `just dmg` on macOS to build the app and create `macos/.build/Teleport-<vers
 For a first install, drag Teleport to Applications. If you double-click the app on the image instead, choose **Move to Applications** or **Quit**. Teleport verifies the copy and reveals it in Finder without launching it. Eject the image and open Teleport from Applications.
 
 The app checks for a read-only volume before migrating preferences, managing services or starting the menu. It also refuses maintenance commands from the image. Writable development builds such as `just run` still work. The move never replaces `Teleport.app` or `TeleportRewrite.app`. For upgrades, see [Existing installations](#existing-installations).
+
+### In-app updates
+
+Open **Settings → General → Software Update** to see the installed version. Builds with Sparkle offer **Check for Updates…** here and in the menu bar. Automatic checks are off by default. Turning them on lets Sparkle look for releases while Teleport is running. It still asks before downloading and installing. Ad-hoc builds, copies outside `/Applications/Teleport.app` and sessions with `TP_SOCKET` show **Manual updates only**.
+
+You can check while connected. To install, disconnect first and finish any pending tunnel or kill switch recovery. Teleport won’t disconnect for you. If another operation or a latency probe is running, wait for it to finish and try again. Once you choose to install, the background services pause during the download. Use **Show Update** to return to the progress window. When the update is ready, choose **Install and Relaunch**.
+
+Teleport checks the daemon’s version, executable path and current status. It checks the helper through the daemon if the helper was registered. An exclusive lock on the bundle prevents a new session or probe from racing the checks. The old bundle carries a `dev.bespoke.teleport.updating` extended attribute so the services also refuse new work between the menu exiting and Sparkle replacing the bundle. This requires write access to the app. The installer replaces the whole app, including Xray, the CLI and both services.
+
+Before unregistering the agent and then the helper, Teleport records whether the helper was enabled in `~/Library/Application Support/dev.bespoke.teleport.update.json`. Cancellation or relaunch restores the helper if needed, then the agent. Teleport checks that the services respond and the bundled Xray is executable. Teleport leaves the login item, settings and saved portals alone. **Connect on launch** skips the recovery launch without changing your preference.
+
+A failed DMG signature check rejects the update and restores services without a reboot. If Sparkle loses contact with the installer, Teleport keeps services paused and warns that quitting may finish the installation. If the menu quits and the old app is still marked for replacement, let Sparkle finish. If installation failed, restart your Mac and reopen Teleport. The marker identifies the boot session: an old copy cannot restart services while the installer might still replace it. A normal update or cancellation needs no reboot.
+
+If Teleport can’t read the update record, it offers to start the agent without changing the helper. If macOS needs approval, enable Teleport in **System Settings → General → Login Items & Extensions** and reopen the app. **Continue Without Retrying** stops automatic repair and lets you use the available services or uninstall. It discards only the update receipt, never tunnel recovery records. If the receipt can’t be removed, check that your account can access the file and write to its parent folder, then retry.
+
+#### Building with Sparkle
+
+Set all three variables for `just build` or `just dmg`:
+
+- `CODE_SIGN_IDENTITY`: an Apple signing identity with a team. Hardened Runtime library validation requires the same team on the app and Sparkle. Signing the framework ad hoc doesn’t work.
+- `TP_UPDATE_FEED_URL`: the public HTTPS address of the signed appcast for this architecture.
+- `TP_UPDATE_PUBLIC_KEY`: the base64-encoded 32-byte Sparkle EdDSA **public** key. Keep the private key out of the app and the repository.
+
+The feed must identify `dev.bespoke.teleport.menubar` and offer a signed, full HTTPS DMG with a higher `CFBundleVersion`. Teleport rejects unsigned feeds, delta updates and installer packages. Sparkle verifies the archive before extraction. `sh scripts/test-updates.sh` exercises the build settings and enabled Swift code without an identity, app launch or live services.
+
+Building doesn’t publish anything. Before distributing an update, verify the signing team matches the previous release, notarize and staple the release, sign the final DMG and appcast, and test the upgrade and cancellation with registered services on a disposable Mac.
 
 ### Existing installations
 

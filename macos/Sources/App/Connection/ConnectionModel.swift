@@ -26,7 +26,8 @@ final class ConnectionModel {
     }
     var protectionWarning: Bool { blocking || protectionUnconfirmed }
     var canChangeProtection: Bool {
-        status.stage == .disconnected && !protectionWarning && pendingChange == nil
+        !preparingUpdate && status.stage == .disconnected && !protectionWarning
+            && pendingChange == nil
             && !savingProtection
             && (catalog.list ?? portals.list)?.capabilities.contains(.killSwitch) == true
     }
@@ -62,11 +63,10 @@ final class ConnectionModel {
             ?? (status.stage == .connecting || status.isRecoveringVPN)
     }
 
-    convenience init() {
-        let connectOnLaunch = UserDefaults.standard.bool(forKey: "connectOnLaunch")
-        let version =
-            Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? "development"
+    convenience init(allowAutoConnect: Bool = true) {
+        let connectOnLaunch =
+            allowAutoConnect && UserDefaults.standard.bool(forKey: "connectOnLaunch")
+        let version = AppUpdates.version
         do {
             switch try DaemonEndpoint(environment: ProcessInfo.processInfo.environment) {
             case .external(let path):
@@ -109,6 +109,27 @@ final class ConnectionModel {
         if agent == nil { startObservation() } else { watchRegistration() }
     }
 
+    private(set) var preparingUpdate = false
+
+    func pauseForUpdate() async throws {
+        guard !preparingUpdate, client != nil, services.agentState == .enabled,
+            !services.isRestartingAgent, !services.isSettingUpHelper,
+            !savingProtection, pendingChange == nil, !portals.busy, !portals.routing.saving
+        else { throw UpdateError.busy }
+        guard status.stage == .disconnected, !protectionWarning else {
+            throw UpdateError.disconnect
+        }
+        preparingUpdate = true
+        cancelLaunchConnection()
+        stopObservation()
+        await services.pauseRegistrationChecks()
+    }
+
+    func resumeAfterUpdate() {
+        preparingUpdate = false
+        watchRegistration()
+    }
+
     func cancelLaunchConnection() { destinations.onInitialLoad = nil }
 
     func retryRegistration() { watchRegistration(.retry) }
@@ -134,6 +155,7 @@ final class ConnectionModel {
     }
 
     private func watchRegistration(_ action: BackgroundServices.RegistrationAction = .check) {
+        guard !preparingUpdate else { return }
         services.watchRegistration(action) { [weak self] state in
             if state == .enabled {
                 self?.startObservation()
@@ -147,6 +169,7 @@ final class ConnectionModel {
     // Replace the subscription and its initial snapshot together. Retain the displayed
     // state during refresh and ignore any callbacks from the cancelled connection.
     private func startObservation(refresh: Bool = false) {
+        guard !preparingUpdate else { return }
         if refresh { stopObservation() }
         guard observation == nil, let client else { return }
         if !status.isAvailable { receive(.checking) }
@@ -253,7 +276,7 @@ final class ConnectionModel {
     }
 
     var powerAction: ConnectionChange? {
-        if savingProtection { return nil }
+        if preparingUpdate || savingProtection { return nil }
         if canCancelConnection { return .disconnect }
         guard pendingChange == nil else { return nil }
         switch status.stage {
@@ -279,7 +302,7 @@ final class ConnectionModel {
     }
 
     private func submit(_ change: ConnectionChange) {
-        guard let client else { return }
+        guard let client, !preparingUpdate else { return }
         let original = pendingChange
         if original != nil {
             guard change == .disconnect, canCancelConnection else { return }
@@ -440,6 +463,7 @@ final class ConnectionModel {
     func dismissMessage() { lastMessage = nil }
 
     func panelOpened() {
+        guard !preparingUpdate else { return }
         watchRegistration()
         destinations.open(status: status)
         if status.isAvailable { startObservation(refresh: true) }
