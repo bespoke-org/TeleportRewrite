@@ -1,6 +1,7 @@
 //! One task owns the session. Clients submit changes and read the latest published view.
 //! A separate shutdown signal can wake the owner even during a teardown retry.
 
+mod check;
 mod cleanup;
 mod connect;
 mod doh;
@@ -41,6 +42,11 @@ enum Command {
     Edit(
         RoutingEdit,
         oneshot::Sender<Result<tp_contract::protocol::Response, ErrorBody>>,
+    ),
+    Check(
+        String,
+        RunMode,
+        oneshot::Sender<Result<tp_contract::model::RouteDecision, ErrorBody>>,
     ),
     Disconnect(Completion),
     Sample(oneshot::Sender<ConnectionView>),
@@ -280,10 +286,18 @@ impl Session {
                     let _ = reply.send(result);
                 }
                 Some(Command::Edit(edit, reply)) => {
+                    if live::updating(&pending) {
+                        let _ = reply.send(Err(live::busy()));
+                    } else {
+                        live::cancel(&mut pending);
+                        pending = self.edit(edit, reply).await;
+                    }
+                }
+                Some(Command::Check(domain, mode, reply)) => {
                     if pending.is_some() {
                         let _ = reply.send(Err(live::busy()));
                     } else {
-                        pending = self.edit(edit, reply).await;
+                        pending = self.live_check(domain, mode, reply).await;
                     }
                 }
                 Some(Command::Disconnect(completion)) => {
@@ -293,7 +307,7 @@ impl Session {
                         self.teardown(None, commands, &mut recovery).await?;
                     }
                 }
-                Some(Command::Start { accepted, .. }) if pending.is_some() => {
+                Some(Command::Start { accepted, .. }) if live::updating(&pending) => {
                     let _ = accepted.send(Err(live::busy()));
                 }
                 Some(Command::Start {
@@ -303,6 +317,7 @@ impl Session {
                     completion,
                 }) => match self.accept(&node, intent, &network).await {
                     Ok(next) => {
+                        live::cancel(&mut pending);
                         let _ = accepted.send(Ok(()));
                         if matches!(intent, Intent::Connect(RunMode::Tun)) {
                             network = observe();
@@ -780,6 +795,9 @@ impl Commands {
             }
             // Keep reads and edits outside an incomplete connection change.
             (Command::Edit(_, reply) | Command::Snapshot(reply), _) => {
+                let _ = reply.send(Err(live::busy()));
+            }
+            (Command::Check(_, _, reply), _) => {
                 let _ = reply.send(Err(live::busy()));
             }
             (Command::Sample(reply), _) => {

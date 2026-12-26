@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::ErrorBody;
 use crate::model::{
     ConnectionView, DaemonHello, LocalRule, LogLine, NodeId, NodeSource, NodeView, Notice,
-    ProbeResult, ProviderRule, ProviderSource, RoutingSource, RunMode, SettingsPatch, SettingsView,
-    SubscriptionId, SubscriptionView, Topic,
+    ProbeResult, ProviderRule, ProviderSource, RouteDecision, RoutingSource, RunMode,
+    SettingsPatch, SettingsView, SubscriptionId, SubscriptionView, Topic,
 };
 
 pub type RequestId = u64;
@@ -109,6 +109,10 @@ pub enum Request {
     RemoveLocalRules {
         rules: Vec<LocalRule>,
     },
+    CheckDomain {
+        domain: String,
+        mode: RunMode,
+    },
     RefreshSubscription {
         id: SubscriptionId,
     },
@@ -166,6 +170,9 @@ pub enum Response {
     ProviderRules {
         rules: Vec<ProviderRule>,
         total: u32,
+    },
+    DomainCheck {
+        decision: RouteDecision,
     },
     Subscriptions {
         subscriptions: Vec<SubscriptionView>,

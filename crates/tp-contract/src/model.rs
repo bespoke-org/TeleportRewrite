@@ -471,6 +471,28 @@ pub struct ProviderRule {
     pub route: Route,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleOrigin {
+    Xray,
+    DependsOnIp,
+    Local,
+    Provider,
+    Default,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteDecision {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<RoutingSource>,
+    pub route: Option<Route>,
+    pub origin: RuleOrigin,
+    pub matched: Option<String>,
+    pub overrides: Option<Route>,
+    pub protected: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionView {
     pub id: SubscriptionId,

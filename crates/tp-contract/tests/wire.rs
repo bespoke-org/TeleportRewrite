@@ -58,10 +58,12 @@ fn request_shapes() {
         r#"{"kind":"request","id":25,"request":{"op":"list_provider_rules","source":{"id":"s1","fetched_at_ms":123,"policy":1},"offset":0}}"#,
         r#"{"kind":"request","id":26,"request":{"op":"add_local_rule","rule":{"target":"a.test","kind":"subdomains","route":"direct"}}}"#,
         r#"{"kind":"request","id":27,"request":{"op":"remove_local_rules","rules":[{"target":"a.test","kind":"subdomains","route":"direct"},{"target":"private","kind":"geoip","route":"block"}]}}"#,
+        r#"{"kind":"request","id":28,"request":{"op":"check_domain","domain":"a.test","mode":"tun"}}"#,
         r#"{"kind":"request","id":21,"request":{"op":"share_link","target":{"kind":"subscription","id":"s1"}}}"#,
         r#"{"kind":"response","id":22,"outcome":{"status":"ok","response":{"result":"routing","sources":[{"source":{"id":"s1","fetched_at_ms":123,"policy":2},"portal":null,"selected":true}],"local_rules":[]}}}"#,
         r#"{"kind":"response","id":22,"outcome":{"status":"ok","response":{"result":"routing","sources":[],"local_rules":[],"unconfirmed":true}}}"#,
         r#"{"kind":"response","id":25,"outcome":{"status":"ok","response":{"result":"provider_rules","rules":[{"target":"a.test","kind":"subdomains","route":"selected_proxy"},{"target":"private","kind":"geoip","route":"block"},{"target":"192.0.2.1","kind":"ip","route":"direct"},{"target":"2001:db8::/32","kind":"cidr","route":"block"}],"total":4}}}"#,
+        r#"{"kind":"response","id":28,"outcome":{"status":"ok","response":{"result":"domain_check","decision":{"route":null,"origin":"unknown","matched":null,"overrides":null,"protected":false}}}}"#,
     ] {
         round_trip(wire);
     }

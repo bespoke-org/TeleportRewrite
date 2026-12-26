@@ -1,14 +1,17 @@
-//! TCP rule precedence for startup and live replacements.
+//! TCP rule precedence for startup, live replacements and HTTPS predictions.
 
 mod compile;
 mod local;
+mod predict;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use local::{add, remove, validate_saved};
+pub(crate) use predict::depends_on_ip;
 use tp_contract::error::{bad_request, ErrorBody};
 use tp_contract::model::{
-    KillSwitch, LocalRule, Route, RuleKind, RunMode, TcpAction, TcpMatch, TcpRule,
+    KillSwitch, LocalRule, Route, RouteDecision, RoutingSource, RuleKind, RunMode, TcpAction,
+    TcpMatch, TcpRule,
 };
 use tp_xray::GeoData;
 use url::Host;
@@ -16,9 +19,11 @@ use url::Host;
 /// Owned inputs so neither catalog nor settings needs to be locked during
 /// Geo lookups, compilation, or a call to the running core.
 pub(crate) struct Policy {
+    source: Option<RoutingSource>,
     provider: Vec<TcpRule>,
     local: Vec<LocalRule>,
     protected: bool,
+    mode: RunMode,
 }
 
 impl crate::Shared {
@@ -36,12 +41,15 @@ impl Policy {
         mode: RunMode,
         active: Option<KillSwitch>,
     ) -> Self {
-        let (_, provider) = catalog.active_policy().unzip();
+        let (source, provider) = catalog.active_policy().unzip();
+        // Only a prediction outside the active session uses the saved preference.
         let enabled = active.map_or(settings.kill_switch, |state| state != KillSwitch::Off);
         Self {
+            source,
             provider: provider.unwrap_or_default().into_owned(),
             local: settings.local_rules.clone(),
             protected: mode == RunMode::Tun && enabled,
+            mode,
         }
     }
 
@@ -52,6 +60,19 @@ impl Policy {
 
     pub(crate) fn compile(&self) -> Vec<TcpRule> {
         compile::compile(&self.local, &self.provider, self.protected)
+    }
+
+    pub(crate) fn predict(&self, domain: &str, geo: &GeoData) -> RouteDecision {
+        let mut decision = predict::predict(
+            domain,
+            &self.local,
+            &self.provider,
+            self.protected,
+            geo,
+            self.mode == RunMode::Tun,
+        );
+        decision.source = self.source.clone();
+        decision
     }
 }
 

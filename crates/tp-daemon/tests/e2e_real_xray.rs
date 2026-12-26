@@ -15,8 +15,8 @@ use tokio::sync::broadcast::error::RecvError;
 use tp_contract::error::{ErrorBody, ErrorCode};
 use tp_contract::model::{
     Capability, ConnectionView, LocalKind, LocalRule, LogLevel, NodeId, NodeSource, NodeView,
-    ProbeResult, ProviderSource, Route, RuleKind, RunMode, SettingsPatch, Stage, SubscriptionId,
-    SubscriptionUsage, SubscriptionView,
+    ProbeResult, ProviderSource, Route, RuleKind, RuleOrigin, RunMode, SettingsPatch, Stage,
+    SubscriptionId, SubscriptionUsage, SubscriptionView,
 };
 use tp_contract::protocol::{Event, PortalTarget, Request, Response};
 use tp_daemon::{Daemon, DaemonConfig};
@@ -2868,10 +2868,27 @@ async fn routing_sources_follow_content_not_position_and_off_keeps_local_rules()
         client.request(add).await.unwrap_err().code,
         ErrorCode::Conflict
     );
+    let check = Request::CheckDomain {
+        domain: "other.test".into(),
+        mode: RunMode::Proxy,
+    };
+    let Response::DomainCheck { decision } = client.request(check.clone()).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(decision.origin, RuleOrigin::Local);
+    assert_eq!(decision.route, Some(Route::Block));
+    assert_eq!(decision.overrides, Some(Route::Direct));
+    assert_eq!(decision.source.as_ref(), Some(&sources[0].source));
     client
         .request(Request::SetRoutingSource { source: None })
         .await
         .unwrap();
+    let Response::DomainCheck { decision } = client.request(check.clone()).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(decision.route, Some(Route::Block));
+    assert_eq!(decision.overrides, None);
+    assert_eq!(decision.source, None);
     client
         .request(Request::SetRoutingSource {
             source: Some(sources[0].source.clone()),
@@ -2884,10 +2901,18 @@ async fn routing_sources_follow_content_not_position_and_off_keeps_local_rules()
         .unwrap();
     let h = ControlHarness::start_in(h.stop().await).await;
     assert!(routing_sources(&h.client).await.is_empty());
+    let Response::DomainCheck { decision } = h.client.request(check.clone()).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(decision.route, Some(Route::Block));
     h.client
         .request(Request::RemoveLocalRules { rules: vec![local] })
         .await
         .unwrap();
+    let Response::DomainCheck { decision } = h.client.request(check).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(decision.origin, RuleOrigin::Default);
     h.shutdown().await;
 }
 
@@ -2913,6 +2938,13 @@ async fn failed_rule_save_keeps_memory_unchanged_and_allows_retry() {
     ));
     std::fs::remove_dir(&path).unwrap();
     h.client.request(add).await.unwrap();
+    check_proxy_route(
+        &h.client,
+        " BÜCHER。Test. ",
+        RuleOrigin::Local,
+        Route::Block,
+    )
+    .await;
     let saved = tp_settings::load(&path).unwrap();
     assert_eq!(saved.local_rules[0].target, "xn--bcher-kva.test");
     h.shutdown().await;
@@ -2971,6 +3003,54 @@ async fn missing_local_geo_groups_can_be_removed_but_not_added() {
         .unwrap()
         .local_rules
         .is_empty());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn routing_preview_lists_ip_targets_but_domain_check_cannot_resolve_them() {
+    let mut profile = tcp_profile(18443, false);
+    profile["routing"]["rules"] = json!([
+        {"ip":["127.0.0.1", "127.0.0.0/30"], "outboundTag":"outside"}
+    ]);
+    let (addr, _) = start_subscription_server(json!([profile]).to_string());
+    let h = ControlHarness::start("routing-ip", None).await;
+    add_subscription(&h.client, &format!("http://{addr}")).await;
+    let source = routing_sources(&h.client).await.pop().unwrap().source;
+    let preview = Request::ListProviderRules {
+        source: source.clone(),
+        offset: 0,
+    };
+    let Response::ProviderRules { rules, total } = h.client.request(preview).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(total, 2);
+    assert_eq!(rules[0].kind, RuleKind::Ip);
+    assert_eq!(rules[0].target, "127.0.0.1");
+    assert_eq!(rules[1].kind, RuleKind::Cidr);
+    assert_eq!(rules[1].target, "127.0.0.0/30");
+    h.client
+        .request(Request::SetRoutingSource {
+            source: Some(source),
+        })
+        .await
+        .unwrap();
+    let check = Request::CheckDomain {
+        domain: "example.test".into(),
+        mode: RunMode::Tun,
+    };
+    let Response::DomainCheck { decision } = h.client.request(check).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(decision.origin, RuleOrigin::DependsOnIp);
+    assert_eq!(decision.route, None);
+    // A proxy request for a hostname supplies no destination IP.
+    check_proxy_route(
+        &h.client,
+        "example.test",
+        RuleOrigin::Default,
+        Route::SelectedProxy,
+    )
+    .await;
     h.shutdown().await;
 }
 
@@ -3153,6 +3233,26 @@ async fn routing_get(socks: SocketAddr, origin: SocketAddr, host: &str) -> Strin
     response
 }
 
+async fn check_proxy_route(
+    client: &tp_ipc::Client,
+    host: &str,
+    origin: RuleOrigin,
+    expected: Route,
+) {
+    let check = Request::CheckDomain {
+        domain: host.into(),
+        mode: RunMode::Proxy,
+    };
+    let Response::DomainCheck { decision } = client.request(check).await.unwrap() else {
+        panic!("expected a domain check")
+    };
+    assert_eq!(decision.origin, origin);
+    assert_eq!(decision.route, Some(expected));
+    if origin == RuleOrigin::Xray {
+        assert_eq!(decision.matched, None);
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires Xray, run just test-xray"]
 async fn restoring_approved_rules_requires_an_idle_session() {
@@ -3202,10 +3302,12 @@ async fn restoring_approved_rules_requires_an_idle_session() {
     assert!(matches!(client.request(Request::GetRouting).await.unwrap(),
         Response::Routing { sources, unconfirmed: false, .. } if sources.is_empty()));
     let host = "blocked.direct.test";
+    check_proxy_route(client, host, RuleOrigin::Default, Route::SelectedProxy).await;
     assert!(routing_get(socks, feed, host).await.ends_with("pool"));
     client.request(Request::Disconnect).await.unwrap();
     wait_for_stage(&mut events, Stage::Disconnected, STOP_DEADLINE).await;
     add_subscription(client, &url).await;
+    check_proxy_route(client, host, RuleOrigin::Provider, Route::Block).await;
     h.shutdown().await;
     member.abort();
 }
@@ -3268,6 +3370,8 @@ async fn tcp_routing_edits_keep_the_group_process_and_open_stream() {
         .await
         .unwrap()
         .unwrap();
+    // A TestRoute RPC would advance the balancer. Groups use the confirmed rules instead.
+    check_proxy_route(client, "direct.test", RuleOrigin::Provider, Route::Direct).await;
     let rule = LocalRule {
         kind: LocalKind::Exact,
         target: host.into(),
@@ -3275,10 +3379,13 @@ async fn tcp_routing_edits_keep_the_group_process_and_open_stream() {
     };
     edit(Request::AddLocalRule { rule: rule.clone() }).await;
     assert!(get().await.ends_with("pool"));
+    check_proxy_route(client, host, RuleOrigin::Local, Route::SelectedProxy).await;
     edit(Request::RemoveLocalRules { rules: vec![rule] }).await;
     assert!(get().await.starts_with("HTTP/1.1 403"));
+    check_proxy_route(client, host, RuleOrigin::Provider, Route::Block).await;
     edit(Request::SetRoutingSource { source: None }).await;
     assert!(get().await.ends_with("pool"));
+    check_proxy_route(client, host, RuleOrigin::Default, Route::SelectedProxy).await;
     assert!(routing_get(socks, origin, "direct.test")
         .await
         .ends_with("pool"));
@@ -3376,6 +3483,17 @@ async fn tcp_routing_local_networks_and_geo_groups_work_with_provider_off() {
     if bundled {
         add(LocalKind::Geoip, "private", Route::Block).await;
         add(LocalKind::Geosite, "google", Route::SelectedProxy).await;
+        let check = Request::CheckDomain {
+            domain: "www.google.com".into(),
+            mode: RunMode::Proxy,
+        };
+        let Response::DomainCheck { decision } = client.request(check).await.unwrap() else {
+            panic!("expected offline match")
+        };
+        assert_eq!(decision.origin, RuleOrigin::Local);
+        assert_eq!(decision.route, Some(Route::SelectedProxy));
+        assert_eq!(decision.matched.as_deref(), Some("geosite:google"));
+        assert_eq!(decision.source, None);
     } else {
         // Standalone Xray need not ship either database.
         add(LocalKind::Cidr, "127.0.0.0/8", Route::Block).await;
@@ -3458,12 +3576,31 @@ async fn tcp_routing_reaches_direct_block_and_portal_through_switch() {
         proxied.contains(&format!("X-Target: {origin}\r\n")),
         "{proxied}"
     );
+    check_proxy_route(
+        client,
+        "direct.test",
+        RuleOrigin::Xray,
+        Route::SelectedProxy,
+    )
+    .await;
     client
         .request(Request::SetRoutingSource {
             source: Some(source),
         })
         .await
         .unwrap();
+    check_proxy_route(client, "direct.test", RuleOrigin::Xray, Route::Direct).await;
+    if bundled {
+        // The offline matcher cannot decide GeoSite regexes. Only TestRoute sees these names.
+        check_proxy_route(client, "a.awsdns-42.com", RuleOrigin::Xray, Route::Block).await;
+        check_proxy_route(
+            client,
+            "a.awsdns-xx.com",
+            RuleOrigin::Xray,
+            Route::SelectedProxy,
+        )
+        .await;
+    }
     for (domain, route) in [
         ("override.direct.test", Route::SelectedProxy),
         ("outside.test", Route::Direct),

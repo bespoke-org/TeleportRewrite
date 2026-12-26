@@ -64,14 +64,21 @@ pub(super) type Operation<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 // The owner polls at most one API call alongside the child, helper and network.
 // Dropping an update also kills the transient Xray CLI, never the running core.
-pub(super) struct Pending {
-    reply: Reply<Response>,
-    job: Operation<Option<Vec<TcpRule>>>,
-    warning: Option<String>,
+pub(super) enum Pending {
+    Check(Operation<()>),
+    Update {
+        reply: Reply<Response>,
+        job: Operation<Option<Vec<TcpRule>>>,
+        warning: Option<String>,
+    },
+}
+
+pub(super) fn updating(pending: &Option<Pending>) -> bool {
+    matches!(pending, Some(Pending::Update { .. }))
 }
 
 pub(super) fn cancel(pending: &mut Option<Pending>) {
-    if let Some(Pending { reply, .. }) = pending.take() {
+    if let Some(Pending::Update { reply, .. }) = pending.take() {
         let _ = reply.send(Err(not_applied()));
     }
 }
@@ -85,15 +92,20 @@ pub(super) struct Updated {
 pub(super) async fn complete(pending: &mut Option<Pending>) -> Option<Updated> {
     let rules = match pending {
         None => std::future::pending().await,
-        Some(Pending { job, .. }) => job.await,
+        Some(Pending::Check(job)) => {
+            job.await;
+            None
+        }
+        Some(Pending::Update { job, .. }) => job.await,
     };
-    pending
-        .take()
-        .map(|Pending { reply, warning, .. }| Updated {
+    match pending.take() {
+        Some(Pending::Update { reply, warning, .. }) => Some(Updated {
             reply,
             rules,
             warning,
-        })
+        }),
+        _ => None,
+    }
 }
 
 impl Session {
@@ -195,7 +207,7 @@ impl Session {
                 .ok()?;
             Some(rules)
         });
-        Some(Pending {
+        Some(Pending::Update {
             reply,
             job,
             warning,

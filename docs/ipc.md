@@ -113,7 +113,7 @@ In IPC v17 each routing request has its own capability named after its `op`. The
 Read `get_routing` after an edit or a lost reply. Don't replay an edit just because the reply was lost.
 
 - `conflict` with `detail.reason: "routing_busy"` means the session couldn't accept the operation during a connection change or another routing operation. Wait and retry.
-- `datapath_unavailable` with `detail.reason: "routing_not_applied"` means the change **was saved** but the daemon couldn't confirm the active rules. Don't assume either policy is live. Reconnect to load the saved policy.
+- `datapath_unavailable` with `detail.reason: "routing_not_applied"` means the change **was saved** but the daemon couldn't confirm the active rules. Don't assume either policy is live. A check in the active mode also returns this error while the rules remain unconfirmed. Reconnect to load the saved policy.
 - `get_routing` reports `unconfirmed: true` while a replacement is pending or couldn't be confirmed. The field is omitted when false. Show a warning next to the saved rules even if this client didn't make the edit. The flag survives truncation of the source list. A successful replacement or fresh connection clears the warning.
 
 #### Routing operations
@@ -125,6 +125,7 @@ Read `get_routing` after an edit or a lost reply. Don't replay an edit just beca
 - A duplicate normalized kind and target returns `conflict` regardless of route. A single address and its /32 or /128 network also conflict. Adding an unavailable group returns `invalid_request` with `detail.reason: "missing_local_group"`, `kind` and `target`. Removing it still works. Local rules are limited to 4,096 rows and 512 KiB of compact JSON.
 - `remove_local_rules` takes a nonempty `rules` array of distinct local rows, including their routes. If any row is missing or changed, the daemon returns `not_found` without removing any rules.
 - Local match order is exact domain, longest domain suffix, single IP, longest CIDR prefix, GeoSite, then GeoIP. Within each group type, the first added match wins. Provider rules follow all local rules, in their original order.
+- `check_domain` takes a bare domain and a `mode` of `tun` or `proxy`. It predicts HTTPS over TCP/443 without a DNS lookup or connection to the site. See [Route Check](#route-check) for the response.
 
 ```json
 {"op":"get_routing"}
@@ -134,8 +135,24 @@ Read `get_routing` after an edit or a lost reply. Don't replay an edit just beca
 {"op":"set_routing_source","source":{"id":"s1","fetched_at_ms":1800000000000,"policy":1}}
 {"op":"set_routing_source","source":null}
 {"op":"add_local_rule","rule":{"kind":"subdomains","target":"example.test","route":"block"}}
+{"op":"check_domain","domain":"www.example.test","mode":"tun"}
 {"op":"remove_local_rules","rules":[{"kind":"subdomains","target":"example.test","route":"block"},{"kind":"geoip","target":"private","route":"block"}]}
 ```
+
+#### Route Check
+
+If `mode` matches a connected session, the daemon checks confirmed active rules. A TUN session without TLS sniffing uses only IP rules and the fallback. Otherwise the daemon calls Xray's `TestRoute` for a single portal or evaluates automatic groups locally to avoid advancing the balancer. Without a matching session it uses saved rules locally.
+
+TUN checks assume an unknown destination IP and, when TLS sniffing is available or the check is offline, a visible TLS name. Proxy checks always model a hostname-only request, even offline, so IP rules don't participate.
+
+The `domain_check` reply contains a `decision`. Use `route` for the effective action after VPN kill switch remapping: `selected_proxy`, `direct`, `block` or `null` if undecided. Interpret `origin` separately:
+
+- `xray` identifies a live Xray result. Xray returns an outbound, not a matching rule. Don't infer the source, match or kill switch state from this reply.
+- `local`, `provider` and `default` identify a rule or fallback. Local evaluation can include a `source` key, `matched` target, `overrides` provider action and `protected: true` for a known Direct remap. Show a provider name only for a matching source key.
+- `depends_on_ip` means a possible IP match could change the action. `route` is `null`.
+- `unknown` can mean a GeoSite match is unresolved. If all possible matches yield the same action, `route` still reports it. Otherwise `route` is `null`.
+
+See [the checker and its limits](domain-check.md) for examples. The CLI prints the `decision` object directly with `tp routing check --json`.
 
 #### Provider rule formats
 

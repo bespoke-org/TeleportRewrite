@@ -33,6 +33,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::ListProviderRules,
     Capability::AddLocalRule,
     Capability::RemoveLocalRules,
+    Capability::CheckDomain,
     Capability::PortalDeletion,
     Capability::PortalSharing,
 ];
@@ -315,6 +316,9 @@ async fn dispatch(
         Request::SetRoutingSource { source } => session.edit(RoutingEdit::Source(source)).await?,
         Request::AddLocalRule { rule } => session.edit(RoutingEdit::Add(rule)).await?,
         Request::RemoveLocalRules { rules } => session.edit(RoutingEdit::Remove(rules)).await?,
+        Request::CheckDomain { domain, mode } => Response::DomainCheck {
+            decision: session.live_check(&domain, mode).await?,
+        },
         Request::RefreshSubscription { id } => {
             let (url, parsed) = shared.fetch_refresh(&id).await?;
             session

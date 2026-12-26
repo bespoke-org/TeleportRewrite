@@ -1,7 +1,29 @@
-use super::{add, compile::compile, normalize, remove, route, validate_saved};
-use tp_contract::error::ErrorCode;
-use tp_contract::model::{LocalKind, LocalRule, Route, TcpAction, TcpMatch, TcpRule};
+use super::{
+    add, compile::compile, depends_on_ip, normalize, predict::predict, remove, route,
+    validate_saved,
+};
+use tp_contract::error::{ErrorBody, ErrorCode};
+use tp_contract::model::{
+    LocalKind, LocalRule, Route, RouteDecision, RuleOrigin, TcpAction, TcpMatch, TcpRule,
+};
 use tp_xray::GeoData;
+
+fn check(
+    domain: &str,
+    local: &[LocalRule],
+    provider: &[TcpRule],
+    protected: bool,
+    geo: &GeoData,
+) -> Result<RouteDecision, ErrorBody> {
+    Ok(predict(
+        &normalize(domain)?,
+        local,
+        provider,
+        protected,
+        geo,
+        true,
+    ))
+}
 
 fn local(domain: &str, include_subdomains: bool, route: Route) -> LocalRule {
     LocalRule {
@@ -19,6 +41,38 @@ fn tcp(names: &[&str], action: TcpAction) -> TcpRule {
     TcpRule {
         matcher: TcpMatch::Domains(names.iter().map(|s| s.to_string()).collect()),
         action,
+    }
+}
+
+#[test]
+fn predictions_and_compilation_agree_when_protection_differs_from_settings() {
+    use tp_contract::model::{KillSwitch, RunMode};
+    let catalog = crate::Catalog::default();
+    let geo = GeoData::default();
+    for (mode, saved, active, protected) in [
+        (RunMode::Tun, true, None, true),
+        (RunMode::Tun, false, None, false),
+        (RunMode::Tun, false, Some(KillSwitch::Armed), true),
+        (RunMode::Tun, false, Some(KillSwitch::Unknown), true),
+        (RunMode::Tun, true, Some(KillSwitch::Off), false),
+        (RunMode::Proxy, true, None, false),
+        (RunMode::Proxy, true, Some(KillSwitch::Enabled), false),
+    ] {
+        let settings = tp_settings::Settings {
+            kill_switch: saved,
+            local_rules: vec![local("a.test", false, Route::Direct)],
+            ..Default::default()
+        };
+        let policy = super::Policy::from_saved(&catalog, &settings, mode, active);
+        let decision = policy.predict("a.test", &geo);
+        assert_eq!(decision.protected, protected);
+        let expected = if protected {
+            Route::SelectedProxy
+        } else {
+            Route::Direct
+        };
+        assert_eq!(decision.route, Some(expected));
+        assert_eq!(route(policy.compile()[0].action), expected);
     }
 }
 
@@ -77,6 +131,32 @@ fn local_geo_and_network_priorities_do_not_depend_on_action() {
             }
         );
     }
+    let geo = GeoData::default();
+    for row in &local[..8] {
+        let prediction = check(
+            "other.test",
+            std::slice::from_ref(row),
+            std::slice::from_ref(&base),
+            false,
+            &geo,
+        )
+        .unwrap();
+        let same = row.route == Route::Direct;
+        let ip = matches!(row.kind, Ip | Cidr | Geoip);
+        assert_eq!(
+            prediction.origin,
+            if ip && !same {
+                RuleOrigin::DependsOnIp
+            } else {
+                RuleOrigin::Unknown
+            }
+        );
+        assert_eq!(prediction.route, same.then_some(Route::Direct));
+        assert_eq!(prediction.matched, None);
+    }
+    let explicit = check("a.local.test", &local, &[base], false, &geo).unwrap();
+    assert_eq!(explicit.route, Some(Route::Block));
+    assert_eq!(explicit.overrides, Some(Route::Direct));
 }
 
 #[test]
@@ -241,6 +321,45 @@ fn local_precedence_and_provider_direct_strategy_match_the_compiled_rules() {
             provider[1].clone(),
         ]
     );
+    let exact = check(
+        "A.Example.Test.",
+        &rules,
+        &provider,
+        true,
+        &GeoData::default(),
+    )
+    .unwrap();
+    assert_eq!(exact.route, Some(Route::SelectedProxy));
+    assert_eq!(exact.overrides, Some(Route::Direct));
+    assert!(!exact.protected);
+    let suffix = check(
+        "x.a.example.test",
+        &rules,
+        &provider,
+        true,
+        &GeoData::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        suffix,
+        RouteDecision {
+            source: None,
+            origin: RuleOrigin::Local,
+            matched: Some("a.example.test".into()),
+            route: Some(Route::SelectedProxy),
+            overrides: Some(Route::Direct),
+            protected: true,
+        }
+    );
+    let off = check("x.a.example.test", &rules, &[], false, &GeoData::default()).unwrap();
+    assert_eq!(off.route, Some(Route::Direct));
+    assert_eq!(off.overrides, None);
+    assert_eq!(
+        check("notexample.test", &rules, &[], false, &GeoData::default())
+            .unwrap()
+            .origin,
+        RuleOrigin::Default
+    );
 }
 
 #[test]
@@ -287,5 +406,124 @@ fn protection_remaps_both_kinds_of_direct_without_mutating_the_provider() {
         assert!(compile(&rules, &provider, false)
             .iter()
             .all(|r| r.action == action));
+        let decision = check("x.b.test", &rules, &provider, true, &GeoData::default()).unwrap();
+        assert_eq!(decision.origin, RuleOrigin::Provider);
+        assert_eq!(decision.route, Some(Route::SelectedProxy));
+        assert!(decision.protected);
     }
+}
+
+#[test]
+fn provider_match_is_first_hit_not_most_specific() {
+    let provider = [
+        tcp(&["full:one.test", "domain:Two.test"], TcpAction::BlockHttp),
+        tcp(&["ONE", "two"], TcpAction::Direct),
+        tcp(&["full:notone.test"], TcpAction::Portal),
+    ];
+    for (domain, expected, matched) in [
+        ("ONE.test", Route::Block, "one.test"),
+        ("two.test", Route::Block, "Two.test"),
+        ("x.two.test", Route::Block, "Two.test"),
+        ("x.one.test", Route::Direct, "ONE"),
+        ("notone.test", Route::Direct, "ONE"),
+        ("nottwo.test", Route::Direct, "two"),
+    ] {
+        let d = check(domain, &[], &provider, false, &GeoData::default()).unwrap();
+        assert_eq!(d.route, Some(expected));
+        assert_eq!(d.matched.as_deref(), Some(matched));
+    }
+    let fallback = check("else.test", &[], &provider, true, &GeoData::default()).unwrap();
+    assert_eq!(fallback.route, Some(Route::SelectedProxy));
+    assert_eq!(fallback.origin, RuleOrigin::Default);
+    assert!(!fallback.protected);
+}
+
+#[test]
+fn https_skips_bittorrent_and_only_reports_ip_when_the_route_can_change() {
+    let geo = GeoData::default();
+    let name = "example.test";
+    let torrent = TcpRule {
+        matcher: TcpMatch::BitTorrent,
+        action: TcpAction::BlockHttp,
+    };
+    let ip = TcpRule {
+        matcher: TcpMatch::Ips(vec!["geoip:private".into()]),
+        action: TcpAction::Direct,
+    };
+    let block = tcp(&["full:example.test"], TcpAction::Block);
+    let direct = tcp(&["domain:test"], TcpAction::Direct);
+    let result = check(name, &[], &[torrent, direct.clone()], false, &geo).unwrap();
+    assert_eq!(result.route, Some(Route::Direct));
+    assert_eq!(result.origin, RuleOrigin::Provider);
+    let protected = check(name, &[], std::slice::from_ref(&ip), true, &geo).unwrap();
+    assert_eq!(protected.route, Some(Route::SelectedProxy));
+    assert_eq!(protected.matched, None);
+    assert!(depends_on_ip(
+        name,
+        &[ip.clone(), block.clone()],
+        Route::Block,
+        &geo
+    ));
+    assert!(!depends_on_ip(
+        name,
+        &[block, ip.clone()],
+        Route::Block,
+        &geo
+    ));
+    assert!(!depends_on_ip(name, &[ip, direct], Route::Direct, &geo));
+}
+
+#[test]
+fn only_an_earlier_unresolved_rule_prevents_a_definite_answer() {
+    let known = tcp(&["full:example.test"], TcpAction::Block);
+    for uncertain in [
+        TcpRule {
+            matcher: TcpMatch::Ips(vec!["geoip:private".into()]),
+            action: TcpAction::Direct,
+        },
+        tcp(
+            &["geosite:category-ru", "full:other.test"],
+            TcpAction::Direct,
+        ),
+    ] {
+        let origin = if matches!(uncertain.matcher, TcpMatch::Ips(_)) {
+            RuleOrigin::DependsOnIp
+        } else {
+            RuleOrigin::Unknown
+        };
+        let mut provider = [uncertain, known.clone()];
+        let unknown = check("example.test", &[], &provider, true, &GeoData::default()).unwrap();
+        assert_eq!(unknown.origin, origin);
+        assert_eq!(unknown.route, None);
+        assert_eq!(unknown.matched, None);
+        assert!(!unknown.protected);
+        let local = [local("example.test", true, Route::Direct)];
+        let definite = check(
+            "example.test",
+            &local,
+            &provider,
+            false,
+            &GeoData::default(),
+        )
+        .unwrap();
+        assert_eq!(definite.route, Some(Route::Direct));
+        assert_eq!(definite.overrides, None);
+        provider.reverse();
+        assert_eq!(
+            check("example.test", &[], &provider, false, &GeoData::default())
+                .unwrap()
+                .route,
+            Some(Route::Block)
+        );
+    }
+    let mixed = [tcp(
+        &["geosite:category-ru", "domain:example.test"],
+        TcpAction::Direct,
+    )];
+    assert_eq!(
+        check("example.test", &[], &mixed, false, &GeoData::default())
+            .unwrap()
+            .route,
+        Some(Route::Direct)
+    );
 }
