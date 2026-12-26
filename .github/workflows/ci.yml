@@ -21,19 +21,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - run: brew install just
+      - run: sh scripts/test-version.sh
       - run: just lint
       - run: just test
       - run: just test-xray
-        env:
-          BUILD_NUMBER: ${{ github.run_number }}
       - name: Package and verify Teleport.app
         id: package
         run: |
-          zip="$RUNNER_TEMP/Teleport-${RUNNER_ARCH}-${GITHUB_SHA:0:8}.zip"
+          . ./scripts/version.sh
+          zip="$RUNNER_TEMP/Teleport-${version}-${RUNNER_ARCH}-${commit}.zip"
           ditto -c -k --keepParent macos/.build/Teleport.app "$zip"
           ditto -x -k "$zip" "$RUNNER_TEMP/verify"
-          codesign --verify --deep --strict "$RUNNER_TEMP/verify/Teleport.app"
+          app="$RUNNER_TEMP/verify/Teleport.app"
+          codesign --verify --deep --strict "$app"
+          plist="$app/Contents/Info.plist"
+          test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$version"
+          test "$(plutil -extract CFBundleVersion raw "$plist")" = "$(git rev-list --count HEAD)"
+          test "$(plutil -extract TeleportBuildChannel raw "$plist")" = development
+          test "$(plutil -extract TeleportCommit raw "$plist")" = "$commit"
+          for bin in MacOS/tp Resources/tp-daemon MacOS/tp-helperd; do
+            test "$("$app/Contents/$bin" --version)" = "${bin##*/} $version"
+          done
           echo "zip=$zip" >> "$GITHUB_OUTPUT"
       - name: Upload the main build
         if: github.event_name == 'push'
