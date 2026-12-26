@@ -101,6 +101,19 @@ struct ConnectionModelTests {
         }
     }
 
+    @Test func refreshWarningReachesMenuWithoutCachedRoutingState() async throws {
+        let daemon = TestDaemon()
+        daemon.supportsRefresh = true
+        daemon.refreshWarning = true
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let model = ConnectionModel(client: daemon.client)
+        daemon.savedDestination("oslo")
+        await model.refreshSubscription("north")
+        let notice = try #require(model.destinations.notice)
+        #expect(notice.contains("TCP routing"))
+        #expect(!notice.contains("private"))
+    }
+
     @Test func manualResultSurvivesOverlappingSubscriptionRefresh() async throws {
         let daemon = TestDaemon()
         daemon.cachedProbes = #"[{"node_id":"oslo","ttfb_ms":42}]"#

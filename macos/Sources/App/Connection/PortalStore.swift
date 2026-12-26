@@ -6,17 +6,20 @@ import Observation
 @Observable
 final class PortalStore {
     private let client: DaemonClient?
+    let routing: RoutingStore
     private let defaults: UserDefaults
     private(set) var favouriteIDs: [String]
     private(set) var refreshingID: String?
     private(set) var names: [String: String]
     private(set) var list: DestinationList?
+    private(set) var catalogRevision = 0
     private(set) var busy = false
     @ObservationIgnored var onChange: (() -> Void)?
     var notice: String?
 
     init(client: DaemonClient?, defaults: UserDefaults = .standard) {
         self.client = client
+        routing = RoutingStore(client: client)
         self.defaults = defaults
         favouriteIDs = defaults.stringArray(forKey: "favouriteDestinationIDs") ?? []
         names = defaults.dictionary(forKey: "portalNames") as? [String: String] ?? [:]
@@ -62,6 +65,9 @@ final class PortalStore {
                 notice = "Couldn’t reload portals. Reopen Portals to try again."
             }
         }
+        // Routing can change without any change to subscription metadata. A fast load
+        // can start and finish before SwiftUI sees the busy state.
+        catalogRevision += 1
         // A refresh can replace servers without changing any subscription metadata.
         if afterChange || (previous != nil && previous != list) { onChange?() }
     }
@@ -87,7 +93,12 @@ final class PortalStore {
                 }
             case .subscriptionAdded(let id):
                 rename(PortalSubscription.nameKey(id), to: name)
-            case .subscriptionRefreshed: break
+            case .subscriptionRefreshed(let hasWarning):
+                // Other clients can change routing between loads. Keep provider diagnostics private.
+                if hasWarning {
+                    notice =
+                        "Subscription refreshed with a warning. Check for skipped portals or disabled TCP routing."
+                }
             case .nodeDeleted(let id): rename(Destination.nameKey(id), to: "")
             case .subscriptionDeleted(let id): rename(PortalSubscription.nameKey(id), to: "")
             }
@@ -97,6 +108,18 @@ final class PortalStore {
             notice = "Update Teleport’s background service to use this action."
         } catch let failure as DaemonFailure {
             // Provider diagnostics can contain credentials. Keep them out of alerts.
+            if failure.isRoutingNotApplied {
+                if case .deleteSubscription(let id) = change {
+                    rename(PortalSubscription.nameKey(id), to: "")
+                }
+                notice = RoutingStore.savedWarning
+                await reload(using: client, afterChange: true)
+                return true
+            }
+            if failure.isRoutingBusy {
+                notice = RoutingStore.busyMessage
+                return false
+            }
             if failure.code == .notFound {
                 notice = "This item is no longer available."
                 await reload(using: client, afterChange: true)
