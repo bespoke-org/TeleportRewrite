@@ -48,7 +48,7 @@ fn proxy_inputs(selected: OutboundSpec) -> ConfigInputs {
         dns: Default::default(),
         selected,
         listen_socks: "127.0.0.1:1090".parse().unwrap(),
-        api_listen: "127.0.0.1:1091".parse().unwrap(),
+        api_socket: "/tmp/private/api.sock".into(),
         log_level: LogLevel::Info,
     }
 }
@@ -210,7 +210,7 @@ fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
                     )]
                     .into(),
                 },
-                api_listen: input.api_listen,
+                api_socket: input.api_socket.clone(),
                 selected: input.selected.clone(),
                 log_level: input.log_level,
                 addresses: vec!["198.18.0.1/15".into()],
@@ -250,14 +250,11 @@ fn groups_keep_local_tags_weights_and_transports_in_every_mode() {
             assert_eq!(rules.last().unwrap()["inboundTag"], sources);
             if inbound != "socks-0" {
                 let inbounds = config["inbounds"].as_array().unwrap();
-                assert_eq!(inbounds.len(), 2);
+                assert_eq!(inbounds.len(), 1);
                 assert_eq!(inbounds[0]["sniffing"], profile["inbounds"][0]["sniffing"]);
-                assert_eq!(inbounds[1]["listen"], "127.0.0.1");
-                assert_eq!(inbounds[1]["port"], 1091);
-                assert!(inbounds[1].get("sniffing").is_none());
+                assert_eq!(config["api"]["listen"], json!(input.api_socket));
                 assert_eq!(config["log"]["loglevel"], "warning");
-                assert_eq!(rules.len(), if tun { 3 } else { 2 });
-                assert_eq!(rules[0]["outboundTag"], "api");
+                assert_eq!(rules.len(), if tun { 2 } else { 1 });
             }
             assert_eq!(config["burstObservatory"], observer);
             let members = profile["outbounds"].as_array().unwrap();

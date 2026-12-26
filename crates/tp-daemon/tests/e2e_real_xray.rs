@@ -46,36 +46,30 @@ fn xray_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("xray"))
 }
 
+// Keep IPC and Xray socket paths short even on macOS.
+fn private_dir(tag: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix(tag)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("tp-daemon-e2e-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temporary directory");
-    dir
+    private_dir(tag).keep()
 }
 
 fn expected_payload() -> Vec<u8> {
     (0..PAYLOAD_LEN).map(|i| (i % 251) as u8).collect()
 }
 
-/// Find consecutive free ports for SOCKS and API (SOCKS port + 1).
-/// Bind and release the ports to confirm availability. Try another pair on conflict.
-fn free_port_pair() -> u16 {
-    for _ in 0..200 {
-        let Ok(first) = std::net::TcpListener::bind("127.0.0.1:0") else {
-            continue;
-        };
-        let port = first.local_addr().expect("local address").port();
-        if port >= u16::MAX - 1 {
-            continue;
-        }
-        let Ok(second) = std::net::TcpListener::bind(("127.0.0.1", port + 1)) else {
-            continue;
-        };
-        drop(second);
-        drop(first);
-        return port;
-    }
-    panic!("Could not find a pair of free ports");
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 /// Local HTTP origin with a deterministic payload and Connection: close.
@@ -699,7 +693,7 @@ async fn list_subscriptions(client: &tp_ipc::Client) -> Vec<SubscriptionView> {
 #[ignore = "requires Xray, run just test-xray"]
 async fn probe_measures_through_xray_with_logging_disabled() {
     let (origin, server) = start_origin().await;
-    let port = free_port_pair();
+    let port = free_port();
     let plan = tp_xray::probe::ProbePlan {
         xray_bin: which::which(xray_bin()).unwrap(),
         working_dir: temp_dir("probe-quiet"),
@@ -782,8 +776,7 @@ fn test_certificate() -> serde_json::Value {
 async fn start_server(
     dir: &Path,
     config: serde_json::Value,
-    port: u16,
-    additional_ports: &[u16],
+    tcp_ports: &[u16],
 ) -> tp_xray::RunningDatapath {
     let config_path = dir.join("server.json");
     std::fs::write(&config_path, config.to_string()).unwrap();
@@ -791,8 +784,8 @@ async fn start_server(
     let mut server = tp_xray::start(&DatapathSpec {
         xray_bin: which::which(xray_bin()).expect("locate the test Xray server executable"),
         config_path,
-        socks_addr: local(port),
-        required_addrs: additional_ports.iter().copied().map(local).collect(),
+        api_socket: config["api"]["listen"].as_str().map(Path::new),
+        required_addrs: tcp_ports.iter().copied().map(local).collect(),
         log_level: LogLevel::Info,
         tun_fd: None,
     })
@@ -803,7 +796,7 @@ async fn start_server(
 }
 
 fn write_proxy_settings(dir: &Path) -> SocketAddr {
-    let socks: SocketAddr = ([127, 0, 0, 1], free_port_pair()).into();
+    let socks: SocketAddr = ([127, 0, 0, 1], free_port()).into();
     std::fs::write(
         dir.join("settings.json"),
         json!({"socks_listen":socks,"log_level":"info"}).to_string(),
@@ -898,7 +891,7 @@ async fn real_xray_end_to_end() {
         .unwrap()
         .port();
     // 2. Start the loopback Xray server with VLESS and Hysteria 2 inbounds.
-    let server_port = free_port_pair();
+    let server_port = free_port();
     let server_addr = SocketAddr::from(([127, 0, 0, 1], server_port));
     let server_config = serde_json::json!({
         "log": { "loglevel": "warning" },
@@ -931,7 +924,7 @@ async fn real_xray_end_to_end() {
             ] }
         }]
     });
-    let server = start_server(&dir, server_config, server_port, &[]).await;
+    let server = start_server(&dir, server_config, &[server_port]).await;
     eprintln!("[e2e] VLESS server ready at {server_addr}");
 
     // 3. Start the daemon with two nodes from the local subscription file.
@@ -1348,7 +1341,7 @@ async fn real_xray_end_to_end() {
     // The listener can become ready before the first burst observation. A dead
     // fallback must not poison the cache while a healthy member is warming up.
     delay.store(300, Ordering::Relaxed);
-    let mut cold = balanced_profile(port, free_port_pair(), origin_addr);
+    let mut cold = balanced_profile(port, free_port(), origin_addr);
     cold.as_object_mut().unwrap().remove("observatory");
     cold["remarks"] = json!("Cold start");
     cold["routing"]["balancers"][0]["strategy"]["settings"]["maxRTT"] = json!("2s");
@@ -1481,9 +1474,9 @@ async fn advanced_vless_subscription() {
     let (origin, http) = start_origin().await;
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp_addr = udp.local_addr().unwrap();
-    let ws = free_port_pair();
-    let xhttp = free_port_pair();
-    let target = free_port_pair();
+    let ws = free_port();
+    let xhttp = free_port();
+    let target = free_port();
     let cert = test_certificate();
     let inbound = |port: u16, stream: serde_json::Value| {
         json!({
@@ -1517,7 +1510,7 @@ async fn advanced_vless_subscription() {
         ]
     });
     let dir = temp_dir("vless");
-    let server = start_server(&dir, config, ws, &[xhttp, target]).await;
+    let server = start_server(&dir, config, &[ws, xhttp, target]).await;
 
     let extra = json!({"xPaddingBytes":"50-150","xmux":{"maxConcurrency":"4-8","maxConnections":0,
         "cMaxReuseTimes":0,"hKeepAlivePeriod":0,"hMaxReusableSecs":"60-120"}});
@@ -1610,7 +1603,7 @@ async fn advanced_vless_subscription() {
         expected["tag"] = json!(tp_xrayconf::node_tag(&node.id));
         assert_eq!(active["outbounds"][0], expected);
         assert_eq!(
-            active["routing"]["rules"][1]["outboundTag"],
+            active["routing"]["rules"][0]["outboundTag"],
             expected["tag"]
         );
         let body = tokio::time::timeout(
@@ -2560,14 +2553,14 @@ async fn check_tunnel_dns(protocol: &str) {
     // DNS needs the same port on both transports. A free TCP port may have a UDP owner.
     let dns_port = || {
         (0..100)
-            .map(|_| free_port_pair())
+            .map(|_| free_port())
             .find(|port| std::net::UdpSocket::bind(("127.0.0.1", *port)).is_ok())
             .expect("free TCP and UDP port")
     };
     let resolver = SocketAddr::from(([127, 0, 0, 1], dns_port()));
     let udp = UdpSocket::bind(resolver).await.unwrap();
     let tcp = TcpListener::bind(resolver).await.unwrap();
-    let port = free_port_pair();
+    let port = free_port();
     let tcp_only = matches!(protocol, "http" | "socks");
     let (listener, proxy) = if tcp_only {
         (
@@ -2597,8 +2590,7 @@ async fn check_tunnel_dns(protocol: &str) {
                 "finalRules":[{"action":"allow","ip":["127.0.0.1"],"port":resolver.port()}]
             }}]
         }),
-        port,
-        &[],
+        &[port],
     )
     .await;
 
@@ -2617,7 +2609,7 @@ async fn check_tunnel_dns(protocol: &str) {
             profile: None,
             pins: [("server.test.".into(), vec!["127.0.0.1".parse().unwrap()])].into(),
         },
-        api_listen: ([127, 0, 0, 1], listen + 1).into(),
+        api_socket: dir.join("dns.sock"),
         selected,
         log_level: tp_contract::model::SettingsView::default().log_level,
         addresses: vec!["198.18.0.1/15".into()],
@@ -2638,7 +2630,7 @@ async fn check_tunnel_dns(protocol: &str) {
         .as_array_mut()
         .unwrap()
         .insert(0, json!({"tag":"deny","protocol":"blackhole"}));
-    let client = start_server(&dir, config, listen, &[listen + 1]).await;
+    let client = start_server(&dir, config, &[listen]).await;
     let mut logs = client.logs();
     let address = SocketAddr::from(([127, 0, 0, 1], listen));
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();

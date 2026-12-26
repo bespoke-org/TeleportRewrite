@@ -6,14 +6,8 @@
 //! Only tp-contract is required. Generation consumes an outbound tag and JSON object, independently of how
 //! ParsedNode was produced.
 //!
-//! Each mode has its own entry point:
-//!
-//! [`generate`] builds SOCKS and API inbounds with selected-node and direct outbounds. [`generate_tun`]
-//! builds a native TUN inbound and API inbound. The helper supplies the utun descriptor separately via
-//! XRAY_TUN_FD.
-//!
-//! A node switch regenerates the configuration and restarts the core. Reloading it in place could leave the
-//! configuration file out of sync with the running process.
+//! [`generate`] builds a SOCKS inbound. [`generate_tun`] builds a native TUN inbound with
+//! a helper-supplied XRAY_TUN_FD. Both expose stats and routing on a private Unix socket.
 //!
 //! # Why autoSystemRoutingTable is empty
 //!
@@ -27,6 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 use tp_contract::error::{bad_request, ErrorBody, ErrorCode};
@@ -37,7 +32,7 @@ use tp_contract::model::{LogLevel, NodeId};
 pub const NODE_TAG_PREFIX: &str = "node-";
 /// SOCKS inbound tag used by backend-3 to filter statistics.
 pub const SOCKS_TAG: &str = "socks";
-/// API inbound tag.
+/// Xray API service tag.
 pub const API_TAG: &str = "api";
 /// Direct outbound tag.
 pub const DIRECT_TAG: &str = "direct";
@@ -88,18 +83,18 @@ pub struct RelayPorts {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DohDestination {
-    pub socket: std::path::PathBuf,
+    pub socket: PathBuf,
     pub host: String,
     pub port: u16,
 }
 
-/// All inputs for generate. The daemon derives api_listen as the SOCKS port plus one, so users cannot
-/// accidentally configure inconsistent ports.
+/// Inputs to [`generate`] for proxy mode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConfigInputs {
     pub dns: SessionDns,
     pub listen_socks: SocketAddr,
-    pub api_listen: SocketAddr,
+    /// Absolute Unix socket path inside the daemon's private session directory.
+    pub api_socket: PathBuf,
     pub selected: OutboundSpec,
     pub log_level: LogLevel,
 }
@@ -111,8 +106,8 @@ pub struct ConfigInputs {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TunConfigInputs {
     pub dns: SessionDns,
-    /// Loopback address for the API inbound used by StatsService.
-    pub api_listen: SocketAddr,
+    /// Absolute Unix socket path inside the daemon's private session directory.
+    pub api_socket: PathBuf,
     pub selected: OutboundSpec,
     pub log_level: LogLevel,
     /// TUN addresses such as ["198.18.0.1/15"], written to Xray's gateway field.
@@ -131,8 +126,12 @@ pub struct TunConfigInputs {
 /// Generate the main proxy-mode configuration.
 pub fn generate(input: &ConfigInputs) -> Result<String, ErrorBody> {
     let socks = input.listen_socks;
-    let api = input.api_listen;
-    validate_proxy(socks, api)?;
+    if !socks.ip().is_loopback() {
+        return Err(bad_request(format!(
+            "SOCKS inbound must listen on loopback, got {socks}"
+        ))
+        .with_detail(json!({ "listen_socks": socks })));
+    }
     // Xray also accepts HTTP proxy requests on this loopback SOCKS port.
     let inbound = json!({
         "protocol": "socks", "listen": socks.ip(), "port": socks.port(),
@@ -140,7 +139,7 @@ pub fn generate(input: &ConfigInputs) -> Result<String, ErrorBody> {
     });
     finish_session(
         inbound,
-        api,
+        &input.api_socket,
         &input.selected,
         input.log_level,
         &input.dns,
@@ -150,18 +149,16 @@ pub fn generate(input: &ConfigInputs) -> Result<String, ErrorBody> {
 
 fn finish_session(
     mut inbound: Value,
-    api: SocketAddr,
+    api_socket: &Path,
     selected: &OutboundSpec,
     log_level: LogLevel,
     session_dns: &SessionDns,
     tun: Option<&TunConfigInputs>,
 ) -> Result<String, ErrorBody> {
-    if !api.ip().is_loopback() {
-        return Err(
-            bad_request(format!("API inbound must listen on loopback, got {api}"))
-                .with_detail(json!({ "api_listen": api })),
-        );
-    }
+    let listen = api_socket
+        .to_str()
+        .filter(|s| s.starts_with('/') && !s.contains('\0'))
+        .ok_or_else(|| bad_request("API requires an absolute Unix socket path"))?;
     let pins = &session_dns.pins;
     let profile = session_dns.profile.as_ref();
     let uses_xray_dns = tun.is_some() || profile.is_some();
@@ -172,19 +169,17 @@ fn finish_session(
     }
     let mut root = Map::new();
     root.insert("log".into(), log_section(log_level));
-    root.insert("api".into(), api_section());
+    root.insert(
+        "api".into(),
+        json!({
+            "tag":API_TAG, "listen":listen, "services":["StatsService", "RoutingService"]
+        }),
+    );
     root.insert("stats".into(), json!({}));
     root.insert("policy".into(), policy_section());
-    root.insert(
-        "inbounds".into(),
-        json!([inbound, {
-            "tag": API_TAG, "listen": api.ip(), "port": api.port(),
-            "protocol": "dokodemo-door", "settings": { "address": api.ip() }
-        }]),
-    );
+    root.insert("inbounds".into(), Value::Array(vec![inbound]));
     let mut outbounds = Vec::new();
-    let api_rule = json!({"type":"field", "inboundTag":[API_TAG], "outboundTag":API_TAG});
-    let mut rules = vec![api_rule];
+    let mut rules = Vec::new();
     let mut sources = vec![tag];
     let mut dns = json!({});
     if let Some(profile) = profile {
@@ -507,7 +502,7 @@ pub fn generate_tun(input: &TunConfigInputs) -> Result<String, ErrorBody> {
     });
     finish_session(
         inbound,
-        input.api_listen,
+        &input.api_socket,
         &input.selected,
         input.log_level,
         &input.dns,
@@ -621,12 +616,6 @@ fn log_section(level: LogLevel) -> Value {
     json!({ "loglevel": level, "access": access, "error": "" })
 }
 
-/// Enable only StatsService. No client needs Handler, Logger or Routing; enabling them would unnecessarily
-/// expand the API. Use identical stats configuration for proxy and TUN modes.
-fn api_section() -> Value {
-    json!({ "tag": API_TAG, "services": ["StatsService"] })
-}
-
 /// Shared policy section for stats in both modes.
 fn policy_section() -> Value {
     json!({
@@ -640,30 +629,6 @@ fn policy_section() -> Value {
             "statsOutboundDownlink": true
         }
     })
-}
-
-fn validate_proxy(socks: SocketAddr, api: SocketAddr) -> Result<(), ErrorBody> {
-    if !socks.ip().is_loopback() {
-        return Err(bad_request(format!(
-            "SOCKS inbound must listen on loopback, got {socks}"
-        ))
-        .with_detail(json!({ "listen_socks": socks })));
-    }
-    let expected = socks
-        .port()
-        .checked_add(1)
-        .ok_or_else(|| bad_request("SOCKS port 65535 leaves no port available for the API"))?;
-    if api.port() != expected {
-        return Err(bad_request(format!(
-            "API port must equal SOCKS port + 1 (expected {expected}, got {})",
-            api.port()
-        ))
-        .with_detail(json!({
-            "listen_socks": socks,
-            "api_listen": api,
-        })));
-    }
-    Ok(())
 }
 
 /// Pretty-print JSON so the saved configuration is readable for diagnostics.
@@ -697,7 +662,7 @@ mod tests {
         ConfigInputs {
             dns: SessionDns::default(),
             listen_socks: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080),
-            api_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1081),
+            api_socket: "/tmp/private/api.sock".into(),
             selected,
             log_level: LogLevel::Info,
         }
@@ -722,16 +687,15 @@ mod tests {
 
         for (config, tag) in [(proxy, SOCKS_TAG), (tun, TUN_TAG)] {
             let inbounds = config["inbounds"].as_array().unwrap();
-            assert_eq!(inbounds.len(), 2);
+            assert_eq!(inbounds.len(), 1);
             assert_eq!(inbounds[0]["tag"], tag);
             assert_eq!(
-                inbounds[1],
+                config["api"],
                 json!({
-                    "tag": API_TAG, "protocol": "dokodemo-door", "listen": "127.0.0.1",
-                    "port": 1081, "settings": {"address":"127.0.0.1"}
+                    "tag": API_TAG, "listen": "/tmp/private/api.sock",
+                    "services": ["StatsService", "RoutingService"]
                 })
             );
-            assert_eq!(config["api"]["services"], json!(["StatsService"]));
             assert_eq!(config["stats"], json!({}));
             for key in [
                 "statsInboundUplink",
@@ -747,20 +711,16 @@ mod tests {
             assert_eq!(outbounds[0]["protocol"], "vless");
             assert_eq!(outbound(&config, "freedom")["tag"], DIRECT_TAG);
             let rules = config["routing"]["rules"].as_array().unwrap();
-            assert_eq!(
-                rules[0],
-                json!({"type":"field","inboundTag":[API_TAG],"outboundTag":API_TAG})
-            );
             let sources = if tag == TUN_TAG {
-                assert_eq!(rules.len(), 3);
+                assert_eq!(rules.len(), 2);
                 assert_eq!(
-                    rules[1],
+                    rules[0],
                     json!({"type":"field","inboundTag":[TUN_TAG],
                     "network":"tcp,udp","ip":["1.1.1.1"],"port":53,"outboundTag":outbound(&config, "dns")["tag"]})
                 );
                 json!([TUN_TAG, "dns-upstream"])
             } else {
-                assert_eq!(rules.len(), 2);
+                assert_eq!(rules.len(), 1);
                 json!([SOCKS_TAG])
             };
             assert_eq!(
@@ -794,12 +754,17 @@ mod tests {
     }
 
     #[test]
-    fn wrong_api_port_is_refused_instead_of_guessed() {
+    fn api_requires_an_absolute_socket_and_reserves_no_tcp_port() {
         let mut input = inputs(spec("a", "vless"));
-        input.api_listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9999);
-        let err = generate(&input).expect_err("wrong API port must fail");
-        assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
-        assert!(err.message.contains("SOCKS port + 1"), "{err:?}");
+        input.listen_socks.set_port(u16::MAX);
+        assert!(generate(&input).is_ok());
+        for path in ["", "api.sock", "127.0.0.1:1081", "@abstract", "/tmp/a\0b"] {
+            input.api_socket = path.into();
+            assert_eq!(
+                generate(&input).unwrap_err().code,
+                ErrorCode::InvalidRequest
+            );
+        }
     }
 
     #[test]
@@ -857,7 +822,7 @@ mod tests {
     fn tun_inputs(selected: OutboundSpec) -> TunConfigInputs {
         TunConfigInputs {
             dns: SessionDns::default(),
-            api_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1081),
+            api_socket: "/tmp/private/api.sock".into(),
             selected,
             log_level: LogLevel::Info,
             addresses: vec!["198.18.0.1/15".to_string()],
@@ -1067,7 +1032,7 @@ mod tests {
             assert!(!tag.starts_with("a-") && !tag.starts_with("b-"));
             assert_ne!(tag, "c-dns-out");
         }
-        assert_eq!(config["routing"]["rules"][1]["outboundTag"], handler["tag"]);
+        assert_eq!(config["routing"]["rules"][0]["outboundTag"], handler["tag"]);
         assert_eq!(
             handler["streamSettings"]["sockopt"]["dialerProxy"],
             relay["tag"]
@@ -1145,10 +1110,10 @@ mod tests {
         );
 
         let mut input = tun_inputs(node.clone());
-        input.api_listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1081);
+        input.api_socket = "127.0.0.1:1081".into();
         assert_eq!(
             generate_tun(&input)
-                .expect_err("non-loopback API must be rejected")
+                .expect_err("TCP API must be rejected")
                 .code,
             ErrorCode::InvalidRequest
         );

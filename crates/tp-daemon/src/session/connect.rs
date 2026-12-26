@@ -7,6 +7,8 @@ use crate::{helper::HelperClient, logs, now_ms};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tp_contract::error::{bad_request, internal, ErrorBody, ErrorCode};
@@ -14,11 +16,11 @@ use tp_contract::model::{KillSwitch, LogLevel, NoticeSeverity, RunMode, TunnelPe
 use tp_contract::protocol::PortalTarget;
 use tp_helperproto::{SessionRef, TunUpArgs};
 use tp_state::{Signal, State};
-use tp_xray::{DatapathSpec, StatsClient};
+use tp_xray::{DatapathSpec, XrayClient};
 use tp_xrayconf::{OutboundSpec, SessionDns};
 
 /// Maximum wait for the statistics service at startup.
-/// After TCP becomes ready, give the gRPC service a short window to respond. If it cannot, leave
+/// After the private socket becomes ready, give the gRPC service a short window to respond. If it cannot, leave
 /// SOCKS usable and report the counters as unavailable.
 const STATS_WARMUP_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -207,10 +209,15 @@ impl Session {
             .log_daemon(LogLevel::Info, format!("Connecting ({mode:?})"))
             .await;
         let socks_addr = parse_loopback_addr(&settings.socks_listen, "SOCKS listen address")?;
-        let api_addr = api_addr_for(socks_addr)?;
+        // RoutingService can mutate the entire policy. Never publish it on a TCP listener.
+        let api_dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .map_err(|_| internal("Could not create the private Xray API directory"))?;
+        let api_socket = api_dir.path().join("api");
         let xray_bin = self.shared.config.resolve_xray_bin()?;
         let config_path = self.shared.config.active_config_path();
-        let (listener, required_addrs, tunnel, dns) = match mode {
+        let (required_addrs, tunnel, dns) = match mode {
             RunMode::Proxy => {
                 let (selected, proxy_dns) = if dns_policy.is_some() {
                     let (selected, routes) = proxy_routes(&selected, KillSwitch::Off, None).await?;
@@ -220,25 +227,31 @@ impl Session {
                 };
                 let dns = self
                     .shared
-                    .start_profile_dns(dns_policy, None, &[socks_addr.port(), api_addr.port()])
+                    .start_profile_dns(dns_policy, None, &[socks_addr.port()])
                     .await?;
                 let json = tp_xrayconf::generate(&tp_xrayconf::ConfigInputs {
                     dns: session_dns(proxy_dns, dns.as_ref()),
                     listen_socks: socks_addr,
-                    api_listen: api_addr,
+                    api_socket: api_socket.to_owned(),
                     selected,
                     log_level: settings.log_level,
                 })?;
                 self.shared.config.write_xray_config(&json)?;
                 tp_xray::validate_config(&xray_bin, &config_path).await?;
                 self.advance(Signal::ConfigReady)?;
-                (socks_addr, vec![api_addr], None, dns)
+                (vec![socks_addr], None, dns)
             }
             RunMode::Tun => {
                 let (tunnel, fd, dns) = self
-                    .prepare_tunnel(selected, api_addr, settings.log_level, expected, dns_policy)
+                    .prepare_tunnel(
+                        selected,
+                        &api_socket,
+                        settings.log_level,
+                        expected,
+                        dns_policy,
+                    )
                     .await?;
-                (api_addr, vec![], Some((tunnel, fd)), dns)
+                (vec![], Some((tunnel, fd)), dns)
             }
         };
 
@@ -246,7 +259,7 @@ impl Session {
         let process = tp_xray::start(&DatapathSpec {
             xray_bin,
             config_path,
-            socks_addr: listener,
+            api_socket: Some(&api_socket),
             required_addrs,
             log_level: settings.log_level,
             tun_fd: tunnel.as_ref().map(|(_, fd)| fd.as_fd()),
@@ -256,6 +269,7 @@ impl Session {
         let logs = tokio::spawn(logs::pump_logs(Arc::clone(&self.shared), process.logs()));
         let core = self.core.insert(Core {
             source,
+            _api_dir: api_dir,
             helper: None,
             dns,
             process,
@@ -295,7 +309,7 @@ impl Session {
         } else {
             let shared = Arc::clone(&self.shared);
             let core = self.core_mut()?;
-            let warmup = warm_up_stats(&shared, api_addr);
+            let warmup = warm_up_stats(&shared, &api_socket);
             core.stats =
                 doh::during_startup(&mut core.dns, core.process.during_startup(warmup)).await?;
             self.advance(signal)?;
@@ -323,7 +337,7 @@ impl Session {
     async fn prepare_tunnel(
         &mut self,
         selected: OutboundSpec,
-        api_addr: SocketAddr,
+        api_socket: &Path,
         log_level: LogLevel,
         expected: Option<&Uplink>,
         policy: Option<tp_subs::DnsPolicy>,
@@ -391,11 +405,11 @@ impl Session {
         let protection = proxy.peers.map(|peers| (peers, pins.clone()));
         let dns = self
             .shared
-            .start_profile_dns(policy, Some(&proxy.dns), &[api_addr.port()])
+            .start_profile_dns(policy, Some(&proxy.dns), &[])
             .await?;
         let config = tp_xrayconf::generate_tun(&tp_xrayconf::TunConfigInputs {
             dns: session_dns(proxy.dns, dns.as_ref()),
-            api_listen: api_addr,
+            api_socket: api_socket.to_owned(),
             selected,
             log_level,
             addresses: addresses.clone(),
@@ -441,10 +455,10 @@ impl Session {
     }
 }
 
-async fn warm_up_stats(shared: &crate::Shared, api_addr: SocketAddr) -> Option<StatsClient> {
+async fn warm_up_stats(shared: &crate::Shared, api_socket: &Path) -> Option<XrayClient> {
     let warmup = async {
         loop {
-            if let Ok(client) = StatsClient::connect(api_addr).await {
+            if let Ok(client) = XrayClient::connect(api_socket).await {
                 if client.sample().await.is_ok() {
                     return client;
                 }
@@ -477,16 +491,6 @@ fn parse_loopback_addr(raw: &str, what: &str) -> Result<SocketAddr, ErrorBody> {
         )));
     }
     Ok(addr)
-}
-
-/// Derive the API listener port as SOCKS port + 1 to avoid two ports that can be configured
-/// inconsistently.
-fn api_addr_for(socks: SocketAddr) -> Result<SocketAddr, ErrorBody> {
-    let port = socks
-        .port()
-        .checked_add(1)
-        .ok_or_else(|| bad_request("SOCKS port + 1 overflows. Choose a lower port."))?;
-    Ok(SocketAddr::new(socks.ip(), port))
 }
 
 #[cfg(test)]

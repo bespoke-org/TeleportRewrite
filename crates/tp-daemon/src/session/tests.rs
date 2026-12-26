@@ -22,7 +22,7 @@ use crate::helper::tests::{
 use crate::network::{update, Network, Path, Uplink};
 use crate::{Daemon, DaemonConfig};
 
-// A switch reopens both listeners. Keep their ports outside the default
+// A switch reopens the SOCKS listener. Keep its port outside the default
 // ephemeral range so other loopback connections cannot take them mid-switch.
 pub(super) fn socks_listen() -> String {
     use std::sync::atomic::{AtomicU16, Ordering};
@@ -31,14 +31,11 @@ pub(super) fn socks_listen() -> String {
         let pair = (std::process::id() + u32::from(NEXT.fetch_add(1, Ordering::Relaxed))) % 5000;
         let port = 20000 + 2 * pair as u16;
         let addr = ("127.0.0.1", port);
-        if std::net::TcpListener::bind(addr).is_ok()
-            && std::net::UdpSocket::bind(addr).is_ok()
-            && std::net::TcpListener::bind((addr.0, port + 1)).is_ok()
-        {
+        if std::net::TcpListener::bind(addr).is_ok() && std::net::UdpSocket::bind(addr).is_ok() {
             return format!("127.0.0.1:{port}");
         }
     }
-    panic!("No free SOCKS and API port pair");
+    panic!("No free SOCKS port");
 }
 
 fn wifi() -> Uplink {
@@ -109,10 +106,9 @@ if [ "$1" = version ]; then echo fake-xray; exit 0; fi
 if [ "$5" = stdin: ]; then cat > probe-input.json; exit 1; fi
 exec python3 -c '
 import json, os, socket, sys
-api = next(i for i in json.load(open(sys.argv[1]))["inbounds"] if i["tag"] == "api")
-s = socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind((api["listen"], api["port"]))
+api = json.load(open(sys.argv[1]))["api"]
+s = socket.socket(socket.AF_UNIX)
+s.bind(api["listen"])
 s.listen()
 os.read(int(os.environ["XRAY_TUN_FD"]), 1)
 sys.exit(1)

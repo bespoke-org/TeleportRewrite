@@ -17,7 +17,7 @@ use tp_contract::model::{
 };
 use tp_contract::protocol::{Event, PortalTarget};
 use tp_state::{apply, begin_connect, begin_switch, Signal, State};
-use tp_xray::{RunningDatapath, StatsClient};
+use tp_xray::{RunningDatapath, XrayClient};
 
 use crate::{helper::TunCleanup, ipc::Completion, network::Network, now_ms, Shared};
 
@@ -94,7 +94,7 @@ impl Handle {
 
     pub(super) async fn status(&self) -> ConnectionView {
         let view = self.view.borrow().clone();
-        // Only proxy mode has a stats client. All other views are ready to read.
+        // Only proxy mode samples traffic counters. All other views are ready to read.
         if view.stage != Stage::Connected || view.mode != Some(RunMode::Proxy) {
             return view;
         }
@@ -129,10 +129,11 @@ struct Core {
     // Preserve the actual origin even if a refresh changes the catalog while connected.
     source: PortalTarget,
     process: RunningDatapath,
+    _api_dir: tempfile::TempDir,
     dns: Option<doh::Forwarder>,
     helper: Option<crate::helper::HelperClient>,
     logs: JoinHandle<()>,
-    stats: Option<StatsClient>,
+    stats: Option<XrayClient>,
     sample: Option<(StatsView, Instant)>,
 }
 

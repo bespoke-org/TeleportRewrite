@@ -446,7 +446,7 @@ pub struct SubscriptionView {
 pub struct SettingsView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kill_switch: bool,
-    /// Loopback proxy address. Xray's local API uses the next port in both modes.
+    /// Loopback address for the SOCKS and HTTP proxy.
     pub socks_listen: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_node: Option<NodeId>,
