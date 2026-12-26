@@ -56,21 +56,27 @@ final class UpdateTransactionTests {
         #expect(!FileManager.default.fileExists(atPath: receipt.path))
     }
 
-    @Test func sessionLockExcludesUpdatesInBothDirections() async throws {
-        let fd = open(bundle.path, O_RDONLY | O_DIRECTORY)
+    private func acquireSessionLock() async throws -> FileHandle {
+        let fd = open(bundle.path, O_RDONLY | O_CLOEXEC | O_DIRECTORY)
         try #require(fd >= 0)
-        defer { close(fd) }
-        try #require(flock(fd, LOCK_SH | LOCK_NB) == 0)
+        let session = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try await waitUntil { flock(fd, LOCK_SH | LOCK_NB) == 0 }
+        return session
+    }
+
+    @Test func sessionLockExcludesUpdatesInBothDirections() async throws {
+        let session = try await acquireSessionLock()
+        defer { try? session.close() }
         let update = transaction
         await #expect(throws: UpdateError.busy) { try await update.prepare() }
         #expect(jobs.log.isEmpty)
-        try #require(flock(fd, LOCK_UN) == 0)
+        try #require(flock(session.fileDescriptor, LOCK_UN) == 0)
         try await update.prepare()
-        #expect(flock(fd, LOCK_SH | LOCK_NB) == -1)
+        #expect(flock(session.fileDescriptor, LOCK_SH | LOCK_NB) == -1)
         await #expect(throws: UpdateError.busy) { _ = try await transaction.recover() }
         #expect(jobs.log == ["stop userAgent", "stop networkHelper"])
         try await update.cancel()
-        #expect(flock(fd, LOCK_SH | LOCK_NB) == 0)
+        try await acquireSessionLock().close()
         #expect(jobs.log == restored)
         #expect(!FileManager.default.fileExists(atPath: receipt.path))
     }
@@ -101,6 +107,8 @@ final class UpdateTransactionTests {
     @Test func oldCopyCannotResumeUntilTheInstallerIsGone() async throws {
         jobs.helper = false
         try await transaction.prepare()
+        // Simulate process exit: only the marker, not a lingering descriptor, can block startup.
+        try await acquireSessionLock().close()
         await #expect(throws: UpdateError.recovery) {
             _ = try await transaction.recover(maintenance: true)
         }
@@ -132,10 +140,8 @@ final class UpdateTransactionTests {
         }
         jobs.fail = nil
         // The agent may already be carrying a session by the time the menu reopens.
-        let fd = open(bundle.path, O_RDONLY | O_DIRECTORY)
-        try #require(fd >= 0)
-        defer { close(fd) }
-        try #require(flock(fd, LOCK_SH | LOCK_NB) == 0)
+        let session = try await acquireSessionLock()
+        defer { try? session.close() }
         #expect(try await transaction.recover())
         #expect(jobs.log.last == "verify helper=true")
         #expect(try await !transaction.recover())
