@@ -271,18 +271,24 @@ struct RoutingSettingsTests {
         #expect(options.first(where: \.selected)?.id.policy == 2)
     }
 
-    @Test func providerChoiceRequiresBothCurrentMetadataAndPermission() {
+    @Test func providerPickerOffersOnlyOffWithoutUsableSources() {
         let store = RoutingStore(client: nil)
         let option = ProviderOption(id: source, name: "North", selected: false, available: true)
         let stale = ProviderOption(id: source, name: "South", selected: false, available: false)
-        func canChoose(_ options: [ProviderOption], _ capabilities: Set<PortalCapability>) -> Bool {
-            ProviderPicker(routing: store, options: options, capabilities: capabilities)
-                .canChooseProvider
+        let selected = ProviderOption(id: source, name: "South", selected: true, available: false)
+        func picker(_ options: [ProviderOption], writable: Bool = true) -> ProviderPicker {
+            ProviderPicker(
+                routing: store, options: options, capabilities: writable ? [.setRoutingSource] : [])
         }
-        #expect(!canChoose([], [.setRoutingSource]))
-        #expect(!canChoose([stale], [.setRoutingSource]))
-        #expect(!canChoose([option], []))
-        #expect(canChoose([stale, option], [.setRoutingSource]))
+        for view in [picker([]), picker([stale]), picker([option], writable: false)] {
+            #expect(!view.canChangeSource)
+            #expect(view.menuOptions.isEmpty)
+        }
+        #expect(picker([option]).canChangeSource)
+        #expect(picker([selected]).canChangeSource)
+        let readOnly = picker([selected], writable: false)
+        #expect(!readOnly.canChangeSource)
+        #expect(readOnly.menuOptions == [selected])
     }
 
     @Test func tableShowsMatchSyntaxWithoutChangingTheStoredTargets() {

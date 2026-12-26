@@ -74,21 +74,11 @@ struct RoutingSettings: View {
         if !selection.isEmpty { focused = true }
     }
 
-    private func emptyHint(canAdd: Bool, canChoose: Bool) -> String? {
-        switch (canAdd, canChoose) {
-        case (true, true): "Add a local rule or choose a provider."
-        case (true, false): "Add a local rule with the + button."
-        case (false, true): "Choose a provider below."
-        case (false, false): nil
-        }
-    }
-
     private func pane(_ snapshot: Routing) -> some View {
         let options = ProviderOption.options(for: snapshot, list: store.list, names: store.names)
         let provider = options.first(where: \.selected)
         let picker = ProviderPicker(
             routing: routing, options: options, capabilities: snapshot.capabilities)
-        let canAdd = snapshot.capabilities.contains(.addLocalRule)
         let busy = store.busy || routing.saving
         return VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 12) {
@@ -105,12 +95,9 @@ struct RoutingSettings: View {
                     RuleTable(
                         local: snapshot.localRules, source: provider?.id,
                         routing: routing, active: selected,
-                        canList: snapshot.capabilities.contains(.listProviderRules),
+                        capabilities: snapshot.capabilities, busy: busy,
                         selection: $selection, focus: $focused,
-                        canAdd: canAdd && !busy,
-                        emptyHint: emptyHint(
-                            canAdd: canAdd, canChoose: provider == nil && picker.canChooseProvider),
-                        canRemove: !busy && snapshot.capabilities.contains(.removeLocalRules),
+                        canChooseProvider: provider == nil && picker.canChangeSource,
                         add: {
                             selection = []
                             addingRule = true

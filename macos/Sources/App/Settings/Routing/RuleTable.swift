@@ -10,17 +10,19 @@ struct RuleTable: View {
     let source: RoutingSource?
     let routing: RoutingStore
     let active: Bool
-    let canList: Bool
+    let capabilities: Set<PortalCapability>
+    let busy: Bool
     @Binding var selection: Set<RuleSelection>
     let focus: FocusState<Bool>.Binding
-    let canAdd: Bool
-    let emptyHint: String?
-    let canRemove: Bool
+    let canChooseProvider: Bool
     let add: () -> Void
     let remove: ([LocalRule]) -> Void
 
     @State private var sortOrder: [KeyPathComparator<RuleRows.Row>] = []
     @State private var loaded: (source: RoutingSource, rules: [ProviderRule]?)?
+
+    private var canList: Bool { capabilities.contains(.listProviderRules) }
+    private var canAdd: Bool { capabilities.contains(.addLocalRule) && !busy }
 
     private var provider: [ProviderRule] {
         guard canList, loaded?.source == source else { return [] }
@@ -45,11 +47,34 @@ struct RuleTable: View {
             .overlay {
                 if rows.count == 0 && status == nil {
                     VStack(spacing: 4) {
-                        Text("No Rules").font(.headline)
-                        if let emptyHint {
-                            Text(emptyHint).font(.callout).foregroundStyle(.secondary)
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 28, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                            .padding(.bottom, 4)
+                        Text("No Rules Yet").font(.headline)
+                        Text(
+                            "Choose which websites use your proxy,\nconnect directly, or stay blocked."
+                        )
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        if capabilities.contains(.addLocalRule) {
+                            Button("Add Rule", systemImage: "plus", action: add)
+                                .labelStyle(.titleAndIcon)
+                                .buttonStyle(.glass)
+                                .buttonBorderShape(.capsule)
+                                .controlSize(.regular)
+                                .disabled(!canAdd)
+                                .help("Add a local rule")
+                                .padding(.top, 8)
+                        } else if canChooseProvider {
+                            Text("Choose a provider below.")
+                                .font(.callout).foregroundStyle(.secondary)
                         }
                     }
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 28)  // Center below the table header.
                 }
             }
             Divider()
@@ -65,7 +90,7 @@ struct RuleTable: View {
                     Image(systemName: "minus").frame(width: 28, height: 24).contentShape(
                         Rectangle())
                 }
-                .disabled(selected.isEmpty || !canRemove)
+                .disabled(selected.isEmpty || busy || !capabilities.contains(.removeLocalRules))
                 .help(
                     selected.count > 1
                         ? "Remove \(selected.count) selected local rules"
