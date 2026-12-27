@@ -4,13 +4,14 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ['v[0-9]+.[0-9]+.0']
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   macos:
@@ -22,6 +23,14 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Require a release commit on main
+        if: github.ref_type == 'tag'
+        run: |
+          main=$(git show-ref --verify --hash refs/remotes/origin/main)
+          git rev-list --first-parent "$main" | grep -Fx "$GITHUB_SHA"
+          export RELEASE_TAG="$GITHUB_REF_NAME"
+          . ./scripts/version.sh
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
       - run: brew install just uv
       - run: sh scripts/test-version.sh
       - run: sh scripts/test-updates.sh
@@ -33,6 +42,10 @@ jobs:
         run: |
           . ./scripts/version.sh
           base="$RUNNER_TEMP/Teleport-${version}-${RUNNER_ARCH}-${commit}"
+          if [ "$channel" = release ]; then
+            test "$(lipo -archs macos/.build/Teleport.app/Contents/MacOS/TeleportMenuBar)" = arm64
+            base="$RUNNER_TEMP/Teleport-$RELEASE_TAG-arm64"
+          fi
           ./macos/dmg.sh "$base.dmg"
           zip="$base.zip"
           ditto -c -k --keepParent macos/.build/Teleport.app "$zip"
@@ -42,7 +55,7 @@ jobs:
           plist="$app/Contents/Info.plist"
           test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$version"
           test "$(plutil -extract CFBundleVersion raw "$plist")" = "$(git rev-list --count HEAD)"
-          test "$(plutil -extract TeleportBuildChannel raw "$plist")" = development
+          test "$(plutil -extract TeleportBuildChannel raw "$plist")" = "$channel"
           test ! -e "$app/Contents/Frameworks/Sparkle.framework"
           if otool -L "$app/Contents/MacOS/TeleportMenuBar" | grep -q Sparkle.framework; then exit 1; fi
           test "$(plutil -extract TeleportCommit raw "$plist")" = "$commit"
@@ -52,13 +65,13 @@ jobs:
           echo "dmg=$base.dmg" >> "$GITHUB_OUTPUT"
           echo "zip=$zip" >> "$GITHUB_OUTPUT"
       - name: Upload the development ZIP
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref_type == 'branch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ steps.package.outputs.zip }}
           archive: false
           if-no-files-found: error
-      - name: Upload the development DMG
+      - name: Upload the verified DMG
         if: github.event_name == 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -67,7 +80,7 @@ jobs:
           if-no-files-found: error
 
   linux:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.ref_type == 'tag'
     name: Linux (minimum Rust)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -76,3 +89,45 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup run --install 1.89.0 cargo test --workspace --locked
+
+  draft:
+    name: Draft GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: [macos, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      # Never check out or execute the tagged source with a write token.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Teleport-${{ github.ref_name }}-arm64.dmg
+      - name: Create a draft and verify both downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          dmg="Teleport-$tag-arm64.dmg"
+          sha256sum "$dmg" > SHA256SUMS
+
+          # GraphQL also finds unpublished drafts by their pending tag.
+          current=$(gh api graphql -F owner='{owner}' -F repo='{repo}' -F tag="$tag" \
+            -F ref="${GITHUB_REF}^{commit}" -f query='
+              query($owner:String!, $repo:String!, $tag:String!, $ref:String!) {
+                repository(owner:$owner, name:$repo) {
+                  object(expression:$ref) { oid }
+                  release(tagName:$tag) { id }
+                }
+              }' --jq '.data.repository | select(.release == null) | .object.oid')
+          if [ "$current" != "$GITHUB_SHA" ]; then
+            echo "Tag changed or a release already exists for $tag. Check Releases before retrying." >&2
+            exit 1
+          fi
+
+          gh release create "$tag" "$dmg" SHA256SUMS --draft --verify-tag --generate-notes \
+            --title "Teleport ${tag#v}" --notes 'Apple silicon, macOS 26+. Ad-hoc build, not notarized. Manual updates only.'
+          gh release download "$tag" --dir verify
+          cmp SHA256SUMS verify/SHA256SUMS
+          (cd verify && sha256sum --check SHA256SUMS)
