@@ -31,7 +31,7 @@ nonisolated enum UpdateError: LocalizedError {
         case .incomplete:
             "Some background services aren’t responding. Check Login Items & Extensions, then reopen Teleport to retry."
         case .notWritable:
-            "Teleport can’t mark this installation for replacement. Ask the owner of the app to update it."
+            "Teleport needs write access to the app and its folder. Ask the owner of this copy to update it."
         case .unsupported:
             "This update isn’t a full Teleport disk image. Check for updates again later."
         }

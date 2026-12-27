@@ -4,6 +4,21 @@ import Testing
 @testable import TeleportMenuBar
 
 struct InstalledServicesTests {
+    @Test func inAppReplacementNeedsWriteAccessToTheParentDirectory() throws {
+        let parent = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let bundle = parent.appending(path: "Teleport.app")
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        defer {
+            _ = chmod(parent.path, 0o700)
+            try? FileManager.default.removeItem(at: parent)
+        }
+        try InstalledServices.requireWritableInstallation(bundle)
+        try #require(chmod(parent.path, 0o500) == 0)
+        #expect(throws: UpdateError.notWritable) {
+            try InstalledServices.requireWritableInstallation(bundle)
+        }
+    }
+
     @Test func recoveryRequiresAnExecutableXrayEvenWithoutAHelper() throws {
         let bundle = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let bin = bundle.appending(path: "Contents/MacOS")

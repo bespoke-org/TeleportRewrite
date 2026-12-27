@@ -18,6 +18,10 @@ struct AppUpdatesTests {
     }
 
     #if TP_ENABLE_SPARKLE
+        @Test func updaterAndDriverShareTheHostBundle() {
+            #expect(Bundle(for: SPUUpdater.self) == Bundle(for: UpdateDriver.self))
+        }
+
         @Test func sparkleCanDispatchItsOptionalDelegateCallbacks() {
             for name in [
                 "updater:shouldProceedWithUpdate:updateCheck:error:",

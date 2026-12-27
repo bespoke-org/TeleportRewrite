@@ -1,0 +1,5 @@
+# Source and publishing tools must use the same release.
+sparkle_version=2.11.1
+sparkle_revision=7653e0fd5fedeac1951de8059ca891396f8b808c
+sparkle_source_sha=04864fe488392351a83486d51fed7225848a30173c4750bcb4128c6de61cf10b
+sparkle_tools_sha=d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98

@@ -18,7 +18,7 @@ Local and CI builds use the number of commits reachable from `HEAD` as `CFBundle
 
 Builds default to `development`, even at a tag. To mark a build as `release`, use `RELEASE_TAG=v0.8.0 just build` for version `0.8.0`. This requires a clean checkout with full history, the matching tag at `HEAD`, a zero patch and no build number override. This only sets build metadata. It does not publish, notarize or change the signing identity.
 
-New builds default to ad-hoc signing. For local Apple Development signing use `CODE_SIGN_IDENTITY="Apple Development" just install`. When the installed app or its registered services specify a signing team, `just reinstall` defaults to Apple Development and verifies that the app, CLI, daemon, helper and Xray match that team before replacing anything. Set `CODE_SIGN_IDENTITY` explicitly to select a particular certificate. For distribution, use a Developer ID Application identity and notarize and staple separately.
+New builds default to ad-hoc signing. For local Apple Development signing use `CODE_SIGN_IDENTITY="Apple Development" just install`. When the installed app or its registered services specify a signing team, `just reinstall` defaults to Apple Development and verifies that the app, CLI, daemon, helper and Xray match that team before replacing anything. Set `CODE_SIGN_IDENTITY` explicitly to select a particular certificate. Ad-hoc releases have no Apple signing team or notarization. Sparkle verifies updates with a separate public key.
 
 If an earlier reinstall left the menu on **Checking connection…** because macOS rejected the services at launch, run `just reinstall` again. For a job that failed to spawn with exit 78 and has no process, the installer checks for outstanding tunnel cleanup and asks the newly installed app to renew that registration. If macOS removes the old job but rejects the replacement, the installer retries once. The menu can still open while the helper needs approval. In **System Settings → General → Login Items**, enable **Teleport.app** under Background Activity. If helper setup is still incomplete, open the Teleport menu and try connecting again.
 
@@ -34,23 +34,23 @@ The app checks for a read-only volume before migrating preferences, managing ser
 
 ### Release drafts
 
-A release PR increments the minor version and resets the patch to zero. Once it merges, fetch `origin/main`, check the merge commit and push its matching tag, for example `v0.8.0`. Tag the merge commit on `main`, not the PR branch. The tag and CI run are public. The DMG is available as an Actions artifact even while the GitHub Release is a draft.
+Before pushing a tag, configure [the public update key and signing policy](#publishing-the-signed-feed). Tag CI will not create a manual-only release. A release PR increments the minor version and resets the patch to zero. Once it merges, fetch `origin/main`, check the merge commit and push its matching `v<version>` tag. Tag the merge commit on `main`, not the PR branch. The tag and CI run are public. The DMG is available as an Actions artifact even while the GitHub Release is a draft.
 
-[CI](../.github/workflows/ci.yml) checks the tag and version, reruns the macOS and Linux checks on that commit and builds the release-channel app for Apple silicon. It attaches `Teleport-v0.8.0-arm64.dmg` and `SHA256SUMS` to the draft, downloads both and verifies them. To check a download locally, run `shasum -a 256 -c SHA256SUMS` beside the DMG.
+[CI](../.github/workflows/ci.yml) checks the tag and version, reruns the macOS and Linux checks on that commit and builds the release-channel app for Apple silicon. It attaches `Teleport-v<version>-arm64.dmg` and `SHA256SUMS` to the draft, downloads both and verifies them. To check a download locally, run `shasum -a 256 -c SHA256SUMS` beside the DMG.
 
 GitHub generates the initial notes from merged PR titles and links since the previous release. Review them in [Releases](https://github.com/bespoke-org/TeleportRewrite/releases). Summarize user-visible changes and any upgrade instructions first. For the first release, replace the project history with a short introduction. No separate changelog is required.
 
 If a step fails, check for a partial draft. CI won't overwrite an existing release or draft. Save any edits, remove only the incomplete draft and rerun the failed job without moving the tag.
 
-**Keep the release in draft.** The app uses ad-hoc signing, has no notarization and supports only manual updates. Developer ID signing, notarization and a clean-Mac install and upgrade test are still pending in [#52](https://github.com/bespoke-org/TeleportRewrite/issues/52).
+**Keep `v0.8.0` in draft.** It has no updater. Use a new release tag for the first public build. Ad-hoc signing is not notarization. macOS may block the app. Test first launch, upgrading and service recovery on a disposable Mac before publishing ([#52](https://github.com/bespoke-org/TeleportRewrite/issues/52)).
 
 ### In-app updates
 
-Open **Settings → General → Software Update** to see the installed version. Builds with Sparkle offer **Check for Updates…** here and in the menu bar. Automatic checks are off by default. Turning them on lets Sparkle look for releases while Teleport is running. It still asks before downloading and installing. Ad-hoc builds, copies outside `/Applications/Teleport.app` and sessions with `TP_SOCKET` show **Manual updates only**.
+Open **Settings → General → Software Update** to see the installed version. Builds with Sparkle offer **Check for Updates…** here and in the menu bar. Automatic checks are off by default. Turning them on lets Sparkle look for releases while Teleport is running. It still asks before downloading and installing. Builds without a feed, copies outside `/Applications/Teleport.app` and sessions with `TP_SOCKET` show **Manual updates only**.
 
 You can check while connected. To install, disconnect first and finish any pending tunnel or kill switch recovery. Teleport won’t disconnect for you. If another operation or a latency probe is running, wait for it to finish and try again. Once you choose to install, the background services pause during the download. Use **Show Update** to return to the progress window. When the update is ready, choose **Install and Relaunch**.
 
-Teleport checks the daemon’s version, executable path and current status. It checks the helper through the daemon if the helper was registered. An exclusive lock on the bundle prevents a new session or probe from racing the checks. The old bundle carries a `dev.bespoke.teleport.updating` extended attribute so the services also refuse new work between the menu exiting and Sparkle replacing the bundle. This requires write access to the app. The installer replaces the whole app, including Xray, the CLI and both services.
+Teleport checks the daemon’s version, executable path and current status. It checks the helper through the daemon if the helper was registered. An exclusive lock on the bundle prevents a new session or probe from racing the checks. The old bundle carries a `dev.bespoke.teleport.updating` extended attribute so the services also refuse new work between the menu exiting and Sparkle replacing the bundle. The user must own the app and have write access to it and its parent folder. Sparkle won’t elevate or clear quarantine. The installer replaces the whole app, including Xray, the CLI and both services.
 
 Before unregistering the agent and then the helper, Teleport records whether the helper was enabled in `~/Library/Application Support/dev.bespoke.teleport.update.json`. Cancellation or relaunch restores the helper if needed, then the agent. Teleport checks that the services respond and the bundled Xray is executable. Teleport leaves the login item, settings and saved portals alone. **Connect on launch** skips the recovery launch without changing your preference.
 
@@ -60,26 +60,26 @@ If Teleport can’t read the update record, it offers to start the agent without
 
 #### Building with Sparkle
 
-Set all three variables for `just build` or `just dmg`:
+Set both variables for `just build` or `just dmg`:
 
-- `CODE_SIGN_IDENTITY`: an Apple signing identity with a team. Hardened Runtime library validation requires the same team on the app and Sparkle. Signing the framework ad hoc doesn’t work.
 - `TP_UPDATE_FEED_URL`: the public HTTPS address of the signed appcast for this architecture.
 - `TP_UPDATE_PUBLIC_KEY`: the base64-encoded 32-byte Sparkle EdDSA **public** key. Keep the private key out of the app and the repository.
 
 The feed must identify `dev.bespoke.teleport.menubar` and offer a signed, full HTTPS DMG with a higher `CFBundleVersion`. Teleport rejects unsigned feeds, delta updates and installer packages. Sparkle verifies the archive before extraction. `sh scripts/test-updates.sh` exercises the build settings and enabled Swift code without an identity, app launch or live services.
 
-Building doesn’t publish anything. Before distributing an update, verify the signing team matches the previous release, notarize and staple the release, sign the final DMG and appcast, and test the upgrade and cancellation with registered services on a disposable Mac.
+[The build](../macos/Sparkle/build.sh) checks a pinned source archive and links Sparkle statically so the ad-hoc app can retain Hardened Runtime and library validation. The [local patch](../macos/Sparkle/teleport.patch) loads strings from the app, limits replacement to a containing bundle, cancels privileged installs and preserves quarantine. `CODE_SIGN_IDENTITY` is optional. Recheck these changes with each Sparkle upgrade.
 
 #### Publishing the signed feed
 
-The [appcast workflow](../.github/workflows/appcast.yml) is **off by default**. The current ad-hoc drafts cannot pass its Developer ID checks. Finish [#52](https://github.com/bespoke-org/TeleportRewrite/issues/52) and test two team-signed builds on a disposable Mac before enabling it.
+The [appcast workflow](../.github/workflows/appcast.yml) is **off by default**. Before enabling it, use a disposable Mac and a test feed. Install the quarantined download through Finder. Check that the first build discovers a signed second build, launches both installer tools, replaces the app and restores registered services. Test cancellation and recovery if macOS refuses to launch the replacement.
 
-1. Reserve this repository's GitHub Pages site for the feed. Select GitHub Actions as its source. Each deployment replaces the entire site with `appcast.xml`. Set `TP_UPDATE_FEED_URL` in the release build to `https://bespoke-org.github.io/TeleportRewrite/appcast.xml`.
+1. Reserve this repository's GitHub Pages site for the feed. Select GitHub Actions as its source. Each deployment replaces the entire site with `appcast.xml`. Tag CI embeds `https://bespoke-org.github.io/TeleportRewrite/appcast.xml`.
 2. Restrict release tags to trusted maintainers. Protect both `sparkle-signing` and `github-pages` environments with approval and release-tag rules. A tag selects the workflow revision. The signing job checks out the publishing scripts from `main`.
-3. Generate one EdDSA key pair with Sparkle's `generate_keys` on a trusted Mac. Back up the private key offline. Store the single-line base64 export only as the `TP_UPDATE_PRIVATE_KEY` secret in `sparkle-signing`. Set `TP_UPDATE_PUBLIC_KEY` and the Developer ID `TP_UPDATE_TEAM_ID` as variables. Embed that same public key in every release. Don't regenerate keys per build.
-4. Set the repository variable `TP_APPCAST_ENABLED` to `true` last. Review the Markdown in the release draft before publishing. The workflow embeds it in the signed feed. Drafts and prereleases do not trigger deployment.
+3. Generate one EdDSA key pair with Sparkle's `generate_keys` on a trusted Mac. Back up the private key offline. Store the single-line base64 export only as the `TP_UPDATE_PRIVATE_KEY` secret in `sparkle-signing`. Before tagging, set repository variables `TP_UPDATE_PUBLIC_KEY` to the corresponding public key and `TP_ADHOC_UPDATES` to `true`. Leave `TP_UPDATE_TEAM_ID` unset. Keep the same key across releases.
+4. **Before publishing each draft**, download its exact DMG on a trusted Mac. Verify `SHA256SUMS` and compare the DMG digest with the tag CI artifact. In a private directory, put just the versioned DMG and its matching `.md` notes in `archives/`. Pipe the intended private key from secure storage to `scripts/appcast.sh "$PWD/tools/bin" "$PWD/archives" "$PWD/site" "v<version>"` with the [pinned tools](../scripts/sparkle-tools.sh). Require both DMG and feed verification to pass. A wrong embedded key can strand users on that build. Do not publish if the rehearsal fails.
+5. Set the repository variable `TP_APPCAST_ENABLED` to `true` last. Review the Markdown in the release draft before publishing. The workflow embeds it in the signed feed. Drafts and prereleases do not trigger deployment.
 
-Publish a stable release as **Latest** after its tag CI succeeds. The workflow verifies the public DMG, its checksum, stapled ticket, signing team and embedded update settings. Sparkle signs the exact DMG and a one-item appcast for Apple silicon. Pages hosts only the XML. The DMG stays on GitHub Releases. CI verifies both signatures, rechecks the release, notes and DMG digest before deployment, then compares the public feed with the signed bytes.
+Publish a stable release as **Latest** after its tag CI succeeds. For ad-hoc builds, the public DMG must match the unexpired, unarchived artifact digest of the successful tag run. The workflow checks the checksum, nested signatures and update settings. The separate Developer ID verification path still requires a team, stapled ticket and Gatekeeper assessment. Sparkle signs the exact DMG and a one-item appcast for Apple silicon. Pages hosts only the XML. The DMG stays on GitHub Releases. CI verifies both signatures, rechecks the release, notes and DMG digest before deployment, then compares the public feed with the signed bytes.
 
 If verification fails, inspect the failed step before retrying. A failed post-deployment check does not undo a deployment. Never move a tag or replace an update in place. Ship a higher build for corrections. Run `sh scripts/test-appcast.sh` locally to check signing, key mismatch and tampering with a disposable fixture.
 

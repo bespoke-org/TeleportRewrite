@@ -11,6 +11,7 @@ nonisolated struct InstalledServices: UpdateServices {
         guard let id = Bundle.main.bundleIdentifier else { throw UpdateError.unavailable }
         let copies = NSRunningApplication.runningApplications(withBundleIdentifier: id)
         guard copies.allSatisfy({ $0 == .current }) else { throw UpdateError.busy }
+        try Self.requireWritableInstallation(Bundle.main.bundleURL)
         try BundledService.requirePreviousServicesRemoved()
         let agent = await BundledService(.userAgent).inspect()
         let helper = await BundledService(.networkHelper).inspect()
@@ -54,6 +55,15 @@ nonisolated struct InstalledServices: UpdateServices {
             try await Task.sleep(for: .milliseconds(250))
         } while ContinuousClock.now < deadline
         throw UpdateError.unavailable
+    }
+
+    // Sparkle cannot elevate. Reject before pausing services, not after download.
+    static func requireWritableInstallation(_ bundle: URL) throws {
+        var info = stat()
+        guard geteuid() != 0, lstat(bundle.path, &info) == 0, info.st_uid == geteuid(),
+            info.st_mode & S_IFMT == S_IFDIR, access(bundle.path, W_OK | X_OK) == 0,
+            access(bundle.deletingLastPathComponent().path, W_OK | X_OK) == 0
+        else { throw UpdateError.notWritable }
     }
 
     static func requireXray(in bundle: URL) throws {
