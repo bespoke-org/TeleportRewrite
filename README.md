@@ -47,7 +47,7 @@ Run `tp connect` without a name to reuse the saved portal. Use `tp switch Paris`
 
 For a local SOCKS5 and HTTP proxy, disconnect the VPN and run `tp connect --proxy Berlin`. Only apps configured to use the proxy send traffic through it. The default listener at `127.0.0.1:1080` accepts connections from any local user without authentication.
 
-Run `tp --help` to list commands and `tp <command> --help` for options and examples. See [IPC](docs/ipc.md#cli-command-changes) for JSON output and exit codes.
+Run `tp --help` to list commands and `tp <command> --help` for options and examples. See [IPC](docs/ipc.md#cli-scripts) for JSON output and exit codes.
 
 ## Linux
 
