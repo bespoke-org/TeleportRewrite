@@ -34,3 +34,13 @@
 -    NSURL *helperURL = [[sparkleBundle.bundleURL URLByAppendingPathComponent:component isDirectory:NO] URLByResolvingSymlinksInPath];
 +    NSURL *tools = NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent;
 +    NSURL *helperURL = [[tools URLByAppendingPathComponent:component isDirectory:NO] URLByResolvingSymlinksInPath];
+--- a/Sparkle/SUUpdateAlert.m
++++ b/Sparkle/SUUpdateAlert.m
+@@ -78 +78 @@
+-    self = [super initWithWindowNibName:@"SUUpdateAlert"];
++    self = [super initWithWindowNibName:@"Sparkle/SUUpdateAlert"];
+--- a/Sparkle/SUUpdatePermissionPrompt.m
++++ b/Sparkle/SUUpdatePermissionPrompt.m
+@@ -61 +61 @@
+-    self = [super initWithWindowNibName:@"SUUpdatePermissionPrompt"];
++    self = [super initWithWindowNibName:@"Sparkle/SUUpdatePermissionPrompt"];

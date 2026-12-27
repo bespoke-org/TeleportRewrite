@@ -4,6 +4,22 @@ import Testing
 @testable import TeleportMenuBar
 
 struct InstalledServicesTests {
+    @Test func onlyRepairAnOwnedJobThatFailedToSpawn() {
+        let failed = """
+            parent bundle identifier = dev.bespoke.teleport.menubar
+            last exit code = 78: EX_CONFIG
+            job state = spawn failed
+            """
+        #expect(InstalledServices.failedToLaunch(failed))
+        for other in [
+            "", failed + "\n\tpid = 42", failed + "\nstate = running",
+            failed.replacing("78:", with: "1:"), failed.replacing("menubar", with: "menubar.test"),
+            failed.replacing("spawn failed", with: "exited"),
+        ] {
+            #expect(!InstalledServices.failedToLaunch(other))
+        }
+    }
+
     @Test func inAppReplacementNeedsWriteAccessToTheParentDirectory() throws {
         let parent = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let bundle = parent.appending(path: "Teleport.app")

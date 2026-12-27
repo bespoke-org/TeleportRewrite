@@ -18,7 +18,9 @@ for target in "$mac/TeleportMenuBar" "$mac/Autoupdate" "$mac/Updater.app/Content
     case $libraries in *Sparkle.framework*) exit 1 ;; esac
 done
 nm "$mac/TeleportMenuBar" | grep -E ' [DS] _OBJC_CLASS_\$_SPUUpdater$' >/dev/null
-for file in Sparkle-LICENSE SUUpdateAlert.nib SUUpdatePermissionPrompt.nib Base.lproj/Sparkle.strings ReleaseNotesColorStyle.css; do
+test "$(plutil -extract CFBundleDevelopmentRegion raw "$plist")" = en
+for nib in "$resources/"*.nib; do test ! -e "$nib"; done
+for file in Sparkle-LICENSE Sparkle/SUUpdateAlert.nib Sparkle/SUUpdatePermissionPrompt.nib Base.lproj/Sparkle.strings ReleaseNotesColorStyle.css; do
     test -s "$resources/$file"
 done
 for key in SUVerifyUpdateBeforeExtraction SURequireSignedFeed SURequireFeedBundleIdentifier; do

@@ -4,7 +4,19 @@ import SwiftUI
 enum TeleportMain {
     private(set) static var restoredServices = false
 
-    static func main() async {
+    static func main() {
+        // After async recovery we may be inside a main-queue callback. Entering
+        // NSApplicationMain there would starve all later main-queue work.
+        var launch: Bool?
+        Task { @MainActor in
+            launch = await prepare()
+            CFRunLoopStop(CFRunLoopGetMain())
+        }
+        while launch == nil { CFRunLoopRun() }
+        if launch == true { TeleportApp.main() }
+    }
+
+    private static func prepare() async -> Bool {
         let bundle = Bundle.main.bundleURL
         let maintenance = CommandLine.arguments.dropFirst().first?.hasPrefix("--") == true
         if DiskImageLaunch.requiresInstallation(at: bundle) {
@@ -13,13 +25,13 @@ enum TeleportMain {
                 exit(EXIT_FAILURE)
             }
             await DiskImageLaunch(source: bundle, applications: .applicationDirectory).prompt()
-            return
+            return false
         }
 
         do {
             restoredServices = try await AppUpdates.recoverAtLaunch(maintenance: maintenance)
         } catch is CancellationError {
-            return
+            return false
         } catch {
             let message = (error as? UpdateError ?? .recovery).localizedDescription
             if maintenance { print(message) } else { AppUpdates.report(message) }
@@ -40,7 +52,7 @@ enum TeleportMain {
                 )
                 exit(EXIT_FAILURE)
             }
-            return
+            return false
         case "--unregister-services":
             do {
                 try await BundledService(.userAgent).unregister()
@@ -50,7 +62,7 @@ enum TeleportMain {
                 print("Could not unregister Teleport services. \(error.localizedDescription)")
                 exit(EXIT_FAILURE)
             }
-            return
+            return false
         case "--repair-agent": role = .userAgent
         case "--repair-helper": role = .networkHelper
         default:
@@ -59,7 +71,7 @@ enum TeleportMain {
                 oldDomain: "dev.bespoke.teleport.rewrite.menubar",
                 newDomain: "dev.bespoke.teleport.menubar"
             ).run(in: .standard, servicesRemoved: previousServicesRemoved)
-            return TeleportApp.main()
+            return true
         }
 
         switch await BundledService(role).reregister() {
@@ -70,6 +82,7 @@ enum TeleportMain {
             print("Could not renew the Teleport service registration for \(role).")
             exit(EXIT_FAILURE)
         }
+        return false
     }
 
     @concurrent

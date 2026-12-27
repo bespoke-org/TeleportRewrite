@@ -84,7 +84,7 @@ mkdir -p "$contents/Resources" "$contents/MacOS" \
 mv -f "$plist" "$contents/Info.plist"
 plist="$contents/Info.plist"
 # A manual build may reuse the output of an updater build or the old dynamic build.
-rm -rf "$contents/Frameworks/Sparkle.framework" "$contents/MacOS/Updater.app"
+rm -rf "$contents/Frameworks/Sparkle.framework" "$contents/MacOS/Updater.app" "$contents/Resources/Sparkle"
 rm -f "$contents/MacOS/Autoupdate" "$contents/Resources/Sparkle-LICENSE" \
     "$contents/Resources/"*.lproj/Sparkle.strings "$contents/Resources/ReleaseNotesColorStyle.css" \
     "$contents/Resources/SUUpdateAlert.nib" "$contents/Resources/SUUpdatePermissionPrompt.nib"
@@ -95,7 +95,10 @@ if [ -n "${TP_SPARKLE_DIR:-}" ]; then
     # Sparkle's classes now live in Bundle.main. Keep its tools and UI there too.
     mv "$framework/Autoupdate" "$framework/Updater.app" "$contents/MacOS/"
     cp "$stage/sparkle/source/LICENSE" "$contents/Resources/Sparkle-LICENSE"
-    cp -R "$framework/Resources/"*.lproj "$framework/Resources/"*.nib \
+    # NSApplicationMain can pick a top-level nib as the SwiftUI app's main interface.
+    mkdir "$contents/Resources/Sparkle"
+    cp "$framework/Resources/"*.nib "$contents/Resources/Sparkle/"
+    cp -R "$framework/Resources/"*.lproj \
         "$framework/Resources/ReleaseNotesColorStyle.css" "$contents/Resources/"
 fi
 rm -rf "$stage"
