@@ -1,0 +1,118 @@
+name: Publish Sparkle appcast
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+concurrency: pages
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sign:
+    if: >-
+      github.repository == 'bespoke-org/TeleportRewrite' && vars.TP_APPCAST_ENABLED == 'true' &&
+      !github.event.release.prerelease && !github.event.release.draft
+    runs-on: macos-26
+    timeout-minutes: 10
+    environment: sparkle-signing
+    permissions:
+      actions: read
+      contents: read
+      pages: read
+    outputs:
+      digest: ${{ steps.sign.outputs.digest }}
+      dmg: ${{ steps.fetch.outputs.dmg }}
+      notes: ${{ steps.fetch.outputs.notes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch the public assets of the current stable release
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.0$ ]]
+          test "$(git rev-parse --verify "refs/tags/$tag^{commit}")" = "$GITHUB_SHA"
+          git rev-list --first-parent HEAD | grep -Fx "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&head_sha=$GITHUB_SHA&status=success" |
+            jq -e --arg tag "$tag" 'any(.workflow_runs[]; .head_branch == $tag)'
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$RUNNER_TEMP/release.json"
+          jq -e --arg id "$RELEASE_ID" --arg tag "$tag" \
+            '(.id|tostring) == $id and .tag_name == $tag and (.draft or .prerelease | not)' "$RUNNER_TEMP/release.json"
+          site=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .html_url)
+          test "${site%/}" = 'https://bespoke-org.github.io/TeleportRewrite'
+          mkdir "$RUNNER_TEMP/archives"
+          cd "$RUNNER_TEMP/archives"
+          base="Teleport-$tag-arm64"
+          jq -r '.body // ""' "$RUNNER_TEMP/release.json" > "$base.md"
+          shasum -a 256 "$base.md" | awk '{ print "notes=" $1 }' >> "$GITHUB_OUTPUT"
+          for file in "$base.dmg" SHA256SUMS; do
+            curl --proto '=https' -fsSL --retry 3 -o "$file" "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$file"
+          done
+          shasum -a 256 "$base.dmg" | cmp - SHA256SUMS
+          echo "dmg=sha256:$(cut -d' ' -f1 SHA256SUMS)" >> "$GITHUB_OUTPUT"
+      - name: Check Developer ID, notarization and the embedded update policy
+        env:
+          TP_UPDATE_TEAM_ID: ${{ vars.TP_UPDATE_TEAM_ID }}
+          TP_UPDATE_PUBLIC_KEY: ${{ vars.TP_UPDATE_PUBLIC_KEY }}
+          TP_UPDATE_FEED_URL: https://bespoke-org.github.io/TeleportRewrite/appcast.xml
+        run: scripts/verify-update.sh "$RUNNER_TEMP/archives/Teleport-$GITHUB_REF_NAME-arm64.dmg"
+      - run: scripts/sparkle-tools.sh "$RUNNER_TEMP/sparkle"
+      - name: Sign and verify the full DMG and feed
+        id: sign
+        env:
+          TP_UPDATE_PRIVATE_KEY: ${{ secrets.TP_UPDATE_PRIVATE_KEY }}
+        run: |
+          printf '%s\n' "$TP_UPDATE_PRIVATE_KEY" | scripts/appcast.sh "$RUNNER_TEMP/sparkle/bin" \
+            "$RUNNER_TEMP/archives" "$RUNNER_TEMP/site" "$GITHUB_REF_NAME"
+          shasum -a 256 "$RUNNER_TEMP/site/appcast.xml" | awk '{ print "digest=" $1 }' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ${{ runner.temp }}/site
+
+  deploy:
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: github-pages
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Reject a superseded release after waiting for approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          DMG_DIGEST: ${{ needs.sign.outputs.dmg }}
+          NOTES_DIGEST: ${{ needs.sign.outputs.notes }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > release.json
+          jq -e \
+            --arg id "$RELEASE_ID" --arg tag "$GITHUB_REF_NAME" --arg digest "$DMG_DIGEST" '
+            (.id|tostring) == $id and .tag_name == $tag and
+            any(.assets[]; .name == "Teleport-\($tag)-arm64.dmg" and .digest == $digest)' release.json
+          jq -r '.body // ""' release.json > notes.md
+          test "$(sha256sum notes.md)" = "$NOTES_DIGEST  notes.md"
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      - name: Check the published bytes anonymously
+        env:
+          DIGEST: ${{ needs.sign.outputs.digest }}
+        run: |
+          # Pages can return the previous feed with HTTP 200 during propagation.
+          for attempt in {1..6}; do
+            if curl --proto '=https' -fsSL --max-time 10 -o appcast.xml \
+              "https://bespoke-org.github.io/TeleportRewrite/appcast.xml?$GITHUB_RUN_ID-$attempt" &&
+              test "$(sha256sum appcast.xml)" = "$DIGEST  appcast.xml"; then exit 0; fi
+            sleep 10
+          done
+          echo 'Pages did not serve the expected signed appcast.' >&2
+          exit 1

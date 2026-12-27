@@ -70,6 +70,19 @@ The feed must identify `dev.bespoke.teleport.menubar` and offer a signed, full H
 
 Building doesn’t publish anything. Before distributing an update, verify the signing team matches the previous release, notarize and staple the release, sign the final DMG and appcast, and test the upgrade and cancellation with registered services on a disposable Mac.
 
+#### Publishing the signed feed
+
+The [appcast workflow](../.github/workflows/appcast.yml) is **off by default**. The current ad-hoc drafts cannot pass its Developer ID checks. Finish [#52](https://github.com/bespoke-org/TeleportRewrite/issues/52) and test two team-signed builds on a disposable Mac before enabling it.
+
+1. Reserve this repository's GitHub Pages site for the feed. Select GitHub Actions as its source. Each deployment replaces the entire site with `appcast.xml`. Set `TP_UPDATE_FEED_URL` in the release build to `https://bespoke-org.github.io/TeleportRewrite/appcast.xml`.
+2. Restrict release tags to trusted maintainers. Protect both `sparkle-signing` and `github-pages` environments with approval and release-tag rules. A tag selects the workflow revision. The signing job checks out the publishing scripts from `main`.
+3. Generate one EdDSA key pair with Sparkle's `generate_keys` on a trusted Mac. Back up the private key offline. Store the single-line base64 export only as the `TP_UPDATE_PRIVATE_KEY` secret in `sparkle-signing`. Set `TP_UPDATE_PUBLIC_KEY` and the Developer ID `TP_UPDATE_TEAM_ID` as variables. Embed that same public key in every release. Don't regenerate keys per build.
+4. Set the repository variable `TP_APPCAST_ENABLED` to `true` last. Review the Markdown in the release draft before publishing. The workflow embeds it in the signed feed. Drafts and prereleases do not trigger deployment.
+
+Publish a stable release as **Latest** after its tag CI succeeds. The workflow verifies the public DMG, its checksum, stapled ticket, signing team and embedded update settings. Sparkle signs the exact DMG and a one-item appcast for Apple silicon. Pages hosts only the XML. The DMG stays on GitHub Releases. CI verifies both signatures, rechecks the release, notes and DMG digest before deployment, then compares the public feed with the signed bytes.
+
+If verification fails, inspect the failed step before retrying. A failed post-deployment check does not undo a deployment. Never move a tag or replace an update in place. Ship a higher build for corrections. Run `sh scripts/test-appcast.sh` locally to check signing, key mismatch and tampering with a disposable fixture.
+
 ### Existing installations
 
 The app ID changed from `dev.bespoke.teleport.rewrite.menubar` to `dev.bespoke.teleport.menubar`. The old app can be named `Teleport.app` or `TeleportRewrite.app`. Check its ID with `plutil -extract CFBundleIdentifier raw /Applications/Teleport.app/Contents/Info.plist`, substituting the installed path. For the new ID, disconnect and use `just reinstall`. For the old ID, follow the steps below. Don't rename the registered bundle or replace it in Finder.
