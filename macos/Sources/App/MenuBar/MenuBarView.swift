@@ -10,7 +10,6 @@ struct MenuBarView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.dismiss) private var dismiss
     @AppStorage("settingsPage") private var settingsPage = SettingsPage.general
-    @Environment(AppUpdates.self) private var updates: AppUpdates?
     @State private var confirmingReset = false
 
     var body: some View {
@@ -74,12 +73,6 @@ struct MenuBarView: View {
                         .buttonStyle(.link)
                 }
                 command("Settings…", key: ",", action: showSettings)
-                if let updates, updates.availability == .ready {
-                    command("Check for Updates…") {
-                        dismiss()
-                        updates.check()
-                    }
-                }
                 command("Quit Teleport", key: "q") { NSApp.terminate(nil) }
             }
             .padding(.top, 6)
@@ -244,22 +237,20 @@ struct MenuBarView: View {
     }
 
     private func command(
-        _ title: LocalizedStringKey, key: KeyEquivalent? = nil, action: @escaping () -> Void
+        _ title: LocalizedStringKey, key: KeyEquivalent, action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             HStack {
                 Text(title)
                 Spacer()
-                if let key {
-                    Text(verbatim: "⌘ \(key.character.uppercased())")
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                }
+                Text(verbatim: "⌘ \(key.character.uppercased())")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
             }
             .padding(.horizontal, 12)
         }
         .buttonStyle(.menuRow(height: Self.rowHeight))
-        .keyboardShortcut(key.map { KeyboardShortcut($0) })
+        .keyboardShortcut(key)
     }
 }
 

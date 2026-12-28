@@ -74,6 +74,9 @@ final class AppIconSettings {
     private(set) var selection: AppIcon = .ice
     private(set) var appearance: IconAppearance = .auto
     @ObservationIgnored private(set) var change: Task<Void, Never>?
+    private(set) var runningIcon: NSImage? {
+        didSet { NSApp.applicationIconImage = runningIcon }
+    }
     var changeFailed = false
 
     var style: IconStyle {
@@ -173,7 +176,7 @@ final class AppIconSettings {
             defaults.removeObject(forKey: "appIconModified")
         } else if installed == .native, app == Bundle.main.bundleURL {
             // Clear and Tinted can change appearance without changing the Finder override.
-            NSApp.applicationIconImage = FinderIcon.runningIcon(for: app)
+            runningIcon = FinderIcon.runningIcon(for: app)
         }
     }
 
@@ -198,7 +201,7 @@ final class AppIconSettings {
                     applied = choice
                     // Finder changes don't refresh the running app's Dock tile.
                     if app == Bundle.main.bundleURL {
-                        NSApp.applicationIconImage = image
+                        runningIcon = image
                     }
                     if case .custom(_, let dark) = artwork {
                         defaults.set(dark, forKey: "appIconDark")

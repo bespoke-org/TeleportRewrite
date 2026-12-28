@@ -117,7 +117,7 @@ struct TeleportApp: App {
                     Button("Show Update", action: delegate.updates.check)
                 }.padding()
             } else {
-                MenuBarView(model: model).environment(delegate.updates)
+                MenuBarView(model: model)
             }
         } label: {
             MenuBarLabel(connected: model.status.isVPNConnected, warning: model.protectionWarning)

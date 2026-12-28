@@ -2,7 +2,7 @@ import ServiceManagement
 import SwiftUI
 
 enum SettingsPage: String, CaseIterable {
-    case general, portals, routing
+    case general, portals, routing, about
 
     var label: (title: String, icon: NSImage?) {
         func symbol(_ name: String) -> NSImage? {
@@ -14,6 +14,7 @@ enum SettingsPage: String, CaseIterable {
         case .general: ("General", symbol("gearshape"))
         case .portals: ("Portals", MenuBarIcon.portals)
         case .routing: ("Routing", symbol("arrow.triangle.branch"))
+        case .about: ("About", symbol("info.circle"))
         }
     }
 }
@@ -28,7 +29,7 @@ struct SettingsView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            GeneralSettings(model: model, tool: commandLineTool)
+            GeneralSettings(model: model)
                 .settingsPane(selected: page == .general)
             PortalsSettings(store: model.portals, selected: page == .portals)
                 // A fast tab switch can beat the first load. Avoid resizing to the spinner.
@@ -39,16 +40,21 @@ struct SettingsView: View {
                 connection: model.status.snapshot
             )
             .settingsPane(selected: page == .routing)
+            AboutSettings(tool: commandLineTool)
+                .settingsPane(selected: page == .about)
         }
-        .task {
-            if page == .general && model.portals.list == nil {
-                await model.portals.load()
+        .onChange(of: page == .general, initial: true) { _, selected in
+            // Portals can open while General is still loading the kill switch capability.
+            if selected && model.portals.list == nil {
+                Task { [portals = model.portals] in await portals.load() }
             }
         }
         .onChange(of: page == .general && scenePhase == .active, initial: true) { _, active in
             guard active else { return }
             model.services.refreshLoginItem()
-            commandLineTool.refresh()
+        }
+        .onChange(of: page == .about && scenePhase == .active, initial: true) { _, active in
+            if active { commandLineTool.refresh() }
         }
         .contentShape(Rectangle())
         .gesture(WindowDragGesture())
@@ -186,10 +192,6 @@ private struct AnimatedWindowHeight: ViewModifier, Animatable {
 
 private struct GeneralSettings: View {
     let model: ConnectionModel
-    let tool: CommandLineTool
-    @Environment(AppUpdates.self) private var updates: AppUpdates?
-    @State private var toolChangeFailed = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("connectOnLaunch") private var connectOnLaunch = false
     @AppStorage("animateMenuBarIcon") private var animateMenuBarIcon = true
 
@@ -197,20 +199,7 @@ private struct GeneralSettings: View {
         @Bindable var services = model.services
 
         Form {
-            Section {
-                Toggle("Animate menu bar icon", isOn: $animateMenuBarIcon)
-                Toggle(
-                    "Launch at login",
-                    isOn: Binding(
-                        get: { services.launchAtLogin },
-                        // A direct method reference crashes the Xcode 26 compiler.
-                        set: { services.setLaunchAtLogin($0) }
-                    )
-                )
-                Toggle("Connect on launch", isOn: $connectOnLaunch)
-                    .onChange(of: connectOnLaunch) {
-                        if !connectOnLaunch { model.cancelLaunchConnection() }
-                    }
+            Section("Connection") {
                 @Bindable var connection = model
                 Toggle(
                     "Kill Switch",
@@ -228,54 +217,24 @@ private struct GeneralSettings: View {
                 }
             }
 
-            Section("App Icon") {
+            Section("Appearance") {
+                Toggle("Animate menu bar icon", isOn: $animateMenuBarIcon)
                 AppIconPicker()
             }
 
-            if let updates {
-                Section("Software Update") {
-                    if updates.availability == .ready {
-                        @Bindable var updates = updates
-                        LabeledContent("Teleport \(AppUpdates.version)") {
-                            Button("Check for Updates…", action: updates.check)
-                        }
-                        Toggle("Automatically check for updates", isOn: $updates.automatic)
-                    } else {
-                        LabeledContent("Teleport \(AppUpdates.version)") {
-                            Text(
-                                updates.availability == .failed
-                                    ? "Updater unavailable" : "Manual updates only"
-                            )
-                            .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
-
-            Section("Command Line") {
-                HStack {
-                    Text("Use `tp` in Terminal")
-                    Spacer()
-                    Button(action: changeTool) {
-                        Text(tool.status == .installed ? "Uninstall" : "Install")
-                            .contentTransition(.opacity)
-                    }
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.capsule)
-                    .animation(
-                        reduceMotion ? nil : .smooth(duration: 0.22),
-                        value: tool.status == .installed
+            Section("Startup") {
+                Toggle(
+                    "Launch at login",
+                    isOn: Binding(
+                        get: { services.launchAtLogin },
+                        // A direct method reference crashes the Xcode 26 compiler.
+                        set: { services.setLaunchAtLogin($0) }
                     )
-                    // Keep the glass capsule inside the form’s existing vertical insets.
-                    .padding(.vertical, -4)
-                    .disabled(tool.busy || (tool.status != .available && tool.status != .installed))
-                }
-                .help(toolHelp)
-                .alert("Couldn’t change the command line tool", isPresented: $toolChangeFailed) {
-                    Button("OK") {}
-                } message: {
-                    Text("Check permissions and whether another tool uses `/usr/local/bin/tp`.")
-                }
+                )
+                Toggle("Connect on launch", isOn: $connectOnLaunch)
+                    .onChange(of: connectOnLaunch) {
+                        if !connectOnLaunch { model.cancelLaunchConnection() }
+                    }
             }
         }
         .formStyle(.grouped)
@@ -291,29 +250,6 @@ private struct GeneralSettings: View {
                 Text("Teleport will still open when you log in.")
             } else {
                 Text("Teleport won’t open automatically when you log in.")
-            }
-        }
-    }
-
-    private var toolHelp: LocalizedStringKey {
-        switch tool.status {
-        case .available: "Install the tp command at /usr/local/bin/tp."
-        case .installed: "Installed at /usr/local/bin/tp."
-        case .conflict: "Another item already uses /usr/local/bin/tp."
-        case .outsideApplications: "Open Teleport from Applications to install tp."
-        case .missing: "This copy of Teleport doesn’t include tp."
-        }
-    }
-
-    private func changeTool() {
-        let install = tool.status == .available
-        Task {
-            do {
-                try await tool.setInstalled(install)
-            } catch is CancellationError {
-                return
-            } catch {
-                toolChangeFailed = true
             }
         }
     }

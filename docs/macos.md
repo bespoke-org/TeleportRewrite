@@ -46,7 +46,7 @@ If a step fails, check for a partial draft. CI won't overwrite an existing relea
 
 ### In-app updates
 
-Open **Settings → General → Software Update** to see the installed version. Builds with Sparkle offer **Check for Updates…** here and in the menu bar. Automatic checks are off by default. Turning them on lets Sparkle look for releases while Teleport is running. It still asks before downloading and installing. Builds without a feed, copies outside `/Applications/Teleport.app` and sessions with `TP_SOCKET` show **Manual updates only**.
+Open **Settings → About** to see the installed version. In builds with Sparkle, click **Check for Updates** below the version. Automatic checks are off by default. Turning them on lets Sparkle look for releases while Teleport is running. When an update is available, Sparkle opens a separate window with the release notes. A background check can open this window behind other apps. Teleport still asks before downloading and installing. Builds without a feed, copies outside `/Applications/Teleport.app` and sessions with `TP_SOCKET` show **Manual updates only**.
 
 You can check while connected. To install, disconnect first and finish any pending tunnel or kill switch recovery. Teleport won’t disconnect for you. If another operation or a latency probe is running, wait for it to finish and try again. Once you choose to install, the background services pause during the download. Use **Show Update** to return to the progress window. When the update is ready, choose **Install and Relaunch**.
 
@@ -117,7 +117,7 @@ If the installed version predates `just uninstall`, first update it from a check
 
 While Settings is open, Teleport appears in the Dock and the ⌘Tab app switcher. When Settings has focus, the app menu is named **Teleport**. Closing Settings with the red button or ⌘W returns Teleport to the menu bar and leaves the connection running.
 
-In **Settings → General → App Icon**, choose a color and set **Icon style**. The menu bar symbol stays the same.
+In **Settings → General → Appearance**, choose a color and set **Icon style**. The menu bar symbol stays the same.
 
 - **Auto** follows **System Settings → Appearance → Icon & widget style**. Default uses light artwork even in Dark Mode. Dark uses the dark artwork, or follows the Mac’s appearance if you choose Auto in System Settings. Clear and Tinted temporarily use the native icon. Teleport remembers your color and restores it when you leave those styles.
 - **Light** and **Dark** keep the chosen color and appearance for all six icons, including Ice.
@@ -136,7 +136,7 @@ swift macos/Resources/RenderIcon.swift "$(xcode-select -p)/../Applications/Icon 
 
 ## Command line tool
 
-The app includes a signed CLI at `Contents/MacOS/tp`. Open Teleport from `/Applications`. In **Settings → General → Command Line**, click **Install** to link `/usr/local/bin/tp` to this copy of Teleport for all users. macOS may ask for administrator approval. Run `tp status` in Terminal to check the connection. If your shell doesn’t search `/usr/local/bin`, use `/usr/local/bin/tp status`.
+The app includes a signed CLI at `Contents/MacOS/tp`. Open Teleport from `/Applications`. In **Settings → About**, click **Install** to link `/usr/local/bin/tp` to this copy of Teleport for all users. macOS may ask for administrator approval. Run `tp status` in Terminal to check the connection. If your shell doesn’t search `/usr/local/bin`, use `/usr/local/bin/tp status`.
 
 Replacing the app at the same path updates the CLI. Click **Uninstall** before moving the app or dragging it to the Trash. This removes only the link to this copy. `just uninstall` also removes the matching link. Teleport leaves existing files and links to other tools alone.
 
@@ -225,7 +225,7 @@ If the daemon becomes unavailable, **Check Again** in the Teleport menu reopens 
 
 ## Kill switch
 
-The kill switch is off by default. Disconnect before changing **Settings → General → Kill Switch**. The preference applies to the next VPN session, including connections started from the CLI. Merely enabling it leaves ordinary internet access available. Quitting the menu leaves the session running.
+The kill switch is off by default. Disconnect before changing **Settings → General → Connection → Kill Switch**. The preference applies to the next VPN session, including connections started from the CLI. Merely enabling it leaves ordinary internet access available. Quitting the menu leaves the session running.
 
 A crossed-out portal in the menu bar means the kill switch needs attention. **Internet blocked** means Teleport is blocking direct traffic during a switch, outage or failed startup after protection was armed. Network recovery still runs automatically. After a failure choose **Retry Connection** or run `tp connect`. **Kill switch unconfirmed** means Teleport cannot verify enforcement. Do not rely on protection in this state.
 
