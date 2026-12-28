@@ -72,6 +72,48 @@ struct DaemonClientTests {
         #expect(daemon.commands == ["probe_nodes"])
     }
 
+    @Test func migrationRequiresIndependentImportCapabilities() async throws {
+        let daemon = TestDaemon()
+        daemon.supportsRefresh = true
+        daemon.supportsNodeImport = true
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        await #expect(throws: DaemonProtocolError.unsupportedOperation) {
+            try await daemon.client.importSubscriptionIfMissing("https://example.invalid/feed")
+        }
+        await #expect(throws: DaemonProtocolError.unsupportedOperation) {
+            try await daemon.client.importLegacyPortal("link")
+        }
+        #expect(daemon.commands.isEmpty)
+    }
+
+    @Test func migrationReportsOnlyNewIDsAndPreservesWarnings() async throws {
+        let daemon = TestDaemon()
+        daemon.subscriptionImport =
+            #"{"result":"subscription_added","id":"s1","warning":"Skipped"}"#
+        daemon.legacyPortalImport = #"{"result":"nodes_imported","ids":["n1"],"warning":"Skipped"}"#
+        try await daemon.start(snapshot: #""stage":"disconnected""#)
+        let client = daemon.client
+        let url = "https://example.invalid/feed"
+        let added = try await client.importSubscriptionIfMissing(url)
+        #expect(added.id == "s1")
+        #expect(added.hasWarning)
+        daemon.subscriptionImport = #"{"result":"subscription_already_present"}"#
+        let repeated = try await client.importSubscriptionIfMissing(url)
+        #expect(repeated.id == nil)
+        #expect(repeated.hasWarning == false)
+        daemon.subscriptionImport =
+            #"{"result":"subscription_already_present","warning":"Skipped"}"#
+        let partial = try await client.importSubscriptionIfMissing(url)
+        #expect(partial.id == nil && partial.hasWarning)
+        let imported = try await client.importLegacyPortal("link")
+        #expect(imported.ids == ["n1"])
+        #expect(imported.hasWarning)
+        daemon.legacyPortalImport = #"{"result":"nodes_imported","ids":[]}"#
+        let duplicate = try await client.importLegacyPortal("link")
+        #expect(duplicate.ids.isEmpty)
+        #expect(duplicate.hasWarning == false)
+    }
+
     @Test func deletionAndSharingRequireDaemonSupport() async throws {
         let daemon = TestDaemon()
         try await daemon.start(snapshot: #""stage":"disconnected""#)
@@ -243,7 +285,7 @@ struct DaemonClientTests {
         var replies = [
             (
                 1, "hello",
-                #"{"result":"hello","protocol_version":17,"capabilities":["subscriptions"]}"#
+                #"{"result":"hello","protocol_version":18,"capabilities":["subscriptions"]}"#
             )
         ]
         if catalogOnly {

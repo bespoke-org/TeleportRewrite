@@ -14,7 +14,7 @@ struct DaemonProtocolTests {
             "kind": "subdomains", "target": "example.test", "route": "selected_proxy",
         ]
         let requests: [(DaemonRequest, UInt64, [String: Any])] = [
-            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 17]),
+            (.hello("test"), 1, ["op": "hello", "client_version": "test", "protocol_version": 18]),
             (.subscribe, 2, ["op": "subscribe", "topics": ["state", "notice"]]),
             (.probeNodes(["a", "b"]), 20, ["op": "probe_nodes", "node_ids": ["a", "b"]]),
             (.cachedProbes(["a"]), 17, ["op": "cached_probes", "node_ids": ["a"]]),
@@ -29,7 +29,12 @@ struct DaemonProtocolTests {
             (.getSettings, 5, ["op": "get_settings"]),
             (.listSubscriptions, 10, ["op": "list_subscriptions"]),
             (.portal(.importNode("link")), 11, ["op": "import_nodes", "payload": "link"]),
+            (.importLegacyPortal("link"), 29, ["op": "import_legacy_portal", "payload": "link"]),
             (.portal(.addSubscription("url")), 12, ["op": "add_subscription", "url": "url"]),
+            (
+                .importSubscriptionIfMissing("url"), 28,
+                ["op": "import_subscription_if_missing", "url": "url"]
+            ),
             (
                 .portal(.refreshSubscription("sub-1")), 13,
                 ["op": "refresh_subscription", "id": "sub-1"]
@@ -109,9 +114,9 @@ struct DaemonProtocolTests {
             try JSONDecoder().decode(IncomingFrame.Reply.self, from: Data(json.utf8))
         }
         guard
-            case .nodesImported(let ids) = try decode(
+            case .nodesImported(let ids, false) = try decode(
                 #"{"result":"nodes_imported","ids":["b","a"]}"#),
-            case .subscriptionAdded(let id) = try decode(
+            case .subscriptionAdded(let id, false) = try decode(
                 #"{"result":"subscription_added","id":"sub-2"}"#)
         else {
             Issue.record("Expected distinct portal replies")
@@ -243,8 +248,8 @@ struct DaemonProtocolTests {
 
     @Test func invalidHandshake() throws {
         for body in [
-            #"{"result":"hello","protocol_version":16,"capabilities":[]}"#,
-            #"{"result":"hello","protocol_version":18,"capabilities":[]}"#,
+            #"{"result":"hello","protocol_version":17,"capabilities":[]}"#,
+            #"{"result":"hello","protocol_version":19,"capabilities":[]}"#,
             #"{"result":"subscribed","topics":["log"]}"#,
         ] {
             let frame = #"{"kind":"response","id":1,"outcome":{"status":"ok","response":\#(body)}}"#

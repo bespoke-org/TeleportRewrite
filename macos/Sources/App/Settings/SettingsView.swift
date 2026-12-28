@@ -31,10 +31,27 @@ struct SettingsView: View {
         ZStack(alignment: .top) {
             GeneralSettings(model: model)
                 .settingsPane(selected: page == .general)
-            PortalsSettings(store: model.portals, selected: page == .portals)
-                // A fast tab switch can beat the first load. Avoid resizing to the spinner.
-                .frame(minHeight: model.portals.list == nil ? contentHeight : nil)
-                .settingsPane(selected: page == .portals)
+            VStack(spacing: 0) {
+                if let migration = model.migration, migration.available {
+                    VStack(spacing: 8) {
+                        if migration.hasSnapshot {
+                            Button("Import from Original Teleport…") { migration.start(model) }
+                        }
+                        if migration.hasHelper {
+                            Button("Remove Old Network Helper…") {
+                                migration.start(model, helperOnly: true)
+                            }
+                        }
+                    }
+                    .buttonStyle(.glass)
+                    .padding(.top, 12)
+                    .disabled(model.portals.busy)
+                }
+                PortalsSettings(store: model.portals, selected: page == .portals)
+            }
+            // A fast tab switch can beat the first load. Avoid resizing to the spinner.
+            .frame(minHeight: model.portals.list == nil ? contentHeight : nil)
+            .settingsPane(selected: page == .portals)
             RoutingSettings(
                 store: model.portals, selected: page == .routing,
                 connection: model.status.snapshot

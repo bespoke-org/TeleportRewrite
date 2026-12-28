@@ -43,6 +43,12 @@ pub(crate) struct SubscriptionRecord {
     #[serde(skip)]
     pub policy_nodes: Vec<usize>,
     pub id: String,
+    // Refresh must not silently switch a migrated endpoint from legacy TLS to plaintext.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub migrated: bool,
+    // A retry after a lost reply must not turn a partial import into a complete one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped_profiles: bool,
     /// Original user-supplied URL, including any tokens.
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,6 +75,8 @@ impl SubscriptionRecord {
             approved_policy: None,
             policy_nodes: Vec::new(),
             id: id.to_string(),
+            migrated: false,
+            skipped_profiles: false,
             url: url.to_owned(),
             fetched_at_ms: Some(crate::now_ms()),
             announcement: parsed.announcement,

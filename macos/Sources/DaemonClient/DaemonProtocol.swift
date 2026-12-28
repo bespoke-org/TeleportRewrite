@@ -90,6 +90,14 @@ struct DaemonRequest: Encodable, Sendable {
         Self(id: 18, request: Body(op: "share_link", target: target))
     }
 
+    static func importLegacyPortal(_ link: String) -> Self {
+        Self(id: 29, request: Body(op: "import_legacy_portal", payload: link))
+    }
+
+    static func importSubscriptionIfMissing(_ url: String) -> Self {
+        Self(id: 28, request: Body(op: "import_subscription_if_missing", url: url))
+    }
+
     static func portal(_ change: PortalChange) -> Self {
         switch change {
         case .importNode(let link):
@@ -155,7 +163,7 @@ struct DaemonRequest: Encodable, Sendable {
 }
 
 enum DaemonProtocol {
-    static let version: UInt32 = 17
+    static let version: UInt32 = 18
     static let maximumLength = 1_024 * 1_024
 
     static func payloadLength(_ prefix: Data) throws -> Int {
@@ -194,8 +202,9 @@ struct IncomingFrame: Decodable {
         case providerRules(ProviderRules)
         case domainCheck(RouteDecision)
         case settings(String?)
-        case nodesImported([String])
-        case subscriptionAdded(String)
+        case nodesImported([String], hasWarning: Bool)
+        case subscriptionAdded(String, hasWarning: Bool)
+        case subscriptionAlreadyPresent(hasWarning: Bool)
         case shareLink(String)
         case ok(hasWarning: Bool)
         case accepted
@@ -212,6 +221,9 @@ struct IncomingFrame: Decodable {
 
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
+            func hasWarning() throws -> Bool {
+                try values.decodeIfPresent(String.self, forKey: .warning) != nil
+            }
             switch try values.decode(String.self, forKey: .result) {
             case "hello"
             where try values.decode(UInt32.self, forKey: .protocolVersion) == DaemonProtocol.version:
@@ -244,14 +256,16 @@ struct IncomingFrame: Decodable {
             case "settings":
                 self = .settings(try values.decodeIfPresent(String.self, forKey: .selectedNode))
             case "nodes_imported":
-                self = .nodesImported(try values.decode([String].self, forKey: .ids))
+                self = .nodesImported(
+                    try values.decode([String].self, forKey: .ids), hasWarning: try hasWarning())
             case "subscription_added":
-                self = .subscriptionAdded(try values.decode(String.self, forKey: .id))
+                self = .subscriptionAdded(
+                    try values.decode(String.self, forKey: .id), hasWarning: try hasWarning())
+            case "subscription_already_present":
+                self = .subscriptionAlreadyPresent(hasWarning: try hasWarning())
             case "share_link":
                 self = .shareLink(try values.decode(String.self, forKey: .link))
-            case "ok":
-                self = .ok(
-                    hasWarning: try values.decodeIfPresent(String.self, forKey: .warning) != nil)
+            case "ok": self = .ok(hasWarning: try hasWarning())
             case "accepted": self = .accepted
             default:
                 throw DaemonProtocolError.unexpectedFrame

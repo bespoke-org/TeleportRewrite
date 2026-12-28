@@ -1,16 +1,41 @@
 //! Load and update the catalog and subscription records.
 
 mod nodes;
+#[cfg(test)]
+mod tests;
 
 use crate::storage::{merge_imported, read_records, write_json};
 use crate::subs::SubscriptionRecord;
 use crate::{subs, DaemonConfig, Shared};
 pub(super) use nodes::Catalog;
+use std::collections::HashMap;
 use std::path::Path;
-use tp_contract::error::{bad_request, not_found, ErrorBody, ErrorCode};
+use tp_contract::error::{bad_request, conflict, not_found, ErrorBody, ErrorCode};
 use tp_contract::model::{timestamp_ms, LogLevel, NodeId, NoticeSeverity, SubscriptionId};
-use tp_contract::protocol::PortalTarget;
+use tp_contract::protocol::{PortalTarget, Response};
 use tp_subs::ParsedNode;
+
+#[derive(PartialEq)]
+pub(super) enum ImportMode {
+    Normal,
+    Migration,
+}
+
+impl ImportMode {
+    fn validate(
+        &self,
+        result: Result<tp_subs::Subscription, ErrorBody>,
+    ) -> Result<tp_subs::Subscription, ErrorBody> {
+        if *self == Self::Normal {
+            return result;
+        }
+        // Parser details and curl diagnostics can include provider data.
+        let parsed =
+            result.map_err(|error| ErrorBody::new(error.code, "Could not import this item."))?;
+        tp_subs::require_explicit_security(&parsed)?;
+        Ok(parsed)
+    }
+}
 
 pub(super) async fn load(config: &DaemonConfig) -> (Catalog, Option<&'static str>) {
     let mut catalog = Catalog::default();
@@ -21,9 +46,9 @@ pub(super) async fn load(config: &DaemonConfig) -> (Catalog, Option<&'static str
     for record in subscriptions {
         catalog.add_subscription(record);
     }
-    let manual = load_at_startup(&config.imported_nodes_path())
-        .await
-        .unwrap_or_default();
+    let manual = load_at_startup(&config.imported_nodes_path()).await;
+    catalog.manual_unreadable = manual.is_none();
+    let manual = manual.unwrap_or_default();
     if !manual.is_empty() {
         catalog.set_manual(manual);
     }
@@ -38,6 +63,48 @@ async fn load_at_startup<T: serde::de::DeserializeOwned>(path: &Path) -> Option<
             tracing::error!(%error, "Could not load saved portals");
         })
         .ok()
+}
+
+impl Catalog {
+    fn require_readable(&self) -> Result<(), ErrorBody> {
+        if self.subscriptions_unreadable || self.manual_unreadable {
+            return Err(ErrorBody::new(
+                ErrorCode::Io,
+                "Could not verify saved portals. Restore the files and restart the daemon.",
+            ));
+        }
+        Ok(())
+    }
+
+    // IDs omit credentials and transport. Source priority can change on restart, so check
+    // every copy, including duplicates hidden by the picker. Call with the catalog locked.
+    fn check_migration<'a>(
+        &self,
+        selected: Option<&NodeId>,
+        incoming: &[ParsedNode],
+        mut saved: impl Iterator<Item = &'a ParsedNode>,
+    ) -> Result<(), ErrorBody> {
+        let by_id: HashMap<_, _> = incoming.iter().map(|n| (&n.id, n)).collect();
+        if selected.is_some_and(|id| by_id.contains_key(id) && self.get_parsed(id).is_none()) {
+            return Err(conflict(
+                "Choose another portal before importing the missing selection.",
+            ));
+        }
+        let mismatched = |node: &ParsedNode| {
+            by_id.get(&node.id).is_some_and(|other| {
+                node.outbound != other.outbound
+                    || node.sniffing != other.sniffing
+                    || node.dns != other.dns
+                    || node.tcp_rules != other.tcp_rules
+            })
+        };
+        if saved.any(mismatched) || incoming.iter().any(mismatched) {
+            return Err(conflict(
+                "Portals with the same ID have different connection settings.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Shared {
@@ -82,14 +149,30 @@ impl Shared {
     pub(super) async fn import_nodes(
         &self,
         payload: String,
-    ) -> Result<(Vec<NodeId>, Option<String>), ErrorBody> {
-        let parsed = tp_subs::parse(&payload)?;
+        mode: ImportMode,
+    ) -> Result<Response, ErrorBody> {
+        let parsed = mode.validate(tp_subs::parse(&payload))?;
         let mut catalog = self.catalog.lock().await;
         let existing = match catalog.manual() {
             [] => read_records(&self.config.imported_nodes_path()).await?,
             nodes => nodes.to_vec(),
         };
+        if mode == ImportMode::Migration {
+            catalog.require_readable()?;
+            let subscriptions = catalog.subscriptions().iter().flat_map(|r| &r.nodes);
+            catalog.check_migration(
+                self.settings.lock().await.selected_node.as_ref(),
+                &parsed.nodes,
+                existing.iter().chain(subscriptions),
+            )?;
+        }
         let (merged, ids) = merge_imported(existing, parsed.nodes)?;
+        if mode == ImportMode::Migration && ids.is_empty() {
+            return Ok(Response::NodesImported {
+                ids,
+                warning: parsed.warning,
+            });
+        }
         // Base64url IDs need two quotes and a comma each. Reserve 128 bytes for the
         // response envelope so an oversized reply cannot fail after the file is saved.
         let id_bytes: usize = ids.iter().map(|id| id.as_str().len() + 3).sum();
@@ -112,7 +195,10 @@ impl Shared {
             ),
         )
         .await;
-        Ok((ids, parsed.warning))
+        Ok(Response::NodesImported {
+            ids,
+            warning: parsed.warning,
+        })
     }
 
     fn save_manual_nodes(
@@ -180,35 +266,76 @@ impl Shared {
         Ok(())
     }
 
-    /// Validate the URL, download and parse its body, persist, then update the catalog.
-    /// Propagate InvalidRequest, Io and parser errors. Never persist an empty record on failure.
+    // Retry an unreadable saved file before appending, even if the local file loaded.
+    async fn restore_subscriptions(
+        &self,
+        catalog: &Catalog,
+        path: &Path,
+    ) -> Result<Vec<SubscriptionRecord>, ErrorBody> {
+        if catalog.subscriptions().iter().any(|r| r.id != "local") {
+            return Ok(Vec::new());
+        }
+        let mut saved = read_records::<SubscriptionRecord>(path).await?;
+        saved.retain(|r| r.id != "local");
+        // A retry can restore a global approval, unlike a fresh import.
+        // Startup publishes Connecting before taking this catalog lock.
+        if saved.iter().any(|r| r.approved_policy.is_some())
+            && self.bus.connection().stage != tp_contract::model::Stage::Disconnected
+        {
+            return Err(conflict(
+                "Saved routing rules became available again. Disconnect before retrying the import.",
+            ));
+        }
+        Ok(saved)
+    }
+
     pub(super) async fn add_subscription(
         &self,
         raw_url: String,
-    ) -> Result<(SubscriptionId, Option<String>), ErrorBody> {
+        mode: ImportMode,
+        fetch: impl AsyncFnOnce(&str) -> Result<tp_subs::Subscription, ErrorBody>,
+    ) -> Result<Response, ErrorBody> {
         let url = subs::validate_url(&raw_url)?;
-        let mut parsed = subs::fetch(&url).await?;
+        let duplicate = |r: &SubscriptionRecord| {
+            (r.id != "local" && r.url.trim() == url).then(|| Response::SubscriptionAlreadyPresent {
+                warning: r.skipped_profiles.then(|| {
+                    "Some profiles were skipped. Refresh the subscription and try again.".into()
+                }),
+            })
+        };
+        if mode == ImportMode::Migration {
+            let catalog = self.catalog.lock().await;
+            catalog.require_readable()?;
+            if let Some(reply) = catalog.subscriptions().iter().find_map(duplicate) {
+                return Ok(reply);
+            }
+        }
+        let mut parsed = mode.validate(fetch(&url).await)?;
         let node_count = parsed.nodes.len();
         let id = SubscriptionId::new(uuid::Uuid::new_v4().to_string());
         let warning = parsed.warning.take();
-        let record = SubscriptionRecord::fetched(&id, &url, parsed);
+        let mut record = SubscriptionRecord::fetched(&id, &url, parsed);
+        record.migrated = mode == ImportMode::Migration;
+        record.skipped_profiles = record.migrated && warning.is_some();
         let path = self.config.subscriptions_path();
         {
             let mut catalog = self.catalog.lock().await;
-            // Retry an unreadable saved file before appending, even if the local file loaded.
-            let mut saved = Vec::new();
-            if catalog.subscriptions().iter().all(|r| r.id == "local") {
-                saved = read_records::<SubscriptionRecord>(&path).await?;
-                saved.retain(|r| r.id != "local");
-                // A retry can restore a global approval, unlike a fresh import.
-                // Startup publishes Connecting before taking this catalog lock.
-                if saved.iter().any(|r| r.approved_policy.is_some())
-                    && self.bus.connection().stage != tp_contract::model::Stage::Disconnected
-                {
-                    return Err(tp_contract::error::conflict(
-                        "Saved routing rules became available again. Disconnect before retrying the import.",
-                    ));
+            let mut saved = self.restore_subscriptions(&catalog, &path).await?;
+            // Another request may have committed while the fetch ran without the lock.
+            if mode == ImportMode::Migration {
+                let subscriptions = catalog.subscriptions().iter().chain(&saved);
+                if let Some(reply) = subscriptions.clone().find_map(duplicate) {
+                    return Ok(reply);
                 }
+                let nodes = catalog
+                    .manual()
+                    .iter()
+                    .chain(subscriptions.flat_map(|r| &r.nodes));
+                catalog.check_migration(
+                    self.settings.lock().await.selected_node.as_ref(),
+                    &record.nodes,
+                    nodes,
+                )?;
             }
             saved.push(record);
             let next: Vec<_> = catalog.subscriptions().iter().chain(&saved).collect();
@@ -221,14 +348,16 @@ impl Shared {
         self.report_skipped_profiles(warning.as_deref()).await;
         self.log_daemon(
             LogLevel::Info,
-            // Log only the host because subscription URLs can contain access tokens.
-            format!(
-                "Added subscription {} with {node_count} nodes",
-                subs::redact_url(&url)
-            ),
+            match mode {
+                ImportMode::Normal => format!(
+                    "Added subscription {} with {node_count} nodes",
+                    subs::redact_url(&url)
+                ),
+                ImportMode::Migration => format!("Imported subscription with {node_count} nodes"),
+            },
         )
         .await;
-        Ok((id, warning))
+        Ok(Response::SubscriptionAdded { id, warning })
     }
 
     /// Keep network I/O out of the session owner. Only the commit can change live routing.

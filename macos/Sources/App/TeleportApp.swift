@@ -92,7 +92,15 @@ enum TeleportMain {
 }
 
 private final class AppDelegate: NSObject, NSApplicationDelegate {
-    let model = ConnectionModel(allowAutoConnect: !TeleportMain.restoredServices)
+    let model: ConnectionModel
+
+    override init() {
+        let migration = LegacyMigration()
+        model = ConnectionModel(
+            allowAutoConnect: !TeleportMain.restoredServices && migration?.shouldOffer != true)
+        model.migration = migration
+        super.init()
+    }
     let updates = AppUpdates()
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -101,6 +109,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         updates.start(model: model)
+        if let migration = model.migration, migration.shouldOffer { migration.start(model) }
     }
 }
 
@@ -118,6 +127,8 @@ struct TeleportApp: App {
                 }.padding()
             } else {
                 MenuBarView(model: model)
+                    .disabled(
+                        model.migration?.running == true && model.status.stage == .disconnected)
             }
         } label: {
             MenuBarLabel(connected: model.status.isVPNConnected, warning: model.protectionWarning)
@@ -128,7 +139,7 @@ struct TeleportApp: App {
             SettingsView(model: model)
                 .environment(appIcon)
                 .environment(delegate.updates)
-                .disabled(model.preparingUpdate)
+                .disabled(model.preparingUpdate || model.migration?.running == true)
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
                     // Finish dismissing the menu bar popover before requesting focus.

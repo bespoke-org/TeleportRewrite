@@ -59,6 +59,9 @@ final class UpdateTransaction {
         self.receipt = receipt
     }
 
+    // A CLI connection must not start while macOS asks permission to remove the old helper.
+    func lockForMigration() throws -> FileHandle { try acquire(LOCK_EX) }
+
     private func acquire(_ mode: Int32) throws -> FileHandle {
         let fd = open(bundle.path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
         guard fd >= 0 else { throw UpdateError.unavailable }

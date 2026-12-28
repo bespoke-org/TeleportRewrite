@@ -26,6 +26,7 @@
 mod clash;
 mod dns;
 mod hysteria;
+mod migration;
 mod routing;
 mod stream;
 mod uri;
@@ -33,6 +34,7 @@ mod vless;
 mod xray_json;
 
 pub use dns::DnsPolicy;
+pub use migration::require_explicit_security;
 pub use routing::{parse_ip_target, valid_geoip, valid_geosite};
 pub use xray_json::{member_host, tunnel_endpoints, tunnel_hosts};
 

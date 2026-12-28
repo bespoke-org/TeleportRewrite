@@ -154,8 +154,13 @@ impl Session {
                 )?;
             }
             RoutingEdit::Refresh { id, url, parsed } => {
-                (_, warning) =
-                    catalog.refresh(&id, &url, *parsed, &shared.config.subscriptions_path())?;
+                (_, warning) = catalog.refresh(
+                    &id,
+                    &url,
+                    settings.selected_node.as_ref(),
+                    *parsed,
+                    &shared.config.subscriptions_path(),
+                )?;
             }
             RoutingEdit::Add(rule) => {
                 shared.update_settings(&mut settings, |next| {

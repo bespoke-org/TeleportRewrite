@@ -988,6 +988,8 @@ async fn real_xray_end_to_end() {
         Capability::Subscriptions,
         Capability::NodeImport,
         Capability::SubscriptionFetch,
+        Capability::ImportSubscriptionIfMissing,
+        Capability::ImportLegacyPortal,
     ] {
         assert!(
             hello.capabilities.contains(&expected),

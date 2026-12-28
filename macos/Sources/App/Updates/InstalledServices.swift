@@ -141,7 +141,7 @@ nonisolated struct InstalledServices: UpdateServices {
         }
     }
 
-    private static func checkRecovery() throws {
+    static func checkRecovery() throws {
         // The LaunchAgent inherits launchd's environment, not necessarily the menu's.
         let output = Pipe()
         guard try BundledService.launchctl(["getenv", "XDG_DATA_HOME"], output: output) == 0 else {

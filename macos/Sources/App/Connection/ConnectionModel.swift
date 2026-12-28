@@ -109,10 +109,12 @@ final class ConnectionModel {
         if agent == nil { startObservation() } else { watchRegistration() }
     }
 
+    var migration: LegacyMigration?
     private(set) var preparingUpdate = false
 
     func pauseForUpdate() async throws {
-        guard !preparingUpdate, client != nil, services.agentState == .enabled,
+        guard !preparingUpdate, migration?.running != true, client != nil,
+            services.agentState == .enabled,
             !services.isRestartingAgent, !services.isSettingUpHelper,
             !savingProtection, pendingChange == nil, !portals.busy, !portals.routing.saving
         else { throw UpdateError.busy }

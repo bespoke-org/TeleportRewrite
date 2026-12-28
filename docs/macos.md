@@ -1,5 +1,13 @@
 # macOS
 
+## Import from the original Teleport
+
+Disconnect, finish any network recovery and quit the original app (`dev.x.teleport`) before replacing it. Keep a copy of that app and its Keychain item. The installed menu app looks for the original encrypted snapshot. Choose **Import** on first launch or retry under **Settings → Portals**. **Not Now** leaves the snapshot and key alone.
+
+Import uses Keychain, downloads subscriptions again and may probe servers while disconnected. The new app stores links unencrypted in private files. It copies compatible standalone portals and names. It does not copy cached subscription members, routing, protection, the selected server or automatic connections. Review these settings before connecting.
+
+Migrated VLESS and Trojan portals require TLS or Reality, including on subscription refresh. Retries skip existing portals and subscription URLs. Check the original app for skipped items; refresh partial subscriptions before retrying. Keep the originals until you verify the result. Removing the old v13 network helper is a separate administrator decision. If Teleport cannot verify the installation or sees recovery records, resolve them in the original app first.
+
 ## Existing installations
 
 For release builds, check **Settings → About → Check for Updates**. Automatic checks are opt-in. Disconnect and finish any tunnel or kill switch recovery before clicking **Install Update**. The download pauses background services. Choose **Install and Relaunch**. Teleport keeps your portals and settings and skips Connect on launch once. The app and its parent folder must be writable by the owner. Sparkle won’t elevate or clear quarantine.

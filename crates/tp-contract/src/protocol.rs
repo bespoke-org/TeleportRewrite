@@ -93,6 +93,10 @@ pub enum Request {
     AddSubscription {
         url: String,
     },
+    /// Match the exact trimmed URL, including its path and query. Never refresh an existing row.
+    ImportSubscriptionIfMissing {
+        url: String,
+    },
     GetRouting,
     SetRoutingSource {
         // A missing field must never mean Off.
@@ -130,6 +134,10 @@ pub enum Request {
     ///
     /// Empty payloads or input with no parseable nodes return InvalidRequest.
     ImportNodes {
+        payload: String,
+    },
+    /// Like ImportNodes, but do not change what an existing or stale selection points to.
+    ImportLegacyPortal {
         payload: String,
     },
     TailLogs {
@@ -192,6 +200,11 @@ pub enum Response {
     },
     SubscriptionAdded {
         id: SubscriptionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+    },
+    /// Nothing was imported. Do not expose the matched subscription or its URL.
+    SubscriptionAlreadyPresent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
     },

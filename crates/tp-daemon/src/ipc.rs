@@ -1,4 +1,5 @@
 //! Local client protocol and event delivery.
+use crate::catalog::ImportMode;
 use crate::subs;
 use crate::{
     session::{Handle, Intent, RoutingEdit},
@@ -28,6 +29,8 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Subscriptions,
     Capability::NodeImport,
     Capability::SubscriptionFetch,
+    Capability::ImportSubscriptionIfMissing,
+    Capability::ImportLegacyPortal,
     Capability::GetRouting,
     Capability::SetRoutingSource,
     Capability::ListProviderRules,
@@ -301,12 +304,20 @@ async fn dispatch(
                 .await?
         }
         Request::ImportNodes { payload } => {
-            let (ids, warning) = shared.import_nodes(payload).await?;
-            Response::NodesImported { ids, warning }
+            shared.import_nodes(payload, ImportMode::Normal).await?
+        }
+        Request::ImportLegacyPortal { payload } => {
+            shared.import_nodes(payload, ImportMode::Migration).await?
         }
         Request::AddSubscription { url } => {
-            let (id, warning) = shared.add_subscription(url).await?;
-            Response::SubscriptionAdded { id, warning }
+            shared
+                .add_subscription(url, ImportMode::Normal, subs::fetch)
+                .await?
+        }
+        Request::ImportSubscriptionIfMissing { url } => {
+            shared
+                .add_subscription(url, ImportMode::Migration, subs::fetch)
+                .await?
         }
         Request::GetRouting => session.routing_snapshot().await?,
         Request::ListProviderRules { source, offset } => {

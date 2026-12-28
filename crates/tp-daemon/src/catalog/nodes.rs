@@ -17,6 +17,7 @@ use tp_xrayconf::OutboundSpec;
 pub(crate) struct Catalog {
     subscriptions: Vec<SubscriptionRecord>,
     pub(super) subscriptions_unreadable: bool,
+    pub(super) manual_unreadable: bool,
     manual: Vec<ParsedNode>,
     // Sources gain precedence on first use, independently of display order.
     order: Vec<NodeSource>,
@@ -58,6 +59,7 @@ impl Catalog {
     }
 
     pub(super) fn set_manual(&mut self, nodes: Vec<ParsedNode>) {
+        self.manual_unreadable = false;
         self.manual = nodes;
         self.activate(NodeSource::Manual);
     }
@@ -120,16 +122,29 @@ impl Catalog {
         &mut self,
         id: &SubscriptionId,
         url: &str,
+        selected: Option<&NodeId>,
         mut parsed: tp_subs::Subscription,
         path: &Path,
     ) -> Result<(usize, Option<String>), ErrorBody> {
         let index = self.unique_index(id)?;
-        let current = &mut self.subscriptions[index];
-        if current.url != url {
+        if self.subscriptions[index].url != url {
             return Err(conflict("Subscription changed during refresh"));
         }
+        if self.subscriptions[index].migrated {
+            self.require_readable()?;
+            tp_subs::require_explicit_security(&parsed)?;
+            let others = self
+                .subscriptions
+                .iter()
+                .filter(|r| r.id != id.as_str())
+                .flat_map(|r| &r.nodes);
+            self.check_migration(selected, &parsed.nodes, self.manual.iter().chain(others))?;
+        }
+        let current = &mut self.subscriptions[index];
         let mut warning = parsed.warning.take();
         let mut record = SubscriptionRecord::fetched(id, url, parsed);
+        record.migrated = current.migrated;
+        record.skipped_profiles = current.migrated && warning.is_some();
         if let Some(previous) = current.fetched_at_ms {
             record.fetched_at_ms = Some(
                 record
@@ -342,6 +357,7 @@ mod tests {
                 .refresh(
                     &remote,
                     "",
+                    None,
                     tp_subs::parse(profile.to_string()).unwrap(),
                     &path,
                 )
@@ -385,7 +401,13 @@ mod tests {
         let changed =
             tp_subs::parse("vless://other@example.test:443?encryption=none&security=none#shared");
         catalog
-            .refresh(&SubscriptionId::new("first"), "", changed.unwrap(), &path)
+            .refresh(
+                &SubscriptionId::new("first"),
+                "",
+                None,
+                changed.unwrap(),
+                &path,
+            )
             .unwrap();
         assert!(catalog.probe(&node.id).is_none());
         assert!(!catalog.record_probe(&spec, &result));
@@ -412,6 +434,7 @@ mod tests {
             .refresh(
                 &id,
                 "https://changed.example",
+                None,
                 replacement().unwrap(),
                 &path,
             )
@@ -419,7 +442,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Conflict);
         let missing = path.join("subscriptions.json");
         let error = catalog
-            .refresh(&id, "", replacement().unwrap(), &missing)
+            .refresh(&id, "", None, replacement().unwrap(), &missing)
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Io);
         assert_eq!(catalog.get_parsed(&node.id), Some(&node));
@@ -435,7 +458,7 @@ mod tests {
 
         catalog.remove_subscription(0, &path).unwrap();
         let error = catalog
-            .refresh(&id, "", replacement().unwrap(), &path)
+            .refresh(&id, "", None, replacement().unwrap(), &path)
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::NotFound);
         assert_eq!(catalog.list(None)[0].source, Some(sub_source("second")));
@@ -479,7 +502,13 @@ mod tests {
         let fetched =
             tp_subs::parse("vless://other@example.test:443?encryption=none&security=none#shared");
         catalog
-            .refresh(&SubscriptionId::new("empty"), "", fetched.unwrap(), &path)
+            .refresh(
+                &SubscriptionId::new("empty"),
+                "",
+                None,
+                fetched.unwrap(),
+                &path,
+            )
             .unwrap();
         let sources: Vec<_> = catalog
             .entries_for(&node.id)
@@ -547,7 +576,13 @@ mod tests {
 
         let changed = tp_subs::parse("trojan://fake@new.example:443#NEW");
         catalog
-            .refresh(&SubscriptionId::new("s1"), "", changed.unwrap(), &path)
+            .refresh(
+                &SubscriptionId::new("s1"),
+                "",
+                None,
+                changed.unwrap(),
+                &path,
+            )
             .unwrap();
         std::fs::remove_file(path).unwrap();
         let error = catalog.outbound_spec(&old.id).unwrap_err();
