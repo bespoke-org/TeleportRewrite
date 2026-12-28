@@ -5,6 +5,7 @@ protocol UpdateServices {
     func preflight() async throws -> (helper: Bool, status: ConnectionSnapshot)
     func stop(_ role: BundledService.Role) async throws
     func restore(_ role: BundledService.Role) async throws
+    func failedToLaunch(_ role: BundledService.Role) async throws -> Bool
     func verifyRestored(helper: Bool) async throws
 }
 
@@ -31,7 +32,7 @@ nonisolated enum UpdateError: LocalizedError {
         case .incomplete:
             "Some background services aren’t responding. Check Login Items & Extensions, then reopen Teleport to retry."
         case .notWritable:
-            "Teleport can’t mark this installation for replacement. Ask the owner of the app to update it."
+            "Teleport needs write access to the app and its folder. Ask the owner of this copy to update it."
         case .unsupported:
             "This update isn’t a full Teleport disk image. Check for updates again later."
         }
@@ -156,10 +157,44 @@ final class UpdateTransaction {
         let helperReady = helper ? (try? await services.restore(.networkHelper)) != nil : true
         do {
             try await services.restore(.userAgent)
+            let verifyHelper = helper && helperReady
+            do {
+                try await services.verifyRestored(helper: verifyHelper)
+            } catch UpdateError.incomplete {
+                try await repairStaleJobs(helper: verifyHelper, under: lock)
+                try await services.verifyRestored(helper: verifyHelper)
+            }
             guard helperReady else { throw UpdateError.incomplete }
-            try await services.verifyRestored(helper: helper)
         } catch { throw UpdateError.incomplete }
         try clearReceipt()
+    }
+
+    // macOS may reuse the previous ad-hoc signature even after unregistering.
+    // Never reset a job merely because the handshake timed out.
+    private func repairStaleJobs(helper: Bool, under lock: FileHandle) async throws {
+        let fd = lock.fileDescriptor
+        var original = stat()
+        var current = stat()
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0,
+            fstat(fd, &original) == 0, lstat(bundle.path, &current) == 0,
+            original.st_dev == current.st_dev, original.st_ino == current.st_ino
+        else { throw UpdateError.incomplete }
+        let roles: [BundledService.Role] = helper ? [.networkHelper, .userAgent] : [.userAgent]
+        var failed: [BundledService.Role] = []
+        for role in roles {
+            if (try? await services.failedToLaunch(role)) == true { failed.append(role) }
+        }
+        guard !failed.isEmpty else { throw UpdateError.incomplete }
+        // Never let a helper failure strand an agent that we stopped.
+        var complete = true
+        for role in failed {
+            do { try await services.stop(role) } catch { complete = false }
+        }
+        guard flock(fd, LOCK_SH | LOCK_NB) == 0 else { throw UpdateError.incomplete }
+        for role in failed {
+            do { try await services.restore(role) } catch { complete = false }
+        }
+        guard complete else { throw UpdateError.incomplete }
     }
 
     func clearReceipt() throws {

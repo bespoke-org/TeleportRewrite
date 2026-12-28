@@ -1,0 +1,46 @@
+--- a/Sparkle/SULocalizations.h
++++ b/Sparkle/SULocalizations.h
+@@ -16 +16 @@
+-    #define SUSparkleBundle() ((NSBundle * _Nonnull)([NSBundle bundleWithIdentifier:SUBundleIdentifier]))
++    #define SUSparkleBundle() ((NSBundle * _Nonnull)([NSBundle mainBundle]))
+--- a/Sparkle/SPUInstallerDriver.m
++++ b/Sparkle/SPUInstallerDriver.m
+@@ -442 +442 @@
+-        installerLauncher = [[SUInstallerLauncher alloc] init];
++        installerLauncher = [[SUInstallerLauncher alloc] initWithRestrictingHostBundleToContainingBundle:YES];
+--- a/InstallerLauncher/SUInstallerLauncher.m
++++ b/InstallerLauncher/SUInstallerLauncher.m
+@@ -468,3 +468,3 @@
+-        // if we need to use the system authorization from non-root and we aren't allowed interaction, then try sometime later when interaction is allowed
+-        if (inSystemDomain && !rootUser && !allowingDriverInteraction) {
+-            completionHandler(SUInstallerLauncherAuthorizeLater, inSystemDomain);
++        // Never elevate an updater. Cancellation lets Teleport restore its services.
++        if (inSystemDomain) {
++            completionHandler(SUInstallerLauncherCanceled, inSystemDomain);
+--- a/Autoupdate/SUPlainInstaller.m
++++ b/Autoupdate/SUPlainInstaller.m
+@@ -48,6 +48 @@
+-    // Release our new app from quarantine
+-    NSError *quarantineError = nil;
+-    if (![fileManager releaseItemFromQuarantineAtRootURL:newBundleURL error:&quarantineError]) {
+-        // Not big enough of a deal to fail the entire installation
+-        SULog(SULogLevelError, @"Failed to release quarantine at %@ with error %@", newBundleURL.path, quarantineError);
+-    }
++    // Leave quarantine intact for macOS to assess the replacement.
+--- a/Sparkle/SPUXPCServiceInfo.m
++++ b/Sparkle/SPUXPCServiceInfo.m
+@@ -26,2 +26,2 @@
+-    NSBundle *sparkleBundle = [NSBundle bundleWithIdentifier:SUBundleIdentifier];
+-    NSURL *helperURL = [[sparkleBundle.bundleURL URLByAppendingPathComponent:component isDirectory:NO] URLByResolvingSymlinksInPath];
++    NSURL *tools = NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent;
++    NSURL *helperURL = [[tools URLByAppendingPathComponent:component isDirectory:NO] URLByResolvingSymlinksInPath];
+--- a/Sparkle/SUUpdateAlert.m
++++ b/Sparkle/SUUpdateAlert.m
+@@ -78 +78 @@
+-    self = [super initWithWindowNibName:@"SUUpdateAlert"];
++    self = [super initWithWindowNibName:@"Sparkle/SUUpdateAlert"];
+--- a/Sparkle/SUUpdatePermissionPrompt.m
++++ b/Sparkle/SUUpdatePermissionPrompt.m
+@@ -61 +61 @@
+-    self = [super initWithWindowNibName:@"SUUpdatePermissionPrompt"];
++    self = [super initWithWindowNibName:@"Sparkle/SUUpdatePermissionPrompt"];

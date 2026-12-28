@@ -24,27 +24,13 @@ if [ -f "$contents/Info.plist" ] &&
     done
 fi
 
-# Library validation requires the app and Sparkle to have the same signing team.
-export TP_ENABLE_SPARKLE=0
-if [ -n "${TP_UPDATE_FEED_URL:-}${TP_UPDATE_PUBLIC_KEY:-}" ]; then
-    if [ -z "${TP_UPDATE_FEED_URL:-}" ] || [ -z "${TP_UPDATE_PUBLIC_KEY:-}" ]; then
-        echo "Set both TP_UPDATE_FEED_URL and TP_UPDATE_PUBLIC_KEY to enable updates." >&2
-        exit 1
-    fi
-    if [ "$identity" = - ]; then
-        echo "Updates require a team CODE_SIGN_IDENTITY, not ad hoc signing." >&2
-        exit 1
-    fi
-    TP_ENABLE_SPARKLE=1
-    set -- -Xlinker -rpath -Xlinker @executable_path/../Frameworks
-fi
-
+unset TP_SPARKLE_DIR
 signing_team=
 sign() {
     target=$1
     shift
     codesign --force --options runtime --sign "$identity" "$@" "$target"
-    if [ "$TP_ENABLE_SPARKLE" = 1 ]; then
+    if [ -n "${TP_SPARKLE_DIR:-}" ] && [ "$identity" != - ]; then
         team=$(codesign -dv "$target" 2>&1 | sed -nE 's/^TeamIdentifier=([[:alnum:]]+)$/\1/p')
         if [ -z "$team" ] || [ "$team" != "${signing_team:-$team}" ]; then
             echo "Missing or mismatched signing team for $target." >&2
@@ -66,33 +52,26 @@ install_signed() {
 }
 
 mkdir -p .build
-stage=$(mktemp -d "$PWD/.build/package.XXXXXX")
+stage=$(mktemp -d /private/tmp/teleport-build.XXXXXXXX)
 trap 'rm -rf "$stage"' EXIT
-plist="$stage/Info.plist"
+# An Info.plist above DerivedData makes Xcode fail to write its build database.
+plist="$stage/Teleport.plist"
 cp Resources/Info.plist "$plist"
 plutil -insert CFBundleShortVersionString -string "$version" "$plist"
 plutil -insert CFBundleVersion -string "$build_number" "$plist"
 plutil -insert TeleportBuildChannel -string "$channel" "$plist"
 plutil -insert TeleportCommit -string "$commit" "$plist"
-if [ "$TP_ENABLE_SPARKLE" = 1 ]; then
+if [ -n "${TP_UPDATE_FEED_URL:-}${TP_UPDATE_PUBLIC_KEY:-}" ]; then
     ../scripts/configure-updates.sh "$plist"
+    ./Sparkle/build.sh "$stage/sparkle"
+    export TP_SPARKLE_DIR="$stage/sparkle/products"
+    framework="$TP_SPARKLE_DIR/Sparkle.framework/Versions/Current"
+    sign "$framework/Autoupdate"
+    sign "$framework/Updater.app"
 fi
 
-swift build -c release --product TeleportMenuBar "$@"
+swift build -c release --product TeleportMenuBar
 swift_bin=$(swift build -c release --show-bin-path)
-if [ "$TP_ENABLE_SPARKLE" = 1 ]; then
-    # Sign inside out on a private copy before touching the previous app.
-    framework="$stage/Sparkle.framework"
-    ditto "$swift_bin/Sparkle.framework" "$framework"
-    current="$framework/Versions/Current"
-    sign "$current/Autoupdate"
-    sign "$current/Updater.app"
-    sign "$current/XPCServices/Downloader.xpc"
-    sign "$current/XPCServices/Installer.xpc"
-    sign "$framework"
-    codesign --verify --deep --strict "$framework"
-    cp .build/artifacts/sparkle/Sparkle/LICENSE "$stage/Sparkle-LICENSE"
-fi
 
 cargo build --release --locked -p tp-daemon -p tp-cli
 rust_target=$(cargo metadata --locked --no-deps --format-version 1 | plutil -extract target_directory raw -o - -- -)
@@ -104,14 +83,26 @@ mkdir -p "$contents/Resources" "$contents/MacOS" \
     "$contents/Library/LaunchAgents" "$contents/Library/LaunchDaemons"
 mv -f "$plist" "$contents/Info.plist"
 plist="$contents/Info.plist"
-rm -rf "$contents/Frameworks/Sparkle.framework"
-rm -f "$contents/Resources/Sparkle-LICENSE"
-if [ "$TP_ENABLE_SPARKLE" = 1 ]; then
-    mkdir -p "$contents/Frameworks"
-    mv "$framework" "$contents/Frameworks/"
-    mv "$stage/Sparkle-LICENSE" "$contents/Resources/"
+# A manual build may reuse the output of an updater build or the old dynamic build.
+rm -rf "$contents/Frameworks/Sparkle.framework" "$contents/MacOS/Updater.app" "$contents/Resources/Sparkle"
+rm -f "$contents/MacOS/Autoupdate" "$contents/Resources/Sparkle-LICENSE" \
+    "$contents/Resources/"*.lproj/Sparkle.strings "$contents/Resources/ReleaseNotesColorStyle.css" \
+    "$contents/Resources/SUUpdateAlert.nib" "$contents/Resources/SUUpdatePermissionPrompt.nib"
+for localization in "$contents/Resources/"*.lproj; do
+    if [ -d "$localization" ]; then rmdir "$localization" 2>/dev/null || :; fi
+done
+if [ -n "${TP_SPARKLE_DIR:-}" ]; then
+    # Sparkle's classes now live in Bundle.main. Keep its tools and UI there too.
+    mv "$framework/Autoupdate" "$framework/Updater.app" "$contents/MacOS/"
+    cp "$stage/sparkle/source/LICENSE" "$contents/Resources/Sparkle-LICENSE"
+    # NSApplicationMain can pick a top-level nib as the SwiftUI app's main interface.
+    mkdir "$contents/Resources/Sparkle"
+    cp "$framework/Resources/"*.nib "$contents/Resources/Sparkle/"
+    cp -R "$framework/Resources/"*.lproj \
+        "$framework/Resources/ReleaseNotesColorStyle.css" "$contents/Resources/"
 fi
-rmdir "$stage"
+rm -rf "$stage"
+trap - EXIT
 
 xray="$contents/MacOS/xray"
 trap 'rm "$xray.new"' EXIT
@@ -164,5 +155,9 @@ menu="$contents/MacOS/TeleportMenuBar"
 install -m 755 "$swift_bin/TeleportMenuBar" "$menu.new"
 mv -f "$menu.new" "$menu"
 sign "$bundle"
-codesign --verify --deep --strict "$bundle"
+if [ -n "${TP_SPARKLE_DIR:-}" ]; then
+    ../scripts/check-sparkle.sh "$bundle"
+else
+    codesign --verify --deep --strict "$bundle"
+fi
 echo "$bundle"

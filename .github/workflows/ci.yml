@@ -30,13 +30,32 @@ jobs:
           git rev-list --first-parent "$main" | grep -Fx "$GITHUB_SHA"
           export RELEASE_TAG="$GITHUB_REF_NAME"
           . ./scripts/version.sh
-          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
       - run: brew install just uv
       - run: sh scripts/test-version.sh
       - run: sh scripts/test-updates.sh
       - run: sh scripts/test-appcast.sh
       - run: just lint
       - run: just test
+      # just test-xray builds the app that we package. Keep release settings out of earlier tests.
+      - name: Exercise static updater packaging without a live feed
+        if: github.event_name == 'pull_request'
+        run: |
+          echo "TP_UPDATE_PUBLIC_KEY=$(openssl rand -base64 32)" >> "$GITHUB_ENV"
+          echo 'TP_UPDATE_FEED_URL=https://example.invalid/appcast.xml' >> "$GITHUB_ENV"
+      - name: Configure the release build
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          TP_ADHOC_UPDATES: ${{ vars.TP_ADHOC_UPDATES }}
+          PUBLIC_KEY: ${{ vars.TP_UPDATE_PUBLIC_KEY }}
+        run: |
+          if [ "$TP_ADHOC_UPDATES" != true ] || ! [[ "$PUBLIC_KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+            echo 'Configure TP_ADHOC_UPDATES and TP_UPDATE_PUBLIC_KEY before tagging a release.' >&2
+            exit 1
+          fi
+          echo "RELEASE_TAG=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+          echo "TP_UPDATE_PUBLIC_KEY=$PUBLIC_KEY" >> "$GITHUB_ENV"
+          echo 'TP_UPDATE_FEED_URL=https://bespoke-org.github.io/TeleportRewrite/appcast.xml' >> "$GITHUB_ENV"
       - run: just test-xray
       - name: Package and verify the DMG and ZIP
         id: package
@@ -57,8 +76,16 @@ jobs:
           test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$version"
           test "$(plutil -extract CFBundleVersion raw "$plist")" = "$(git rev-list --count HEAD)"
           test "$(plutil -extract TeleportBuildChannel raw "$plist")" = "$channel"
-          test ! -e "$app/Contents/Frameworks/Sparkle.framework"
-          if otool -L "$app/Contents/MacOS/TeleportMenuBar" | grep -q Sparkle.framework; then exit 1; fi
+          if [ -n "${TP_UPDATE_FEED_URL:-}" ]; then
+            scripts/check-sparkle.sh "$app"
+            test "$(plutil -extract SUFeedURL raw "$plist")" = "$TP_UPDATE_FEED_URL"
+            test "$(plutil -extract SUPublicEDKey raw "$plist")" = "$TP_UPDATE_PUBLIC_KEY"
+          else
+            test ! -e "$app/Contents/MacOS/Autoupdate"
+            test ! -e "$app/Contents/Frameworks/Sparkle.framework"
+            if otool -L "$app/Contents/MacOS/TeleportMenuBar" | grep -q Sparkle.framework; then exit 1; fi
+            if plutil -extract SUFeedURL raw "$plist" >/dev/null 2>&1; then exit 1; fi
+          fi
           test "$(plutil -extract TeleportCommit raw "$plist")" = "$commit"
           for bin in MacOS/tp Resources/tp-daemon MacOS/tp-helperd; do
             test "$("$app/Contents/$bin" --version)" = "${bin##*/} $version"
@@ -128,7 +155,7 @@ jobs:
           fi
 
           gh release create "$tag" "$dmg" SHA256SUMS --draft --verify-tag --generate-notes \
-            --title "Teleport ${tag#v}" --notes 'Apple silicon, macOS 26+. Ad-hoc build, not notarized. Manual updates only.'
+            --title "Teleport ${tag#v}" --notes 'Apple silicon, macOS 26+. Ad-hoc build, not notarized. macOS may block it.'
           gh release download "$tag" --dir verify
           cmp SHA256SUMS verify/SHA256SUMS
           (cd verify && sha256sum --check SHA256SUMS)

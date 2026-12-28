@@ -34,7 +34,7 @@ Quitting the app leaves the tunnel open. Click the power button again to disconn
 
 ## Command line
 
-On macOS, [install `tp`](docs/macos.md#command-line-tool) in **Settings → General → Command Line**. The app and CLI share one session. Replace Berlin and Paris with the exact names from `tp portal list`, not nicknames from the app.
+On macOS, [install `tp`](docs/macos.md#command-line-tool) in **Settings → About**. The app and CLI share one session. Replace Berlin and Paris with the exact names from `tp portal list`, not nicknames from the app.
 
 ```sh
 tp portal list

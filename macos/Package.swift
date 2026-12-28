@@ -2,31 +2,26 @@
 
 import PackageDescription
 
-// Ad hoc hardened apps cannot load a non-system framework without a signing team.
-let updates = Context.environment["TP_ENABLE_SPARKLE"] == "1"
+// The release build and updater tests supply the same static framework.
+let sparkle = Context.environment["TP_SPARKLE_DIR"]
+let flags: [SwiftSetting] =
+    sparkle.map { [.define("TP_ENABLE_SPARKLE"), .unsafeFlags(["-F", $0])] } ?? []
+let links: [LinkerSetting] =
+    sparkle.map {
+        [.linkedLibrary("compression"), .unsafeFlags(["-F", $0, "-Xlinker", "-ObjC"])]
+    } ?? []
 
 let package = Package(
     name: "TeleportMenuBar",
     platforms: [.macOS(.v26)],
-    traits: ["TP_ENABLE_SPARKLE", .default(enabledTraits: updates ? ["TP_ENABLE_SPARKLE"] : [])],
-    dependencies: [
-        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.11.1")
-    ],
     targets: [
         .target(name: "DaemonClient"),
         .executableTarget(
-            name: "TeleportMenuBar",
-            dependencies: [
-                "DaemonClient",
-                .product(
-                    name: "Sparkle", package: "Sparkle",
-                    condition: .when(traits: ["TP_ENABLE_SPARKLE"])),
-            ],
-            path: "Sources/App",
-            swiftSettings: [.defaultIsolation(MainActor.self)]
+            name: "TeleportMenuBar", dependencies: ["DaemonClient"], path: "Sources/App",
+            swiftSettings: [.defaultIsolation(MainActor.self)] + flags, linkerSettings: links
         ),
         .testTarget(
             name: "TeleportMenuBarTests", dependencies: ["DaemonClient", "TeleportMenuBar"],
-            path: "Tests"),
+            path: "Tests", swiftSettings: flags, linkerSettings: links),
     ]
 )

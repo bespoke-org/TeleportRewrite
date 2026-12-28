@@ -11,6 +11,7 @@ nonisolated struct InstalledServices: UpdateServices {
         guard let id = Bundle.main.bundleIdentifier else { throw UpdateError.unavailable }
         let copies = NSRunningApplication.runningApplications(withBundleIdentifier: id)
         guard copies.allSatisfy({ $0 == .current }) else { throw UpdateError.busy }
+        try Self.requireWritableInstallation(Bundle.main.bundleURL)
         try BundledService.requirePreviousServicesRemoved()
         let agent = await BundledService(.userAgent).inspect()
         let helper = await BundledService(.networkHelper).inspect()
@@ -39,10 +40,37 @@ nonisolated struct InstalledServices: UpdateServices {
         }
     }
 
+    // SMAppService reports .enabled even when launchd rejected the new executable.
+    // As in install.sh, an unknown launchctl format must not trigger a restart.
+    @concurrent
+    func failedToLaunch(_ role: Role) async throws -> Bool {
+        let output = Pipe()
+        // Drain while launchctl runs: a large inherited environment can fill the pipe.
+        async let snapshotData = output.fileHandleForReading.readToEnd()
+        defer { try? output.fileHandleForWriting.close() }
+        guard try BundledService.launchctl(["print", Self.job(role)], output: output) == 0,
+            let data = try await snapshotData,
+            let snapshot = String(data: data, encoding: .utf8), Self.failedToLaunch(snapshot),
+            await BundledService(role).inspect() == .enabled
+        else { return false }
+        try Self.checkRecovery()
+        return true
+    }
+
+    static func failedToLaunch(_ snapshot: String) -> Bool {
+        let lines = snapshot.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        return lines.contains("parent bundle identifier = dev.bespoke.teleport.menubar")
+            && lines.contains("job state = spawn failed")
+            && lines.contains(where: { $0.hasPrefix("last exit code = 78:") })
+            && !lines.contains("state = running")
+            && !lines.contains(where: { $0.hasPrefix("pid = ") })
+    }
+
     @concurrent
     func verifyRestored(helper: Bool) async throws {
         try Self.requireXray(in: Bundle.main.bundleURL)
-        let deadline = ContinuousClock.now + .seconds(10)
+        // launchd retries a stale ad-hoc registration after ten seconds on macOS 27.
+        let deadline = ContinuousClock.now + .seconds(12)
         // A registered KeepAlive job may still be failing to spawn. Both jobs and the
         // live handshake must be ready within the same retry window.
         repeat {
@@ -53,7 +81,16 @@ nonisolated struct InstalledServices: UpdateServices {
             }
             try await Task.sleep(for: .milliseconds(250))
         } while ContinuousClock.now < deadline
-        throw UpdateError.unavailable
+        throw UpdateError.incomplete
+    }
+
+    // Sparkle cannot elevate. Reject before pausing services, not after download.
+    static func requireWritableInstallation(_ bundle: URL) throws {
+        var info = stat()
+        guard geteuid() != 0, lstat(bundle.path, &info) == 0, info.st_uid == geteuid(),
+            info.st_mode & S_IFMT == S_IFDIR, access(bundle.path, W_OK | X_OK) == 0,
+            access(bundle.deletingLastPathComponent().path, W_OK | X_OK) == 0
+        else { throw UpdateError.notWritable }
     }
 
     static func requireXray(in bundle: URL) throws {
@@ -85,13 +122,15 @@ nonisolated struct InstalledServices: UpdateServices {
         }
     }
 
+    private static func job(_ role: Role) -> String {
+        switch role {
+        case .userAgent: "gui/\(getuid())/dev.bespoke.teleport.menubar.agent"
+        case .networkHelper: "system/dev.bespoke.teleport.menubar.helper"
+        }
+    }
+
     private static func jobStatus(_ role: Role) throws -> Int32 {
-        let job =
-            switch role {
-            case .userAgent: "gui/\(getuid())/dev.bespoke.teleport.menubar.agent"
-            case .networkHelper: "system/dev.bespoke.teleport.menubar.helper"
-            }
-        return try BundledService.jobStatus(job)
+        try BundledService.jobStatus(job(role))
     }
 
     private static func hasJob(_ role: Role) throws -> Bool {

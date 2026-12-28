@@ -14,6 +14,15 @@ final class UpdateTransactionTests {
         func verifyRestored(helper: Bool) throws {
             try checkLock()
             try record("verify helper=\(helper)")
+            if staleAgent || staleHelper || neverReady { throw UpdateError.incomplete }
+        }
+
+        var neverReady = false
+        var staleAgent = false
+        var staleHelper = false
+        var failNewHelper = false
+        func failedToLaunch(_ role: BundledService.Role) -> Bool {
+            role == .userAgent ? staleAgent : staleHelper
         }
 
         var fields = #""stage":"disconnected""#
@@ -23,7 +32,15 @@ final class UpdateTransactionTests {
                 try JSONDecoder().decode(ConnectionSnapshot.self, from: Data("{\(fields)}".utf8))
             )
         }
-        func stop(_ role: BundledService.Role) throws { try record("stop \(role)") }
+        func stop(_ role: BundledService.Role) throws {
+            try record("stop \(role)")
+            if role == .userAgent {
+                staleAgent = false
+            } else {
+                staleHelper = false
+                if failNewHelper { fail = "restore networkHelper" }
+            }
+        }
         func restore(_ role: BundledService.Role) throws {
             try checkLock()
             try record("restore \(role)")
@@ -163,6 +180,47 @@ final class UpdateTransactionTests {
         #expect(try await transaction.recover())
         #expect(jobs.log == ["stop userAgent", "restore userAgent", "verify helper=false"])
         #expect(getxattr(bundle.path, marker, nil, 0, 0, 0) == -1)
+    }
+
+    @Test func staleAgentRepairRequiresExclusiveAccessAndVerifiesAgain() async throws {
+        try Data("true".utf8).write(to: receipt)
+        jobs.staleAgent = true
+        let session = try await acquireSessionLock()
+        await #expect(throws: UpdateError.incomplete) { _ = try await transaction.recover() }
+        #expect(!jobs.log.contains("stop userAgent"))
+        try session.close()
+        jobs.log.removeAll()
+        #expect(try await transaction.recover())
+        #expect(
+            jobs.log == [
+                "restore networkHelper", "restore userAgent", "verify helper=true",
+                "stop userAgent", "restore userAgent", "verify helper=true",
+            ])
+        #expect(!FileManager.default.fileExists(atPath: receipt.path))
+    }
+
+    @Test func failedSecondHandshakeRetainsReceiptWithoutLooping() async throws {
+        try Data("false".utf8).write(to: receipt)
+        jobs.staleAgent = true
+        jobs.neverReady = true
+        await #expect(throws: UpdateError.incomplete) { _ = try await transaction.recover() }
+        #expect(jobs.log.filter { $0 == "verify helper=false" }.count == 2)
+        #expect(jobs.log.filter { $0 == "stop userAgent" }.count == 1)
+        #expect(FileManager.default.fileExists(atPath: receipt.path))
+    }
+
+    @Test(arguments: [true, false])
+    func agentRecoversEvenWhenHelperNeedsApproval(bothStale: Bool) async throws {
+        try Data("true".utf8).write(to: receipt)
+        jobs.staleAgent = true
+        jobs.staleHelper = bothStale
+        jobs.failNewHelper = bothStale
+        if !bothStale { jobs.fail = "restore networkHelper" }
+        await #expect(throws: UpdateError.incomplete) { _ = try await transaction.recover() }
+        #expect(jobs.log.contains("stop networkHelper") == bothStale)
+        #expect(jobs.log.contains("stop userAgent"))
+        #expect(jobs.log.filter { $0 == "restore userAgent" }.count == 2)
+        #expect(FileManager.default.fileExists(atPath: receipt.path))
     }
 
     @Test func relaunchRetriesAfterFailedHelperRestoration() async throws {
