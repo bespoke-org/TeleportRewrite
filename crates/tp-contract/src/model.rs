@@ -585,6 +585,8 @@ pub enum Capability {
     /// Local parsing and remote refresh are separate user actions. Independent flags let the UI expose each
     /// one accurately.
     SubscriptionFetch,
+    /// Import a remote subscription without duplicating an existing URL on retry.
+    ImportSubscriptionIfMissing,
     GetRouting,
     SetRoutingSource,
     ListProviderRules,
@@ -597,6 +599,8 @@ pub enum Capability {
     /// Listing existing subscriptions, fetching remote sources and importing pasted nodes correspond to
     /// three separate UI actions. Importing pasted nodes runs locally.
     NodeImport,
+    /// Reject ambiguous portal IDs instead of treating them as successful imports.
+    ImportLegacyPortal,
     /// Remove a standalone import or a remote subscription.
     PortalDeletion,
     /// Export a single standalone portal or a whole remote subscription on request.

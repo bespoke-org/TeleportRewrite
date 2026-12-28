@@ -134,6 +134,32 @@ package struct DaemonClient: Sendable {
         return link
     }
 
+    @concurrent
+    package func importSubscriptionIfMissing(_ url: String) async throws
+        -> (id: String?, hasWarning: Bool)
+    {
+        let reply = try await perform(
+            .importSubscriptionIfMissing(url), requiring: .importSubscriptionIfMissing,
+            timeout: .seconds(25))
+        switch reply {
+        case .subscriptionAdded(let id, let hasWarning): return (id, hasWarning)
+        case .subscriptionAlreadyPresent(let warning): return (nil, warning)
+        default: throw DaemonProtocolError.unexpectedFrame
+        }
+    }
+
+    @concurrent
+    package func importLegacyPortal(_ link: String) async throws -> (
+        ids: [String], hasWarning: Bool
+    ) {
+        let reply = try await perform(
+            .importLegacyPortal(link), requiring: .importLegacyPortal, timeout: .seconds(25))
+        guard case .nodesImported(let ids, let hasWarning) = reply else {
+            throw DaemonProtocolError.unexpectedFrame
+        }
+        return (ids, hasWarning)
+    }
+
     @discardableResult
     @concurrent
     package func updatePortals(_ change: PortalChange) async throws -> PortalResult {
@@ -143,8 +169,8 @@ package struct DaemonClient: Sendable {
         let reply = try await perform(
             .portal(change), requiring: change.requiredCapability, timeout: timeout)
         switch (change, reply) {
-        case (.importNode, .nodesImported(let ids)): return .nodesImported(ids)
-        case (.addSubscription, .subscriptionAdded(let id)): return .subscriptionAdded(id)
+        case (.importNode, .nodesImported(let ids, _)): return .nodesImported(ids)
+        case (.addSubscription, .subscriptionAdded(let id, _)): return .subscriptionAdded(id)
         case (.refreshSubscription, .ok(let hasWarning)):
             return .subscriptionRefreshed(hasWarning: hasWarning)
         case (.deleteNode(let id), .ok): return .nodeDeleted(id)

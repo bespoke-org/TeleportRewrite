@@ -254,6 +254,8 @@ package enum PortalCapability: String, Sendable {
     case nodeImport = "node_import"
     case subscriptions
     case subscriptionFetch = "subscription_fetch"
+    case importLegacyPortal = "import_legacy_portal"
+    case importSubscriptionIfMissing = "import_subscription_if_missing"
     case getRouting = "get_routing"
     case setRoutingSource = "set_routing_source"
     case listProviderRules = "list_provider_rules"
