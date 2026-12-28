@@ -97,7 +97,7 @@ final class PortalAnimation: NSView {
         let opacity = current.opacity
         let scale = current.transform
         fill.removeAllAnimations()
-        fill.opacity = open ? 0.58 : 0
+        fill.opacity = open ? Float(MenuBarIcon.fillOpacity) : 0
         let particleOpacity = particles.presentation()?.opacity ?? particles.opacity
         particles.removeAllAnimations()
         particles.opacity = open ? 1 : 0

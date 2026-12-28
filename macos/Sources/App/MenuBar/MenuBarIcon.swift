@@ -2,6 +2,7 @@ import AppKit
 
 enum MenuBarIcon {
     nonisolated static let fillRect = NSRect(x: 7.8, y: 4, width: 4.9, height: 10)
+    nonisolated static let fillOpacity: CGFloat = 0.5
     static let connected = image(connected: true)
     static let connectedRing = image(connected: true, ringOnly: true)
     static let disconnected = image(connected: false, ringOnly: true)
@@ -34,7 +35,7 @@ enum MenuBarIcon {
             guard !ringOnly else { return true }
             let inner = NSBezierPath(ovalIn: fillRect)
             if connected {
-                NSColor.black.withAlphaComponent(0.58).setFill()
+                NSColor.black.withAlphaComponent(fillOpacity).setFill()
                 inner.fill()
             } else {
                 inner.lineWidth = 1
