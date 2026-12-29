@@ -285,7 +285,7 @@ struct DaemonClientTests {
         var replies = [
             (
                 1, "hello",
-                #"{"result":"hello","protocol_version":18,"capabilities":["subscriptions"]}"#
+                #"{"result":"hello","protocol_version":19,"capabilities":["subscriptions"]}"#
             )
         ]
         if catalogOnly {

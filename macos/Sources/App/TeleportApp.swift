@@ -3,6 +3,7 @@ import SwiftUI
 @main
 enum TeleportMain {
     private(set) static var restoredServices = false
+    private(set) static var firstLaunch = false
 
     static func main() {
         // After async recovery we may be inside a main-queue callback. Entering
@@ -67,10 +68,13 @@ enum TeleportMain {
         case "--repair-helper": role = .networkHelper
         default:
             // ConnectionModel and AppIconSettings read preferences during initialization.
-            await PreferenceMigration(
+            let newPreferences = await PreferenceMigration(
                 oldDomain: "dev.bespoke.teleport.rewrite.menubar",
                 newDomain: "dev.bespoke.teleport.menubar"
             ).run(in: .standard, servicesRemoved: previousServicesRemoved)
+            if newPreferences, !restoredServices {
+                firstLaunch = await InstalledServices.hasNoState()
+            }
             return true
         }
 
@@ -93,11 +97,29 @@ enum TeleportMain {
 
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     let model: ConnectionModel
+    let showSetup: Bool
+    private var visibleWindows = 0
+
+    func windowOpened() {
+        visibleWindows += 1
+        NSApp.setActivationPolicy(.regular)
+        // Finish dismissing the menu bar popover before requesting focus.
+        Task { @MainActor in
+            if NSApp.activationPolicy() == .regular { NSApp.activate() }
+        }
+    }
+
+    func windowClosed() {
+        visibleWindows -= 1
+        if visibleWindows == 0 { NSApp.setActivationPolicy(.accessory) }
+    }
 
     override init() {
         let migration = LegacyMigration()
+        showSetup = TeleportMain.firstLaunch && migration == nil
         model = ConnectionModel(
-            allowAutoConnect: !TeleportMain.restoredServices && migration?.shouldOffer != true)
+            allowAutoConnect: !showSetup && !TeleportMain.restoredServices
+                && migration?.shouldOffer != true)
         model.migration = migration
         super.init()
     }
@@ -140,17 +162,23 @@ struct TeleportApp: App {
                 .environment(appIcon)
                 .environment(delegate.updates)
                 .disabled(model.preparingUpdate || model.migration?.running == true)
-                .onAppear {
-                    NSApp.setActivationPolicy(.regular)
-                    // Finish dismissing the menu bar popover before requesting focus.
-                    Task { @MainActor in
-                        guard NSApp.activationPolicy() == .regular else { return }
-                        NSApp.activate()
-                    }
-                }
-                .onDisappear { NSApp.setActivationPolicy(.accessory) }
+                .onAppear { delegate.windowOpened() }
+                .onDisappear { delegate.windowClosed() }
         }
         .windowToolbarStyle(.unified(showsTitle: false))
         .windowResizability(.contentSize)
+
+        Window("Set Up Teleport", id: "onboarding") {
+            OnboardingView(model: model)
+                .environment(appIcon)
+                .disabled(model.preparingUpdate || model.migration?.running == true)
+                .onAppear { delegate.windowOpened() }
+                .onDisappear { delegate.windowClosed() }
+        }
+        .windowToolbarStyle(.unified(showsTitle: false))
+        .windowResizability(.contentSize)
+        .defaultLaunchBehavior(delegate.showSetup ? .presented : .suppressed)
+        .restorationBehavior(.disabled)
+        .commandsRemoved()
     }
 }

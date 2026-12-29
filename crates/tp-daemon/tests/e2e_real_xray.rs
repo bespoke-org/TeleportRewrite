@@ -990,6 +990,7 @@ async fn real_xray_end_to_end() {
         Capability::SubscriptionFetch,
         Capability::ImportSubscriptionIfMissing,
         Capability::ImportLegacyPortal,
+        Capability::ImportLinkIfMissing,
     ] {
         assert!(
             hello.capabilities.contains(&expected),

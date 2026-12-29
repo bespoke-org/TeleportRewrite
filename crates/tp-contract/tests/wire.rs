@@ -29,8 +29,8 @@ fn round_trip(wire: &str) {
 #[test]
 fn request_shapes() {
     for wire in [
-        r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":18}}"#,
-        r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":18,"diagnostics":true}}"#,
+        r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":19}}"#,
+        r#"{"kind":"request","id":1,"request":{"op":"hello","client_version":"1.0.0","protocol_version":19,"diagnostics":true}}"#,
         r#"{"kind":"request","id":2,"request":{"op":"subscribe","topics":["state","log","probe","notice"]}}"#,
         r#"{"kind":"request","id":3,"request":{"op":"status"}}"#,
         r#"{"kind":"request","id":4,"request":{"op":"connect","node_id":"n1","mode":"proxy"}}"#,
@@ -46,6 +46,8 @@ fn request_shapes() {
         r#"{"kind":"request","id":12,"request":{"op":"add_subscription","url":"http://localhost:9/sub"}}"#,
         r#"{"kind":"request","id":29,"request":{"op":"import_legacy_portal","payload":"link"}}"#,
         r#"{"kind":"request","id":28,"request":{"op":"import_subscription_if_missing","url":"https://example.invalid/feed"}}"#,
+        r#"{"kind":"request","id":30,"request":{"op":"import_link_if_missing","kind":"portal","link":"link"}}"#,
+        r#"{"kind":"request","id":30,"request":{"op":"import_link_if_missing","kind":"subscription","link":"https://example.invalid/feed"}}"#,
         r#"{"kind":"request","id":13,"request":{"op":"refresh_subscription","id":"s1"}}"#,
         r#"{"kind":"request","id":14,"request":{"op":"tail_logs","lines":200}}"#,
         r#"{"kind":"request","id":15,"request":{"op":"delete_node","node_id":"n1"}}"#,
@@ -118,8 +120,8 @@ fn response_shapes() {
         r#"{"kind":"response","id":28,"outcome":{"status":"ok","response":{"result":"subscription_already_present"}}}"#,
         r#"{"kind":"response","id":4,"outcome":{"status":"ok","response":{"result":"status","stage":"connected","datapath":{}}}}"#,
         r#"{"kind":"response","id":5,"outcome":{"status":"ok","response":{"result":"status","stage":"connecting","phase":"starting_core","datapath":{"pid":4242}}}}"#,
-        r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":18,"capabilities":["proxy_mode","stats","remove_local_rules","import_subscription_if_missing","import_legacy_portal"],"pid":1,"started_at_ms":1}}}"#,
-        r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":18,"capabilities":["proxy_mode","stats","remove_local_rules","import_subscription_if_missing","import_legacy_portal"],"pid":1,"started_at_ms":1,"diagnostics":{"portal_count":42,"xray_available":true,"helper_available":null}}}}"#,
+        r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":19,"capabilities":["proxy_mode","stats","remove_local_rules","import_subscription_if_missing","import_legacy_portal","import_link_if_missing"],"pid":1,"started_at_ms":1}}}"#,
+        r#"{"kind":"response","id":6,"outcome":{"status":"ok","response":{"result":"hello","daemon_version":"1.0.0","protocol_version":19,"capabilities":["proxy_mode","stats","remove_local_rules","import_subscription_if_missing","import_legacy_portal","import_link_if_missing"],"pid":1,"started_at_ms":1,"diagnostics":{"portal_count":42,"xray_available":true,"helper_available":null}}}}"#,
         r#"{"kind":"response","id":7,"outcome":{"status":"ok","response":{"result":"subscribed","topics":["state"]}}}"#,
         r#"{"kind":"response","id":8,"outcome":{"status":"ok","response":{"result":"settings","socks_listen":"127.0.0.1:1080","log_level":"info"}}}"#,
         r#"{"kind":"response","id":21,"outcome":{"status":"ok","response":{"result":"share_link","link":"https://demo.example/sub"}}}"#,
@@ -222,7 +224,7 @@ fn omission_is_not_an_explicit_request_to_disable_provider_rules() {
 #[test]
 fn protocol_version_is_declared() {
     assert_eq!(
-        PROTOCOL_VERSION, 18,
+        PROTOCOL_VERSION, 19,
         "update this test and the documentation when changing the protocol version"
     );
 }

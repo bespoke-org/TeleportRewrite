@@ -138,13 +138,13 @@ impl Catalog {
                 .iter()
                 .filter(|r| r.id != id.as_str())
                 .flat_map(|r| &r.nodes);
-            self.check_migration(selected, &parsed.nodes, self.manual.iter().chain(others))?;
+            self.check_import(selected, &parsed.nodes, self.manual.iter().chain(others))?;
         }
         let current = &mut self.subscriptions[index];
         let mut warning = parsed.warning.take();
         let mut record = SubscriptionRecord::fetched(id, url, parsed);
         record.migrated = current.migrated;
-        record.skipped_profiles = current.migrated && warning.is_some();
+        record.skipped_profiles = warning.is_some();
         if let Some(previous) = current.fetched_at_ms {
             record.fetched_at_ms = Some(
                 record

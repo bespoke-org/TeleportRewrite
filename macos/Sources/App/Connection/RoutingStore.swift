@@ -37,10 +37,18 @@ final class RoutingStore {
 
     @discardableResult
     func update(_ change: Change) async -> Bool {
-        guard !saving, let client else { return false }
+        guard !saving, client != nil else { return false }
+        notice = nil
+        let result = await save(change)
+        notice = result.notice
+        return result.saved
+    }
+
+    // Return the result to the window that initiated the edit.
+    func save(_ change: Change) async -> (saved: Bool, notice: String?) {
+        guard !saving, let client else { return (false, Self.busyMessage) }
         revision += 1
         saving = true
-        notice = nil
         defer { saving = false }
         var warning: String?
         var failure: String?
@@ -88,8 +96,7 @@ final class RoutingStore {
             let result = try? await client.getRouting()
             if request == revision {
                 snapshot = result
-                notice = warning ?? failure
-                return failure == nil
+                return (failure == nil, warning ?? failure)
             }
         }
     }

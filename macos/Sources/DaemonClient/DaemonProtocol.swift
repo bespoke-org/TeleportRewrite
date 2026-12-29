@@ -42,6 +42,8 @@ struct DaemonRequest: Encodable, Sendable {
         var patch: Patch?
         var nodeID: String?
         var mode: RunMode?
+        var kind: PortalTarget.Kind?
+        var link: String?
         var payload: String?
         var url: String?
         var id: String?
@@ -52,9 +54,8 @@ struct DaemonRequest: Encodable, Sendable {
         var domain: String?
 
         private enum CodingKeys: String, CodingKey {
-            case op, diagnostics, topics, target, source, patch, mode, payload, url, id, offset,
-                rule, rules,
-                domain
+            case op, diagnostics, topics, target, source, patch, mode, kind, link, payload, url, id,
+                offset, rule, rules, domain
             case clientVersion = "client_version"
             case protocolVersion = "protocol_version"
             case nodeID = "node_id"
@@ -96,6 +97,10 @@ struct DaemonRequest: Encodable, Sendable {
 
     static func importSubscriptionIfMissing(_ url: String) -> Self {
         Self(id: 28, request: Body(op: "import_subscription_if_missing", url: url))
+    }
+
+    static func importLinkIfMissing(_ link: String, kind: PortalTarget.Kind) -> Self {
+        Self(id: 30, request: Body(op: "import_link_if_missing", kind: kind, link: link))
     }
 
     static func portal(_ change: PortalChange) -> Self {
@@ -163,7 +168,7 @@ struct DaemonRequest: Encodable, Sendable {
 }
 
 enum DaemonProtocol {
-    static let version: UInt32 = 18
+    static let version: UInt32 = 19
     static let maximumLength = 1_024 * 1_024
 
     static func payloadLength(_ prefix: Data) throws -> Int {

@@ -134,6 +134,22 @@ package struct DaemonClient: Sendable {
         return link
     }
 
+    /// Returns whether any profiles were skipped, including on a retry after a lost reply.
+    @concurrent
+    package func importLinkIfMissing(_ link: String, kind: PortalTarget.Kind) async throws -> Bool {
+        let reply = try await perform(
+            .importLinkIfMissing(link, kind: kind), requiring: .importLinkIfMissing,
+            timeout: .seconds(25))
+        switch (kind, reply) {
+        case (.portal, .nodesImported(let ids, let warning)) where ids.count <= 1:
+            return warning
+        case (.subscription, .subscriptionAdded(_, let warning)),
+            (.subscription, .subscriptionAlreadyPresent(let warning)):
+            return warning
+        default: throw DaemonProtocolError.unexpectedFrame
+        }
+    }
+
     @concurrent
     package func importSubscriptionIfMissing(_ url: String) async throws
         -> (id: String?, hasWarning: Bool)

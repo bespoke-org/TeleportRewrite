@@ -141,7 +141,16 @@ nonisolated struct InstalledServices: UpdateServices {
         }
     }
 
-    static func checkRecovery() throws {
+    @concurrent
+    static func hasNoState() async -> Bool {
+        guard let directory = try? checkRecovery() else { return false }
+        var info = stat()
+        return lstat(directory, &info) == -1 && errno == ENOENT
+    }
+
+    // Return the checked state directory so first launch can also exclude existing CLI users.
+    @discardableResult
+    static func checkRecovery() throws -> String {
         // The LaunchAgent inherits launchd's environment, not necessarily the menu's.
         let output = Pipe()
         guard try BundledService.launchctl(["getenv", "XDG_DATA_HOME"], output: output) == 0 else {
@@ -152,15 +161,16 @@ nonisolated struct InstalledServices: UpdateServices {
             throw UpdateError.disconnect
         }
         if dataHome.last == "\n" { dataHome.removeLast() }
-        try requireNoRecovery(
+        return try requireNoRecovery(
             dataHome: dataHome, home: NSHomeDirectory(),
             helperRecord: "/Library/Application Support/Teleport/helper-session.json",
             filterRecord: "/var/run/teleport-kill-switch")
     }
 
+    @discardableResult
     static func requireNoRecovery(
         dataHome: String, home: String, helperRecord: String, filterRecord: String
-    ) throws {
+    ) throws -> String {
         let root = dataHome.isEmpty ? "\(home)/.local/share" : dataHome
         guard root.hasPrefix("/"), !root.contains(where: \.isNewline), !root.contains("\0") else {
             throw UpdateError.disconnect
@@ -173,5 +183,6 @@ nonisolated struct InstalledServices: UpdateServices {
             var info = stat()
             guard lstat(path, &info) == -1, errno == ENOENT else { throw UpdateError.disconnect }
         }
+        return "\(root)/teleport"
     }
 }

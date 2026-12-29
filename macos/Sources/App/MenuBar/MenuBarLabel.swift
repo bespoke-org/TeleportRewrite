@@ -20,7 +20,7 @@ struct MenuBarLabel: View {
         .task(id: [connected, motion]) {
             guard !Task.isCancelled else { return }
             for window in NSApp.windows {
-                if let button = window.contentView.flatMap(statusButton) {
+                if let button = window.contentView.flatMap(Self.statusButton) {
                     PortalAnimation.update(on: button, connected: connected, animate: motion)
                     hasOverlay = motion
                     return
@@ -30,7 +30,7 @@ struct MenuBarLabel: View {
         }
     }
 
-    private func statusButton(in view: NSView) -> NSStatusBarButton? {
+    static func statusButton(in view: NSView) -> NSStatusBarButton? {
         if let button = view as? NSStatusBarButton { return button }
         for child in view.subviews {
             if let button = statusButton(in: child) { return button }
