@@ -8,6 +8,20 @@
 > [!NOTE]
 > Teleport is in very early development and isn't ready for use yet.
 
+## Install with Homebrew
+
+For a first install on an Apple Silicon Mac running macOS 26 or later:
+
+```sh
+brew install --cask bespoke-org/tap/teleport-app
+```
+
+Homebrew installs `/Applications/Teleport.app` and links `tp` by default. Open Teleport from Applications and follow the [setup guide](docs/macos.md#first-launch) before using `tp`.
+
+The app isn't notarized. If macOS blocks it and you trust the release, choose **System Settings → Privacy & Security → Open Anyway**.
+
+To update a release build, disconnect and use **Settings → About → Check for Updates** instead of `brew upgrade`. See the [Homebrew tap](https://github.com/bespoke-org/homebrew-tap) for removal instructions.
+
 ## Development builds
 
 Sign in to GitHub and open the [latest successful builds from main](https://github.com/bespoke-org/TeleportRewrite/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush+is%3Asuccess). Choose the newest run and download either the DMG or the ZIP under **Artifacts**. Both contain the same app. The filenames include the version, Mac architecture and commit.
@@ -34,7 +48,9 @@ Quitting the app leaves the tunnel open. Click the power button again to disconn
 
 ## Command line
 
-On macOS, [install `tp`](docs/macos.md#command-line-tool) in **Settings → About**. The app and CLI share one session. Replace Berlin and Paris with the exact names from `tp portal list`, not nicknames from the app.
+Homebrew users can skip CLI setup. For other macOS installs, [install `tp`](docs/macos.md#command-line-tool) in **Settings → About**.
+
+The app and CLI share one session. Replace Berlin and Paris with the exact names from `tp portal list`, not nicknames from the app.
 
 ```sh
 tp portal list
