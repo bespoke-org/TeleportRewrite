@@ -147,6 +147,65 @@ struct LegacyHelperTests {
         #expect(try status() != 0)
     }
 
+    // Run only the read-only check, with a temporary directory and a fake pfctl.
+    private func helperStatus(_ response: String = "empty") throws -> Int32 {
+        let stub = #"""
+            state=$1
+            response=$2
+            pfctl() {
+                case "$response" in
+                    "missing-$5"|"missing-failed-$5")
+                        echo "Anchor 'com.apple/dev.x.teleport' not found." >&2
+                        [ "$response" = "missing-$5" ] ;;
+                    "$5") echo active ;;
+                    "error-$5") echo 'pfctl: query failed' >&2 ;;
+                    "failed-$5") return 1 ;;
+                esac
+            }
+            """#
+        return try shellStatus([
+            "-eu", "-c", stub + "\n" + LegacyHelper.helperStateCheck, "sh", folder.path, response,
+        ])
+    }
+
+    @Test func acceptsOnlyARegularRotatedTunnelLog() throws {
+        let files = FileManager.default
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: folder) }
+        let log = folder.appending(path: "xray-tun.log.1")
+        let fixture = Data("fixture".utf8)
+        try fixture.write(to: log)
+        #expect(try helperStatus() == 0)
+        #expect(try Data(contentsOf: log) == fixture)
+        try files.removeItem(at: log)
+        try files.createSymbolicLink(atPath: log.path, withDestinationPath: "missing")
+        #expect(try helperStatus() != 0)
+    }
+
+    @Test(arguments: ["xray-tun.log.2", "xray-tun.pid", "leak-guard.token", "leak-guard.pf"])
+    func unexpectedHelperStateBlocksRemoval(_ name: String) throws {
+        let files = FileManager.default
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: folder) }
+        try Data().write(to: folder.appending(path: name))
+        #expect(try helperStatus() != 0)
+    }
+
+    @Test func requiresAnEmptyReadableFirewallAnchor() throws {
+        let files = FileManager.default
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: folder) }
+        #expect(try helperStatus() == 0)
+        #expect(try helperStatus("missing-Anchors") == 0)
+        #expect(try helperStatus("missing-failed-Anchors") != 0)
+        #expect(try helperStatus("missing-rules") != 0)
+        for kind in ["Anchors", "rules", "nat", "Tables"] {
+            for response in [kind, "error-\(kind)", "failed-\(kind)"] {
+                #expect(try helperStatus(response) != 0, "Response: \(response)")
+            }
+        }
+    }
+
     @Test func administratorPromptCompilesWithoutRunningIt() throws {
         let output = folder.appendingPathExtension("scpt")
         defer { try? FileManager.default.removeItem(at: output) }
@@ -172,13 +231,12 @@ struct LegacyHelperTests {
                 "manifest=/Library/PrivilegedHelperTools/dev.x.teleport.installation.json"))
         #expect(
             lines.filter { $0.contains("pfctl") } == [
-                "anchors=$(pfctl -a com.apple -s Anchors)",
-                "rules=$(pfctl -a com.apple/dev.x.teleport -sr)",
+                #"result=$(pfctl -q -a com.apple/dev.x.teleport -s "$kind" 2>&1)"#
             ])
         #expect(!plan.contains("dev.bespoke"))
         #expect(!plan.contains("rm "))
         #expect(!plan.contains("|| true"))
-        #expect(lines.contains("[ -z \"$rules\" ]"))
+        #expect(plan.contains(LegacyHelper.helperStateCheck))
         #expect(plan.contains(#"find "$state" -mindepth 1 -maxdepth 1 ! \( -type f"#))
         #expect(plan.contains("/Library/PrivilegedHelperTools:0:drwxr-xr-t"))
         #expect(
