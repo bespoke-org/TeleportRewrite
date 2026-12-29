@@ -39,6 +39,17 @@ After an update, click **Open Login Items**, allow Teleport under **Background A
 
 If a Sparkle installation stalls, let the installer finish. If it failed and services remain paused, restart the Mac and reopen Teleport. Never bypass a failed recovery check.
 
+### Setup incomplete after reinstalling
+
+For **Permission needed**, allow Teleport under **Background App Activity**. If the menu offers **Check Again**, try that first. **Reset Connection** can restart a stalled service but may disconnect an active session.
+
+If **Retry background service setup** keeps failing after replacing a development build, macOS may still associate Teleport with the old copy. Try these steps only if you can identify the retired app in the Trash and Teleport isn't already listed under **Open at Login**.
+
+1. Confirm Teleport is disconnected, **Connect on launch** is off and no recovery is pending. If unsure, stop. Quit Teleport and System Settings.
+2. Save a ZIP of the retired app outside the Trash. Verify the archive before removing only that old app. Keep `/Applications/Teleport.app` and your data. Don't empty the Trash.
+3. In **System Settings → General → Login Items & Extensions → Open at Login**, add `/Applications/Teleport.app` before opening it. Check that the entry points to the installed app.
+4. Open Teleport and check for **Disconnected**. Remove only the temporary login item you added. If setup still fails, ask for help rather than resetting other apps’ permissions.
+
 ## Service ownership
 
 Allow Teleport under System Settings → General → Login Items & Extensions → Background App Activity. The LaunchAgent runs `tp-daemon` and Xray as the user. On first VPN use, Teleport registers the root helper. If recovery needs it earlier, use Set Up Connection in the menu.
