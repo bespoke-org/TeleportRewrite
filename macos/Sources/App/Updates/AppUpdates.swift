@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import ServiceManagement
 
 #if TP_ENABLE_SPARKLE
     import Sparkle
@@ -66,19 +67,76 @@ final class AppUpdates {
         let external = ProcessInfo.processInfo.environment["TP_SOCKET"] != nil
         if external && !maintenance { return false }
         let update = UpdateTransaction()
-        do {
-            return try await update.recover(maintenance: maintenance || !installed)
-        } catch let error as UpdateError where error == .damaged || error == .incomplete {
-            NSApplication.shared.activate()
-            let alert = NSAlert()
-            alert.messageText = "Teleport couldn’t restore all background services"
-            alert.informativeText = error.localizedDescription
-            alert.addButton(withTitle: "Quit")
-            alert.addButton(withTitle: "Continue Without Retrying")
-            guard alert.runModal() == .alertSecondButtonReturn else { throw CancellationError() }
-            try update.clearReceipt()
-            return true
+        var retried = false
+        while true {
+            do {
+                let recovered = try await update.recover(maintenance: maintenance || !installed)
+                // Another launch may have cleared the receipt while the alert was open.
+                return recovered || retried
+            } catch let error as UpdateError {
+                switch try recoveryChoice(for: error) {
+                case .retry: retried = true
+                case .discard:
+                    try update.clearReceipt()
+                    return true
+                case .quit: throw CancellationError()
+                }
+            }
         }
+    }
+
+    private enum RecoveryChoice { case retry, quit, discard }
+
+    private static func recoveryChoice(for error: UpdateError) throws -> RecoveryChoice {
+        guard error == .approval || error == .incomplete || error == .damaged else { throw error }
+        NSApplication.shared.activate()
+        if error != .damaged {
+            let alert = NSAlert()
+            if error == .approval {
+                alert.messageText = "Allow background activity"
+                alert.informativeText =
+                    "To finish updating, turn on Teleport under Background App Activity in Login Items."
+                let button = alert.addButton(withTitle: "Open Login Items")
+                button.target = self
+                button.action = #selector(openLoginItems(_:))
+            } else {
+                alert.messageText = "Teleport couldn’t restart its background services"
+                alert.informativeText =
+                    "Some background services aren’t responding. Try again now or the next time you open Teleport."
+                alert.addButton(withTitle: "Try Again")
+            }
+            alert.addButton(withTitle: "Not Now").keyEquivalent = "\u{1b}"
+            switch alert.runModal() {
+            case .alertFirstButtonReturn: return .retry
+            case .alertSecondButtonReturn: break
+            default: return .quit
+            }
+        }
+
+        let alert = NSAlert()
+        alert.messageText =
+            error == .damaged ? "Teleport couldn’t read the update record" : "Finish setup later?"
+        alert.informativeText =
+            error == .damaged
+            ? error.localizedDescription
+            : "Quit to try again next time. Opening Teleport now cancels automatic repair. Some connections may not work."
+        alert.addButton(withTitle: "Quit Teleport")
+        alert.addButton(withTitle: "Open Without Repair")
+        return alert.runModal() == .alertSecondButtonReturn ? .discard : .quit
+    }
+
+    @objc private static func openLoginItems(_ sender: NSButton) {
+        // The modal alert stays above System Settings and otherwise hides the Teleport row.
+        if let window = sender.window, let screen = window.screen {
+            window.setFrameOrigin(NSPoint(x: screen.visibleFrame.minX + 16, y: window.frame.minY))
+        }
+        sender.title = "Check Again"
+        sender.action = #selector(checkAgain(_:))
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    @objc private static func checkAgain(_ sender: NSButton) {
+        NSApplication.shared.stopModal(withCode: .alertFirstButtonReturn)
     }
 
     static func report(_ message: String, button: String = "OK") {

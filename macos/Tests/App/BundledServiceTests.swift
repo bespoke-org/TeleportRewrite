@@ -97,6 +97,49 @@ struct BundledServiceTests {
         }
     }
 
+    @Test func ordinaryApprovalDoesNotHideExternalUnregistration() {
+        var registration = AgentRegistration()
+        let first = registration.check(
+            retry: true, status: { .requiresApproval }, register: { Issue.record("Registered") })
+        #expect(first == .requiresApproval)
+        #expect(
+            registration.check(
+                retry: false, status: { .notRegistered }, register: { Issue.record("Retried") })
+                == .failed)
+    }
+
+    @Test func approvalDuringUpdateInspectionSurvivesADisappearingJob() {
+        var registration = AgentRegistration(forUpdate: true)
+        #expect(registration.inspect(.enabled) == .enabled)
+        #expect(registration.inspect(.requiresApproval) == .requiresApproval)
+        #expect(registration.inspect(.notRegistered) == .requiresApproval)
+        #expect(registration.inspect(.enabled) == .enabled)
+        #expect(registration.inspect(.notRegistered) == nil)
+    }
+
+    @Test(arguments: [SMAppService.Status.requiresApproval, .notRegistered])
+    func approvalDuringRestoreBlocksAutomaticRegistration(initial: SMAppService.Status) {
+        var registration = AgentRegistration(forUpdate: true)
+        var status = initial
+        let state = registration.check(
+            retry: true, status: { status }, register: { status = .requiresApproval })
+        #expect(state == .requiresApproval)
+        status = .notRegistered
+        #expect(registration.inspect(status) == .requiresApproval)
+        #expect(
+            registration.check(
+                retry: false, status: { status },
+                register: {
+                    Issue.record("Retried without approval")
+                }) == .requiresApproval)
+        #expect(
+            registration.check(
+                retry: true, status: { status },
+                register: {
+                    status = .enabled
+                }) == .enabled)
+    }
+
     @Test func userDenialShowsApprovalAction() {
         var registration = AgentRegistration()
         let result = registration.check(
@@ -106,5 +149,8 @@ struct BundledServiceTests {
                     domain: SMAppServiceErrorDomain, code: Int(kSMErrorLaunchDeniedByUser))
             })
         #expect(result == .requiresApproval)
+        #expect(registration.inspect(.notRegistered) == .requiresApproval)
+        #expect(registration.inspect(.enabled) == .enabled)
+        #expect(registration.inspect(.notRegistered) == nil)
     }
 }

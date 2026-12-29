@@ -35,7 +35,7 @@ For the old bundle ID `dev.bespoke.teleport.rewrite.menubar`, use `just uninstal
 
 If the old services belong to a `just run` build, disconnect, quit and run `macos/.build/Teleport.app/Contents/MacOS/TeleportMenuBar --unregister-services` from that checkout before rebuilding.
 
-After an update, macOS may require background approval again. Enable Teleport under **System Settings → General → Login Items → Background App Activity** and reopen the app. In 0.9.0 you may need to reopen it twice. **Continue Without Retrying** discards the update receipt, not tunnel recovery records.
+After an update, click **Open Login Items**, allow Teleport under **Background App Activity** and click **Check Again** in Teleport. **Not Now → Quit Teleport** keeps the repair pending. **Open Without Repair** discards the update receipt, not tunnel recovery records. In 0.9.0, choose **Quit**, allow background activity and reopen Teleport. You may need to reopen it twice.
 
 If a Sparkle installation stalls, let the installer finish. If it failed and services remain paused, restart the Mac and reopen Teleport. Never bypass a failed recovery check.
 
