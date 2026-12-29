@@ -31,7 +31,7 @@ The installed CLI ignores `TP_SOCKET`. Pass `--socket "$TP_SOCKET"` on every com
 The macOS agent listens at `$(getconf DARWIN_USER_TEMP_DIR)dev.bespoke.teleport.sock`. Prefix each UTF-8 JSON frame with its byte count as a four-byte unsigned big-endian integer. Limit payloads to 1 MiB. Start every connection with:
 
 ```json
-{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":18}}
+{"kind":"request","id":1,"request":{"op":"hello","client_version":"development","protocol_version":19}}
 ```
 
 Check capabilities per operation against the [wire types](../crates/tp-contract/src/protocol.rs). Subscribe to `state` and `notice` before fetching `status`. Refresh the snapshot after reconnecting or missing events. Never replay a command just because its reply timed out. Connection changes can continue after the socket closes.
@@ -39,6 +39,8 @@ Check capabilities per operation against the [wire types](../crates/tp-contract/
 Keep IDs unique until the final reply. For `connect`, `switch_node` and `disconnect`, `accepted` is provisional. Wait for `status` or an error on the same ID. Verify stage, mode and target. A switch during recovery can change the target without connecting.
 
 `probe_nodes` streams a result per ID, then `ok`. Closing the request socket cancels pending manual probes. `cached_probes` reads results without network traffic.
+
+`import_link_if_missing` takes one `link` and a `kind` of `portal` or `subscription`. Only `subscription` fetches a URL. Setup uses the same transport defaults as Settings but rejects conflicting portal IDs and skips duplicate links on retry. Check for `nodes_imported`, `subscription_added` or `subscription_already_present` and any `warning`.
 
 `import_legacy_portal` takes one `payload` and returns `nodes_imported` with only new IDs. `import_subscription_if_missing` takes a `url` and returns `subscription_added` or `subscription_already_present`. Check each capability independently and inspect `warning` even for duplicates. These migration operations reject ambiguous transport settings and conflicting IDs.
 

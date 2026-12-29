@@ -51,6 +51,12 @@ async fn refresh_must_not_shadow_a_manual_portal() {
 
 #[tokio::test]
 async fn concurrent_imports_commit_once_and_retry_skips_fetch_after_restart() {
+    for mode in [ImportMode::Migration, ImportMode::Setup] {
+        check_concurrent_imports(mode).await;
+    }
+}
+
+async fn check_concurrent_imports(mode: ImportMode) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("subscriptions.json");
     {
@@ -58,7 +64,7 @@ async fn concurrent_imports_commit_once_and_retry_skips_fetch_after_restart() {
         let barrier = Barrier::new(2);
         let import = async || {
             daemon
-                .add_subscription(URL.into(), ImportMode::Migration, async |_| {
+                .add_subscription(URL.into(), mode, async |_| {
                     assert!(daemon.catalog.try_lock().is_ok(), "fetch held catalog lock");
                     barrier.wait().await;
                     tp_subs::parse(FEED)
@@ -86,7 +92,7 @@ async fn concurrent_imports_commit_once_and_retry_skips_fetch_after_restart() {
     let saved = fs::read(&path).unwrap();
     let daemon = shared(dir.path()).await;
     let result = daemon
-        .add_subscription(format!(" {URL}\n"), ImportMode::Migration, async |_| {
+        .add_subscription(format!(" {URL}\n"), mode, async |_| {
             panic!("a duplicate must not fetch")
         })
         .await
@@ -99,13 +105,23 @@ async fn concurrent_imports_commit_once_and_retry_skips_fetch_after_restart() {
     let mut catalog = daemon.catalog.lock().await;
     let id = SubscriptionId::new(catalog.subscriptions()[0].id.clone());
     let ambiguous = tp_subs::parse("trojan://fake@portal.test:443").unwrap();
-    assert!(catalog.refresh(&id, URL, None, ambiguous, &path).is_err());
-    assert_eq!(fs::read(&path).unwrap(), saved);
+    let migrated = mode == ImportMode::Migration;
+    assert_eq!(
+        catalog.refresh(&id, URL, None, ambiguous, &path).is_err(),
+        migrated
+    );
+    if migrated {
+        assert_eq!(fs::read(&path).unwrap(), saved);
+    }
     catalog
         .refresh(&id, URL, None, tp_subs::parse(LINK).unwrap(), &path)
         .unwrap();
-    assert!(catalog.subscriptions()[0].migrated);
+    assert_eq!(catalog.subscriptions()[0].migrated, migrated);
     assert!(!catalog.subscriptions()[0].skipped_profiles);
+    catalog
+        .refresh(&id, URL, None, tp_subs::parse(FEED).unwrap(), &path)
+        .unwrap();
+    assert!(catalog.subscriptions()[0].skipped_profiles);
 }
 
 #[tokio::test]
@@ -167,16 +183,18 @@ async fn unreadable_catalog_stops_both_migrations_before_fetch_or_write() {
 async fn failed_import_does_not_save_or_return_provider_data() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = shared(dir.path()).await;
-    let error = daemon
-        .add_subscription(URL.into(), ImportMode::Migration, async |url| {
-            Err(bad_request(url).with_detail(serde_json::json!({"head": url})))
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
-    assert!(!error.message.contains("example.invalid"));
-    assert!(error.detail.is_none());
-    assert!(!daemon.config.subscriptions_path().exists());
+    for mode in [ImportMode::Setup, ImportMode::Migration] {
+        let error = daemon
+            .add_subscription(URL.into(), mode, async |url| {
+                Err(bad_request(url).with_detail(serde_json::json!({"head": url})))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(!error.message.contains("example.invalid"));
+        assert!(error.detail.is_none());
+        assert!(!daemon.config.subscriptions_path().exists());
+    }
 }
 
 #[tokio::test]
@@ -210,7 +228,7 @@ async fn migration_does_not_shadow_a_manual_selection_saved_during_fetch() {
 }
 
 #[tokio::test]
-async fn only_migration_rejects_same_id_with_different_transport() {
+async fn ordinary_import_alone_allows_same_id_with_different_transport() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = shared(dir.path()).await;
     daemon
@@ -219,11 +237,10 @@ async fn only_migration_rejects_same_id_with_different_transport() {
         .unwrap();
     let other = LINK.replace("sni=portal.test", "sni=other.test");
     let saved = fs::read(daemon.config.imported_nodes_path()).unwrap();
-    let error = daemon
-        .import_nodes(other.clone(), ImportMode::Migration)
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, ErrorCode::Conflict);
+    for mode in [ImportMode::Setup, ImportMode::Migration] {
+        let error = daemon.import_nodes(other.clone(), mode).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+    }
     let duplicate = Response::NodesImported {
         ids: vec![],
         warning: None,
@@ -289,4 +306,60 @@ async fn migration_does_not_rebind_a_stale_selection_or_accept_ambiguous_feed_id
     assert_eq!(error.code, ErrorCode::Conflict);
     assert!(!daemon.config.imported_nodes_path().exists());
     assert!(!daemon.config.subscriptions_path().exists());
+}
+
+#[tokio::test]
+async fn setup_accepts_one_ordinary_link_and_never_switches_or_replaces_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = shared(dir.path()).await;
+    for payload in [
+        URL.to_owned(),
+        FEED.to_owned(),
+        format!("{LINK}\n{LINK}"),
+        "trojan://fake@a.test:443#Home trojan://private@b.test:443".into(),
+        "vmess://private!".into(),
+    ] {
+        let error = daemon
+            .import_nodes(payload, ImportMode::Setup)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(!error.message.contains("private"));
+        assert!(error.detail.is_none());
+    }
+    let link = LINK.replace("security=tls", "tls=1");
+    let expected = tp_subs::parse(&link).unwrap().nodes;
+    for count in [1, 0] {
+        let result = daemon
+            .import_nodes(link.clone(), ImportMode::Setup)
+            .await
+            .unwrap();
+        assert!(matches!(result, Response::NodesImported { ids, .. } if ids.len() == count));
+    }
+    assert_eq!(daemon.catalog.lock().await.manual(), expected);
+    assert!(daemon.settings.lock().await.selected_node.is_none());
+    let error = daemon
+        .add_subscription(URL.into(), ImportMode::Setup, async |_| {
+            tp_subs::parse(link.replace("fake", "other"))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(!daemon.config.subscriptions_path().exists());
+}
+
+#[tokio::test]
+async fn setup_validates_the_subscription_link_before_fetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = shared(dir.path()).await;
+    for url in [
+        LINK.to_owned(),
+        format!("{URL}\n{LINK}"),
+        format!("{URL}{LINK}"),
+    ] {
+        assert!(daemon
+            .add_subscription(url, ImportMode::Setup, async |_| panic!("unexpected fetch"))
+            .await
+            .is_err());
+    }
 }

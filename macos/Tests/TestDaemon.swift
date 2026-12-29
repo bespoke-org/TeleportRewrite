@@ -34,6 +34,7 @@ final class TestDaemon {
     var errors: [String: String] = [:]
     var supportsDeletion = false
     var supportsRefresh = false
+    var linkImport: String?
     var subscriptionImport: String?
     var legacyPortalImport: String?
     var supportsNodeImport = false
@@ -48,6 +49,7 @@ final class TestDaemon {
         if subscriptions != nil { names.append(#""subscriptions""#) }
         if routing != nil { names += routingCapabilities.map { #""\#($0)""# } }
         if supportsRefresh { names.append(#""subscription_fetch""#) }
+        if linkImport != nil { names.append(#""import_link_if_missing""#) }
         if subscriptionImport != nil { names.append(#""import_subscription_if_missing""#) }
         if supportsNodeImport { names.append(#""node_import""#) }
         if legacyPortalImport != nil { names.append(#""import_legacy_portal""#) }
@@ -98,7 +100,7 @@ final class TestDaemon {
                     if await self?.shouldDropHello() == true { return }
                     let capabilities = await self?.capabilities ?? ""
                     payload =
-                        #"{"result":"hello","protocol_version":18,"capabilities":[\#(capabilities)]}"#
+                        #"{"result":"hello","protocol_version":19,"capabilities":[\#(capabilities)]}"#
                 case "cached_probes":
                     payload = #"{"result":"probes","results":\#(await self?.cachedProbes ?? "[]")}"#
                 case "probe_nodes":
@@ -142,6 +144,9 @@ final class TestDaemon {
                     var iterator = settings.stream.makeAsyncIterator()
                     if let outcome = await iterator.next() { try await reply(id, outcome: outcome) }
                     continue
+                case "import_link_if_missing":
+                    await self?.record(op)
+                    payload = try #require(await self?.linkImport)
                 case "import_subscription_if_missing":
                     await self?.record(op)
                     payload = try #require(await self?.subscriptionImport)

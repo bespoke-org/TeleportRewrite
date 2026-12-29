@@ -13,7 +13,9 @@ use tp_contract::error::{bad_request, conflict, ErrorBody};
 use tp_contract::model::{
     Capability, ConnectionView, DaemonDiagnostics, DaemonHello, LocalRule, ProviderSource, RunMode,
 };
-use tp_contract::protocol::{Event, Frame, Outcome, PortalTarget, Request, RequestId, Response};
+use tp_contract::protocol::{
+    Event, Frame, LinkKind, Outcome, PortalTarget, Request, RequestId, Response,
+};
 use tp_ipc::Connection;
 
 const CAPABILITIES: &[Capability] = &[
@@ -31,6 +33,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::SubscriptionFetch,
     Capability::ImportSubscriptionIfMissing,
     Capability::ImportLegacyPortal,
+    Capability::ImportLinkIfMissing,
     Capability::GetRouting,
     Capability::SetRoutingSource,
     Capability::ListProviderRules,
@@ -319,6 +322,14 @@ async fn dispatch(
                 .add_subscription(url, ImportMode::Migration, subs::fetch)
                 .await?
         }
+        Request::ImportLinkIfMissing { kind, link } => match kind {
+            LinkKind::Portal => shared.import_nodes(link, ImportMode::Setup).await?,
+            LinkKind::Subscription => {
+                shared
+                    .add_subscription(link, ImportMode::Setup, subs::fetch)
+                    .await?
+            }
+        },
         Request::GetRouting => session.routing_snapshot().await?,
         Request::ListProviderRules { source, offset } => {
             let (rules, total) = shared.catalog.lock().await.provider_page(&source, offset)?;

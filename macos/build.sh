@@ -128,6 +128,7 @@ xray_version=$(plutil -extract version raw xray-release.json)
 printf '\n[Xray-core %s source](https://github.com/XTLS/Xray-core/tree/%s)\n' \
     "$xray_version" "$xray_version" >> "$contents/Resources/THIRD-PARTY.md"
 cp -R Resources/Icons "$contents/Resources/"
+cp Resources/AppIcon.icon/Assets/Portal.png Resources/Onboarding/Turn.png "$contents/Resources/"
 
 # A local run can leave a Finder icon on the build output. Clear it before signing.
 if [ -f "$bundle/$(printf 'Icon\r')" ]; then

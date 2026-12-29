@@ -21,10 +21,27 @@ struct PreferenceMigrationTests {
         await test(old, current)
     }
 
-    private func launch(_ defaults: UserDefaults, servicesRemoved: Bool = true) async {
+    @discardableResult
+    private func launch(_ defaults: UserDefaults, servicesRemoved: Bool = true) async -> Bool {
         await migration.run(
             in: defaults, bundleID: migration.newDomain, bundleURL: app, environment: [:]
         ) { servicesRemoved }
+    }
+
+    @Test func onlyAnEmptyFirstLaunchOffersSetup() async throws {
+        try await withDefaults { _, current in
+            #expect(await !launch(current, servicesRemoved: false))
+            #expect(await launch(current))
+            #expect(await !launch(current))
+        }
+        try await withDefaults { old, current in
+            old.set("Ice", forKey: "appIcon")
+            #expect(await !launch(current))
+        }
+        try await withDefaults { _, current in
+            current.set(false, forKey: "connectOnLaunch")
+            #expect(await !launch(current))
+        }
     }
 
     @Test func blockedLaunchDoesNotFreezeTheOldAutoConnectPreference() async throws {

@@ -223,7 +223,6 @@ final class AppIconSettings {
 
 struct AppIconPicker: View {
     @Environment(AppIconSettings.self) private var settings
-    @FocusState private var focus: AppIcon?
 
     var body: some View {
         @Bindable var settings = settings
@@ -240,15 +239,20 @@ struct AppIconPicker: View {
                     .font(.callout)
                 }
             } else {
-                colors
+                AppIconColors()
             }
             HStack {
                 Text("Icon style")
                 Spacer()
-                IconStylePicker(settings: settings)
-                    .controlSize(.regular)
-                    .fixedSize()
-                    .padding(.vertical, -2)
+                GlassSegments(
+                    "Icon style",
+                    selection: Binding(
+                        get: { settings.appearance },
+                        set: { settings.select(settings.selection, appearance: $0) })
+                )
+                .controlSize(.regular)
+                .fixedSize()
+                .padding(.vertical, -2)
             }
             .help("Auto follows Icon & widget style in System Settings → Appearance.")
         }
@@ -258,8 +262,13 @@ struct AppIconPicker: View {
             Text("Check that you have permission to change this copy of Teleport.")
         }
     }
+}
 
-    private var colors: some View {
+struct AppIconColors: View {
+    @Environment(AppIconSettings.self) private var settings
+    @FocusState private var focus: AppIcon?
+
+    var body: some View {
         HStack(spacing: 0) {
             ForEach(AppIcon.allCases, id: \.self) { icon in
                 let selected = settings.selection == icon
@@ -330,27 +339,35 @@ struct AppIconPicker: View {
     }
 }
 
-private struct IconStylePicker: NSViewRepresentable {
-    let settings: AppIconSettings
+struct GlassSegments: NSViewRepresentable {
+    let labels: [String]
+    let label: String
+    @Binding var selection: Int
 
-    private var selectedIndex: Int {
-        IconAppearance.allCases.firstIndex(of: settings.appearance) ?? -1
+    init<Value>(_ label: String, selection: Binding<Value>)
+    where Value: CaseIterable & RawRepresentable & Equatable, Value.RawValue == String {
+        let values = Array(Value.allCases)
+        self.label = label
+        labels = values.map(\.rawValue)
+        _selection = Binding(
+            get: { values.firstIndex(of: selection.wrappedValue) ?? -1 },
+            set: { if values.indices.contains($0) { selection.wrappedValue = values[$0] } })
     }
 
     func makeNSView(context: Context) -> Control {
         let control = Control(
-            labels: IconAppearance.allCases.map(\.rawValue), trackingMode: .selectOne,
-            target: nil, action: #selector(Control.selectStyle))
+            labels: labels, trackingMode: .selectOne,
+            target: nil, action: #selector(Control.choose))
         control.target = control
         control.segmentDistribution = .fillEqually
         control.segmentStyle = .texturedRounded
         control.borderShape = .capsule
-        control.setAccessibilityLabel("Icon style")
+        control.setAccessibilityLabel(label)
         #if canImport(AppKit, _version: 2775)  // macOS 27 SDK
             if #available(macOS 27, *) { control.role = .tabs }
         #endif
         // Lay out the glass segments before AppKit can animate their labels from zero width.
-        control.selectedSegment = selectedIndex
+        control.selectedSegment = selection
         control.sizeToFit()
         control.layoutSubtreeIfNeeded()
         return control
@@ -358,18 +375,18 @@ private struct IconStylePicker: NSViewRepresentable {
 
     func updateNSView(_ control: Control, context: Context) {
         control.isEnabled = context.environment.isEnabled
-        control.settings = settings
-        if control.selectedSegment != selectedIndex { control.selectedSegment = selectedIndex }
+        control.selection = $selection
+        if control.selectedSegment != selection { control.selectedSegment = selection }
     }
 
     final class Control: NSSegmentedControl {
-        var settings: AppIconSettings?
+        var selection: Binding<Int>?
 
-        @objc func selectStyle() {
-            let modes = IconAppearance.allCases
-            guard let settings, modes.indices.contains(selectedSegment) else { return }
-            let mode = modes[selectedSegment]
-            if mode != settings.appearance { settings.select(settings.selection, appearance: mode) }
+        @objc func choose() {
+            guard (0..<segmentCount).contains(selectedSegment),
+                selection?.wrappedValue != selectedSegment
+            else { return }
+            selection?.wrappedValue = selectedSegment
         }
     }
 }

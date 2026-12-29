@@ -1,5 +1,13 @@
 # macOS
 
+## First launch
+
+Choose an icon, then paste a single portal link or subscription URL. **Add Portal** saves the link immediately in a private, unencrypted file. Teleport downloads subscriptions and may probe servers while disconnected. **Add Later in Settings** skips the link, not routing. Closing the window keeps the icon and any saved portals. Reopen it from **Settings → About → Open Setup**.
+
+**No extra rules** leaves routing unchanged. **Russia** adds `geosite:category-ru → Direct`, **China** adds `geosite:cn → Direct`. These groups match destination sites, not exit servers. Direct exposes your IP to matching sites. The VPN kill switch overrides Direct. Review or remove the local rule in **Settings → Routing**.
+
+**Teleport** saves the selected rule and closes setup. Choose a portal and connect from the menu bar. Upgrades skip setup. If Teleport detects the original app’s data, it offers migration instead.
+
 ## Import from the original Teleport
 
 Disconnect, finish any network recovery and quit the original app (`dev.x.teleport`) before replacing it. Keep a copy of that app and its Keychain item. The installed menu app looks for the original encrypted snapshot. Choose **Import** on first launch or retry under **Settings → Portals**. **Not Now** leaves the snapshot and key alone.

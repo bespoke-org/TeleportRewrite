@@ -197,6 +197,13 @@ struct DaemonIntegrationTests {
         await store.update(.importNode(batch), name: "Only new node")
         #expect(store.names == [Destination.nameKey(secondID): "Only new node"])
         #expect(store.notice == nil)
+
+        let pasted = "trojan://fake@setup.example:443?tls=1#Setup"
+        #expect(await store.addFromSetup("  \(pasted)\n") == .success(warning: nil))
+        #expect(await store.addFromSetup(pasted) == .success(warning: nil))
+        #expect(store.list?.standalone.map(\.name) == ["Manual", "Second", "Setup"])
+        #expect(store.list?.savedNodeID == nil)
+        #expect(store.names == [Destination.nameKey(secondID): "Only new node"])
     }
 
     private func checkLocalRulesWithoutGeoData(_ client: DaemonClient) async throws {

@@ -2,6 +2,11 @@ import DaemonClient
 import Foundation
 import Observation
 
+enum SetupPortalOutcome: Equatable {
+    case success(warning: String?)
+    case failure(String)
+}
+
 /// Keep editing independent of the menu's short-lived selection and connection requests.
 @Observable
 final class PortalStore {
@@ -57,13 +62,19 @@ final class PortalStore {
         await reload(using: client, afterChange: false)
     }
 
-    private func reload(using client: DaemonClient, afterChange: Bool) async {
+    @discardableResult
+    private func reload(using client: DaemonClient, afterChange: Bool, reportFailure: Bool = true)
+        async -> Bool
+    {
         let previous = list
+        let loaded: Bool
         do {
             list = try await client.destinationList(forManagement: true)
+            loaded = true
         } catch {
+            loaded = false
             // Keep the editor anchored to its row if the daemon stops responding.
-            if !Task.isCancelled, list != nil, notice == nil {
+            if reportFailure, !Task.isCancelled, list != nil, notice == nil {
                 notice = "Couldn’t reload portals. Reopen Portals to try again."
             }
         }
@@ -72,6 +83,62 @@ final class PortalStore {
         catalogRevision += 1
         // A refresh can replace servers without changing any subscription metadata.
         if afterChange || (previous != nil && previous != list) { onChange?() }
+        return loaded
+    }
+
+    func addFromSetup(_ link: String) async -> SetupPortalOutcome {
+        guard !busy else { return .failure("Portals are busy. Try again shortly.") }
+        guard let client else {
+            return .failure("Check that Teleport’s background service is running.")
+        }
+        let invalid = SetupPortalOutcome.failure("Paste one portal link or subscription URL.")
+        var link = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A single-line field may flatten pasted lines. Never send a second link to a provider.
+        guard let separator = link.range(of: "://"), separator.upperBound < link.endIndex,
+            !link.contains(where: \.isNewline), !link[separator.upperBound...].contains("://")
+        else { return invalid }
+        let scheme = link[..<separator.lowerBound].lowercased()
+        let kind: PortalTarget.Kind
+        switch scheme {
+        case "http", "https":
+            guard !link.contains(where: \.isWhitespace),
+                URLComponents(string: link)?.host?.isEmpty == false
+            else { return invalid }
+            // Only normalize the scheme. The full URL, including tokens, identifies the feed.
+            link.replaceSubrange(..<separator.lowerBound, with: scheme)
+            kind = .subscription
+        case "hy2", "hysteria2", "vmess", "vless", "trojan", "ss": kind = .portal
+        default: return invalid
+        }
+
+        busy = true
+        defer { busy = false }
+        do {
+            // Never fall back to Settings’ add: it permits duplicate subscriptions and edits names.
+            let skipped = try await client.importLinkIfMissing(link, kind: kind)
+            let loaded = await reload(using: client, afterChange: true, reportFailure: false)
+            if skipped {
+                return .success(
+                    warning:
+                        "Some portals were skipped. Check the subscription in Settings → Portals.")
+            }
+            return .success(
+                warning: loaded ? nil : "Couldn’t reload portals. Check Settings → Portals.")
+        } catch DaemonProtocolError.unsupportedOperation {
+            return .failure("Update Teleport’s background service to add a portal.")
+        } catch let failure as DaemonFailure {
+            if failure.code == .conflict {
+                return .failure("A portal has conflicting settings. Check Settings → Portals.")
+            }
+            return .failure(
+                kind == .subscription
+                    ? "Couldn’t add the subscription. Check its URL and your connection."
+                    : "Couldn’t import the portal. Check the config link.")
+        } catch {
+            // The daemon may already have saved the link. Retrying is safe even if this read fails.
+            await reload(using: client, afterChange: true, reportFailure: false)
+            return .failure("Couldn’t confirm the import. Try the same link again.")
+        }
     }
 
     @discardableResult

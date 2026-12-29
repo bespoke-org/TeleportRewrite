@@ -35,6 +35,14 @@ impl PortalTarget {
     }
 }
 
+/// Only an explicit subscription request may fetch a remote URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    Portal,
+    Subscription,
+}
+
 /// Client to daemon.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -96,6 +104,11 @@ pub enum Request {
     /// Match the exact trimmed URL, including its path and query. Never refresh an existing row.
     ImportSubscriptionIfMissing {
         url: String,
+    },
+    /// Import a single link with ordinary transport defaults, without replacing existing portals.
+    ImportLinkIfMissing {
+        kind: LinkKind,
+        link: String,
     },
     GetRouting,
     SetRoutingSource {

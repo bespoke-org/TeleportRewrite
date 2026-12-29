@@ -84,9 +84,10 @@ struct InstalledServicesTests {
         let helper = home.appending(path: "helper-session.json")
         let filter = home.appending(path: "teleport-kill-switch")
         func check(_ path: String? = nil) throws {
-            try InstalledServices.requireNoRecovery(
+            let checked = try InstalledServices.requireNoRecovery(
                 dataHome: path ?? (customDataHome ? data.path : ""), home: home.path,
                 helperRecord: helper.path, filterRecord: filter.path)
+            #expect(checked == daemon.path)
         }
 
         try check()

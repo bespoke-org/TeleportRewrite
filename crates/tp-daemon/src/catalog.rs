@@ -15,9 +15,10 @@ use tp_contract::model::{timestamp_ms, LogLevel, NodeId, NoticeSeverity, Subscri
 use tp_contract::protocol::{PortalTarget, Response};
 use tp_subs::ParsedNode;
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum ImportMode {
     Normal,
+    Setup,
     Migration,
 }
 
@@ -32,7 +33,11 @@ impl ImportMode {
         // Parser details and curl diagnostics can include provider data.
         let parsed =
             result.map_err(|error| ErrorBody::new(error.code, "Could not import this item."))?;
-        tp_subs::require_explicit_security(&parsed)?;
+        // Pasted links use the same transport defaults as Settings. Only migration
+        // must guard against interpreting a legacy configuration differently.
+        if *self == Self::Migration {
+            tp_subs::require_explicit_security(&parsed)?;
+        }
         Ok(parsed)
     }
 }
@@ -78,7 +83,7 @@ impl Catalog {
 
     // IDs omit credentials and transport. Source priority can change on restart, so check
     // every copy, including duplicates hidden by the picker. Call with the catalog locked.
-    fn check_migration<'a>(
+    fn check_import<'a>(
         &self,
         selected: Option<&NodeId>,
         incoming: &[ParsedNode],
@@ -152,22 +157,29 @@ impl Shared {
         mode: ImportMode,
     ) -> Result<Response, ErrorBody> {
         let parsed = mode.validate(tp_subs::parse(&payload))?;
+        // Flattened links can parse as one, with a second credential in the display name.
+        if mode == ImportMode::Setup
+            && (payload.matches("://").count() != 1
+                || !matches!(&parsed.nodes[..], [node] if node.original_link.as_deref() == Some(payload.trim())))
+        {
+            return Err(bad_request("Expected one portal link."));
+        }
         let mut catalog = self.catalog.lock().await;
         let existing = match catalog.manual() {
             [] => read_records(&self.config.imported_nodes_path()).await?,
             nodes => nodes.to_vec(),
         };
-        if mode == ImportMode::Migration {
+        if mode != ImportMode::Normal {
             catalog.require_readable()?;
             let subscriptions = catalog.subscriptions().iter().flat_map(|r| &r.nodes);
-            catalog.check_migration(
+            catalog.check_import(
                 self.settings.lock().await.selected_node.as_ref(),
                 &parsed.nodes,
                 existing.iter().chain(subscriptions),
             )?;
         }
         let (merged, ids) = merge_imported(existing, parsed.nodes)?;
-        if mode == ImportMode::Migration && ids.is_empty() {
+        if mode != ImportMode::Normal && ids.is_empty() {
             return Ok(Response::NodesImported {
                 ids,
                 warning: parsed.warning,
@@ -296,6 +308,13 @@ impl Shared {
         fetch: impl AsyncFnOnce(&str) -> Result<tp_subs::Subscription, ErrorBody>,
     ) -> Result<Response, ErrorBody> {
         let url = subs::validate_url(&raw_url)?;
+        // Do not send a second pasted credential as part of a subscription URL.
+        if mode == ImportMode::Setup
+            && (url.matches("://").count() != 1
+                || url.chars().any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Err(bad_request("Expected one subscription URL."));
+        }
         let duplicate = |r: &SubscriptionRecord| {
             (r.id != "local" && r.url.trim() == url).then(|| Response::SubscriptionAlreadyPresent {
                 warning: r.skipped_profiles.then(|| {
@@ -303,7 +322,7 @@ impl Shared {
                 }),
             })
         };
-        if mode == ImportMode::Migration {
+        if mode != ImportMode::Normal {
             let catalog = self.catalog.lock().await;
             catalog.require_readable()?;
             if let Some(reply) = catalog.subscriptions().iter().find_map(duplicate) {
@@ -316,13 +335,13 @@ impl Shared {
         let warning = parsed.warning.take();
         let mut record = SubscriptionRecord::fetched(&id, &url, parsed);
         record.migrated = mode == ImportMode::Migration;
-        record.skipped_profiles = record.migrated && warning.is_some();
+        record.skipped_profiles = warning.is_some();
         let path = self.config.subscriptions_path();
         {
             let mut catalog = self.catalog.lock().await;
             let mut saved = self.restore_subscriptions(&catalog, &path).await?;
             // Another request may have committed while the fetch ran without the lock.
-            if mode == ImportMode::Migration {
+            if mode != ImportMode::Normal {
                 let subscriptions = catalog.subscriptions().iter().chain(&saved);
                 if let Some(reply) = subscriptions.clone().find_map(duplicate) {
                     return Ok(reply);
@@ -331,7 +350,7 @@ impl Shared {
                     .manual()
                     .iter()
                     .chain(subscriptions.flat_map(|r| &r.nodes));
-                catalog.check_migration(
+                catalog.check_import(
                     self.settings.lock().await.selected_node.as_ref(),
                     &record.nodes,
                     nodes,
@@ -353,7 +372,9 @@ impl Shared {
                     "Added subscription {} with {node_count} nodes",
                     subs::redact_url(&url)
                 ),
-                ImportMode::Migration => format!("Imported subscription with {node_count} nodes"),
+                ImportMode::Setup | ImportMode::Migration => {
+                    format!("Imported subscription with {node_count} nodes")
+                }
             },
         )
         .await;

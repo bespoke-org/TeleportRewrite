@@ -601,6 +601,8 @@ pub enum Capability {
     NodeImport,
     /// Reject ambiguous portal IDs instead of treating them as successful imports.
     ImportLegacyPortal,
+    /// Import one share link or HTTP(S) subscription with retry-safe duplicate checks.
+    ImportLinkIfMissing,
     /// Remove a standalone import or a remote subscription.
     PortalDeletion,
     /// Export a single standalone portal or a whole remote subscription on request.
