@@ -168,7 +168,7 @@ struct TeleportApp: App {
         .windowToolbarStyle(.unified(showsTitle: false))
         .windowResizability(.contentSize)
 
-        Window("Set Up Teleport", id: OnboardingView.windowID) {
+        Window("Set Up Teleport", id: "onboarding") {
             OnboardingView(model: model)
                 .environment(appIcon)
                 .disabled(model.preparingUpdate || model.migration?.running == true)

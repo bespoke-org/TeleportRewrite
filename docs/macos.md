@@ -2,7 +2,7 @@
 
 ## First launch
 
-Choose an icon, then paste a single portal link or subscription URL. **Add Portal** saves the link immediately in a private, unencrypted file. Teleport downloads subscriptions and may probe servers while disconnected. **Add Later in Settings** skips the link, not routing. Closing the window keeps the icon and any saved portals. Reopen it from **Settings → About → Open Setup**.
+Choose an icon, then paste a single portal link or subscription URL. **Add Portal** saves the link immediately in a private, unencrypted file. Teleport downloads subscriptions and may probe servers while disconnected. **Add Later in Settings** skips the link, not routing. Closing the window keeps the icon and any saved portals. You can change the icon, portals and routing later in **Settings**.
 
 **No extra rules** leaves routing unchanged. **Russia** adds `geosite:category-ru → Direct`, **China** adds `geosite:cn → Direct`. These groups match destination sites, not exit servers. Direct exposes your IP to matching sites. The VPN kill switch overrides Direct. Review or remove the local rule in **Settings → Routing**.
 

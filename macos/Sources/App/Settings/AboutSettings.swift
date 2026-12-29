@@ -3,7 +3,6 @@ import SwiftUI
 struct AboutSettings: View {
     private static let repository = URL(string: "https://github.com/bespoke-org/TeleportRewrite")!
     let tool: CommandLineTool
-    @Environment(\.openWindow) private var openWindow
     @Environment(AppIconSettings.self) private var icons
     @Environment(AppUpdates.self) private var updates
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -40,7 +39,6 @@ struct AboutSettings: View {
             .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 8) {
-                Button("Open Setup…") { openWindow(id: OnboardingView.windowID) }
                 Link(destination: Self.repository) {
                     Label("GitHub", systemImage: "chevron.left.forwardslash.chevron.right")
                 }

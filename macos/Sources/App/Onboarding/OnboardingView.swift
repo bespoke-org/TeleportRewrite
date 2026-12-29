@@ -2,7 +2,6 @@ import DaemonClient
 import SwiftUI
 
 struct OnboardingView: View {
-    static let windowID = "onboarding"
     let model: ConnectionModel
     @Environment(AppIconSettings.self) private var icons
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
