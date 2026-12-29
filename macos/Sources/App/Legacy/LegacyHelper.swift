@@ -148,6 +148,22 @@ nonisolated enum LegacyHelper {
         [ -z "$pending" ]
         """#
 
+    // v13 rotates the tunnel log once. An empty PF anchor may outlive its last rule.
+    // pfctl can report a failed query on stderr and still exit successfully.
+    static let helperStateCheck = #"""
+        pending=$(find "$state" -mindepth 1 -maxdepth 1 ! \( -type f \( -name helper.log \
+            -o -name 'helper.log.[123]' -o -name xray-tun.log -o -name xray-tun.log.1 \
+            -o -name xray-tun-control.log -o -name diagnostics-state-dumps \) \) -print)
+        [ -z "$pending" ]
+        for kind in Anchors rules nat Tables; do
+            result=$(pfctl -q -a com.apple/dev.x.teleport -s "$kind" 2>&1)
+            if [ "$kind" = Anchors ] && [ "$result" = "Anchor 'com.apple/dev.x.teleport' not found." ]; then
+                break
+            fi
+            [ -z "$result" ]
+        done
+        """#
+
     static func removalScript(plistData: Data, manifestData: Data) throws -> String {
         let log = "/var/log/teleport-privileged-helper.log"
         let expected: NSDictionary = [
@@ -207,14 +223,7 @@ nonisolated enum LegacyHelper {
             check_idle() {
                 /usr/bin/sudo -n -u '#\#(getuid())' /bin/sh -eu -c '\#(userCheck)' sh "$user_state"
                 [ "$(stat -f '%u:%Sp' "$state")" = '0:drwx------' ]
-                pending=$(find "$state" -mindepth 1 -maxdepth 1 ! \( -type f \( -name helper.log \
-                    -o -name 'helper.log.[123]' -o -name xray-tun.log -o -name xray-tun-control.log \
-                    -o -name diagnostics-state-dumps \) \) -print)
-                [ -z "$pending" ]
-                anchors=$(pfctl -a com.apple -s Anchors)
-                case "$anchors" in *dev.x.teleport*) exit 1 ;; esac
-                rules=$(pfctl -a com.apple/dev.x.teleport -sr)
-                [ -z "$rules" ]
+                \#(helperStateCheck)
                 no_process '\#(clients)'
             }
             require_unloaded() {
