@@ -5,6 +5,8 @@ protocol UpdateServices {
     func preflight() async throws -> (helper: Bool, status: ConnectionSnapshot)
     func stop(_ role: BundledService.Role) async throws
     func restore(_ role: BundledService.Role) async throws
+    func requiresApproval(helper: Bool) async -> Bool
+    func helperRegistrationMissing() async throws -> Bool
     func failedToLaunch(_ role: BundledService.Role) async throws -> Bool
     func verifyRestored(helper: Bool) async throws
 }
@@ -168,7 +170,11 @@ final class UpdateTransaction {
                 try await services.verifyRestored(helper: verifyHelper)
             }
             guard helperReady else { throw UpdateError.incomplete }
-        } catch { throw UpdateError.incomplete }
+        } catch {
+            // macOS may revoke approval after registration, on the first failed spawn.
+            if await services.requiresApproval(helper: helper) { throw UpdateError.approval }
+            throw UpdateError.incomplete
+        }
         try clearReceipt()
     }
 
@@ -194,13 +200,22 @@ final class UpdateTransaction {
             do { try await services.stop(role) } catch { complete = false }
         }
         guard flock(fd, LOCK_SH | LOCK_NB) == 0 else { throw UpdateError.incomplete }
+        var retryHelper = false
         for role in failed {
-            do { try await services.restore(role) } catch { complete = false }
+            do { try await services.restore(role) } catch {
+                if role == .networkHelper { retryHelper = true } else { complete = false }
+            }
+        }
+        // After approval macOS 27 can reject the first helper registration against the
+        // previous signature. Retry once only if neither SMAppService nor launchd has it.
+        if retryHelper, try await services.helperRegistrationMissing() {
+            try await services.restore(.networkHelper)
         }
         guard complete else { throw UpdateError.incomplete }
     }
 
     func clearReceipt() throws {
-        guard unlink(receipt.path) == 0 else { throw UpdateError.recordAccess }
+        // A concurrent recovery may have already cleared it while the alert was open.
+        guard unlink(receipt.path) == 0 || errno == ENOENT else { throw UpdateError.recordAccess }
     }
 }

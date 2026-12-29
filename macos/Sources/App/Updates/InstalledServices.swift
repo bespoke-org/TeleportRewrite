@@ -6,6 +6,14 @@ import Foundation
 nonisolated struct InstalledServices: UpdateServices {
     typealias Role = BundledService.Role
 
+    // A denied registration may be reported only by the instance that attempted it.
+    private let agent = BundledService(.userAgent, forUpdate: true)
+    private let networkHelper = BundledService(.networkHelper, forUpdate: true)
+
+    private func service(_ role: Role) -> BundledService {
+        role == .userAgent ? agent : networkHelper
+    }
+
     @concurrent
     func preflight() async throws -> (helper: Bool, status: ConnectionSnapshot) {
         guard let id = Bundle.main.bundleIdentifier else { throw UpdateError.unavailable }
@@ -13,8 +21,8 @@ nonisolated struct InstalledServices: UpdateServices {
         guard copies.allSatisfy({ $0 == .current }) else { throw UpdateError.busy }
         try Self.requireWritableInstallation(Bundle.main.bundleURL)
         try BundledService.requirePreviousServicesRemoved()
-        let agent = await BundledService(.userAgent).inspect()
-        let helper = await BundledService(.networkHelper).inspect()
+        let agent = await self.agent.inspect()
+        let helper = await networkHelper.inspect()
         try Self.validate(.userAgent, state: agent, job: Self.jobStatus(.userAgent))
         try Self.validate(.networkHelper, state: helper, job: Self.jobStatus(.networkHelper))
         try Self.checkRecovery()
@@ -25,7 +33,7 @@ nonisolated struct InstalledServices: UpdateServices {
     @concurrent
     func stop(_ role: Role) async throws {
         try Task.checkCancellation()
-        try await BundledService(role).unregister()
+        try await service(role).unregister()
         let deadline = ContinuousClock.now + .seconds(5)
         while try Self.hasJob(role) {
             guard ContinuousClock.now < deadline else { throw UpdateError.unavailable }
@@ -35,9 +43,27 @@ nonisolated struct InstalledServices: UpdateServices {
     }
 
     func restore(_ role: Role) async throws {
-        guard await BundledService(role).check(retry: true) == .enabled else {
+        guard await service(role).check(retry: true) == .enabled else {
             throw UpdateError.unavailable
         }
+    }
+
+    func requiresApproval(helper: Bool) async -> Bool {
+        if await self.agent.inspect() == .requiresApproval { return true }
+        guard helper else { return false }
+        return await networkHelper.inspect() == .requiresApproval
+    }
+
+    @concurrent
+    func helperRegistrationMissing() async throws -> Bool {
+        // Give macOS time to apply the new approval before checking for a missing job.
+        try await Task.sleep(for: .seconds(1))
+        if await networkHelper.inspect() == .enabled { return false }
+        guard await networkHelper.canRetryMissingRegistration,
+            try !Self.hasJob(.networkHelper)
+        else { throw UpdateError.incomplete }
+        try Self.checkRecovery()
+        return true
     }
 
     // SMAppService reports .enabled even when launchd rejected the new executable.
@@ -51,7 +77,7 @@ nonisolated struct InstalledServices: UpdateServices {
         guard try BundledService.launchctl(["print", Self.job(role)], output: output) == 0,
             let data = try await snapshotData,
             let snapshot = String(data: data, encoding: .utf8), Self.failedToLaunch(snapshot),
-            await BundledService(role).inspect() == .enabled
+            await service(role).inspect() == .enabled
         else { return false }
         try Self.checkRecovery()
         return true

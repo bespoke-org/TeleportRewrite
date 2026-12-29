@@ -62,14 +62,21 @@ actor BundledService: UserAgent {
     enum Role: Sendable { case userAgent, networkHelper }
 
     private let service: SMAppService
-    private var registration = AgentRegistration()
+    private var registration: AgentRegistration
 
-    init(_ role: Role) {
+    init(_ role: Role, forUpdate: Bool = false) {
+        registration = AgentRegistration(forUpdate: forUpdate)
         service =
             switch role {
             case .userAgent: .agent(plistName: "dev.bespoke.teleport.daemon.plist")
             case .networkHelper: .daemon(plistName: "dev.bespoke.teleport.helper.plist")
             }
+    }
+
+    var canRetryMissingRegistration: Bool {
+        let status = service.status
+        let state = registration.inspect(status)
+        return status == .notRegistered && state != .requiresApproval
     }
 
     func unregister() async throws {
@@ -147,6 +154,12 @@ nonisolated struct AgentRegistration {
     private var checked = false
     private var registrationIssue: AgentState?
 
+    private let forUpdate: Bool
+
+    init(forUpdate: Bool = false) {
+        self.forUpdate = forUpdate
+    }
+
     // Inspecting the helper must not register it.
     mutating func inspect(_ status: SMAppService.Status) -> AgentState? {
         switch status {
@@ -154,6 +167,9 @@ nonisolated struct AgentRegistration {
             registrationIssue = nil
             return .enabled
         case .requiresApproval:
+            // A job can disappear as macOS applies a new signature. Preserve the denial for
+            // update recovery only; ordinary registration polls must notice unregistration.
+            if forUpdate { registrationIssue = .requiresApproval }
             return .requiresApproval
         case .notRegistered, .notFound:
             return registrationIssue
