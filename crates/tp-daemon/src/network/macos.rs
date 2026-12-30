@@ -74,14 +74,14 @@ fn sign_in_pending(status: CFDictionary) -> bool {
     {
         return true;
     }
-    // This store schema is undocumented. Don't strand recovery on unfamiliar values.
+    // This schema is undocumented. macOS can keep reporting "Evaluate" on a
+    // working network, so only WaitingOnUI above should block that stage.
     matches!(
         value(&status, "Stage").and_then(string).as_deref(),
         Some(
             "Detecting"
                 | "Probe"
                 | "Probing"
-                | "Evaluate"
                 | "ThirdPartyApp"
                 | "Websheet"
                 | "WebSheet"
@@ -276,6 +276,8 @@ fn captive_state_alone_can_suspend_and_resume_the_primary_path() {
     for stage in ["Detecting", "Websheet", "Offline"] {
         assert!(observe("en7", stage, false).is_none());
     }
+    assert!(observe("en7", "Evaluate", true).is_none());
+    assert!(observe("en7", "Evaluate", false).as_ref() == Some(&online));
     assert!(observe("en7", "Online", true).is_none());
     assert!(observe("en7", "Online", false).as_ref() == Some(&online));
     assert!(observe("en7", "Unrecognized", false).as_ref() == Some(&online));
