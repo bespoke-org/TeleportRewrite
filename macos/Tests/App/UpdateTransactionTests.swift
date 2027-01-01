@@ -17,12 +17,17 @@ final class UpdateTransactionTests {
             if staleAgent || staleHelper || neverReady { throw UpdateError.incomplete }
         }
 
+        func verifyReinstallState(helper: Bool) throws {
+            try record("confirm helper=\(helper)")
+        }
+
         var approvalRequired = false
         func requiresApproval(helper: Bool) -> Bool { approvalRequired }
 
         var missingHelper = false
         var transientFailure = false
-        func helperRegistrationMissing() throws -> Bool {
+        func registrationMissing(_ role: BundledService.Role) throws -> Bool {
+            guard role == .networkHelper else { return false }
             if approvalRequired || (!missingHelper && fail != nil) { throw UpdateError.incomplete }
             return missingHelper
         }
@@ -142,7 +147,7 @@ final class UpdateTransactionTests {
         try Data("true".utf8).write(to: receipt)
         try #require(chmod(receipt.path, 0) == 0)
         await #expect(throws: UpdateError.recovery) {
-            _ = try await transaction.recover(maintenance: true)
+            _ = try await transaction.recover(.maintenance)
         }
         await #expect(throws: UpdateError.damaged) { _ = try await transaction.recover() }
         #expect(jobs.log.isEmpty)
@@ -184,7 +189,7 @@ final class UpdateTransactionTests {
         // Simulate process exit: only the marker, not a lingering descriptor, can block startup.
         try await acquireSessionLock().close()
         await #expect(throws: UpdateError.recovery) {
-            _ = try await transaction.recover(maintenance: true)
+            _ = try await transaction.recover(.maintenance)
         }
         await #expect(throws: UpdateError.installerActive) { _ = try await transaction.recover() }
         let otherLogin = UpdateTransaction(
@@ -199,6 +204,69 @@ final class UpdateTransactionTests {
         #expect(try await transaction.recover())
         #expect(jobs.log == ["stop userAgent", "restore userAgent", "verify helper=false"])
         #expect(getxattr(bundle.path, marker, nil, 0, 0, 0) == -1)
+    }
+
+    @Test(arguments: [false, true])
+    func reinstallVerifiesOnlyPreviouslyUsedServices(helper: Bool) async throws {
+        jobs.staleAgent = !helper
+        jobs.staleHelper = helper
+        let role = helper ? "networkHelper" : "userAgent"
+        let start = helper ? ["restore networkHelper", "restore userAgent"] : ["restore userAgent"]
+        let verify = "verify helper=\(helper)"
+        #expect(try await transaction.recover(.reinstall(helper: helper)))
+        #expect(
+            jobs.log == start + [
+                verify, "stop \(role)", "restore \(role)", verify, "confirm helper=\(helper)",
+            ])
+        #expect(!FileManager.default.fileExists(atPath: receipt.path))
+    }
+
+    @Test func reinstallRejectsUnconfirmedHelperStateEvenWhenAgentResponds() async {
+        jobs.fail = "confirm helper=false"
+        await #expect(throws: UpdateError.unavailable) {
+            _ = try await transaction.recover(.reinstall(helper: false))
+        }
+        #expect(jobs.log == ["restore userAgent", "verify helper=false", "confirm helper=false"])
+    }
+
+    @Test func reinstallOnlyRetriesAConfirmedMissingRegistration() async {
+        let update = transaction
+        #expect(await !update.canRetryReinstall(after: UpdateError.incomplete, helper: true))
+        jobs.missingHelper = true
+        #expect(await !update.canRetryReinstall(after: UpdateError.approval, helper: true))
+        #expect(await !update.canRetryReinstall(after: UpdateError.incomplete, helper: false))
+        #expect(await update.canRetryReinstall(after: UpdateError.incomplete, helper: true))
+    }
+
+    @Test func reinstallNeverStopsJobsOnTimeoutOrDenial() async throws {
+        jobs.neverReady = true
+        for approval in [false, true] {
+            jobs.approvalRequired = approval
+            let expected: UpdateError = approval ? .approval : .incomplete
+            await #expect(throws: expected) {
+                _ = try await transaction.recover(.reinstall(helper: true))
+            }
+        }
+        #expect(jobs.log.filter { $0 == "verify helper=true" }.count == 2)
+        #expect(!jobs.log.contains { $0.hasPrefix("stop ") })
+    }
+
+    @Test func reinstallCannotConsumeAnotherUpdatesReceiptOrMarker() async throws {
+        let data = Data("true".utf8)
+        try data.write(to: receipt)
+        await #expect(throws: UpdateError.recovery) {
+            _ = try await transaction.recover(.reinstall(helper: false))
+        }
+        #expect(try Data(contentsOf: receipt) == data)
+        try FileManager.default.removeItem(at: receipt)
+        let marker = "dev.bespoke.teleport.updating"
+        let previous = UUID().uuidString
+        try #require(setxattr(bundle.path, marker, previous, previous.utf8.count, 0, 0) == 0)
+        await #expect(throws: UpdateError.recovery) {
+            _ = try await transaction.recover(.reinstall(helper: true))
+        }
+        #expect(getxattr(bundle.path, marker, nil, 0, 0, 0) == previous.utf8.count)
+        #expect(jobs.log.isEmpty)
     }
 
     @Test func staleAgentRepairRequiresExclusiveAccessAndVerifiesAgain() async throws {

@@ -11,6 +11,7 @@ helper=system/dev.bespoke.teleport.menubar.helper
 old_id=dev.bespoke.teleport.rewrite.menubar
 helper_dir="/Library/Application Support/Teleport"
 helper_socket=/var/run/teleport-helper.sock
+filter_record=/var/run/teleport-kill-switch
 socket="$(getconf DARWIN_USER_TEMP_DIR)dev.bespoke.teleport.sock"
 data_home=$(launchctl getenv XDG_DATA_HOME 2>/dev/null || true)
 data_dir="${data_home:-$HOME/.local/share}/teleport"
@@ -50,6 +51,17 @@ failed_to_launch() {
        "$1" != *"pid = "* ]]
 }
 
+job_snapshot() {
+    local snapshot
+    snapshot=$(launchctl print "$1" 2>/dev/null) || {
+        # Only a missing service means there is nothing to restart or verify.
+        [[ $? == 113 ]] && return 0
+        fail "Could not inspect $1. Check the registered Teleport services."
+    }
+    [[ -n "$snapshot" ]] || fail "Empty service snapshot for $1."
+    printf '%s\n' "$snapshot"
+}
+
 # Read one snapshot of the installed team and both launchd jobs.
 inspect_installation() {
     local job required
@@ -60,8 +72,8 @@ inspect_installation() {
     # A broken reinstall can leave an ad-hoc app on disk while launchd still requires
     # the original team. Check both jobs before selecting a development identity.
     team=$(signing_team "$app")
-    agent_job=$(launchctl print "$agent" 2>/dev/null || true)
-    helper_job=$(launchctl print "$helper" 2>/dev/null || true)
+    agent_job=$(job_snapshot "$agent")
+    helper_job=$(job_snapshot "$helper")
     for job in "$agent_job" "$helper_job"; do
         [[ -n "$job" ]] || continue
         [[ "$job" == *"parent bundle identifier = $bundle_id"$'\n'* ]] ||
@@ -75,10 +87,14 @@ inspect_installation() {
 }
 
 check_recovery() {
-    [[ ! -e /var/run/teleport-kill-switch ]] || fail "Release the kill switch with tp disconnect before continuing."
+    local record
     [[ "$data_dir" == /* ]] || fail "The daemon's data directory must be an absolute path."
-    [[ ! -e "$data_dir/tun-session.json" && ! -e "$helper_dir/helper-session.json" ]] ||
-        fail "Teleport has an outstanding tunnel cleanup. Resolve it before continuing."
+    for record in "$filter_record" "$data_dir/kill-switch.json"; do
+        [[ ! -e "$record" && ! -L "$record" ]] || fail "Release the kill switch with tp disconnect before continuing."
+    done
+    for record in "$data_dir/tun-session.json" "$helper_dir/helper-session.json"; do
+        [[ ! -e "$record" && ! -L "$record" ]] || fail "Teleport has an outstanding tunnel cleanup. Resolve it before continuing."
+    done
 }
 
 check_disconnected() {
@@ -125,17 +141,6 @@ stage_build() {
     done
 }
 
-renew_service() {
-    local job=$1 option=$2
-    "$menu" "$option" && return 0
-    # macOS can remove the stale job but reject registration in the same process.
-    # Retry once in a fresh process only if there is still no job to interrupt.
-    sleep 1
-    if launchctl print "$job" >/dev/null 2>&1; then return 1; fi
-    echo "Retrying registration of $job…" >&2
-    "$menu" "$option"
-}
-
 clean_runtime_files() {
     local sockets dir
     # A standalone daemon may be using the same state directory or socket.
@@ -173,7 +178,8 @@ install_app() {
 }
 
 reinstall_app() {
-    local build_team original result=0
+    local build_team original result=0 verification=0 option=--finish-reinstall
+    [[ -z ${TP_SOCKET+x} ]] || fail "Unset TP_SOCKET before reinstalling the managed app."
     inspect_installation
     original=$installation
     build_team=$team
@@ -183,21 +189,27 @@ reinstall_app() {
     [[ "$team" == "$build_team" ]] || fail "Signing team changed during the build. Retry just reinstall."
     swift macos/Resources/InstalledApp.swift "$app" "$receipt" "$original" "$stage/new.app"
 
-    # A failed launch can refer to a stale registration that kickstart would reuse.
-    if failed_to_launch "$helper_job"; then
-        renew_service "$helper" --repair-helper ||
-            echo "Network helper setup is incomplete. Open the Teleport menu and try connecting again." >&2
-    elif [[ -n "$helper_job" ]]; then
-        sudo launchctl kickstart -k "$helper" || result=1
+    # A pre-existing spawn failure needs a new registration, not another kickstart.
+    if [[ -n "$helper_job" ]]; then
+        option=--finish-reinstall-with-helper
+        if ! failed_to_launch "$helper_job"; then
+            sudo launchctl kickstart -k "$helper" || result=1
+        fi
     fi
-    if failed_to_launch "$agent_job"; then
-        renew_service "$agent" --repair-agent ||
-            echo "Open the Teleport menu to retry background service setup." >&2
-    elif [[ -n "$agent_job" ]]; then
+    if [[ -n "$agent_job" ]] && ! failed_to_launch "$agent_job"; then
         launchctl kickstart -k "$agent" || result=1
     fi
+
+    # Only the installed app can check its own registrations and verify both peers.
+    "$menu" "$option" || verification=$?
+    if [[ $verification == 75 ]]; then
+        # EX_TEMPFAIL: a job is absent from both SMAppService and launchd.
+        echo "Retrying service registration…" >&2
+        verification=0
+        "$menu" "$option" || verification=$?
+    fi
+    [[ $result == 0 && $verification == 0 ]] || fail "Teleport was replaced, but service setup is incomplete. Check Login Items & Extensions before reopening Teleport."
     open "$app"
-    return "$result"
 }
 
 uninstall_app() {

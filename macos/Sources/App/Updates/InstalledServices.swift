@@ -55,12 +55,12 @@ nonisolated struct InstalledServices: UpdateServices {
     }
 
     @concurrent
-    func helperRegistrationMissing() async throws -> Bool {
+    func registrationMissing(_ role: Role) async throws -> Bool {
         // Give macOS time to apply the new approval before checking for a missing job.
         try await Task.sleep(for: .seconds(1))
-        if await networkHelper.inspect() == .enabled { return false }
-        guard await networkHelper.canRetryMissingRegistration,
-            try !Self.hasJob(.networkHelper)
+        let job = service(role)
+        if await job.inspect() == .enabled { return false }
+        guard await job.canRetryMissingRegistration, try !Self.hasJob(role)
         else { throw UpdateError.incomplete }
         try Self.checkRecovery()
         return true
@@ -108,6 +108,15 @@ nonisolated struct InstalledServices: UpdateServices {
             try await Task.sleep(for: .milliseconds(250))
         } while ContinuousClock.now < deadline
         throw UpdateError.incomplete
+    }
+
+    @concurrent
+    func verifyReinstallState(helper: Bool) async throws {
+        // A missing launchd job alone doesn't prove the helper was never enabled.
+        let state = await networkHelper.inspect()
+        try Self.validate(.networkHelper, state: state, job: Self.jobStatus(.networkHelper))
+        guard (state == .enabled) == helper else { throw UpdateError.unavailable }
+        try Self.checkRecovery()
     }
 
     // Sparkle cannot elevate. Reject before pausing services, not after download.
