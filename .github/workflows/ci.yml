@@ -42,18 +42,20 @@ jobs:
         run: |
           echo "TP_UPDATE_PUBLIC_KEY=$(openssl rand -base64 32)" >> "$GITHUB_ENV"
           echo 'TP_UPDATE_FEED_URL=https://example.invalid/appcast.xml' >> "$GITHUB_ENV"
-      - name: Configure the release build
-        if: github.ref_type == 'tag'
+      - name: Configure official updates for main and release tags
+        if: github.ref_type == 'tag' || (github.repository == 'bespoke-org/TeleportRewrite' && github.ref == 'refs/heads/main')
         shell: bash
         env:
           TP_ADHOC_UPDATES: ${{ vars.TP_ADHOC_UPDATES }}
           PUBLIC_KEY: ${{ vars.TP_UPDATE_PUBLIC_KEY }}
         run: |
           if [ "$TP_ADHOC_UPDATES" != true ] || ! [[ "$PUBLIC_KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
-            echo 'Configure TP_ADHOC_UPDATES and TP_UPDATE_PUBLIC_KEY before tagging a release.' >&2
+            echo 'Official updates require TP_ADHOC_UPDATES=true and a valid TP_UPDATE_PUBLIC_KEY.' >&2
             exit 1
           fi
-          echo "RELEASE_TAG=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "RELEASE_TAG=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+          fi
           echo "TP_UPDATE_PUBLIC_KEY=$PUBLIC_KEY" >> "$GITHUB_ENV"
           echo 'TP_UPDATE_FEED_URL=https://bespoke-org.github.io/TeleportRewrite/appcast.xml' >> "$GITHUB_ENV"
       - run: just test-xray
@@ -81,6 +83,8 @@ jobs:
             test "$(plutil -extract SUFeedURL raw "$plist")" = "$TP_UPDATE_FEED_URL"
             test "$(plutil -extract SUPublicEDKey raw "$plist")" = "$TP_UPDATE_PUBLIC_KEY"
           else
+            # Only a fork's main build can ship without an updater.
+            test "$GITHUB_REPOSITORY" != bespoke-org/TeleportRewrite
             test ! -e "$app/Contents/MacOS/Autoupdate"
             test ! -e "$app/Contents/Frameworks/Sparkle.framework"
             if otool -L "$app/Contents/MacOS/TeleportMenuBar" | grep -q Sparkle.framework; then exit 1; fi

@@ -26,6 +26,8 @@ To update a release build, disconnect and use **Settings → About → Check for
 
 Sign in to GitHub and open the [latest successful builds from main](https://github.com/bespoke-org/TeleportRewrite/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush+is%3Asuccess). Choose the newest run and download either the DMG or the ZIP under **Artifacts**. Both contain the same app. The filenames include the version, Mac architecture and commit.
 
+Starting with 0.10.3, these builds offer official releases in **Settings → About**, not other development builds. Automatic checks are opt-in.
+
 For a first install on macOS 26+, open the DMG, drag Teleport to Applications and eject the disk image. If you chose the ZIP, unzip it and move Teleport to Applications. Open Teleport from Applications. These builds use ad-hoc signing and aren't notarized, so macOS may block them.
 
 If Teleport is already installed, disconnect first and follow the [reinstall instructions](docs/macos.md#existing-installations). Replacing the app in Finder skips tunnel cleanup checks and service restarts.
