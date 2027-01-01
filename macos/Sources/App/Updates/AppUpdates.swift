@@ -70,7 +70,8 @@ final class AppUpdates {
         var retried = false
         while true {
             do {
-                let recovered = try await update.recover(maintenance: maintenance || !installed)
+                let recovered = try await update.recover(
+                    maintenance || !installed ? .maintenance : .normal)
                 // Another launch may have cleared the receipt while the alert was open.
                 return recovered || retried
             } catch let error as UpdateError {

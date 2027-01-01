@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+bash scripts/test-reinstall.sh
 work=$(mktemp -d /private/tmp/teleport-updates.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 plist=$work/Info.plist

@@ -6,9 +6,10 @@ protocol UpdateServices {
     func stop(_ role: BundledService.Role) async throws
     func restore(_ role: BundledService.Role) async throws
     func requiresApproval(helper: Bool) async -> Bool
-    func helperRegistrationMissing() async throws -> Bool
+    func registrationMissing(_ role: BundledService.Role) async throws -> Bool
     func failedToLaunch(_ role: BundledService.Role) async throws -> Bool
     func verifyRestored(helper: Bool) async throws
+    func verifyReinstallState(helper: Bool) async throws
 }
 
 nonisolated enum UpdateError: LocalizedError {
@@ -114,22 +115,30 @@ final class UpdateTransaction {
     func cancel() async throws {
         guard let pending else { return }
         self.pending = nil
+        defer { try? pending.lock.close() }
         // Let services take shared locks without letting a concurrent reinstall swap the app.
         guard flock(pending.lock.fileDescriptor, LOCK_SH | LOCK_NB) == 0 else {
             throw UpdateError.recovery
         }
         try unmark(pending.lock)
         try await restore(helper: pending.helper, under: pending.lock)
+        try clearReceipt()
     }
 
-    func recover(maintenance: Bool = false) async throws -> Bool {
+    enum Launch: Equatable {
+        case normal, maintenance
+        case reinstall(helper: Bool)
+    }
+
+    func recover(_ launch: Launch = .normal) async throws -> Bool {
         // The marker is shared across logins; the receipt belongs to just one user.
         // Check the installed directory even when this user has no receipt.
         let lock = try acquire(LOCK_SH)
+        defer { try? lock.close() }
         var bytes = [UInt8](repeating: 0, count: 36)
         let count = fgetxattr(lock.fileDescriptor, marker, &bytes, bytes.count, 0, 0)
         if count >= 0 {
-            guard !maintenance else { throw UpdateError.recovery }
+            guard launch == .normal else { throw UpdateError.recovery }
             let saved = String(decoding: bytes, as: UTF8.self)
             guard count == bytes.count, let id = UUID(uuidString: saved),
                 try id.uuidString != bootSession()
@@ -141,15 +150,34 @@ final class UpdateTransaction {
         var info = stat()
         guard lstat(receipt.path, &info) == 0 else {
             guard errno == ENOENT else { throw UpdateError.recordAccess }
+            // Manual replacement has no Sparkle receipt. Use its pre-swap helper snapshot
+            // only after ruling out a pending update under the same bundle lock.
+            if case .reinstall(let helper) = launch {
+                try await restore(helper: helper, under: lock)
+                try await services.verifyReinstallState(helper: helper)
+                return true
+            }
             return count >= 0
         }
-        guard !maintenance else { throw UpdateError.recovery }
+        guard launch == .normal else { throw UpdateError.recovery }
         guard info.st_mode & S_IFMT == S_IFREG else { throw UpdateError.recordAccess }
         guard let data = try? Data(contentsOf: receipt),
             let helper = try? JSONDecoder().decode(Bool.self, from: data)
         else { throw UpdateError.damaged }
         try await restore(helper: helper, under: lock)
+        try clearReceipt()
         return true
+    }
+
+    // A stale job can disappear while macOS rejects registration in this process.
+    // Never retry on denial, a timeout alone or an ambiguous service state.
+    func canRetryReinstall(after error: Error, helper: Bool) async -> Bool {
+        guard error as? UpdateError == .incomplete else { return false }
+        let roles: [BundledService.Role] = helper ? [.networkHelper, .userAgent] : [.userAgent]
+        for role in roles {
+            if (try? await services.registrationMissing(role)) == true { return true }
+        }
+        return false
     }
 
     private func unmark(_ lock: FileHandle) throws {
@@ -157,7 +185,6 @@ final class UpdateTransaction {
     }
 
     private func restore(helper: Bool, under lock: FileHandle) async throws {
-        defer { try? lock.close() }
         // Still try the agent if the helper needs fresh approval.
         let helperReady = helper ? (try? await services.restore(.networkHelper)) != nil : true
         do {
@@ -175,7 +202,6 @@ final class UpdateTransaction {
             if await services.requiresApproval(helper: helper) { throw UpdateError.approval }
             throw UpdateError.incomplete
         }
-        try clearReceipt()
     }
 
     // macOS may reuse the previous ad-hoc signature even after unregistering.
@@ -208,7 +234,7 @@ final class UpdateTransaction {
         }
         // After approval macOS 27 can reject the first helper registration against the
         // previous signature. Retry once only if neither SMAppService nor launchd has it.
-        if retryHelper, try await services.helperRegistrationMissing() {
+        if retryHelper, try await services.registrationMissing(.networkHelper) {
             try await services.restore(.networkHelper)
         }
         guard complete else { throw UpdateError.incomplete }

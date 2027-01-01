@@ -19,13 +19,31 @@ enum TeleportMain {
 
     private static func prepare() async -> Bool {
         let bundle = Bundle.main.bundleURL
-        let maintenance = CommandLine.arguments.dropFirst().first?.hasPrefix("--") == true
+        let option = CommandLine.arguments.dropFirst().first
+        let maintenance = option?.hasPrefix("--") == true
         if DiskImageLaunch.requiresInstallation(at: bundle) {
             if maintenance {
                 print("Run Teleport maintenance commands from the installed app.")
                 exit(EXIT_FAILURE)
             }
             await DiskImageLaunch(source: bundle, applications: .applicationDirectory).prompt()
+            return false
+        }
+
+        if option == "--finish-reinstall" || option == "--finish-reinstall-with-helper" {
+            guard AppUpdates.installed, ProcessInfo.processInfo.environment["TP_SOCKET"] == nil
+            else { exit(EXIT_FAILURE) }
+            let helper = option == "--finish-reinstall-with-helper"
+            let transaction = UpdateTransaction()
+            do {
+                _ = try await transaction.recover(.reinstall(helper: helper))
+            } catch {
+                if await transaction.canRetryReinstall(after: error, helper: helper) {
+                    exit(EX_TEMPFAIL)
+                }
+                print(error.localizedDescription)
+                exit(EXIT_FAILURE)
+            }
             return false
         }
 
@@ -41,8 +59,7 @@ enum TeleportMain {
 
         // Manage SMAppService registrations from their owning bundle.
         // Do this before constructing the menu, which starts observing the agent.
-        let role: BundledService.Role
-        switch CommandLine.arguments.dropFirst().first {
+        switch option {
         case "--uninstall-cli":
             do {
                 let tool = CommandLineTool()
@@ -64,9 +81,11 @@ enum TeleportMain {
                 exit(EXIT_FAILURE)
             }
             return false
-        case "--repair-agent": role = .userAgent
-        case "--repair-helper": role = .networkHelper
         default:
+            guard !maintenance else {
+                print("Unknown Teleport maintenance command.")
+                exit(EXIT_FAILURE)
+            }
             // ConnectionModel and AppIconSettings read preferences during initialization.
             let newPreferences = await PreferenceMigration(
                 oldDomain: "dev.bespoke.teleport.rewrite.menubar",
@@ -77,16 +96,6 @@ enum TeleportMain {
             }
             return true
         }
-
-        switch await BundledService(role).reregister() {
-        case .enabled: break
-        case .requiresApproval:
-            print("Allow Teleport in System Settings → Login Items & Extensions.")
-        case .failed:
-            print("Could not renew the Teleport service registration for \(role).")
-            exit(EXIT_FAILURE)
-        }
-        return false
     }
 
     @concurrent

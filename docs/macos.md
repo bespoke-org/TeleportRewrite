@@ -22,6 +22,8 @@ For a newer official release, use **Settings → About → Check for Updates**. 
 
 If About says **Manual updates only**, the installed copy needs a manual replacement before it can check for releases. `just reinstall` builds from source and leaves updates off unless you set [both update variables](#release-builds). Disconnect and wait for cleanup first. Disable Connect on launch if you want to stay offline. Run `just reinstall` from the repository root to replace `/Applications/Teleport.app` and restart its services. Don't overwrite a registered bundle in Finder. `just uninstall` keeps settings, portals and subscriptions.
 
+Before reopening the app, `just reinstall` waits for the installed daemon to respond and checks the network helper if it was registered before replacement. If service setup fails, the new app remains installed but closed. Check **System Settings → General → Login Items & Extensions → Background App Activity**, then open Teleport and [retry setup](#setup-incomplete-after-reinstalling).
+
 For a protocol mismatch, use the installed commit's CLI for the installer's status check. Replace `INSTALLED_COMMIT` with that commit:
 
 ```sh
